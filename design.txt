@@ -1,0 +1,150 @@
+This is a rapid prototype for a game
+
+Gameplay is centered on mining/collecting resources, building structures, producing combate units, establishing and defending supply lines and logistics networks, and attempting degrade the enemy's logistics and production, and outmaneuver them at the frontline.
+Inspirations: factorio, supreme commander
+
+
+For the first pass:
+map, 2d top down camera
+map is light brown
+rts style game
+
+all values should be set in a config file with clear comments
+
+blue player vs red player, with their units colored accordingly
+both players start with a hub drone in vehicle mode
+The play selects the hub drone and right-clicks to move; while the hube vehicle is selected, it's menu is displayed.
+
+map starts with semi-random placement of ore deposits (guaranteed to be one ore deposit near each player's starting position in the hub drone's vision radius)
+ore deposits have limited mineable ore
+ore is mined by miner drones and does not require any dedicated infrastructure for the drones to work.
+
+all 2d assets for now should be simple and clear (circles, rectangles, triangles, etc.)
+
+fog of war system:
+- enemy units and buildings are hidden by fog of war, which can be revealed by friendly units or structures
+- buildings revealed by the friendly units and subsequently rehidden stay on the map but shrouded by the fog
+- enemy units disappear when not revealed
+- dev debug toggle to lift the fog of war for the player
+- ore deposits are hidden by the fog of war (until revealed by friendly units)
+
+buildable structures:
+- warehouse: stores resources; by default accepts any resource; it's building menu allows the player to restrict accepted resources; does not require power to function
+- smelter: receives ore and produces metal
+- drone factory: receives metal and produces units; the unit it produces is selected by the player from the building's menu (click); switching the unit produced requires a period of downtime before production starts
+- ammo factory: receives metal and produces ammo; the type of ammo it produces is selected by the player from the building's menu (click)
+- power plant: produces power; provides power to buildings in a radius around it; does not require fuel (for now, this may change later)
+- recharge station: recharges drones in its radius
+- repair station: repairs disabled units in its radius. Consumes metal for repairs.
+- ammo depot: a hardened structure for storing ammo. Provide ammo to units in radius; does not require power to function.
+- parking station: parks worker drones when idle; limited capacity; in it's building menu, player can restrict which drone types can park there; does not require power to function.
+
+every building costs metal to contruct and has a construction time
+every building has a production time and a limited storage capacity
+every building has health and can be destroyed
+heavy damage reduces production speed
+most building require power to operate; no power means no production; insufficient power reduces production proportionally to the power deficit
+all buildings produce continuously until they run out of resources (as relevant)
+queued structures are built in order in the order they were queued
+queued structures can be canceled
+built structures can be queued for demolition by constructor drones, refunding a portion of their metal cost.
+buildings can be queued anywhere, including in the fog of war and in enemy territory (the latter is generally a bad idea though, as construction drones will usually be destroyed quickly)
+
+worker drones:
+- hub drone: very large size; very slow; unarmed; has limited storage capacity; starts game with metal and ammo; can operate in vehicle mode or building mode; In building mode: it generates a small amount of power; it can recharge 1 unit in radius; it does not produce enough power for buildings; can produce light combat drones, constructor drones, miner drones, and transport drones, but very slowly; in built mode, it is considered a structure; a hub drone cannot change modes once switched to building mode (for now, this may change later)
+- constructor drone: small size; unarmed; builds structures and trenches queued by the player; can carry a small amount of metal.
+- miner drone: small size; unarmed; mines ore and deposits it in a warehouse; has limited storage capacity
+- transport drone: small size; unarmed; ferries resources to and from warehouses and other buildings (including hub drone in building mode); services building only, including ammo depots (no unit support).
+- recharge drone: large size; unarmed; a slow ground vehicle that charges up power at a power plant (physically docks). Recharges friendly units in its radius (default 1 unit at a time), lowering it's power reserves. A base amount of power must be reserved to it can return to base.
+- repair drone: large size; unarmed; a slow ground vehicle that makes minor repairs to friendly units in a radius around it (default 1 unit at a time); Repairs lowers it's power and metal reserves. A base amount of power must be reserved to it can return to base; replenishes metal at warehouses. Can also repair buildings.
+- ammo drone: large size; unarmed; slow ground vehicle that carries ammo; transfer ammo to friendly units in its radius (default 1 unit at a time); refills its ammo stores at an ammo depot or hub drone. When already in the field, it accepts requests from friendly combat units needing ammo types it has in its inventory. When refilling ammo at an ammo depot or hub drone, it withdraws a balance of ammo types until it fills it storage, as well as it can depending on what's available. The player can select the ammo drone and restrict which ammo type it can carry.
+- hauler drone: large size; unarmed; picks up medium or smaller disabled units and drops them off at a repair station.
+
+combat drones:
+- light combat drone: light gun; small size; fast, cheap ground vehicle that shoots at enemy units; can occupy trenches
+- heavy combat drone: light cannon; medium size; a relatively slow, expensive, high health ground vehicle that shoots at enemy units; too large for trenched
+- artillery drone: medium size; heavy cannon w/ exploding shells; a slow, expensive vehicle that shoots at locations at long range; less accurate than other drones; explosions can damage friendly units caught in the blast.
+
+all drone behaviors are automated, generally using a job/dispatch/emmitter model in conjuction with other drones and with buildings
+all drones consume and require power
+idle worker drones (non-combat. e.g. construction, miner, etc.) park at a parking station and power down; if no parking station is available, they idle in place but do not shut down (still losing power slowly).
+all drones have a tiered health system:
+- minor damage reduces combat effectiveness (can be repaired by repair drone)
+- moderate damage greatly reduces combat effectiveness and mobility (can be repaired by repair drone)
+- heavy damage disables the unity but it is still recoverable; no combat effectiveness and no mobility (by hauler drone; can not be repaired by repair drone)
+- catastrophic damage instantly destroys the unit and it is not recoverable
+combat drones prioritize enemy targets that are combat effective, only switching to disabled units when no other targets are available.
+
+
+Combat Thresholds:
+- combat units do not abandon their positions to get repaired, recharged, or resupplied (for now, this may change in the future)
+- ammo, recharge, repair, and hauler drones drive to friendly units needing their services
+- these drones prioritize units with the lowest health/power/ammo (repair dones cut off at moderate damage)
+- they also prioritize combat units over worker units
+
+Power Thresholds:
+- worker drones seek recharge at 30% power, but may be higher if it calculates more power is required to reach a charging station.
+
+combat units have a weapon with a certain damage, range, fire rate, accuracy, projectile speed, projectile size and (if relevant) explosion radius
+a weapon consumes ammo
+moving consumes power, idling consume less power
+units can carry only a limited amout of ammo and power
+when at 0% power, drones cannot move (immobile), fire, or sense the environment
+sustained combat causes minor damage (combat wear); if not repaired, can escalate to moderate damage and eventually heavy damage.
+combat units have a limited field of vision
+combat units do not spawn with ammo; must get ammo from an ammo depot, hub drone, or ammo drone before deploying to the front
+
+weapons:
+- light gun: light ammo
+- heavy gun: heavy ammo
+- light cannon: light shell
+- heavy cannon: heavy shell, exploding shell
+
+size classes:
+- small
+- medium
+- large
+- very large
+
+trenches:
+- medium and larger vehicles can drive over trenches
+- provide cover to entrenched light combat drones, blocking most direct enemy fire (indirect fire like artillery is not as affected)
+- have limited occupancy
+- cost a small amount of metal to build
+- can be destroyed, but not by the combat drones detailed so far
+
+automated combat:
+- when the hub drone is converted to building mode, it generate a large territory radius around it
+- light combat drones, once built, automatically drive to the perimeter of the territory radius, plugging any existing gaps (so need spacing logic)
+- perimeter has limited space for drones
+- light combat drones will auto-occupy trenches near the perimeter
+- heavy combat drones will position themselves behind the light combat drones
+- artillery drones will position themselves behind the heavy combat drones, with their firing range extending just beyond the perimeter; they divide the front between themselves, and will fire at their designated sector; player can click on an artillery drone, and in the popup menu, manually toggle it to fire continuosly at its sector. They fire when enemy units or buildings are detected in their sector.
+- heavy drones and artillery drones can damage all structures besides trenches; heavy drones can target structures, but light drones cannot.
+
+Win/Loss Conditions:
+- Victory is achieved by destroying the opponent's hub drone - heavy damage or greater (for now, this may change later)
+
+Enemy AI:
+- needs to be able to move the hub drone and change it's mode, and place structures
+- needs simple rules to select production on its Hub, Drone Factories, and Ammo Factories
+- drone AI automation logic is already shared with the player
+
+Offense:
+- When more light combat drones are produced then the current the perimeter can hold, the light combat drones will advance slowly to expand the radius of the perimeter to accomodate the surplus
+- when a section of perimeter extends past the map edge, that is no longer considered valid defendable territory, and the drones in that section will redistribute to the main perimeter
+- Eventually the opposing perimeters will approach each other and combat will ensue
+- which front advances at this point depends on which side can outproduce and out-logistics ther other
+- the initial perimeter is a radius, but the shape is not rigid; when opposing territories meet and the advance halts at that point, the perimeter will expand laterally to accomodate any surplus drones, eventually forming a contiguous frontline
+- as light combat drones are destroyed on the perimeter, these gaps can be exploited by the enemy by forming salients, pushing into enemy territory
+- if combat drones in a sector are under overwhelming enemy pressure with significant gaps in their line, they retreat in a coordinated fashion (including rear units) some distance in the general direction of the hub drone, preserving themselves and forming a new, smaller and more condensed perimeter
+
+frontline visualization and mechanics:
+- the perimeter/frontline should be visualized as a colored border (depending on player color)
+- the extent/shape of the perimeter beyond the initial one generated by the hub drone must be calculated by tracking positions of light combat drones; it extends smoothly as these units advance or retreat
+- light combat drones exert territorial control, and when in enemy territory, most overcome the enemy's exertion.
+- a player can push their territory into the enemy's, pushing all the way to their hub drone.
+
+echelons: TBD
+maneuvers: TBD
+commander AI: TBD

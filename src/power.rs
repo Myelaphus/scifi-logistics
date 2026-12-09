@@ -1,0 +1,424 @@
+use bevy::prelude::*;
+use std::collections::HashMap;
+
+use crate::config::GameConfig;
+use crate::types::*;
+
+/// Summary resource for UI HUD display (power supply vs demand per faction).
+#[derive(Resource, Default)]
+pub struct PowerSummary {
+    pub blue_supply: f32,
+    pub blue_demand: f32,
+    pub red_supply: f32,
+    pub red_demand: f32,
+}
+
+pub struct PowerPlugin;
+
+impl Plugin for PowerPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<PowerSummary>().add_systems(
+            Update,
+            (
+                update_building_power_network,
+                run_station_and_hub_recharging,
+                drain_drone_power,
+            )
+                .chain(),
+        );
+    }
+}
+
+fn update_building_power_network(
+    cfg: Res<GameConfig>,
+    mut summary: ResMut<PowerSummary>,
+    mut bldgs_q: Query<(Entity, &Faction, &Building, &Transform, &Health, &mut PowerStatus)>,
+) {
+    // Collect power plants per faction
+    struct PlantInfo {
+        faction: Faction,
+        pos: Vec2,
+        radius: f32,
+        output: f32,
+        demand: f32,
+    }
+
+    let mut plants: Vec<PlantInfo> = Vec::new();
+    let mut consumers: Vec<(Entity, Faction, Vec2, f32)> = Vec::new();
+
+    summary.blue_supply = 0.0;
+    summary.blue_demand = 0.0;
+    summary.red_supply = 0.0;
+    summary.red_demand = 0.0;
+
+    for (entity, faction, building, tf, health, mut status) in bldgs_q.iter_mut() {
+        let stats = building.kind.stats(&cfg);
+        if building.kind == BuildingKind::PowerPlant {
+            let dmg_mult = if health.tier(&cfg.health) == DamageTier::Heavy {
+                cfg.health.building_heavy_damage_prod_mult
+            } else {
+                1.0
+            };
+            let out = stats.power_output * dmg_mult;
+            match faction {
+                Faction::Blue => summary.blue_supply += out,
+                Faction::Red => summary.red_supply += out,
+            }
+            plants.push(PlantInfo {
+                faction: *faction,
+                pos: tf.translation.truncate(),
+                radius: stats.service_radius,
+                output: out,
+                demand: 0.0,
+            });
+            status.efficiency = 1.0;
+        } else if !building.kind.requires_power() {
+            status.efficiency = 1.0;
+        } else {
+            match faction {
+                Faction::Blue => summary.blue_demand += stats.power_draw,
+                Faction::Red => summary.red_demand += stats.power_draw,
+            }
+            consumers.push((entity, *faction, tf.translation.truncate(), stats.power_draw));
+        }
+    }
+
+    // Map each consumer to covering plants and iteratively load-balance demand across
+    // overlapping plants so spare capacity in one plant relieves an overloaded neighbor.
+    struct ConsumerAlloc {
+        entity: Entity,
+        draw: f32,
+        shares: Vec<(usize, f32)>,
+    }
+
+    let mut allocs: Vec<ConsumerAlloc> = Vec::with_capacity(consumers.len());
+    for (entity, faction, pos, draw) in &consumers {
+        let mut indices = Vec::new();
+        for (idx, p) in plants.iter().enumerate() {
+            if p.faction == *faction && p.pos.distance(*pos) <= p.radius {
+                indices.push(idx);
+            }
+        }
+        let shares = if indices.is_empty() {
+            Vec::new()
+        } else {
+            let w = 1.0 / indices.len() as f32;
+            indices.into_iter().map(|i| (i, w)).collect()
+        };
+        allocs.push(ConsumerAlloc {
+            entity: *entity,
+            draw: *draw,
+            shares,
+        });
+    }
+
+    for _pass in 0..4 {
+        for p in &mut plants {
+            p.demand = 0.0;
+        }
+        for a in &allocs {
+            for &(idx, w) in &a.shares {
+                plants[idx].demand += a.draw * w;
+            }
+        }
+        // Re-balance consumers covered by 2+ plants away from overloaded plants toward slack ones
+        for a in &mut allocs {
+            if a.shares.len() <= 1 || a.draw <= 0.001 {
+                continue;
+            }
+            let any_overloaded = a
+                .shares
+                .iter()
+                .any(|&(idx, _)| plants[idx].demand > plants[idx].output + 0.01);
+            let any_spare = a
+                .shares
+                .iter()
+                .any(|&(idx, _)| plants[idx].demand < plants[idx].output - 0.01);
+            if !any_overloaded || !any_spare {
+                continue;
+            }
+
+            // Compute each covering plant's headroom excluding this consumer's current share
+            let mut headrooms: Vec<(usize, f32)> = Vec::with_capacity(a.shares.len());
+            let mut total_headroom = 0.0_f32;
+            for &(idx, w) in &a.shares {
+                let other_demand = (plants[idx].demand - a.draw * w).max(0.0);
+                let hr = (plants[idx].output - other_demand).max(0.0);
+                headrooms.push((idx, hr));
+                total_headroom += hr;
+            }
+
+            // Subtract old shares from plant demands before applying updated shares
+            for &(idx, w) in &a.shares {
+                plants[idx].demand = (plants[idx].demand - a.draw * w).max(0.0);
+            }
+
+            if total_headroom >= a.draw - 0.01 {
+                for (slot, &(idx, hr)) in a.shares.iter_mut().zip(headrooms.iter()) {
+                    let nw = hr / total_headroom.max(0.0001);
+                    *slot = (idx, nw);
+                    plants[idx].demand += a.draw * nw;
+                }
+            } else {
+                // Blend available headroom with base capacity so all covering plants contribute
+                let mut weights: Vec<f32> = Vec::with_capacity(a.shares.len());
+                let mut w_sum = 0.0_f32;
+                for &(idx, hr) in &headrooms {
+                    let wt = hr + plants[idx].output * 0.15;
+                    weights.push(wt);
+                    w_sum += wt;
+                }
+                for (slot, &wt) in a.shares.iter_mut().zip(weights.iter()) {
+                    let nw = wt / w_sum.max(0.0001);
+                    let idx = slot.0;
+                    *slot = (idx, nw);
+                    plants[idx].demand += a.draw * nw;
+                }
+            }
+        }
+    }
+
+    // Final plant demand & fulfillment ratio
+    for p in &mut plants {
+        p.demand = 0.0;
+    }
+    for a in &allocs {
+        for &(idx, w) in &a.shares {
+            plants[idx].demand += a.draw * w;
+        }
+    }
+
+    let plant_ratios: Vec<f32> = plants
+        .iter()
+        .map(|p| {
+            if p.demand <= 0.001 {
+                1.0
+            } else {
+                (p.output / p.demand).clamp(0.0, 1.0)
+            }
+        })
+        .collect();
+
+    let mut eff_map: HashMap<Entity, f32> = HashMap::with_capacity(allocs.len());
+    for a in &allocs {
+        if a.shares.is_empty() {
+            eff_map.insert(a.entity, 0.0);
+        } else {
+            let eff: f32 = a
+                .shares
+                .iter()
+                .map(|&(idx, w)| w * plant_ratios[idx])
+                .fold(0.0_f32, |acc, v| acc + v)
+                .clamp(0.0, 1.0);
+            eff_map.insert(a.entity, eff);
+        }
+    }
+
+    // Assign efficiency to every power-requiring building
+    for (entity, _, building, _, _, mut status) in bldgs_q.iter_mut() {
+        if !building.kind.requires_power() {
+            status.efficiency = 1.0;
+            continue;
+        }
+        status.efficiency = eff_map.get(&entity).copied().unwrap_or(0.0);
+    }
+}
+
+fn run_station_and_hub_recharging(
+    time: Res<Time>,
+    sim: Res<SimSpeed>,
+    outcome: Res<MatchOutcome>,
+    cfg: Res<GameConfig>,
+    stations_q: Query<(&Faction, &Building, &Transform, &PowerStatus, &Health)>,
+    mut drones_q: Query<(
+        Entity,
+        &Faction,
+        &Drone,
+        &Transform,
+        &mut Power,
+        Option<&HubState>,
+    )>,
+) {
+    if sim.paused || *outcome != MatchOutcome::Playing {
+        return;
+    }
+    let dt = time.delta_secs() * sim.multiplier;
+
+    // Collect active recharge sources: (faction, pos, radius, rate, max_targets)
+    let mut sources: Vec<(Faction, Vec2, f32, f32, usize)> = Vec::new();
+
+    for (faction, bldg, tf, pstatus, health) in stations_q.iter() {
+        if bldg.kind == BuildingKind::RechargeStation && pstatus.efficiency > 0.0 {
+            let stats = bldg.kind.stats(&cfg);
+            let dmg_mult = if health.tier(&cfg.health) == DamageTier::Heavy {
+                cfg.health.building_heavy_damage_prod_mult
+            } else {
+                1.0
+            };
+            sources.push((
+                *faction,
+                tf.translation.truncate(),
+                stats.service_radius,
+                stats.recharge_rate * pstatus.efficiency * dmg_mult,
+                stats.max_simultaneous_drones.max(1),
+            ));
+        }
+    }
+
+    // Deployed Hubs also recharge 1 unit in radius (design.txt L54)
+    for (_, faction, drone, tf, _, hub) in drones_q.iter() {
+        if drone.kind == DroneKind::Hub {
+            if let Some(h) = hub {
+                if h.mode == HubMode::Building {
+                    sources.push((
+                        *faction,
+                        tf.translation.truncate(),
+                        cfg.power.hub_service_radius,
+                        cfg.power.hub_recharge_rate,
+                        1,
+                    ));
+                }
+            }
+        }
+    }
+
+    // For each source, find lowest-power non-hub drones in radius and charge them
+    for (src_faction, src_pos, radius, rate, max_targets) in sources {
+        let mut candidates: Vec<(Entity, f32)> = Vec::new();
+        for (entity, faction, drone, tf, power, _) in drones_q.iter() {
+            if *faction != src_faction || drone.kind == DroneKind::Hub {
+                continue;
+            }
+            if power.current >= power.max - 0.1 {
+                continue;
+            }
+            if tf.translation.truncate().distance(src_pos) <= radius {
+                candidates.push((entity, power.fraction()));
+            }
+        }
+        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for (target, _) in candidates.into_iter().take(max_targets) {
+            if let Ok((_, _, _, _, mut power, _)) = drones_q.get_mut(target) {
+                power.current = (power.current + rate * dt).min(power.max);
+            }
+        }
+    }
+}
+
+fn drain_drone_power(
+    time: Res<Time>,
+    sim: Res<SimSpeed>,
+    outcome: Res<MatchOutcome>,
+    cfg: Res<GameConfig>,
+    mut drones_q: Query<(
+        &Drone,
+        &mut Power,
+        &mut MovementFlag,
+        Option<&HubState>,
+        Option<&WorkerTask>,
+        Option<&CarriedBy>,
+    )>,
+) {
+    if sim.paused || *outcome != MatchOutcome::Playing {
+        return;
+    }
+    let dt = time.delta_secs() * sim.multiplier;
+
+    for (drone, mut power, mut moved_flag, hub_state, worker_task, carried) in drones_q.iter_mut() {
+        let was_moving = moved_flag.moved;
+        moved_flag.last_moved = was_moving;
+        moved_flag.moved = false;
+
+        if carried.is_some() {
+            continue;
+        }
+
+        // Hub in building mode generates its own small power
+        if let Some(h) = hub_state {
+            if h.mode == HubMode::Building {
+                power.current = (power.current + 15.0 * dt).min(power.max);
+                continue;
+            }
+        }
+
+        // Parked worker drones power down (design.txt L70)
+        if let Some(wt) = worker_task {
+            if matches!(wt.state, WorkerBehavior::Parked(_)) {
+                continue;
+            }
+        }
+
+        let stats = drone.kind.stats(&cfg);
+        let drain = if was_moving {
+            stats.move_power_drain
+        } else {
+            stats.idle_power_drain
+        };
+        power.current = (power.current - drain * dt).max(0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_power_plants_load_balance_instead_of_starving_shared_buildings() {
+        let cfg = GameConfig::load_from_disk();
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(cfg.clone())
+            .init_resource::<PowerSummary>()
+            .add_systems(Update, update_building_power_network);
+
+        // Two Power Plants (110 output each = 220 total).
+        // Plant A at (0, 0) covers all 6 buildings (total demand 180 > 110!).
+        // Plant B at (260, 0) covers 4 of those buildings (120 demand), while 2 buildings (60 demand)
+        // are exclusively in Plant A's left half.
+        // Without load balancing, even-split puts 60 + 120/2 = 120 > 110 on Plant A -> yellow rings!
+        // With load balancing, Plant B absorbs more of the shared 4 buildings -> ALL 6 run at 100%!
+        let spawn_b = |app: &mut App, kind: BuildingKind, pos: Vec2| -> Entity {
+            app.world_mut()
+                .spawn((
+                    Faction::Red,
+                    Building { kind },
+                    Transform::from_translation(pos.extend(0.0)),
+                    Health::new(kind.stats(&cfg).max_health),
+                    PowerStatus { efficiency: 0.0 },
+                ))
+                .id()
+        };
+
+        spawn_b(&mut app, BuildingKind::PowerPlant, Vec2::new(0.0, 0.0));
+        spawn_b(&mut app, BuildingKind::PowerPlant, Vec2::new(260.0, 0.0));
+
+        // 2 exclusive to Plant A (2 * 30 = 60 demand)
+        let e1 = spawn_b(&mut app, BuildingKind::RechargeStation, Vec2::new(-220.0, 0.0));
+        let e2 = spawn_b(&mut app, BuildingKind::RepairStation, Vec2::new(-200.0, 80.0));
+
+        // 4 covered by BOTH Plant A and Plant B (2*35 + 2*25 = 120 demand)
+        let s1 = spawn_b(&mut app, BuildingKind::DroneFactory, Vec2::new(140.0, 60.0));
+        let s2 = spawn_b(&mut app, BuildingKind::DroneFactory, Vec2::new(140.0, -60.0));
+        let s3 = spawn_b(&mut app, BuildingKind::AmmoFactory, Vec2::new(180.0, 120.0));
+        let s4 = spawn_b(&mut app, BuildingKind::Smelter, Vec2::new(180.0, -120.0));
+
+        app.update();
+
+        for (name, e) in [
+            ("e1", e1),
+            ("e2", e2),
+            ("s1", s1),
+            ("s2", s2),
+            ("s3", s3),
+            ("s4", s4),
+        ] {
+            let eff = app.world().get::<PowerStatus>(e).unwrap().efficiency;
+            assert!(
+                eff >= 0.99,
+                "Building {} should be at 100% power efficiency via overlapping plant load balancing, got {:.3}",
+                name,
+                eff
+            );
+        }
+    }
+}

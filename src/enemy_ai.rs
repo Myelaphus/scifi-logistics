@@ -1,0 +1,565 @@
+use bevy::prelude::*;
+
+use crate::config::GameConfig;
+use crate::fog::FogOfWar;
+use crate::map::{clamp_to_map, overlaps_ore_deposit, spawn_construction_site};
+use crate::power::PowerSummary;
+use crate::territory::TerritoryState;
+use crate::types::*;
+
+#[derive(Resource, Default)]
+pub struct EnemyAiState {
+    pub timer: f32,
+    pub elapsed: f32,
+}
+
+pub struct EnemyAiPlugin;
+
+impl Plugin for EnemyAiPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<EnemyAiState>()
+            .add_systems(Update, run_enemy_ai);
+    }
+}
+
+fn run_enemy_ai(
+    mut commands: Commands,
+    time: Res<Time>,
+    sim: Res<SimSpeed>,
+    outcome: Res<MatchOutcome>,
+    cfg: Res<GameConfig>,
+    assets: Res<VisualAssets>,
+    fog: Res<FogOfWar>,
+    power_sum: Res<PowerSummary>,
+    territory: Res<TerritoryState>,
+    mut ai: ResMut<EnemyAiState>,
+    mut queue_counter: ResMut<BuildQueueCounter>,
+    ore_q: Query<(&Transform, &OreDeposit)>,
+    mut hub_q: Query<(&Faction, &Transform, &mut HubState, &Inventory), With<Drone>>,
+    drones_q: Query<(&Faction, &Drone, &Health, Option<&CombatUnit>)>,
+    sites_q: Query<(&Faction, &Transform, &ConstructionSite)>,
+    mut bldgs_q: Query<
+        (
+            &Faction,
+            &Building,
+            &Transform,
+            &PowerStatus,
+            &mut Inventory,
+            Option<&mut DroneFactoryState>,
+            Option<&mut AmmoFactoryState>,
+            Option<&mut ProductionPaused>,
+        ),
+        Without<Drone>,
+    >,
+) {
+    if sim.paused || *outcome != MatchOutcome::Playing {
+        return;
+    }
+    let dt = time.delta_secs() * sim.multiplier;
+    ai.elapsed += dt;
+    ai.timer += dt;
+    if ai.timer < cfg.enemy_ai.decision_interval {
+        return;
+    }
+    ai.timer = 0.0;
+
+    // -------------------------------------------------------------------------
+    // 1. Move Red Hub near starting ore deposit & deploy into Building mode
+    // -------------------------------------------------------------------------
+    let mut red_hub_pos: Option<Vec2> = None;
+    let mut red_hub_deployed = false;
+
+    let all_ore_positions: Vec<Vec2> = ore_q
+        .iter()
+        .map(|(otf, _)| otf.translation.truncate())
+        .collect();
+
+    for (faction, tf, mut hstate, _inv) in hub_q.iter_mut() {
+        if *faction != Faction::Red {
+            continue;
+        }
+        let pos = tf.translation.truncate();
+        red_hub_pos = Some(pos);
+
+        if hstate.mode == HubMode::Vehicle {
+            let on_ore = overlaps_ore_deposit(
+                pos,
+                cfg.drones.hub.body_radius,
+                cfg.map.ore_deposit_radius,
+                all_ore_positions.iter().copied(),
+            );
+            // Find nearest revealed ore deposit
+            let nearest_ore = ore_q
+                .iter()
+                .filter(|(otf, o)| o.remaining > 10.0 && fog.is_revealed(Faction::Red, otf.translation.truncate()))
+                .map(|(otf, _)| otf.translation.truncate())
+                .min_by(|a, b| pos.distance(*a).total_cmp(&pos.distance(*b)));
+
+            if let Some(ore_pos) = nearest_ore {
+                let away = (pos - ore_pos).normalize_or_zero();
+                let dir = if away.length_squared() < 0.01 { Vec2::X } else { away };
+                let desired = ore_pos + dir * 115.0;
+                if !on_ore && (pos.distance(desired) <= 28.0 || ai.elapsed > 4.5) {
+                    hstate.mode = HubMode::Building;
+                    hstate.move_target = None;
+                    red_hub_deployed = true;
+                } else {
+                    hstate.move_target = Some(desired);
+                }
+            } else if !on_ore && ai.elapsed > 3.0 {
+                hstate.mode = HubMode::Building;
+                hstate.move_target = None;
+                red_hub_deployed = true;
+            }
+        } else {
+            red_hub_deployed = true;
+        }
+    }
+
+    let (Some(hub_pos), true) = (red_hub_pos, red_hub_deployed) else {
+        return;
+    };
+
+    // -------------------------------------------------------------------------
+    // 2. Tally Red's current units & buildings (built + queued)
+    // -------------------------------------------------------------------------
+    let mut drone_counts = std::collections::HashMap::<DroneKind, usize>::new();
+    let mut red_waiting_for_ammo = 0usize;
+    for (f, d, h, combat) in drones_q.iter() {
+        if *f == Faction::Red && !h.is_destroyed() {
+            *drone_counts.entry(d.kind).or_insert(0) += 1;
+            if let Some(c) = combat {
+                if !c.ready_to_deploy {
+                    red_waiting_for_ammo += 1;
+                }
+            }
+        }
+    }
+    let count_d = |k: DroneKind| drone_counts.get(&k).copied().unwrap_or(0);
+
+    let mut bldg_counts = std::collections::HashMap::<BuildingKind, usize>::new();
+    let mut occupied_positions: Vec<(Vec2, f32)> = vec![(hub_pos, 66.0)];
+    for &op in &all_ore_positions {
+        occupied_positions.push((op, cfg.map.ore_deposit_radius + 20.0));
+    }
+    let nearest_ore_pos: Option<Vec2> = ore_q
+        .iter()
+        .filter(|(_, o)| o.remaining > 10.0)
+        .map(|(otf, _)| otf.translation.truncate())
+        .min_by(|a, b| hub_pos.distance(*a).total_cmp(&hub_pos.distance(*b)));
+
+    let mut power_plants: Vec<Vec2> = Vec::new();
+    let mut ammo_depots: Vec<Vec2> = Vec::new();
+    let mut powered_bldg_positions: Vec<Vec2> = Vec::new();
+    let mut underpowered_positions: Vec<Vec2> = Vec::new();
+    let mut depot_ammo = std::collections::HashMap::<ResourceKind, f32>::new();
+    let mut red_queued_sites = 0usize;
+
+    for (f, b, tf, pstatus, inv, _, _, _) in bldgs_q.iter() {
+        let p = tf.translation.truncate();
+        occupied_positions.push((p, b.kind.stats(&cfg).radius + 18.0));
+        if *f == Faction::Red {
+            *bldg_counts.entry(b.kind).or_insert(0) += 1;
+            if b.kind == BuildingKind::PowerPlant {
+                power_plants.push(p);
+            }
+            if b.kind.requires_power() {
+                powered_bldg_positions.push(p);
+                if pstatus.efficiency < 0.95 {
+                    underpowered_positions.push(p);
+                }
+            }
+            if b.kind == BuildingKind::AmmoDepot {
+                ammo_depots.push(p);
+                for &ak in &ResourceKind::ACTIVE_AMMO_TYPES {
+                    *depot_ammo.entry(ak).or_insert(0.0) += inv.amount(ak);
+                }
+            }
+        }
+    }
+    for (f, tf, site) in sites_q.iter() {
+        occupied_positions.push((tf.translation.truncate(), site.kind.stats(&cfg).radius + 14.0));
+        if *f == Faction::Red {
+            red_queued_sites += 1;
+            *bldg_counts.entry(site.kind).or_insert(0) += 1;
+        }
+    }
+    let count_b = |k: BuildingKind| bldg_counts.get(&k).copied().unwrap_or(0);
+
+    // -------------------------------------------------------------------------
+    // 3. Hub production queue (1 Constructor -> 1 Miner -> 1 Transport FIRST to guarantee
+    //    a working metal economy before scaling up workers)
+    // -------------------------------------------------------------------------
+    let hub_target = if count_d(DroneKind::Constructor) < 1 {
+        Some(DroneKind::Constructor)
+    } else if count_d(DroneKind::Miner) < 1 {
+        Some(DroneKind::Miner)
+    } else if count_d(DroneKind::Transport) < 1 {
+        Some(DroneKind::Transport)
+    } else if count_d(DroneKind::Constructor) < cfg.enemy_ai.target_constructors {
+        Some(DroneKind::Constructor)
+    } else if count_d(DroneKind::Miner) < cfg.enemy_ai.target_miners {
+        Some(DroneKind::Miner)
+    } else if count_d(DroneKind::Transport) < cfg.enemy_ai.target_transports {
+        Some(DroneKind::Transport)
+    } else {
+        None
+    };
+    if let Some(worker_kind) = hub_target {
+        for (f, _, mut hs, _) in hub_q.iter_mut() {
+            if *f == Faction::Red && hs.build_queue.is_empty() {
+                hs.build_queue.push_back(worker_kind);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Structure placement progression (cap concurrent queued sites to 2, react
+    //    to BOTH global and local power deficits, and zone the base cleanly)
+    // -------------------------------------------------------------------------
+    let has_bootstrap_econ = count_d(DroneKind::Miner) >= 1 && count_d(DroneKind::Transport) >= 1;
+    let lights_now = count_d(DroneKind::LightCombat);
+    let heavies_now = count_d(DroneKind::HeavyCombat);
+    let needs_power = (power_sum.red_demand > power_sum.red_supply * 0.80
+        || !underpowered_positions.is_empty())
+        && count_b(BuildingKind::PowerPlant) < 6;
+
+    if red_queued_sites < 2 {
+        let next_building: Option<BuildingKind> = if count_b(BuildingKind::PowerPlant) == 0 {
+            Some(BuildingKind::PowerPlant)
+        } else if count_b(BuildingKind::Warehouse) == 0 {
+            Some(BuildingKind::Warehouse)
+        } else if count_b(BuildingKind::Smelter) == 0 {
+            Some(BuildingKind::Smelter)
+        } else if !has_bootstrap_econ {
+            // Hold Hub metal until the first Miner & Transport are spawned
+            None
+        } else if needs_power {
+            Some(BuildingKind::PowerPlant)
+        } else if count_b(BuildingKind::DroneFactory) == 0 {
+            Some(BuildingKind::DroneFactory)
+        } else if count_b(BuildingKind::RechargeStation) == 0 {
+            Some(BuildingKind::RechargeStation)
+        } else if count_b(BuildingKind::AmmoFactory) == 0 {
+            Some(BuildingKind::AmmoFactory)
+        } else if count_b(BuildingKind::AmmoDepot) == 0 {
+            Some(BuildingKind::AmmoDepot)
+        } else if count_b(BuildingKind::Smelter) < 2 && count_d(DroneKind::Miner) >= 2 {
+            Some(BuildingKind::Smelter)
+        } else if count_b(BuildingKind::AmmoFactory) < 2
+            && (lights_now >= 4 || heavies_now >= 1 || red_waiting_for_ammo >= 3)
+        {
+            Some(BuildingKind::AmmoFactory)
+        } else if count_b(BuildingKind::AmmoDepot) < 2
+            && (lights_now >= 6 || heavies_now >= 1)
+        {
+            Some(BuildingKind::AmmoDepot)
+        } else if count_b(BuildingKind::ParkingStation) == 0 && lights_now >= 3 {
+            Some(BuildingKind::ParkingStation)
+        } else if count_b(BuildingKind::RepairStation) == 0 && lights_now >= 4 {
+            Some(BuildingKind::RepairStation)
+        } else if count_b(BuildingKind::DroneFactory) < 2 && lights_now >= 4 {
+            Some(BuildingKind::DroneFactory)
+        } else if count_b(BuildingKind::Warehouse) < 2 && count_d(DroneKind::Miner) >= 3 {
+            Some(BuildingKind::Warehouse)
+        } else if count_b(BuildingKind::Trench) < 6 && lights_now >= 5 {
+            Some(BuildingKind::Trench)
+        } else {
+            None
+        };
+
+        if let Some(kind) = next_building {
+            let pp_service = cfg.buildings.power_plant.service_radius;
+            let anchor = match kind {
+                BuildingKind::Trench => {
+                    // Place trench near enemy-facing perimeter
+                    let front = territory.front(Faction::Red);
+                    if !front.sectors.is_empty() {
+                        let trench_idx = count_b(BuildingKind::Trench);
+                        let sector = (15 + (trench_idx % 7)) % front.sectors.len();
+                        front.sector_point(sector, -18.0)
+                    } else {
+                        hub_pos + Vec2::new(-240.0, 0.0)
+                    }
+                }
+                BuildingKind::PowerPlant => {
+                    if !underpowered_positions.is_empty() {
+                        let sum = underpowered_positions
+                            .iter()
+                            .copied()
+                            .fold(Vec2::ZERO, |a, b| a + b);
+                        sum / underpowered_positions.len() as f32
+                    } else if !powered_bldg_positions.is_empty() {
+                        let sum = powered_bldg_positions
+                            .iter()
+                            .copied()
+                            .fold(Vec2::ZERO, |a, b| a + b);
+                        sum / powered_bldg_positions.len() as f32
+                    } else {
+                        hub_pos + Vec2::new(-70.0, 110.0)
+                    }
+                }
+                BuildingKind::Smelter | BuildingKind::Warehouse => {
+                    // Keep Smelters & Warehouses close to the Ore-Hub axis for short haul loops
+                    if let Some(ore) = nearest_ore_pos {
+                        ore.lerp(hub_pos, 0.45)
+                    } else {
+                        hub_pos + Vec2::new(-90.0, -90.0)
+                    }
+                }
+                BuildingKind::AmmoDepot => {
+                    // Stage Ammo Depots on the front (west) edge of Red's base so waiting combat
+                    // drones never clog worker roads around the Hub & Ore deposit.
+                    let y_off = if ammo_depots.is_empty() { 145.0 } else { -145.0 };
+                    hub_pos + Vec2::new(-245.0, y_off)
+                }
+                BuildingKind::AmmoFactory => {
+                    // Keep Ammo Factories near the Ammo Depots and Power Plants for fast ammo hauls
+                    if let Some(&dp) = ammo_depots.first() {
+                        let near_pp = power_plants
+                            .iter()
+                            .copied()
+                            .min_by(|a, b| dp.distance(*a).total_cmp(&dp.distance(*b)))
+                            .unwrap_or(hub_pos);
+                        dp.lerp(near_pp, 0.5)
+                    } else if let Some(&pp) = power_plants.first() {
+                        pp
+                    } else {
+                        hub_pos
+                    }
+                }
+                _ => {
+                    // Production & service buildings: anchor near Power Plant well inside map
+                    power_plants
+                        .iter()
+                        .copied()
+                        .min_by(|a, b| hub_pos.distance(*a).total_cmp(&hub_pos.distance(*b)))
+                        .unwrap_or(hub_pos)
+                }
+            };
+
+            let (min_r, max_r) = match kind {
+                BuildingKind::Trench => (15.0, 90.0),
+                BuildingKind::PowerPlant => (45.0, 260.0),
+                BuildingKind::AmmoDepot => (40.0, 220.0),
+                _ if kind.requires_power() && !power_plants.is_empty() => (95.0, 290.0),
+                _ => (110.0, 320.0),
+            };
+
+            let require_power_cover = if kind.requires_power() && !power_plants.is_empty() {
+                Some((power_plants.as_slice(), pp_service - 25.0))
+            } else {
+                None
+            };
+
+            if let Some(spot) = find_build_spot(
+                anchor,
+                kind.stats(&cfg).radius,
+                min_r,
+                max_r,
+                &occupied_positions,
+                require_power_cover,
+                &cfg,
+            ) {
+                spawn_construction_site(
+                    &mut commands,
+                    &cfg,
+                    &assets,
+                    &mut queue_counter,
+                    Faction::Red,
+                    kind,
+                    spot,
+                );
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Select recipes on Red's Drone Factories (early LightCombat first,
+    //    never abort mid-build, dedicated LightAmmo vs Shell Ammo Factories)
+    // -------------------------------------------------------------------------
+    let lights = count_d(DroneKind::LightCombat);
+    let heavies = count_d(DroneKind::HeavyCombat);
+    let artys = count_d(DroneKind::Artillery);
+    let built_ammo_factories = bldgs_q
+        .iter()
+        .filter(|(f, b, _, _, _, _, _, _)| **f == Faction::Red && b.kind == BuildingKind::AmmoFactory)
+        .count();
+
+    let ready_for_heavy = lights >= 6 && built_ammo_factories >= 2;
+
+    let desired_factory_drone = if lights < 4 {
+        // Establish an early defensive/expanding Light Combat screen first
+        DroneKind::LightCombat
+    } else if count_d(DroneKind::Recharge) < 1 {
+        DroneKind::Recharge
+    } else if count_d(DroneKind::Ammo) < 1 && count_b(BuildingKind::AmmoDepot) > 0 {
+        DroneKind::Ammo
+    } else if count_d(DroneKind::Repair) < 1 {
+        DroneKind::Repair
+    } else if count_d(DroneKind::Hauler) < cfg.enemy_ai.target_haulers
+        && count_b(BuildingKind::RepairStation) > 0
+    {
+        DroneKind::Hauler
+    } else if lights >= 8 && count_d(DroneKind::Recharge) < cfg.enemy_ai.target_recharge_drones {
+        DroneKind::Recharge
+    } else if lights >= 8
+        && count_d(DroneKind::Ammo) < cfg.enemy_ai.target_ammo_drones
+        && count_b(BuildingKind::AmmoDepot) > 0
+    {
+        DroneKind::Ammo
+    } else if lights >= 10 && count_d(DroneKind::Repair) < cfg.enemy_ai.target_repair_drones {
+        DroneKind::Repair
+    } else if ready_for_heavy
+        && lights >= cfg.enemy_ai.heavy_per_lights
+        && heavies < lights / cfg.enemy_ai.heavy_per_lights.max(1)
+    {
+        DroneKind::HeavyCombat
+    } else if ready_for_heavy
+        && lights >= cfg.enemy_ai.artillery_per_lights
+        && artys < lights / cfg.enemy_ai.artillery_per_lights.max(1)
+    {
+        DroneKind::Artillery
+    } else {
+        DroneKind::LightCombat
+    };
+
+    // Ammo stockpile snapshot
+    let light_ammo = depot_ammo.get(&ResourceKind::LightAmmo).copied().unwrap_or(0.0);
+    let light_shell = depot_ammo.get(&ResourceKind::LightShell).copied().unwrap_or(0.0);
+    let exp_shell = depot_ammo
+        .get(&ResourceKind::ExplodingShell)
+        .copied()
+        .unwrap_or(0.0);
+
+    let built_warehouses = bldgs_q
+        .iter()
+        .filter(|(f, b, _, _, _, _, _, _)| **f == Faction::Red && b.kind == BuildingKind::Warehouse)
+        .count();
+    let mut df_index = 0usize;
+    let mut af_index = 0usize;
+    let mut wh_index = 0usize;
+    // Pause Drone Factories if unarmed combat drones start piling up waiting for ammo
+    let throttle_drone_factories = red_waiting_for_ammo >= 5;
+
+    for (f, b, _, _, mut inv, df_state, af_state, prod_paused) in bldgs_q.iter_mut() {
+        if *f != Faction::Red {
+            continue;
+        }
+        if b.kind == BuildingKind::Warehouse {
+            // When Red has 2+ Warehouses, reserve Warehouse #1 for Metal & Ammo (exclude Ore)
+            // so Miners can never fill all storage buffers with excess Ore.
+            if built_warehouses >= 2 && wh_index == 1 && inv.accepts(ResourceKind::Ore) {
+                let mut set = std::collections::HashSet::new();
+                set.insert(ResourceKind::Metal);
+                for &ak in &ResourceKind::ACTIVE_AMMO_TYPES {
+                    set.insert(ak);
+                }
+                inv.allowed = Some(set);
+            }
+            wh_index += 1;
+        } else if b.kind == BuildingKind::DroneFactory {
+            if let Some(mut pp) = prod_paused {
+                pp.0 = throttle_drone_factories;
+            }
+            if let Some(mut df) = df_state {
+                let pick = if df_index == 0 {
+                    desired_factory_drone
+                } else if ready_for_heavy
+                    && heavies < lights / cfg.enemy_ai.heavy_per_lights.max(1) + 1
+                {
+                    DroneKind::HeavyCombat
+                } else if ready_for_heavy
+                    && artys < lights / cfg.enemy_ai.artillery_per_lights.max(1) + 1
+                {
+                    DroneKind::Artillery
+                } else {
+                    DroneKind::LightCombat
+                };
+                // Never abort a drone mid-construction or during retooling downtime
+                if df.switch_timer <= 0.0 && df.progress <= 0.01 && df.selected != Some(pick) {
+                    df.selected = Some(pick);
+                }
+                df_index += 1;
+            }
+        } else if b.kind == BuildingKind::AmmoFactory {
+            if let Some(mut af) = af_state {
+                // With 2+ Ammo Factories: #0 stays dedicated to LightAmmo so LightCombat never
+                // starves, while #1+ handles Heavy/Artillery shells (or helps with LightAmmo).
+                af.selected = if built_ammo_factories >= 2 {
+                    if af_index == 0 {
+                        if light_ammo >= 240.0 && artys > 0 && exp_shell < 40.0 {
+                            ResourceKind::ExplodingShell
+                        } else if light_ammo >= 240.0 && heavies > 0 && light_shell < 50.0 {
+                            ResourceKind::LightShell
+                        } else {
+                            ResourceKind::LightAmmo
+                        }
+                    } else if artys > 0 && exp_shell < 70.0 && exp_shell <= light_shell {
+                        ResourceKind::ExplodingShell
+                    } else if heavies > 0 && light_shell < 100.0 {
+                        ResourceKind::LightShell
+                    } else {
+                        ResourceKind::LightAmmo
+                    }
+                } else if light_ammo < 100.0 {
+                    ResourceKind::LightAmmo
+                } else if artys > 0 && exp_shell < 45.0 {
+                    ResourceKind::ExplodingShell
+                } else if heavies > 0 && light_shell < 60.0 {
+                    ResourceKind::LightShell
+                } else {
+                    ResourceKind::LightAmmo
+                };
+                af_index += 1;
+            }
+        }
+    }
+}
+
+fn find_build_spot(
+    anchor: Vec2,
+    radius: f32,
+    min_r: f32,
+    max_r: f32,
+    occupied: &[(Vec2, f32)],
+    power_cover: Option<(&[Vec2], f32)>,
+    cfg: &GameConfig,
+) -> Option<Vec2> {
+    // Try wide 56-unit corridors first (prevents base congestion), then fall back to 42 units
+    let edge_margin = radius + 64.0;
+    for &road_clearance in &[56.0_f32, 42.0_f32] {
+        for require_power in [true, false] {
+            if require_power && power_cover.is_none() {
+                continue;
+            }
+            for ring in 0..7 {
+                let r = min_r + (max_r - min_r) * (ring as f32 / 6.0);
+                for step in 0..24 {
+                    let angle =
+                        (step as f32 / 24.0) * std::f32::consts::TAU + ring as f32 * 0.19;
+                    let raw = anchor + Vec2::from_angle(angle) * r;
+                    let cand = clamp_to_map(raw, cfg, edge_margin);
+                    // Reject points that got heavily squashed against the map edge
+                    if cand.distance(raw) > 20.0 {
+                        continue;
+                    }
+                    if require_power {
+                        if let Some((plants, cover_r)) = power_cover {
+                            if !plants.iter().any(|p| p.distance(cand) <= cover_r) {
+                                continue;
+                            }
+                        }
+                    }
+                    let clear = occupied
+                        .iter()
+                        .all(|&(op, or)| op.distance(cand) >= or + radius + road_clearance);
+                    if clear {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    None
+}

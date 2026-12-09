@@ -1,0 +1,1991 @@
+use bevy::prelude::*;
+use std::collections::{HashSet, VecDeque};
+
+use crate::config::GameConfig;
+use crate::map::clamp_to_map;
+use crate::nav::NavGrid;
+use crate::types::*;
+
+pub const NUM_SECTORS: usize = 36;
+
+#[derive(Clone, Debug)]
+pub struct SectorState {
+    pub angle: f32,
+    pub radius: f32,
+    pub max_map_radius: f32,
+    pub retreat_timer: f32,
+    pub contested: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct FactionFrontline {
+    pub hub_pos: Option<Vec2>,
+    pub front_dir: Vec2,
+    pub map_half_w: f32,
+    pub map_half_h: f32,
+    pub sectors: Vec<SectorState>,
+}
+
+impl FactionFrontline {
+    pub fn new() -> Self {
+        Self {
+            hub_pos: None,
+            front_dir: Vec2::X,
+            map_half_w: 1755.0,
+            map_half_h: 1155.0,
+            sectors: Vec::new(),
+        }
+    }
+
+    pub fn init(&mut self, hub_pos: Vec2, faction: Faction, cfg: &GameConfig) {
+        self.hub_pos = Some(hub_pos);
+        self.front_dir = match faction {
+            Faction::Blue => Vec2::X,
+            Faction::Red => -Vec2::X,
+        };
+        self.sectors.clear();
+        let hw = cfg.map.width * 0.5 - 45.0;
+        let hh = cfg.map.height * 0.5 - 45.0;
+        self.map_half_w = hw;
+        self.map_half_h = hh;
+        for i in 0..NUM_SECTORS {
+            let angle = (i as f32 / NUM_SECTORS as f32) * std::f32::consts::TAU;
+            let dir = Vec2::from_angle(angle);
+            let max_r = ray_box_distance(hub_pos, dir, hw, hh).max(60.0);
+            self.sectors.push(SectorState {
+                angle,
+                radius: cfg.territory.hub_initial_radius.min(max_r),
+                max_map_radius: max_r,
+                retreat_timer: 0.0,
+                contested: false,
+            });
+        }
+    }
+
+    /// Returns true if this sector terminates on (or at a corner of) the opposite map edge
+    /// in `front_dir`. Frontline drones should hold those sectors when they reach the edge
+    /// instead of dropping them as inactive rear/side walls.
+    pub fn is_opposite_edge_sector(&self, idx: usize) -> bool {
+        let Some(hub) = self.hub_pos else {
+            return false;
+        };
+        let s = &self.sectors[idx];
+        let dir = Vec2::from_angle(s.angle);
+        if dir.dot(self.front_dir) <= 0.1 {
+            return false;
+        }
+        let hit = hub + dir * s.max_map_radius;
+        let corner_margin = 180.0;
+        if self.front_dir.x.abs() >= self.front_dir.y.abs() {
+            if self.front_dir.x >= 0.0 {
+                hit.x >= self.map_half_w - corner_margin
+            } else {
+                hit.x <= -self.map_half_w + corner_margin
+            }
+        } else if self.front_dir.y >= 0.0 {
+            hit.y >= self.map_half_h - corner_margin
+        } else {
+            hit.y <= -self.map_half_h + corner_margin
+        }
+    }
+
+    pub fn is_valid_sector(&self, idx: usize) -> bool {
+        let s = &self.sectors[idx];
+        s.radius < s.max_map_radius - 12.0 || self.is_opposite_edge_sector(idx)
+    }
+
+    pub fn sector_point(&self, idx: usize, offset: f32) -> Vec2 {
+        let hub = self.hub_pos.unwrap_or(Vec2::ZERO);
+        let s = &self.sectors[idx];
+        let r = (s.radius + offset).clamp(45.0, s.max_map_radius);
+        hub + Vec2::from_angle(s.angle) * r
+    }
+}
+
+#[derive(Resource)]
+pub struct TerritoryState {
+    pub cols: usize,
+    pub rows: usize,
+    pub cell_size: f32,
+    pub map_width: f32,
+    pub map_height: f32,
+    pub blue_exertion: Vec<f32>,
+    pub red_exertion: Vec<f32>,
+    pub owners: Vec<Option<Faction>>,
+    pub pocket_decay: Vec<f32>,
+    pub blue_border_segments: Vec<(Vec2, Vec2)>,
+    pub red_border_segments: Vec<(Vec2, Vec2)>,
+    pub blue_front: FactionFrontline,
+    pub red_front: FactionFrontline,
+    pub timer: f32,
+}
+
+impl TerritoryState {
+    pub fn new(cfg: &GameConfig) -> Self {
+        let cell = cfg.territory.cell_size;
+        let cols = (cfg.map.width / cell).ceil() as usize;
+        let rows = (cfg.map.height / cell).ceil() as usize;
+        let total = cols * rows;
+        Self {
+            cols,
+            rows,
+            cell_size: cell,
+            map_width: cfg.map.width,
+            map_height: cfg.map.height,
+            blue_exertion: vec![0.0; total],
+            red_exertion: vec![0.0; total],
+            owners: vec![None; total],
+            pocket_decay: vec![0.0; total],
+            blue_border_segments: Vec::new(),
+            red_border_segments: Vec::new(),
+            blue_front: FactionFrontline::new(),
+            red_front: FactionFrontline::new(),
+            timer: 999.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.blue_exertion.fill(0.0);
+        self.red_exertion.fill(0.0);
+        self.owners.fill(None);
+        self.pocket_decay.fill(0.0);
+        self.blue_border_segments.clear();
+        self.red_border_segments.clear();
+        self.blue_front = FactionFrontline::new();
+        self.red_front = FactionFrontline::new();
+        self.timer = 999.0;
+    }
+
+    #[allow(dead_code)]
+    pub fn owner_at(&self, pos: Vec2) -> Option<Faction> {
+        let cx = (((pos.x + self.map_width * 0.5) / self.cell_size).floor() as isize)
+            .clamp(0, self.cols as isize - 1) as usize;
+        let cy = (((pos.y + self.map_height * 0.5) / self.cell_size).floor() as isize)
+            .clamp(0, self.rows as isize - 1) as usize;
+        self.owners[cy * self.cols + cx]
+    }
+
+    pub fn front(&self, faction: Faction) -> &FactionFrontline {
+        match faction {
+            Faction::Blue => &self.blue_front,
+            Faction::Red => &self.red_front,
+        }
+    }
+
+    pub fn front_mut(&mut self, faction: Faction) -> &mut FactionFrontline {
+        match faction {
+            Faction::Blue => &mut self.blue_front,
+            Faction::Red => &mut self.red_front,
+        }
+    }
+
+    /// Stamps initial unclaimed territory once when a Hub deploys into Building mode.
+    /// Does not overwrite cells already owned by either faction, and is never re-stamped
+    /// on subsequent ticks so enemy territory can only revert if recaptured by enemy units.
+    pub fn claim_initial_hub_territory(&mut self, hub_pos: Vec2, faction: Faction, radius: f32) {
+        let cols = self.cols;
+        let rows = self.rows;
+        let cell = self.cell_size;
+        let hw = self.map_width * 0.5;
+        let hh = self.map_height * 0.5;
+        let min_cx = (((hub_pos.x - radius + hw) / cell).floor() as isize)
+            .clamp(0, cols as isize - 1) as usize;
+        let max_cx = (((hub_pos.x + radius + hw) / cell).ceil() as isize)
+            .clamp(0, cols as isize - 1) as usize;
+        let min_cy = (((hub_pos.y - radius + hh) / cell).floor() as isize)
+            .clamp(0, rows as isize - 1) as usize;
+        let max_cy = (((hub_pos.y + radius + hh) / cell).ceil() as isize)
+            .clamp(0, rows as isize - 1) as usize;
+        for cy in min_cy..=max_cy {
+            let y0 = (cy as f32 * cell - hh).clamp(-hh, hh);
+            let y1 = (y0 + cell).clamp(-hh, hh);
+            let wy = (y0 + y1) * 0.5;
+            for cx in min_cx..=max_cx {
+                let x0 = (cx as f32 * cell - hw).clamp(-hw, hw);
+                let x1 = (x0 + cell).clamp(-hw, hw);
+                let wx = (x0 + x1) * 0.5;
+                if Vec2::new(wx - hub_pos.x, wy - hub_pos.y).length() < radius {
+                    let idx = cy * cols + cx;
+                    if self.owners[idx].is_none() {
+                        self.owners[idx] = Some(faction);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Decays disconnected territory pockets that are cut off from their faction's Hub
+    /// AND have no active friendly Light Combat drones defending them.
+    /// Pockets bordered by enemy territory are absorbed by the encircling enemy; otherwise
+    /// they revert to unclaimed. Connected or defended territory never decays.
+    pub fn decay_isolated_pockets(&mut self, step_dt: f32, decay_time: f32) {
+        let cols = self.cols;
+        let rows = self.rows;
+        let total = cols * rows;
+        let hw = self.map_width * 0.5;
+        let hh = self.map_height * 0.5;
+        let cell = self.cell_size;
+
+        for faction in [Faction::Blue, Faction::Red] {
+            let mut connected = vec![false; total];
+            let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+
+            // Seed 1: faction's deployed Hub cell (if still owned by this faction)
+            if let Some(hub_pos) = self.front(faction).hub_pos {
+                let hcx = (((hub_pos.x + hw) / cell).floor() as isize)
+                    .clamp(0, cols as isize - 1) as usize;
+                let hcy = (((hub_pos.y + hh) / cell).floor() as isize)
+                    .clamp(0, rows as isize - 1) as usize;
+                let hidx = hcy * cols + hcx;
+                if self.owners[hidx] == Some(faction) {
+                    connected[hidx] = true;
+                    queue.push_back((hcx, hcy));
+                }
+            }
+
+            // Seed 2: any cell currently defended by active friendly Light Combat drone exertion
+            let exertion = match faction {
+                Faction::Blue => &self.blue_exertion,
+                Faction::Red => &self.red_exertion,
+            };
+            for cy in 0..rows {
+                for cx in 0..cols {
+                    let idx = cy * cols + cx;
+                    if !connected[idx] && self.owners[idx] == Some(faction) && exertion[idx] > 0.18
+                    {
+                        connected[idx] = true;
+                        queue.push_back((cx, cy));
+                    }
+                }
+            }
+
+            // Flood-fill all cells connected to Hub or active defenders
+            while let Some((cx, cy)) = queue.pop_front() {
+                for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+                    let nx = cx as isize + dx;
+                    let ny = cy as isize + dy;
+                    if nx < 0 || ny < 0 || nx >= cols as isize || ny >= rows as isize {
+                        continue;
+                    }
+                    let (ux, uy) = (nx as usize, ny as usize);
+                    let nidx = uy * cols + ux;
+                    if !connected[nidx] && self.owners[nidx] == Some(faction) {
+                        connected[nidx] = true;
+                        queue.push_back((ux, uy));
+                    }
+                }
+            }
+
+            // Reset decay timer on all connected/defended cells
+            for idx in 0..total {
+                if self.owners[idx] == Some(faction) && connected[idx] {
+                    self.pocket_decay[idx] = 0.0;
+                }
+            }
+
+            // Group disconnected, undefended cells into components and decay them
+            let mut visited = vec![false; total];
+            for sy in 0..rows {
+                for sx in 0..cols {
+                    let sidx = sy * cols + sx;
+                    if self.owners[sidx] != Some(faction) || connected[sidx] || visited[sidx] {
+                        continue;
+                    }
+                    let mut comp: Vec<usize> = Vec::new();
+                    let mut touches_enemy = false;
+                    let mut cq: VecDeque<(usize, usize)> = VecDeque::new();
+                    visited[sidx] = true;
+                    cq.push_back((sx, sy));
+
+                    while let Some((cx, cy)) = cq.pop_front() {
+                        let cidx = cy * cols + cx;
+                        comp.push(cidx);
+                        for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+                            let nx = cx as isize + dx;
+                            let ny = cy as isize + dy;
+                            if nx < 0 || ny < 0 || nx >= cols as isize || ny >= rows as isize {
+                                continue;
+                            }
+                            let (ux, uy) = (nx as usize, ny as usize);
+                            let nidx = uy * cols + ux;
+                            if self.owners[nidx] == Some(faction.enemy()) {
+                                touches_enemy = true;
+                            } else if self.owners[nidx] == Some(faction)
+                                && !connected[nidx]
+                                && !visited[nidx]
+                            {
+                                visited[nidx] = true;
+                                cq.push_back((ux, uy));
+                            }
+                        }
+                    }
+
+                    let collapse_to = if touches_enemy {
+                        Some(faction.enemy())
+                    } else {
+                        None
+                    };
+                    for idx in comp {
+                        self.pocket_decay[idx] += step_dt;
+                        if self.pocket_decay[idx] >= decay_time {
+                            self.owners[idx] = collapse_to;
+                            self.pocket_decay[idx] = 0.0;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Clean up decay timers on unclaimed cells and seal stray 1-cell unclaimed dimples
+        // completely enclosed by a single faction (e.g. along map edges).
+        let owners_snap = self.owners.clone();
+        for cy in 0..rows {
+            for cx in 0..cols {
+                let idx = cy * cols + cx;
+                if owners_snap[idx].is_some() {
+                    continue;
+                }
+                self.pocket_decay[idx] = 0.0;
+                let mut enclosing: Option<Faction> = None;
+                let mut all_same = true;
+                for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+                    let nx = cx as isize + dx;
+                    let ny = cy as isize + dy;
+                    if nx < 0 || ny < 0 || nx >= cols as isize || ny >= rows as isize {
+                        continue;
+                    }
+                    let n_owner = owners_snap[ny as usize * cols + nx as usize];
+                    match (enclosing, n_owner) {
+                        (_, None) => {
+                            all_same = false;
+                            break;
+                        }
+                        (None, Some(f)) => enclosing = Some(f),
+                        (Some(prev), Some(f)) if prev != f => {
+                            all_same = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if all_same {
+                    if let Some(f) = enclosing {
+                        self.owners[idx] = Some(f);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub struct TerritoryPlugin;
+
+impl Plugin for TerritoryPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(Startup, init_territory_resource)
+            .add_systems(Update, (update_territory_and_frontline, assign_combat_positions).chain());
+    }
+}
+
+fn init_territory_resource(mut commands: Commands, cfg: Res<GameConfig>) {
+    commands.insert_resource(TerritoryState::new(&cfg));
+}
+
+fn ray_box_distance(origin: Vec2, dir: Vec2, half_w: f32, half_h: f32) -> f32 {
+    let mut t_max = f32::MAX;
+    if dir.x.abs() > 0.0001 {
+        let tx = if dir.x > 0.0 {
+            (half_w - origin.x) / dir.x
+        } else {
+            (-half_w - origin.x) / dir.x
+        };
+        if tx > 0.0 {
+            t_max = t_max.min(tx);
+        }
+    }
+    if dir.y.abs() > 0.0001 {
+        let ty = if dir.y > 0.0 {
+            (half_h - origin.y) / dir.y
+        } else {
+            (-half_h - origin.y) / dir.y
+        };
+        if ty > 0.0 {
+            t_max = t_max.min(ty);
+        }
+    }
+    t_max
+}
+
+fn update_territory_and_frontline(
+    time: Res<Time>,
+    sim: Res<SimSpeed>,
+    outcome: Res<MatchOutcome>,
+    cfg: Res<GameConfig>,
+    mut territory: ResMut<TerritoryState>,
+    hubs_q: Query<(&Faction, &Transform, &HubState, &Health)>,
+    combat_q: Query<(&Faction, &Drone, &Transform, &Health, &Power, &CombatUnit)>,
+) {
+    if sim.paused || *outcome != MatchOutcome::Playing {
+        return;
+    }
+    let dt_step = time.delta_secs() * sim.multiplier;
+    territory.timer += dt_step;
+    if territory.timer < cfg.territory.update_interval {
+        return;
+    }
+    let step_dt = territory.timer;
+    territory.timer = 0.0;
+
+    // 1. Initialize frontlines and one-time initial Hub territory when Hubs enter building mode
+    let mut blue_hub: Option<Vec2> = None;
+    let mut red_hub: Option<Vec2> = None;
+    for (faction, tf, hstate, health) in hubs_q.iter() {
+        if hstate.mode == HubMode::Building && !health.is_destroyed() {
+            let pos = tf.translation.truncate();
+            match faction {
+                Faction::Blue => {
+                    blue_hub = Some(pos);
+                    if territory.blue_front.hub_pos.is_none() {
+                        territory.blue_front.init(pos, Faction::Blue, &cfg);
+                        territory.claim_initial_hub_territory(
+                            pos,
+                            Faction::Blue,
+                            cfg.territory.hub_initial_radius,
+                        );
+                    }
+                }
+                Faction::Red => {
+                    red_hub = Some(pos);
+                    if territory.red_front.hub_pos.is_none() {
+                        territory.red_front.init(pos, Faction::Red, &cfg);
+                        territory.claim_initial_hub_territory(
+                            pos,
+                            Faction::Red,
+                            cfg.territory.hub_initial_radius,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect effective Light Combat drone positions per faction (separating armed drones
+    // that can actually fight/advance from out-of-ammo drones holding positions)
+    let mut blue_lights: Vec<Vec2> = Vec::new();
+    let mut red_lights: Vec<Vec2> = Vec::new();
+    let mut blue_armed_lights: Vec<Vec2> = Vec::new();
+    let mut red_armed_lights: Vec<Vec2> = Vec::new();
+    let mut blue_armed_combat: Vec<Vec2> = Vec::new();
+    let mut red_armed_combat: Vec<Vec2> = Vec::new();
+
+    for (faction, drone, tf, health, power, combat) in combat_q.iter() {
+        if health.is_disabled(&cfg.health) || health.is_destroyed() || power.is_offline() {
+            continue;
+        }
+        let pos = tf.translation.truncate();
+        let has_ammo = combat.ammo >= 1.0;
+        if *faction == Faction::Blue {
+            if has_ammo {
+                blue_armed_combat.push(pos);
+            }
+            if drone.kind == DroneKind::LightCombat && combat.ready_to_deploy {
+                blue_lights.push(pos);
+                if has_ammo {
+                    blue_armed_lights.push(pos);
+                }
+            }
+        } else {
+            if has_ammo {
+                red_armed_combat.push(pos);
+            }
+            if drone.kind == DroneKind::LightCombat && combat.ready_to_deploy {
+                red_lights.push(pos);
+                if has_ammo {
+                    red_armed_lights.push(pos);
+                }
+            }
+        }
+    }
+
+    // 2. Recompute 2D territorial exertion grid from active Light Combat Drones only.
+    //    Hub initial territory is claimed once on deploy; once captured, cells only revert
+    //    if physically retaken by enemy combat units.
+    territory.blue_exertion.fill(0.0);
+    territory.red_exertion.fill(0.0);
+
+    let cols = territory.cols;
+    let rows = territory.rows;
+    let cell = territory.cell_size;
+    let hw = territory.map_width * 0.5;
+    let hh = territory.map_height * 0.5;
+
+    let stamp_circle = |grid: &mut Vec<f32>, center: Vec2, radius: f32, strength: f32| {
+        let min_cx = (((center.x - radius + hw) / cell).floor() as isize).clamp(0, cols as isize - 1) as usize;
+        let max_cx = (((center.x + radius + hw) / cell).ceil() as isize).clamp(0, cols as isize - 1) as usize;
+        let min_cy = (((center.y - radius + hh) / cell).floor() as isize).clamp(0, rows as isize - 1) as usize;
+        let max_cy = (((center.y + radius + hh) / cell).ceil() as isize).clamp(0, rows as isize - 1) as usize;
+        for cy in min_cy..=max_cy {
+            let wy = (cy as f32 + 0.5) * cell - hh;
+            for cx in min_cx..=max_cx {
+                let wx = (cx as f32 + 0.5) * cell - hw;
+                let d = Vec2::new(wx - center.x, wy - center.y).length();
+                if d < radius {
+                    let falloff = (1.0 - d / radius).powf(0.65);
+                    grid[cy * cols + cx] += strength * falloff;
+                }
+            }
+        }
+    };
+
+    for &p in &blue_lights {
+        stamp_circle(
+            &mut territory.blue_exertion,
+            p,
+            cfg.territory.light_drone_exertion_radius,
+            cfg.territory.light_drone_exertion,
+        );
+    }
+    for &p in &red_lights {
+        stamp_circle(
+            &mut territory.red_exertion,
+            p,
+            cfg.territory.light_drone_exertion_radius,
+            cfg.territory.light_drone_exertion,
+        );
+    }
+
+    // Resolve cell ownership persistently: once claimed, territory never reverts to unclaimed
+    // and only changes if captured by enemy exertion.
+    for idx in 0..(cols * rows) {
+        let b = territory.blue_exertion[idx];
+        let r = territory.red_exertion[idx];
+        if b > r + 0.08 && b > 0.18 {
+            territory.owners[idx] = Some(Faction::Blue);
+        } else if r > b + 0.08 && r > 0.18 {
+            territory.owners[idx] = Some(Faction::Red);
+        }
+    }
+
+    // Keep each faction's interior between Hub and active perimeter contiguous (fills any
+    // unclaimed `None` cells behind advancing drones, without overriding enemy-owned cells).
+    for faction in [Faction::Blue, Faction::Red] {
+        let front = territory.front(faction).clone();
+        let Some(hub) = front.hub_pos else {
+            continue;
+        };
+        if front.sectors.is_empty() {
+            continue;
+        }
+        let sector_step = std::f32::consts::TAU / front.sectors.len() as f32;
+        for cy in 0..rows {
+            let wy = (cy as f32 + 0.5) * cell - hh;
+            for cx in 0..cols {
+                let idx = cy * cols + cx;
+                if territory.owners[idx].is_some() {
+                    continue;
+                }
+                let wx = (cx as f32 + 0.5) * cell - hw;
+                let delta = Vec2::new(wx - hub.x, wy - hub.y);
+                let dist = delta.length();
+                let mut angle = delta.y.atan2(delta.x);
+                if angle < 0.0 {
+                    angle += std::f32::consts::TAU;
+                }
+                let f_idx = angle / sector_step;
+                let s0 = (f_idx.floor() as usize) % front.sectors.len();
+                let s1 = (s0 + 1) % front.sectors.len();
+                let t = f_idx.fract();
+                let interp_r = front.sectors[s0].radius * (1.0 - t) + front.sectors[s1].radius * t;
+                let interp_max_r =
+                    front.sectors[s0].max_map_radius * (1.0 - t) + front.sectors[s1].max_map_radius * t;
+                // When a sector has reached the map wall (which is inset by 45 units from the outer
+                // edge), extend the contiguous fill all the way to the map border so edge cells
+                // never stay unclaimed as 1-cell dimples.
+                let fill_r = if interp_r >= interp_max_r - 12.0 {
+                    interp_r + 72.0
+                } else {
+                    interp_r
+                };
+                if dist <= fill_r {
+                    territory.owners[idx] = Some(faction);
+                }
+            }
+        }
+    }
+
+    // Decay disconnected, undefended pockets (e.g. tiny edge slivers left behind an enemy advance)
+    territory.decay_isolated_pockets(step_dt, cfg.territory.pocket_decay_time);
+
+    // 3. Evolve each faction's dynamic perimeter (surplus expansion, salients, lateral spread, coordinated retreat)
+    let owners_snapshot = territory.owners.clone();
+    let owner_lookup = |pos: Vec2| -> Option<Faction> {
+        let cx = (((pos.x + hw) / cell).floor() as isize).clamp(0, cols as isize - 1) as usize;
+        let cy = (((pos.y + hh) / cell).floor() as isize).clamp(0, rows as isize - 1) as usize;
+        owners_snapshot[cy * cols + cx]
+    };
+
+    for (faction, my_armed_lights, enemy_combat, enemy_hub) in [
+        (Faction::Blue, &blue_armed_lights, &red_armed_combat, red_hub),
+        (Faction::Red, &red_armed_lights, &blue_armed_combat, blue_hub),
+    ] {
+        let front = territory.front_mut(faction);
+        let Some(hub) = front.hub_pos else {
+            continue;
+        };
+        if let Some(eh) = enemy_hub {
+            let to_e = eh - hub;
+            if to_e.length_squared() > 1.0 {
+                front.front_dir = to_e.normalize();
+            }
+        }
+
+        // Measure true Euclidean polyline length of the active perimeter arc and count ONLY
+        // armed Light Combat drones actually occupying that perimeter (not distant reinforcements
+        // or out-of-ammo drones).
+        let (arc_sectors, arc_closed) = primary_valid_arc(front);
+        let arc_pts: Vec<Vec2> = arc_sectors
+            .iter()
+            .map(|&s| front.sector_point(s, 0.0))
+            .collect();
+        let valid_perimeter_len = polyline_length(&arc_pts, arc_closed);
+        let capacity = (valid_perimeter_len / cfg.territory.light_perimeter_spacing).max(4.0);
+        let occupied_on_perimeter = my_armed_lights
+            .iter()
+            .filter(|&&p| dist_to_polyline(p, &arc_pts, arc_closed) <= 165.0)
+            .count();
+        let occupancy_ratio = occupied_on_perimeter as f32 / capacity;
+        let surplus = occupied_on_perimeter as f32 - capacity;
+
+        // First pass: evaluate pressure, contact, and retreat per sector
+        let mut retreat_triggers: Vec<usize> = Vec::new();
+        for i in 0..NUM_SECTORS {
+            let s = &mut front.sectors[i];
+            if s.retreat_timer > 0.0 {
+                s.retreat_timer = (s.retreat_timer - step_dt).max(0.0);
+            }
+            let dir = Vec2::from_angle(s.angle);
+            let p = hub + dir * s.radius;
+            let probe = clamp_to_map(p + dir * 130.0, &cfg, 20.0);
+
+            let local_friends = my_armed_lights.iter().filter(|fp| fp.distance(p) < 165.0).count();
+            let local_enemies = enemy_combat.iter().filter(|ep| ep.distance(p) < 230.0).count();
+            let probe_enemy_terr = owner_lookup(probe) == Some(faction.enemy());
+            s.contested = local_enemies > 0 || probe_enemy_terr;
+
+            // Coordinated retreat if under overwhelming pressure with gaps (design.txt L140)
+            if local_enemies >= 2
+                && (local_enemies as f32) >= (local_friends.max(1) as f32) * cfg.territory.retreat_pressure_ratio
+                && s.retreat_timer <= 0.0
+            {
+                retreat_triggers.push(i);
+            }
+        }
+
+        for idx in retreat_triggers {
+            let min_r = cfg.territory.hub_initial_radius * 0.55;
+            for offset in [-1isize, 0, 1] {
+                let ni = (idx as isize + offset).rem_euclid(NUM_SECTORS as isize) as usize;
+                if !front.is_valid_sector(ni) {
+                    continue;
+                }
+                let s = &mut front.sectors[ni];
+                s.radius = (s.radius - cfg.territory.retreat_distance).max(min_r);
+                s.retreat_timer = cfg.territory.retreat_duration;
+            }
+        }
+
+        // Second pass: advance surplus sectors, exploit enemy gaps (salients), and spread laterally
+        for i in 0..NUM_SECTORS {
+            let is_valid = front.is_valid_sector(i);
+            let s = &mut front.sectors[i];
+            if !is_valid || s.retreat_timer > 0.0 {
+                continue;
+            }
+            let dir = Vec2::from_angle(s.angle);
+            let p = hub + dir * s.radius;
+            let local_friends = my_armed_lights.iter().filter(|fp| fp.distance(p) < 175.0).count();
+            let local_enemies = enemy_combat.iter().filter(|ep| ep.distance(p) < 220.0).count();
+
+            // Bias slightly toward enemy Hub so fronts naturally converge
+            let toward_enemy_bonus = enemy_hub
+                .map(|eh| {
+                    let to_e = (eh - hub).normalize_or_zero();
+                    dir.dot(to_e).clamp(0.0, 1.0) * 0.65 + 0.55
+                })
+                .unwrap_or(1.0);
+
+            if local_enemies > 0 && local_friends <= local_enemies {
+                // Halted at direct enemy contact -> surplus expands laterally in neighboring sectors!
+                continue;
+            }
+
+            if surplus > 0.0 && local_friends >= 1 {
+                let speed_scale = (surplus / 6.0).clamp(0.45, 2.2) * toward_enemy_bonus;
+                // Salient bonus if pushing into enemy territory with no enemy defenders blocking
+                let probe = clamp_to_map(p + dir * 110.0, &cfg, 20.0);
+                let salient_mult = if owner_lookup(probe) == Some(faction.enemy()) && local_enemies == 0 {
+                    1.55
+                } else {
+                    1.0
+                };
+                s.radius = (s.radius + cfg.territory.perimeter_expand_rate * speed_scale * salient_mult * step_dt)
+                    .min(s.max_map_radius);
+            } else if occupancy_ratio >= 0.70
+                && local_friends >= 3
+                && local_enemies == 0
+                && s.contested
+            {
+                // Exploit an open gap in enemy territory only when the frontline is reasonably manned
+                // and this sector has a real local armed concentration (not a depleted remnant).
+                s.radius = (s.radius + cfg.territory.perimeter_expand_rate * 0.85 * step_dt)
+                    .min(s.max_map_radius);
+            }
+        }
+
+        // Gentle neighbor smoothing so frontline remains contiguous (design.txt L138),
+        // without letting wall-clamped side/rear sectors drag the active front backward
+        // or pulling opposite-edge sectors off the far map border.
+        let old_radii: Vec<f32> = front.sectors.iter().map(|s| s.radius).collect();
+        for i in 0..NUM_SECTORS {
+            let max_r = front.sectors[i].max_map_radius;
+            let r_i = old_radii[i];
+
+            // Opposite-edge sectors hold their line at the far map edge unless forced to retreat.
+            if front.is_opposite_edge_sector(i)
+                && r_i >= max_r - 12.0
+                && front.sectors[i].retreat_timer <= 0.0
+            {
+                front.sectors[i].radius = max_r;
+                continue;
+            }
+
+            let prev_idx = (i + NUM_SECTORS - 1) % NUM_SECTORS;
+            let next_idx = (i + 1) % NUM_SECTORS;
+            let prev_capped = old_radii[prev_idx] >= front.sectors[prev_idx].max_map_radius - 12.0;
+            let next_capped = old_radii[next_idx] >= front.sectors[next_idx].max_map_radius - 12.0;
+
+            // Side/rear sectors capped at shorter map walls must not drag longer front sectors inward.
+            let eff_prev = if prev_capped && old_radii[prev_idx] < r_i {
+                r_i
+            } else {
+                old_radii[prev_idx]
+            };
+            let eff_next = if next_capped && old_radii[next_idx] < r_i {
+                r_i
+            } else {
+                old_radii[next_idx]
+            };
+
+            let blended = r_i * 0.82 + (eff_prev + eff_next) * 0.09;
+            // Keep side/rear sectors already at their wall pinned there (don't oscillate off the wall).
+            let next_r = if front.sectors[i].retreat_timer <= 0.0 && r_i >= max_r - 12.0 {
+                blended.max(r_i)
+            } else {
+                blended
+            };
+            front.sectors[i].radius = next_r.clamp(cfg.territory.hub_initial_radius * 0.5, max_r);
+        }
+    }
+
+    // 4. Extract crisp visual border segments from the territory grid (design.txt L143)
+    territory.blue_border_segments = extract_border_segments(
+        &territory.owners,
+        cols,
+        rows,
+        cell,
+        hw,
+        hh,
+        Faction::Blue,
+    );
+    territory.red_border_segments = extract_border_segments(
+        &territory.owners,
+        cols,
+        rows,
+        cell,
+        hw,
+        hh,
+        Faction::Red,
+    );
+}
+
+fn extract_border_segments(
+    owners: &[Option<Faction>],
+    cols: usize,
+    rows: usize,
+    cell: f32,
+    hw: f32,
+    hh: f32,
+    faction: Faction,
+) -> Vec<(Vec2, Vec2)> {
+    let mut segs = Vec::new();
+    let owned = |cx: isize, cy: isize| -> bool {
+        if cx < 0 || cy < 0 || cx >= cols as isize || cy >= rows as isize {
+            return false;
+        }
+        owners[cy as usize * cols + cx as usize] == Some(faction)
+    };
+
+    for cy in 0..rows {
+        let y0 = (cy as f32 * cell - hh).clamp(-hh, hh);
+        let y1 = (y0 + cell).clamp(-hh, hh);
+        if y1 <= y0 + 0.01 {
+            continue;
+        }
+        for cx in 0..cols {
+            if !owned(cx as isize, cy as isize) {
+                continue;
+            }
+            let x0 = (cx as f32 * cell - hw).clamp(-hw, hw);
+            let x1 = (x0 + cell).clamp(-hw, hw);
+            if x1 <= x0 + 0.01 {
+                continue;
+            }
+            // Only draw interior/active borders (skip outer map edges for clean frontline look)
+            if cx > 0 && !owned(cx as isize - 1, cy as isize) {
+                segs.push((Vec2::new(x0, y0), Vec2::new(x0, y1)));
+            }
+            if cx + 1 < cols && !owned(cx as isize + 1, cy as isize) {
+                segs.push((Vec2::new(x1, y0), Vec2::new(x1, y1)));
+            }
+            if cy > 0 && !owned(cx as isize, cy as isize - 1) {
+                segs.push((Vec2::new(x0, y0), Vec2::new(x1, y0)));
+            }
+            if cy + 1 < rows && !owned(cx as isize, cy as isize + 1) {
+                segs.push((Vec2::new(x0, y1), Vec2::new(x1, y1)));
+            }
+        }
+    }
+    segs
+}
+
+/// Assigns target positions along the dynamic perimeter (Light), behind it (Heavy),
+/// and rear firing sectors (Artillery), plus auto-trench occupation and initial ammo loading.
+fn assign_combat_positions(
+    sim: Res<SimSpeed>,
+    outcome: Res<MatchOutcome>,
+    cfg: Res<GameConfig>,
+    territory: Res<TerritoryState>,
+    nav: Res<NavGrid>,
+    hubs_q: Query<(&Faction, &Transform, &HubState, &Inventory), Without<CombatUnit>>,
+    mut trenches_q: Query<(Entity, &Faction, &Building, &Transform, &mut TrenchState), Without<CombatUnit>>,
+    depots_q: Query<(&Faction, &Building, &Transform, &Inventory), Without<CombatUnit>>,
+    mut combat_q: Query<(
+        Entity,
+        &Faction,
+        &Drone,
+        &Transform,
+        &Health,
+        &Power,
+        &mut CombatUnit,
+        Option<&CarriedBy>,
+    )>,
+) {
+    if sim.paused || *outcome != MatchOutcome::Playing {
+        return;
+    }
+
+    // Prune dead/disabled occupants from trenches
+    let mut active_combat_set: HashSet<Entity> = HashSet::new();
+    for (e, _, _, _, h, _, _, carried) in combat_q.iter() {
+        if !h.is_destroyed() && !h.is_disabled(&cfg.health) && carried.is_none() {
+            active_combat_set.insert(e);
+        }
+    }
+    for (_, _, _, _, mut tstate) in trenches_q.iter_mut() {
+        tstate.occupants.retain(|e| active_combat_set.contains(e));
+    }
+
+    for faction in [Faction::Blue, Faction::Red] {
+        let front = territory.front(faction);
+        let enemy_hub_pos = territory.front(faction.enemy()).hub_pos;
+        let Some(hub_pos) = front.hub_pos else {
+            continue;
+        };
+
+        // Gather ammo depots & hub for initial pre-deployment ammo loading (design.txt L95)
+        let ammo_sources: Vec<(Vec2, ResourceKind)> = depots_q
+            .iter()
+            .filter(|(f, b, _, _)| **f == faction && b.kind == BuildingKind::AmmoDepot)
+            .flat_map(|(_, _, tf, inv)| {
+                let p = tf.translation.truncate();
+                ResourceKind::ACTIVE_AMMO_TYPES
+                    .iter()
+                    .filter(move |&&ak| inv.amount(ak) >= 1.0)
+                    .map(move |&ak| (p, ak))
+            })
+            .chain(
+                hubs_q
+                    .iter()
+                    .filter(|(f, _, hs, _)| **f == faction && hs.mode == HubMode::Building)
+                    .flat_map(|(_, tf, _, inv)| {
+                        let p = tf.translation.truncate();
+                        ResourceKind::ACTIVE_AMMO_TYPES
+                            .iter()
+                            .filter(move |&&ak| inv.amount(ak) >= 1.0)
+                            .map(move |&ak| (p, ak))
+                    }),
+            )
+            .collect();
+
+        // Also collect friendly AmmoDepot positions as preferred staging anchors when ammo is empty
+        let depot_positions: Vec<Vec2> = depots_q
+            .iter()
+            .filter(|(f, b, _, _)| **f == faction && b.kind == BuildingKind::AmmoDepot)
+            .map(|(_, _, tf, _)| tf.translation.truncate())
+            .collect();
+
+        // Collect deployed units by class, and un-armed waiting units separately so they get
+        // distinct, non-overlapping staging slots instead of piling onto one point and spinning!
+        let mut lights: Vec<(Entity, Vec2, Option<Entity>)> = Vec::new();
+        let mut heavies: Vec<(Entity, Vec2)> = Vec::new();
+        let mut artys: Vec<(Entity, Vec2)> = Vec::new();
+        let mut waiting_ammo: Vec<(Entity, Vec2, ResourceKind, f32)> = Vec::new();
+
+        for (e, f, d, tf, h, p, mut c, carried) in combat_q.iter_mut() {
+            if *f != faction || h.is_disabled(&cfg.health) || h.is_destroyed() || p.is_offline() || carried.is_some() {
+                continue;
+            }
+            let pos = tf.translation.truncate();
+            // Pre-deployment ammo fetch (design.txt L95)
+            if !c.ready_to_deploy {
+                if c.ammo >= c.max_ammo * 0.5 {
+                    c.ready_to_deploy = true;
+                } else {
+                    waiting_ammo.push((e, pos, c.ammo_kind, d.kind.stats(&cfg).body_radius));
+                    continue;
+                }
+            }
+
+            match d.kind {
+                DroneKind::LightCombat => lights.push((e, pos, c.trench)),
+                DroneKind::HeavyCombat => heavies.push((e, pos)),
+                DroneKind::Artillery => artys.push((e, pos)),
+                _ => {}
+            }
+        }
+
+        // Assign each un-armed combat drone its own unique, non-overlapping ring slot around
+        // its ammo source (inside service_radius) or around its staging anchor (when no ammo exists).
+        if !waiting_ammo.is_empty() {
+            waiting_ammo.sort_by_key(|(e, _, _, _)| e.index());
+            let mut slot_index_by_anchor: std::collections::HashMap<(i32, i32), usize> =
+                std::collections::HashMap::new();
+
+            for (e, pos, ammo_kind, body_r) in waiting_ammo {
+                let live_source = ammo_sources
+                    .iter()
+                    .filter(|(_, ak)| *ak == ammo_kind)
+                    .min_by(|a, b| pos.distance(a.0).total_cmp(&pos.distance(b.0)))
+                    .map(|(p, _)| *p);
+
+                let (anchor, has_ammo) = if let Some(sp) = live_source {
+                    (sp, true)
+                } else if let Some(&dp) = depot_positions
+                    .iter()
+                    .min_by(|a, b| pos.distance(**a).total_cmp(&pos.distance(**b)))
+                {
+                    (dp, false)
+                } else {
+                    (hub_pos, false)
+                };
+
+                let key = ((anchor.x / 20.0).round() as i32, (anchor.y / 20.0).round() as i32);
+                let idx = *slot_index_by_anchor.entry(key).or_insert(0);
+                *slot_index_by_anchor.get_mut(&key).unwrap() += 1;
+
+                // Concentric rings around the anchor:
+                // - When ammo is present: ring 0 sits at r=72 (inside service_radius=95, outside building)
+                // - When no ammo exists: calm spaced staging rings starting at r=110 with wide spacing
+                let base_r = if has_ammo { 72.0 } else { 112.0 };
+                let ring_step = 38.0;
+                let (ring, pos_in_ring, ring_cap) = concentric_ring_slot(idx, 10, 6);
+                let r = base_r + ring as f32 * ring_step;
+                let angle = (pos_in_ring as f32 / ring_cap as f32) * std::f32::consts::TAU
+                    + ring as f32 * 0.35;
+                let raw_slot = clamp_to_map(anchor + Vec2::from_angle(angle) * r, &cfg, body_r + 12.0);
+                let slot = nav.nearest_clear_point(raw_slot, body_r, Some(pos));
+
+                if let Ok((_, _, _, _, _, _, mut c, _)) = combat_q.get_mut(e) {
+                    // Once settled near our unique staging slot, clear move_target so we idle calmly!
+                    if pos.distance(slot) <= 14.0 {
+                        c.move_target = None;
+                    } else {
+                        c.move_target = Some(slot);
+                    }
+                }
+            }
+        }
+
+        // Extract the primary contiguous non-map-edge arc (discarding tiny rear-corner slivers)
+        let (valid_sectors, is_closed_ring) = primary_valid_arc(front);
+        if valid_sectors.is_empty() {
+            continue;
+        }
+
+        // Active "front" sectors: contested sectors, or sectors facing enemy Hub
+        let front_dir = enemy_hub_pos
+            .map(|eh| (eh - hub_pos).normalize_or_zero())
+            .unwrap_or_else(|| {
+                if faction == Faction::Blue {
+                    Vec2::X
+                } else {
+                    -Vec2::X
+                }
+            });
+
+        let mut front_sectors: Vec<usize> = valid_sectors
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let s = &front.sectors[i];
+                s.contested || Vec2::from_angle(s.angle).dot(front_dir) > 0.15
+            })
+            .collect();
+        if front_sectors.is_empty() {
+            front_sectors = valid_sectors.clone();
+        }
+
+        // 1. Light Combat Drone slot assignment (evenly spaced by true arc length along primary perimeter)
+        if !lights.is_empty() {
+            let n = lights.len();
+            let light_r = cfg.drones.light_combat.body_radius;
+            let raw_slots = sample_arc_length_slots(front, &valid_sectors, is_closed_ring, n);
+            let mut slots: Vec<Vec2> = Vec::with_capacity(n);
+            for raw_pt in raw_slots {
+                let outward = raw_pt + (raw_pt - hub_pos).normalize_or_zero() * 40.0;
+                let clear_pt = nav.nearest_clear_point(
+                    clamp_to_map(raw_pt, &cfg, 24.0),
+                    light_r,
+                    Some(outward),
+                );
+                slots.push(clamp_to_map(clear_pt, &cfg, 24.0));
+            }
+
+            // Greedy nearest-slot assignment (deterministic by entity order -> minimal crossing)
+            lights.sort_by_key(|(e, _, _)| e.index());
+            let mut used_slots = vec![false; slots.len()];
+
+            // Snapshot friendly trenches near perimeter
+            let trench_list: Vec<(Entity, Vec2, usize)> = trenches_q
+                .iter()
+                .filter(|(_, f, b, _, _)| **f == faction && b.kind == BuildingKind::Trench)
+                .map(|(e, _, _, tf, ts)| (e, tf.translation.truncate(), ts.occupants.len()))
+                .collect();
+            let mut trench_counts: std::collections::HashMap<Entity, usize> =
+                trench_list.iter().map(|&(e, _, c)| (e, c)).collect();
+            let max_occ = cfg.buildings.trench.max_occupancy.max(1);
+
+            for (e, pos, cur_trench) in lights {
+                // Find closest unused perimeter slot
+                let mut best_slot = 0usize;
+                let mut best_dist = f32::MAX;
+                for (si, &sp) in slots.iter().enumerate() {
+                    if !used_slots[si] {
+                        let d = pos.distance(sp);
+                        if d < best_dist {
+                            best_dist = d;
+                            best_slot = si;
+                        }
+                    }
+                }
+                used_slots[best_slot] = true;
+                let slot_pos = slots[best_slot];
+
+                // Check if already in a trench near this slot, or if an open trench is nearby (design.txt L120)
+                let mut chosen_trench: Option<(Entity, Vec2)> = None;
+                if let Some(te) = cur_trench {
+                    if let Some(&(_, tpos, _)) = trench_list.iter().find(|&&(e2, _, _)| e2 == te) {
+                        if tpos.distance(slot_pos) <= cfg.territory.trench_search_radius {
+                            chosen_trench = Some((te, tpos));
+                        }
+                    }
+                }
+                if chosen_trench.is_none() {
+                    if let Some(&(te, tpos, _)) = trench_list
+                        .iter()
+                        .filter(|&&(te, tpos, _)| {
+                            tpos.distance(slot_pos) <= cfg.territory.trench_search_radius
+                                && trench_counts.get(&te).copied().unwrap_or(0) < max_occ
+                        })
+                        .min_by(|a, b| a.1.distance(slot_pos).total_cmp(&b.1.distance(slot_pos)))
+                    {
+                        *trench_counts.entry(te).or_insert(0) += 1;
+                        chosen_trench = Some((te, tpos));
+                    }
+                }
+
+                // Update trench occupancy component if changed
+                if cur_trench != chosen_trench.map(|x| x.0) {
+                    if let Some(old_te) = cur_trench {
+                        if let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(old_te) {
+                            ts.occupants.retain(|&u| u != e);
+                        }
+                    }
+                    if let Some((new_te, _)) = chosen_trench {
+                        if let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(new_te) {
+                            if !ts.occupants.contains(&e) {
+                                ts.occupants.push(e);
+                            }
+                        }
+                    }
+                }
+
+                if let Ok((_, _, _, _, _, _, mut c, _)) = combat_q.get_mut(e) {
+                    if let Some((te, tpos)) = chosen_trench {
+                        c.trench = Some(te);
+                        c.move_target = Some(tpos);
+                    } else {
+                        c.trench = None;
+                        c.move_target = Some(slot_pos);
+                    }
+                }
+            }
+        }
+
+        // 2. Heavy Combat Drone positioning: evenly spaced along a continuous arc behind
+        //    the Light Combat perimeter (prevents multiple heavies sharing the same discrete sector
+        //    point and colliding after losses/reforming), using greedy nearest-slot assignment.
+        let front_is_closed = is_closed_ring && front_sectors.len() == valid_sectors.len();
+        if !heavies.is_empty() {
+            heavies.sort_by_key(|(e, _)| e.index());
+            let n = heavies.len();
+            let heavy_r = cfg.drones.heavy_combat.body_radius;
+            let raw_slots = sample_arc_length_slots_with_offset(
+                front,
+                &front_sectors,
+                front_is_closed,
+                n,
+                -cfg.territory.heavy_offset_behind,
+            );
+            let slots: Vec<Vec2> = raw_slots
+                .into_iter()
+                .map(|raw| {
+                    let clamped = clamp_to_map(raw, &cfg, 30.0);
+                    let inward = clamped - (clamped - hub_pos).normalize_or_zero() * 32.0;
+                    clamp_to_map(
+                        nav.nearest_clear_point(clamped, heavy_r, Some(inward)),
+                        &cfg,
+                        30.0,
+                    )
+                })
+                .collect();
+
+            let mut used_slots = vec![false; slots.len()];
+            for (e, pos) in heavies {
+                let mut best_slot = 0usize;
+                let mut best_dist = f32::MAX;
+                for (si, &sp) in slots.iter().enumerate() {
+                    if !used_slots[si] {
+                        let d = pos.distance(sp);
+                        if d < best_dist {
+                            best_dist = d;
+                            best_slot = si;
+                        }
+                    }
+                }
+                used_slots[best_slot] = true;
+                if let Ok((_, _, _, _, _, _, mut c, _)) = combat_q.get_mut(e) {
+                    c.move_target = Some(slots[best_slot]);
+                }
+            }
+        }
+
+        // 3. Artillery positioning: evenly spaced behind Heavy drones with matching continuous
+        //    aim targets just beyond the perimeter (design.txt L122)
+        if !artys.is_empty() {
+            artys.sort_by_key(|(e, _)| e.index());
+            let n = artys.len();
+            let arty_r = cfg.drones.artillery.body_radius;
+            let arty_range = cfg.weapons.heavy_cannon.range;
+            let desired_behind = cfg
+                .territory
+                .artillery_offset_behind
+                .min(arty_range * 0.58);
+            let target_beyond = (arty_range - desired_behind) * 0.55;
+
+            let raw_positions = sample_arc_length_slots_with_offset(
+                front,
+                &front_sectors,
+                front_is_closed,
+                n,
+                -desired_behind,
+            );
+            let raw_aims = sample_arc_length_slots_with_offset(
+                front,
+                &front_sectors,
+                front_is_closed,
+                n,
+                target_beyond,
+            );
+            let slots: Vec<(Vec2, Vec2)> = raw_positions
+                .into_iter()
+                .zip(raw_aims.into_iter())
+                .map(|(raw_p, raw_aim)| {
+                    let clamped_p = clamp_to_map(raw_p, &cfg, 34.0);
+                    let inward = clamped_p - (clamped_p - hub_pos).normalize_or_zero() * 32.0;
+                    let pos_pt = clamp_to_map(
+                        nav.nearest_clear_point(clamped_p, arty_r, Some(inward)),
+                        &cfg,
+                        34.0,
+                    );
+                    let aim_pt = clamp_to_map(raw_aim, &cfg, 24.0);
+                    (pos_pt, aim_pt)
+                })
+                .collect();
+
+            let mut used_slots = vec![false; slots.len()];
+            for (e, pos) in artys {
+                let mut best_slot = 0usize;
+                let mut best_dist = f32::MAX;
+                for (si, &(sp, _)) in slots.iter().enumerate() {
+                    if !used_slots[si] {
+                        let d = pos.distance(sp);
+                        if d < best_dist {
+                            best_dist = d;
+                            best_slot = si;
+                        }
+                    }
+                }
+                used_slots[best_slot] = true;
+                let (pos_pt, sector_aim) = slots[best_slot];
+                if let Ok((_, _, _, _, _, _, mut c, _)) = combat_q.get_mut(e) {
+                    c.move_target = Some(pos_pt);
+                    c.artillery_sector_target = Some(sector_aim);
+                }
+            }
+        }
+    }
+}
+
+/// Maps linear slot index `idx` into `(ring_index, slot_in_ring, slots_in_that_ring)`.
+fn concentric_ring_slot(mut idx: usize, first_ring_cap: usize, ring_growth: usize) -> (usize, usize, usize) {
+    let mut ring = 0usize;
+    let mut cap = first_ring_cap.max(4);
+    while idx >= cap {
+        idx -= cap;
+        ring += 1;
+        cap += ring_growth;
+    }
+    (ring, idx, cap)
+}
+
+/// Returns the primary contiguous run of valid (non-map-edge) sectors and whether it
+/// forms a full 360-degree closed ring. Eliminates isolated rear-corner slivers.
+pub fn primary_valid_arc(front: &FactionFrontline) -> (Vec<usize>, bool) {
+    let n = front.sectors.len();
+    if n == 0 {
+        return (Vec::new(), false);
+    }
+    let valid: Vec<bool> = (0..n).map(|i| front.is_valid_sector(i)).collect();
+    if valid.iter().all(|&v| v) {
+        return ((0..n).collect(), true);
+    }
+    if valid.iter().all(|&v| !v) {
+        return (Vec::new(), false);
+    }
+
+    // Start scanning right after an invalid sector so wrapped runs stay contiguous
+    let first_invalid = valid.iter().position(|&v| !v).unwrap();
+    let mut best_run: Vec<usize> = Vec::new();
+    let mut best_arc_len = -1.0_f32;
+    let mut cur_run: Vec<usize> = Vec::new();
+    let mut cur_arc_len = 0.0_f32;
+
+    for offset in 1..=n {
+        let idx = (first_invalid + offset) % n;
+        if valid[idx] {
+            cur_run.push(idx);
+            cur_arc_len += front.sectors[idx].radius;
+        } else if !cur_run.is_empty() {
+            if cur_arc_len > best_arc_len {
+                best_arc_len = cur_arc_len;
+                best_run = std::mem::take(&mut cur_run);
+            } else {
+                cur_run.clear();
+            }
+            cur_arc_len = 0.0;
+        }
+    }
+    if !cur_run.is_empty() && cur_arc_len > best_arc_len {
+        best_run = cur_run;
+    }
+
+    (best_run, false)
+}
+
+/// Returns the total Euclidean length of a polyline (open or closed).
+fn polyline_length(pts: &[Vec2], is_closed: bool) -> f32 {
+    if pts.len() < 2 {
+        return 0.0;
+    }
+    let seg_count = if is_closed { pts.len() } else { pts.len() - 1 };
+    let mut total = 0.0_f32;
+    for i in 0..seg_count {
+        total += pts[i].distance(pts[(i + 1) % pts.len()]);
+    }
+    total
+}
+
+/// Minimum distance from `p` to any segment of a polyline (open or closed).
+fn dist_to_polyline(p: Vec2, pts: &[Vec2], is_closed: bool) -> f32 {
+    if pts.is_empty() {
+        return f32::MAX;
+    }
+    if pts.len() == 1 {
+        return p.distance(pts[0]);
+    }
+    let seg_count = if is_closed { pts.len() } else { pts.len() - 1 };
+    let mut best_sq = f32::MAX;
+    for i in 0..seg_count {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        let ab = b - a;
+        let len_sq = ab.length_squared();
+        let closest = if len_sq > 0.0001 {
+            a + ab * ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0)
+        } else {
+            a
+        };
+        best_sq = best_sq.min(p.distance_squared(closest));
+    }
+    best_sq.sqrt()
+}
+
+/// Samples `count` evenly spaced points by true Euclidean arc length along `sectors`.
+pub fn sample_arc_length_slots(
+    front: &FactionFrontline,
+    sectors: &[usize],
+    is_closed_ring: bool,
+    count: usize,
+) -> Vec<Vec2> {
+    sample_arc_length_slots_with_offset(front, sectors, is_closed_ring, count, 0.0)
+}
+
+/// Samples `count` evenly spaced points by true Euclidean arc length along `sectors`,
+/// radially shifted by `radius_offset` (negative = behind perimeter, positive = ahead).
+pub fn sample_arc_length_slots_with_offset(
+    front: &FactionFrontline,
+    sectors: &[usize],
+    is_closed_ring: bool,
+    count: usize,
+    radius_offset: f32,
+) -> Vec<Vec2> {
+    if count == 0 || sectors.is_empty() {
+        return Vec::new();
+    }
+    if sectors.len() == 1 {
+        let base = front.sector_point(sectors[0], radius_offset);
+        if count == 1 {
+            return vec![base];
+        }
+        let radial = Vec2::from_angle(front.sectors[sectors[0]].angle);
+        let tangent = Vec2::new(-radial.y, radial.x);
+        let spacing = 42.0;
+        let half = (count - 1) as f32 * 0.5;
+        return (0..count)
+            .map(|k| base + tangent * ((k as f32 - half) * spacing))
+            .collect();
+    }
+
+    let pts: Vec<Vec2> = sectors
+        .iter()
+        .map(|&s| front.sector_point(s, radius_offset))
+        .collect();
+    let seg_count = if is_closed_ring { pts.len() } else { pts.len() - 1 };
+
+    let mut seg_lens: Vec<f32> = Vec::with_capacity(seg_count);
+    let mut total_len = 0.0_f32;
+    for i in 0..seg_count {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        let len = a.distance(b);
+        seg_lens.push(len);
+        total_len += len;
+    }
+
+    if total_len <= 0.001 {
+        return vec![pts[0]; count];
+    }
+
+    let mut out = Vec::with_capacity(count);
+    for k in 0..count {
+        let target_d = ((k as f32 + 0.5) / count as f32) * total_len;
+        let mut accum = 0.0_f32;
+        let mut placed = *pts.last().unwrap();
+        for i in 0..seg_count {
+            let len = seg_lens[i];
+            if accum + len >= target_d || i + 1 == seg_count {
+                let local_t = if len > 0.001 {
+                    ((target_d - accum) / len).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let a = pts[i];
+                let b = pts[(i + 1) % pts.len()];
+                placed = a.lerp(b, local_t);
+                break;
+            }
+            accum += len;
+        }
+        out.push(placed);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn territory_is_persistent_and_only_changes_on_enemy_capture() {
+        let cfg = GameConfig::load_from_disk();
+        let mut ts = TerritoryState::new(&cfg);
+        let idx = (ts.rows / 2) * ts.cols + (ts.cols / 2);
+
+        // Blue claims cell
+        ts.blue_exertion[idx] = 1.0;
+        ts.red_exertion[idx] = 0.0;
+        if ts.blue_exertion[idx] > ts.red_exertion[idx] + 0.08 && ts.blue_exertion[idx] > 0.18 {
+            ts.owners[idx] = Some(Faction::Blue);
+        }
+        assert_eq!(ts.owners[idx], Some(Faction::Blue));
+
+        // Drones move away -> exertion drops to 0, but ownership MUST remain Blue (never None)
+        ts.blue_exertion[idx] = 0.0;
+        ts.red_exertion[idx] = 0.0;
+        if ts.blue_exertion[idx] > ts.red_exertion[idx] + 0.08 && ts.blue_exertion[idx] > 0.18 {
+            ts.owners[idx] = Some(Faction::Blue);
+        } else if ts.red_exertion[idx] > ts.blue_exertion[idx] + 0.08 && ts.red_exertion[idx] > 0.18
+        {
+            ts.owners[idx] = Some(Faction::Red);
+        }
+        assert_eq!(ts.owners[idx], Some(Faction::Blue));
+
+        // Enemy exerts stronger control -> cell flips to Red
+        ts.red_exertion[idx] = 1.2;
+        if ts.red_exertion[idx] > ts.blue_exertion[idx] + 0.08 && ts.red_exertion[idx] > 0.18 {
+            ts.owners[idx] = Some(Faction::Red);
+        }
+        assert_eq!(ts.owners[idx], Some(Faction::Red));
+    }
+
+    #[test]
+    fn large_frontline_eliminates_rear_corners_and_distributes_slots_evenly() {
+        let cfg = GameConfig::load_from_disk();
+        let mut front = FactionFrontline::new();
+        // Blue Hub on the left side, expanded to R = 1400 (past left/top/bottom walls)
+        front.init(Vec2::new(-cfg.map.start_x_offset, 0.0), Faction::Blue, &cfg);
+        for s in &mut front.sectors {
+            s.radius = 1400.0_f32.min(s.max_map_radius);
+        }
+
+        let (arc, closed) = primary_valid_arc(&front);
+        assert!(!closed);
+        assert!(!arc.is_empty());
+        // Every sector in the primary arc must face eastward (not trapped NW/SW rear corners)
+        for &s_idx in &arc {
+            let dir = Vec2::from_angle(front.sectors[s_idx].angle);
+            assert!(
+                dir.x > 0.0,
+                "Primary frontline arc should not include rear-corner sector {} (dir={:?})",
+                s_idx,
+                dir
+            );
+        }
+
+        // Sample 20 slots along the large-radius front -> no two slots may clump together
+        let slots = sample_arc_length_slots(&front, &arc, closed, 20);
+        assert_eq!(slots.len(), 20);
+        for i in 0..slots.len() {
+            for j in (i + 1)..slots.len() {
+                assert!(
+                    slots[i].distance(slots[j]) > 40.0,
+                    "Slots {} and {} clumped together at {:?} / {:?}",
+                    i,
+                    j,
+                    slots[i],
+                    slots[j]
+                );
+            }
+        }
+    }
+
+    fn make_territory_test_app() -> App {
+        use bevy::time::TimeUpdateStrategy;
+        use std::time::Duration;
+
+        let cfg = GameConfig::load_from_disk();
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
+                0.3,
+            )))
+            .insert_resource(cfg.clone())
+            .insert_resource(SimSpeed::default())
+            .insert_resource(MatchOutcome::Playing)
+            .insert_resource(NavGrid::new(&cfg))
+            .add_plugins(TerritoryPlugin);
+        app.update();
+        app
+    }
+
+    fn spawn_deployed_hub(app: &mut App, faction: Faction, pos: Vec2, cfg: &GameConfig) {
+        let mut hstate = HubState::default();
+        hstate.mode = HubMode::Building;
+        app.world_mut().spawn((
+            faction,
+            Drone {
+                kind: DroneKind::Hub,
+            },
+            Transform::from_translation(pos.extend(1.0)),
+            hstate,
+            Health::new(cfg.drones.hub.max_health),
+            Power::new(cfg.drones.hub.max_power),
+            Inventory::new(cfg.drones.hub.storage_capacity),
+        ));
+    }
+
+    fn spawn_ready_light_drone(app: &mut App, faction: Faction, pos: Vec2, cfg: &GameConfig) -> Entity {
+        let mut combat = CombatUnit::new(DroneKind::LightCombat, cfg.drones.light_combat.storage_capacity);
+        combat.ammo = combat.max_ammo;
+        combat.ready_to_deploy = true;
+        app.world_mut()
+            .spawn((
+                faction,
+                Drone {
+                    kind: DroneKind::LightCombat,
+                },
+                Transform::from_translation(pos.extend(2.0)),
+                Health::new(cfg.drones.light_combat.max_health),
+                Power::new(cfg.drones.light_combat.max_power),
+                combat,
+            ))
+            .id()
+    }
+
+    #[test]
+    fn captured_enemy_hub_territory_never_reforms_without_enemy_units() {
+        let cfg = GameConfig::load_from_disk();
+        let mut app = make_territory_test_app();
+        let blue_hub = Vec2::new(-cfg.map.start_x_offset, 0.0);
+        let red_hub = Vec2::new(cfg.map.start_x_offset, 0.0);
+        spawn_deployed_hub(&mut app, Faction::Blue, blue_hub, &cfg);
+        spawn_deployed_hub(&mut app, Faction::Red, red_hub, &cfg);
+
+        // Initial tick claims Red's starting Hub territory once
+        app.update();
+        let probe = Vec2::new(red_hub.x - 180.0, 0.0);
+        assert_eq!(
+            app.world().resource::<TerritoryState>().owner_at(probe),
+            Some(Faction::Red)
+        );
+
+        // Simulate Blue's connected advance reaching up to Red's Hub before capturing `probe`
+        {
+            let mut ts = app.world_mut().resource_mut::<TerritoryState>();
+            let reach = (probe.x - blue_hub.x).abs();
+            for s in &mut ts.blue_front.sectors {
+                s.radius = reach.min(s.max_map_radius);
+            }
+        }
+
+        // Blue Light Combat drone sweeps through `probe` and captures it
+        let blue_drone = spawn_ready_light_drone(&mut app, Faction::Blue, probe, &cfg);
+        app.update();
+        assert_eq!(
+            app.world().resource::<TerritoryState>().owner_at(probe),
+            Some(Faction::Blue)
+        );
+
+        // Blue drone advances far east past Red's Hub (> light_drone_exertion_radius away),
+        // with Red's Hub still alive and zero Red combat drones present.
+        let far_east = Vec2::new(cfg.map.width * 0.5 - 60.0, 0.0);
+        app.world_mut()
+            .get_mut::<Transform>(blue_drone)
+            .unwrap()
+            .translation = far_east.extend(2.0);
+        for _ in 0..20 {
+            app.update();
+        }
+        assert_eq!(
+            app.world().resource::<TerritoryState>().owner_at(probe),
+            Some(Faction::Blue),
+            "Captured territory behind Blue's front must not revert to Red without enemy combat units"
+        );
+
+        // Only when an actual Red Light Combat drone moves onto `probe` may it revert to Red
+        spawn_ready_light_drone(&mut app, Faction::Red, probe, &cfg);
+        app.update();
+        assert_eq!(
+            app.world().resource::<TerritoryState>().owner_at(probe),
+            Some(Faction::Red)
+        );
+    }
+
+    #[test]
+    fn frontline_holds_opposite_map_edge_without_retreating() {
+        let cfg = GameConfig::load_from_disk();
+        let mut app = make_territory_test_app();
+        let blue_hub = Vec2::new(-cfg.map.start_x_offset, 0.0);
+        spawn_deployed_hub(&mut app, Faction::Blue, blue_hub, &cfg);
+        app.update();
+
+        // Push Blue's frontline all the way to every map edge (including the opposite east edge)
+        {
+            let mut ts = app.world_mut().resource_mut::<TerritoryState>();
+            for s in &mut ts.blue_front.sectors {
+                s.radius = s.max_map_radius;
+            }
+        }
+
+        // Spawn 15 Blue Light Combat drones (fewer than perimeter capacity -> surplus < 0!)
+        // and zero enemies. Frontline must hold along the east edge rather than retreating!
+        let mut drones = Vec::new();
+        for i in 0..15 {
+            let y = -900.0 + (i as f32) * 125.0;
+            drones.push(spawn_ready_light_drone(
+                &mut app,
+                Faction::Blue,
+                Vec2::new(cfg.map.width * 0.5 - 80.0, y),
+                &cfg,
+            ));
+        }
+
+        for _ in 0..30 {
+            app.update();
+        }
+
+        let ts = app.world().resource::<TerritoryState>();
+        let (arc, closed) = primary_valid_arc(&ts.blue_front);
+        assert!(!closed);
+        assert!(
+            !arc.is_empty(),
+            "Opposite-edge frontline arc must remain valid when reaching the far map border"
+        );
+
+        let min_hold_x = cfg.map.width * 0.5 - 240.0;
+        for &s_idx in &arc {
+            let s = &ts.blue_front.sectors[s_idx];
+            assert!(
+                s.radius >= s.max_map_radius - 1.0,
+                "Opposite-edge sector {} retreated from {} to {}",
+                s_idx,
+                s.max_map_radius,
+                s.radius
+            );
+            let pt = ts.blue_front.sector_point(s_idx, 0.0);
+            assert!(
+                pt.x >= min_hold_x,
+                "Held sector {} point {:?} is not on the opposite east edge (expected x >= {})",
+                s_idx,
+                pt,
+                min_hold_x
+            );
+        }
+
+        for e in drones {
+            let target = app
+                .world()
+                .get::<CombatUnit>(e)
+                .unwrap()
+                .move_target
+                .expect("Light combat drone should hold an assigned east-edge position");
+            assert!(
+                target.x >= min_hold_x - 30.0,
+                "Blue combat drone target {:?} retreated away from the east map edge!",
+                target
+            );
+        }
+    }
+
+    #[test]
+    fn territory_border_segments_never_extend_outside_map_bounds() {
+        let cfg = GameConfig::load_from_disk();
+        let mut ts = TerritoryState::new(&cfg);
+        let hw = cfg.map.width * 0.5;
+        let hh = cfg.map.height * 0.5;
+
+        // Claim the top row, bottom row, and right column (which used to protrude past +hh/+hw
+        // because 2400/64 and 3600/64 are non-integers).
+        for cx in 0..ts.cols {
+            if cx % 2 == 0 {
+                let top = (ts.rows - 1) * ts.cols + cx;
+                let bot = cx;
+                ts.owners[top] = Some(Faction::Blue);
+                ts.owners[bot] = Some(Faction::Blue);
+            }
+        }
+        for cy in 0..ts.rows {
+            if cy % 2 == 0 {
+                let right = cy * ts.cols + (ts.cols - 1);
+                ts.owners[right] = Some(Faction::Blue);
+            }
+        }
+
+        let segs = extract_border_segments(
+            &ts.owners,
+            ts.cols,
+            ts.rows,
+            ts.cell_size,
+            hw,
+            hh,
+            Faction::Blue,
+        );
+        assert!(!segs.is_empty());
+        for (a, b) in segs {
+            assert!(
+                a.x >= -hw - 0.01 && a.x <= hw + 0.01 && a.y >= -hh - 0.01 && a.y <= hh + 0.01,
+                "Border segment start {:?} extends past map bounds ({}, {})",
+                a,
+                hw,
+                hh
+            );
+            assert!(
+                b.x >= -hw - 0.01 && b.x <= hw + 0.01 && b.y >= -hh - 0.01 && b.y <= hh + 0.01,
+                "Border segment end {:?} extends past map bounds ({}, {})",
+                b,
+                hw,
+                hh
+            );
+        }
+    }
+
+    #[test]
+    fn heavy_and_artillery_slots_never_clump_when_exceeding_sector_count() {
+        let cfg = GameConfig::load_from_disk();
+        let mut app = make_territory_test_app();
+        let blue_hub = Vec2::new(-cfg.map.start_x_offset, 0.0);
+        spawn_deployed_hub(&mut app, Faction::Blue, blue_hub, &cfg);
+        app.update();
+
+        // Expand Blue's frontline to R = 2400 so only 5 front sectors remain valid (340..20 deg)
+        {
+            let mut ts = app.world_mut().resource_mut::<TerritoryState>();
+            for s in &mut ts.blue_front.sectors {
+                s.radius = 2400.0_f32.min(s.max_map_radius);
+            }
+        }
+
+        // Spawn 10 Heavy Combat drones and 8 Artillery drones (more than the 5 front sectors!)
+        let mut heavies = Vec::new();
+        for i in 0..10 {
+            let mut c = CombatUnit::new(DroneKind::HeavyCombat, cfg.drones.heavy_combat.storage_capacity);
+            c.ammo = c.max_ammo;
+            c.ready_to_deploy = true;
+            let e = app
+                .world_mut()
+                .spawn((
+                    Faction::Blue,
+                    Drone {
+                        kind: DroneKind::HeavyCombat,
+                    },
+                    Transform::from_translation(Vec3::new(800.0, -700.0 + i as f32 * 150.0, 2.0)),
+                    Health::new(cfg.drones.heavy_combat.max_health),
+                    Power::new(cfg.drones.heavy_combat.max_power),
+                    c,
+                ))
+                .id();
+            heavies.push(e);
+        }
+
+        let mut artys = Vec::new();
+        for i in 0..8 {
+            let mut c = CombatUnit::new(DroneKind::Artillery, cfg.drones.artillery.storage_capacity);
+            c.ammo = c.max_ammo;
+            c.ready_to_deploy = true;
+            let e = app
+                .world_mut()
+                .spawn((
+                    Faction::Blue,
+                    Drone {
+                        kind: DroneKind::Artillery,
+                    },
+                    Transform::from_translation(Vec3::new(650.0, -700.0 + i as f32 * 190.0, 2.0)),
+                    Health::new(cfg.drones.artillery.max_health),
+                    Power::new(cfg.drones.artillery.max_power),
+                    c,
+                ))
+                .id();
+            artys.push(e);
+        }
+
+        app.update();
+
+        let heavy_min_sep = cfg.drones.heavy_combat.body_radius * 2.5;
+        let heavy_targets: Vec<Vec2> = heavies
+            .iter()
+            .map(|&e| app.world().get::<CombatUnit>(e).unwrap().move_target.unwrap())
+            .collect();
+        for i in 0..heavy_targets.len() {
+            for j in (i + 1)..heavy_targets.len() {
+                assert!(
+                    heavy_targets[i].distance(heavy_targets[j]) >= heavy_min_sep,
+                    "Heavy Combat slots {} and {} clumped together: {:?} vs {:?}",
+                    i,
+                    j,
+                    heavy_targets[i],
+                    heavy_targets[j]
+                );
+            }
+        }
+
+        let arty_min_sep = cfg.drones.artillery.body_radius * 2.5;
+        let arty_targets: Vec<Vec2> = artys
+            .iter()
+            .map(|&e| app.world().get::<CombatUnit>(e).unwrap().move_target.unwrap())
+            .collect();
+        for i in 0..arty_targets.len() {
+            for j in (i + 1)..arty_targets.len() {
+                assert!(
+                    arty_targets[i].distance(arty_targets[j]) >= arty_min_sep,
+                    "Artillery slots {} and {} clumped together: {:?} vs {:?}",
+                    i,
+                    j,
+                    arty_targets[i],
+                    arty_targets[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn depleted_frontline_does_not_advance_until_actual_perimeter_occupancy_rebuilds() {
+        let cfg = GameConfig::load_from_disk();
+        let mut app = make_territory_test_app();
+        let blue_hub = Vec2::new(-cfg.map.start_x_offset, 0.0);
+        let red_hub = Vec2::new(cfg.map.start_x_offset, 0.0);
+        spawn_deployed_hub(&mut app, Faction::Blue, blue_hub, &cfg);
+        spawn_deployed_hub(&mut app, Faction::Red, red_hub, &cfg);
+        app.update();
+
+        // Set Blue's frontline to mid-map (r = 1600, capacity ~45) adjacent to Red territory
+        {
+            let mut ts = app.world_mut().resource_mut::<TerritoryState>();
+            for s in &mut ts.blue_front.sectors {
+                s.radius = 1600.0_f32.min(s.max_map_radius);
+            }
+            // Mark cells just east of sector 0 as Red territory so sector 0 is `contested`
+            let cols = ts.cols;
+            let rows = ts.rows;
+            let cell = ts.cell_size;
+            let hw = ts.map_width * 0.5;
+            for cy in 0..rows {
+                for cx in 0..cols {
+                    let wx = (cx as f32 + 0.5) * cell - hw;
+                    if wx > 200.0 {
+                        ts.owners[cy * cols + cx] = Some(Faction::Red);
+                    }
+                }
+            }
+        }
+
+        // Only 2 armed Blue drones on the perimeter near sector 0 (massively depleted front!)
+        let front_pt = Vec2::new(blue_hub.x + 1600.0, 0.0);
+        spawn_ready_light_drone(&mut app, Faction::Blue, front_pt + Vec2::new(0.0, -25.0), &cfg);
+        spawn_ready_light_drone(&mut app, Faction::Blue, front_pt + Vec2::new(0.0, 25.0), &cfg);
+
+        // Plus 10 out-of-ammo Blue drones on the perimeter (must NOT count as advancing surplus!)
+        for i in 0..10 {
+            let mut c = CombatUnit::new(DroneKind::LightCombat, cfg.drones.light_combat.storage_capacity);
+            c.ammo = 0.0;
+            c.ready_to_deploy = true;
+            app.world_mut().spawn((
+                Faction::Blue,
+                Drone {
+                    kind: DroneKind::LightCombat,
+                },
+                Transform::from_translation(Vec3::new(front_pt.x, -400.0 + i as f32 * 80.0, 2.0)),
+                Health::new(cfg.drones.light_combat.max_health),
+                Power::new(cfg.drones.light_combat.max_power),
+                c,
+            ));
+        }
+
+        // Plus 50 freshly-spawned armed Blue drones back at the Hub (1500 units behind the front:
+        // must NOT count as occupying the perimeter until they actually arrive!)
+        for i in 0..50 {
+            spawn_ready_light_drone(
+                &mut app,
+                Faction::Blue,
+                blue_hub + Vec2::new(60.0 + (i % 5) as f32 * 20.0, -100.0 + (i / 5) as f32 * 20.0),
+                &cfg,
+            );
+        }
+
+        let initial_r0 = app.world().resource::<TerritoryState>().blue_front.sectors[0].radius;
+        for _ in 0..20 {
+            app.update();
+        }
+        let after_r0 = app.world().resource::<TerritoryState>().blue_front.sectors[0].radius;
+        assert!(
+            after_r0 <= initial_r0 + 1.0,
+            "Depleted frontline advanced aggressively from {:.1} to {:.1} without perimeter occupancy!",
+            initial_r0,
+            after_r0
+        );
+    }
+
+    #[test]
+    fn isolated_undefended_edge_pockets_decay_while_defended_and_connected_persist() {
+        let cfg = GameConfig::load_from_disk();
+        let mut app = make_territory_test_app();
+        let blue_hub = Vec2::new(-cfg.map.start_x_offset, 0.0);
+        let red_hub = Vec2::new(cfg.map.start_x_offset, 0.0);
+        spawn_deployed_hub(&mut app, Faction::Blue, blue_hub, &cfg);
+        spawn_deployed_hub(&mut app, Faction::Red, red_hub, &cfg);
+        app.update();
+
+        // Fill right half of map with Red territory, then plant two isolated Blue edge pockets
+        // on the top wall:
+        // 1. Undefended pocket at (cx = 30..=31, top row) -> MUST decay into Red!
+        // 2. Defended pocket at (cx = 40..=41, top row) with a Blue LightCombat drone -> MUST persist!
+        let (undefended_pos, defended_pos) = {
+            let mut ts = app.world_mut().resource_mut::<TerritoryState>();
+            let cols = ts.cols;
+            let rows = ts.rows;
+            let hw = ts.map_width * 0.5;
+            let hh = ts.map_height * 0.5;
+            let cell = ts.cell_size;
+            for cy in 0..rows {
+                for cx in (cols / 3)..cols {
+                    ts.owners[cy * cols + cx] = Some(Faction::Red);
+                }
+            }
+            let top = rows - 1;
+            ts.owners[top * cols + 30] = Some(Faction::Blue);
+            ts.owners[top * cols + 31] = Some(Faction::Blue);
+
+            ts.owners[top * cols + 40] = Some(Faction::Blue);
+            ts.owners[top * cols + 41] = Some(Faction::Blue);
+
+            let up = Vec2::new((30.5 * cell) - hw, hh - 16.0);
+            let dp = Vec2::new((40.5 * cell) - hw, hh - 16.0);
+            (up, dp)
+        };
+
+        // Place an active Blue Light Combat drone defending only the second pocket
+        spawn_ready_light_drone(&mut app, Faction::Blue, defended_pos, &cfg);
+
+        // Step well past `pocket_decay_time` (2.0s; each step is 0.3s -> 15 steps = 4.5s)
+        for _ in 0..15 {
+            app.update();
+        }
+
+        let ts = app.world().resource::<TerritoryState>();
+        assert_eq!(
+            ts.owner_at(undefended_pos),
+            Some(Faction::Red),
+            "Isolated undefended Blue edge pocket surrounded by Red should decay into Red"
+        );
+        assert_eq!(
+            ts.owner_at(defended_pos),
+            Some(Faction::Blue),
+            "Isolated Blue pocket actively defended by a Blue unit must NOT decay"
+        );
+        assert_eq!(
+            ts.owner_at(blue_hub),
+            Some(Faction::Blue),
+            "Connected Blue territory around Blue's Hub must NOT decay"
+        );
+    }
+}

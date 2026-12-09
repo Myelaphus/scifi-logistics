@@ -1,0 +1,552 @@
+use bevy::prelude::*;
+
+use crate::config::GameConfig;
+use crate::fog::FogOfWar;
+use crate::map::overlaps_any_obstacle;
+use crate::territory::TerritoryState;
+use crate::types::*;
+
+pub struct RenderOverlayPlugin;
+
+impl Plugin for RenderOverlayPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(Update, draw_world_overlays);
+    }
+}
+
+fn draw_world_overlays(
+    mut gizmos: Gizmos,
+    cfg: Res<GameConfig>,
+    fog: Res<FogOfWar>,
+    territory: Res<TerritoryState>,
+    control: Res<PlayerControl>,
+    ores_q: Query<(Entity, &Transform, &OreDeposit)>,
+    sites_q: Query<(Entity, &Faction, &Transform, &BodyRadius, &ConstructionSite)>,
+    bldgs_q: Query<(
+        Entity,
+        &Faction,
+        &Building,
+        &Transform,
+        &BodyRadius,
+        &Health,
+        &PowerStatus,
+        Option<&DemolitionOrder>,
+        Option<&TrenchState>,
+        Option<&ProductionPaused>,
+    )>,
+    drones_q: Query<(
+        Entity,
+        &Faction,
+        &Drone,
+        &Transform,
+        &BodyRadius,
+        &Health,
+        &Power,
+        Option<&HubState>,
+        Option<&CombatUnit>,
+        Option<&WorkerTask>,
+        Option<&ProductionPaused>,
+        Option<&TransportAssignment>,
+    )>,
+    proj_q: Query<(&Transform, &Projectile)>,
+    fx_q: Query<(&Transform, &ExplosionFx)>,
+) {
+    // 1. Map boundary outline
+    gizmos.rect_2d(
+        Isometry2d::IDENTITY,
+        Vec2::new(cfg.map.width, cfg.map.height),
+        Color::srgb(0.32, 0.25, 0.18),
+    );
+
+    // 2. Dynamic Territory / Frontline Borders (design.txt L143)
+    for &(a, b) in &territory.blue_border_segments {
+        gizmos.line_2d(a, b, Color::srgba(0.25, 0.62, 1.0, 0.85));
+    }
+    for &(a, b) in &territory.red_border_segments {
+        if fog.is_revealed(Faction::Blue, (a + b) * 0.5) {
+            gizmos.line_2d(a, b, Color::srgba(1.0, 0.28, 0.25, 0.85));
+        }
+    }
+
+    // 3. Ore deposit remaining ratio indicator + selection ring
+    for (entity, tf, ore) in ores_q.iter() {
+        let pos = tf.translation.truncate();
+        if !fog.is_revealed(Faction::Blue, pos) {
+            continue;
+        }
+        let frac = (ore.remaining / ore.max_ore.max(1.0)).clamp(0.0, 1.0);
+        if frac > 0.01 {
+            gizmos.circle_2d(
+                Isometry2d::from_translation(pos),
+                cfg.map.ore_deposit_radius * (0.35 + 0.55 * frac),
+                Color::srgb(0.86, 0.72, 0.30),
+            );
+        }
+        if control.selected == Some(entity) {
+            gizmos.circle_2d(
+                Isometry2d::from_translation(pos),
+                cfg.map.ore_deposit_radius + 6.0,
+                Color::srgb(1.0, 0.95, 0.3),
+            );
+        }
+    }
+
+    // 4. Construction sites (progress & metal bars)
+    for (entity, faction, tf, br, site) in sites_q.iter() {
+        let pos = tf.translation.truncate();
+        if *faction == Faction::Red && !fog.is_visible(Faction::Blue, pos) {
+            continue;
+        }
+        let r = br.0;
+        gizmos.circle_2d(
+            Isometry2d::from_translation(pos),
+            r + 2.0,
+            Color::srgba(0.95, 0.95, 0.95, 0.55),
+        );
+        let metal_frac = (site.metal_delivered / site.metal_required.max(1.0)).clamp(0.0, 1.0);
+        let work_frac = (site.work_done / site.work_required.max(0.1)).clamp(0.0, 1.0);
+        draw_mini_bar(
+            &mut gizmos,
+            pos + Vec2::new(0.0, r + 6.0),
+            r * 1.6,
+            metal_frac,
+            Color::srgb(0.85, 0.85, 0.92),
+        );
+        draw_mini_bar(
+            &mut gizmos,
+            pos + Vec2::new(0.0, r + 11.0),
+            r * 1.6,
+            work_frac,
+            Color::srgb(0.35, 0.92, 0.55),
+        );
+        if control.selected == Some(entity) {
+            gizmos.circle_2d(
+                Isometry2d::from_translation(pos),
+                r + 6.0,
+                Color::srgb(1.0, 0.95, 0.3),
+            );
+        }
+    }
+
+    // 5. Completed buildings: type emblems, bars, power deficit, selection radius
+    for (entity, faction, bldg, tf, br, health, pstatus, demo, trench, prod_paused) in bldgs_q.iter() {
+        let pos = tf.translation.truncate();
+        let is_vis = *faction == Faction::Blue || fog.is_visible(Faction::Blue, pos);
+        if !is_vis {
+            continue;
+        }
+        let r = br.0;
+        let selected = control.selected == Some(entity);
+
+        // Distinctive crisp inner geometric symbols so buildings are readable at a glance
+        match bldg.kind {
+            BuildingKind::PowerPlant => {
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(pos),
+                    r * 0.48,
+                    Color::srgb(1.0, 0.92, 0.25),
+                );
+                if selected {
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(pos),
+                        bldg.kind.stats(&cfg).service_radius,
+                        Color::srgba(1.0, 0.92, 0.3, 0.45),
+                    );
+                }
+            }
+            BuildingKind::RechargeStation => {
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(pos),
+                    r * 0.55,
+                    Color::srgb(0.35, 0.95, 1.0),
+                );
+                if selected {
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(pos),
+                        bldg.kind.stats(&cfg).service_radius,
+                        Color::srgba(0.35, 0.95, 1.0, 0.4),
+                    );
+                }
+            }
+            BuildingKind::RepairStation => {
+                let s = r * 0.42;
+                gizmos.line_2d(pos + Vec2::new(-s, 0.0), pos + Vec2::new(s, 0.0), Color::srgb(0.4, 1.0, 0.45));
+                gizmos.line_2d(pos + Vec2::new(0.0, -s), pos + Vec2::new(0.0, s), Color::srgb(0.4, 1.0, 0.45));
+                if selected {
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(pos),
+                        bldg.kind.stats(&cfg).service_radius,
+                        Color::srgba(0.4, 1.0, 0.45, 0.4),
+                    );
+                }
+            }
+            BuildingKind::AmmoDepot => {
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(pos),
+                    Vec2::splat(r * 0.7),
+                    Color::srgb(1.0, 0.72, 0.2),
+                );
+                if selected {
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(pos),
+                        bldg.kind.stats(&cfg).service_radius,
+                        Color::srgba(1.0, 0.72, 0.2, 0.4),
+                    );
+                }
+            }
+            BuildingKind::AmmoFactory => {
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(pos),
+                    r * 0.36,
+                    Color::srgb(1.0, 0.65, 0.15),
+                );
+            }
+            BuildingKind::Smelter => {
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(pos),
+                    r * 0.42,
+                    Color::srgb(1.0, 0.42, 0.15),
+                );
+            }
+            BuildingKind::DroneFactory => {
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(pos),
+                    Vec2::splat(r * 0.9),
+                    Color::srgb(0.92, 0.95, 1.0),
+                );
+            }
+            BuildingKind::Warehouse => {
+                gizmos.line_2d(
+                    pos + Vec2::new(-r * 0.55, -r * 0.25),
+                    pos + Vec2::new(r * 0.55, -r * 0.25),
+                    Color::srgb(0.85, 0.85, 0.85),
+                );
+                gizmos.line_2d(
+                    pos + Vec2::new(-r * 0.55, r * 0.25),
+                    pos + Vec2::new(r * 0.55, r * 0.25),
+                    Color::srgb(0.85, 0.85, 0.85),
+                );
+            }
+            BuildingKind::ParkingStation => {
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(pos),
+                    Vec2::new(r * 1.1, r * 0.55),
+                    Color::srgb(0.75, 0.88, 0.95),
+                );
+            }
+            BuildingKind::Trench => {
+                if let Some(ts) = trench {
+                    if !ts.occupants.is_empty() {
+                        gizmos.rect_2d(
+                            Isometry2d::from_translation(pos),
+                            Vec2::new(r * 1.9, r * 0.95),
+                            faction.accent_color(),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Power shortage ring
+        if bldg.kind.requires_power() && pstatus.efficiency < 0.99 {
+            let col = if pstatus.efficiency <= 0.01 {
+                Color::srgb(1.0, 0.2, 0.2)
+            } else {
+                Color::srgb(1.0, 0.8, 0.15)
+            };
+            gizmos.circle_2d(Isometry2d::from_translation(pos), r + 3.0, col);
+        }
+
+        // Demolition X marker
+        if demo.is_some() {
+            let s = r * 0.8;
+            gizmos.line_2d(pos + Vec2::new(-s, -s), pos + Vec2::new(s, s), Color::srgb(1.0, 0.25, 0.2));
+            gizmos.line_2d(pos + Vec2::new(-s, s), pos + Vec2::new(s, -s), Color::srgb(1.0, 0.25, 0.2));
+        }
+
+        // Manual production pause indicator (||)
+        if prod_paused.is_some_and(|p| p.0) {
+            let h = r * 0.42;
+            let dx = r * 0.18;
+            let col = Color::srgb(1.0, 0.88, 0.22);
+            gizmos.line_2d(pos + Vec2::new(-dx, -h), pos + Vec2::new(-dx, h), col);
+            gizmos.line_2d(pos + Vec2::new(dx, -h), pos + Vec2::new(dx, h), col);
+        }
+
+        // Health bar if damaged
+        if bldg.kind != BuildingKind::Trench && health.fraction() < 0.995 {
+            draw_mini_bar(
+                &mut gizmos,
+                pos + Vec2::new(0.0, r + 6.0),
+                r * 1.7,
+                health.fraction(),
+                tier_color(health.tier(&cfg.health)),
+            );
+        }
+
+        if selected {
+            gizmos.circle_2d(
+                Isometry2d::from_translation(pos),
+                r + 6.0,
+                Color::srgb(1.0, 0.95, 0.3),
+            );
+        }
+    }
+
+    // 6. Drones: bars, status rings, Hub mode/move lines, Artillery sector targets, Transport links
+    for (entity, faction, drone, tf, br, health, power, hub, combat, worker, prod_paused, assign) in
+        drones_q.iter()
+    {
+        let pos = tf.translation.truncate();
+        if *faction == Faction::Red && !fog.is_visible(Faction::Blue, pos) {
+            continue;
+        }
+        let r = br.0;
+        let selected = control.selected == Some(entity);
+
+        // Hub visuals
+        if let Some(hs) = hub {
+            if hs.mode == HubMode::Building {
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(pos),
+                    r * 0.65,
+                    Color::srgb(0.95, 0.95, 1.0),
+                );
+                if prod_paused.is_some_and(|p| p.0) {
+                    let h = r * 0.36;
+                    let dx = r * 0.15;
+                    let col = Color::srgb(1.0, 0.88, 0.22);
+                    gizmos.line_2d(pos + Vec2::new(-dx, -h), pos + Vec2::new(-dx, h), col);
+                    gizmos.line_2d(pos + Vec2::new(dx, -h), pos + Vec2::new(dx, h), col);
+                }
+                if selected {
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(pos),
+                        cfg.power.hub_service_radius,
+                        Color::srgba(0.4, 0.9, 1.0, 0.4),
+                    );
+                }
+            } else if let Some(target) = hs.move_target {
+                if *faction == Faction::Blue {
+                    gizmos.line_2d(pos, target, Color::srgba(0.45, 0.85, 1.0, 0.75));
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(target),
+                        10.0,
+                        Color::srgb(0.45, 0.85, 1.0),
+                    );
+                }
+            }
+        }
+
+        // Health bar (always show when damaged or selected)
+        let tier = health.tier(&cfg.health);
+        if health.fraction() < 0.99 || selected {
+            draw_mini_bar(
+                &mut gizmos,
+                pos + Vec2::new(0.0, r + 5.0),
+                r * 2.0,
+                health.fraction(),
+                tier_color(tier),
+            );
+        }
+
+        // Power bar (show when below 70% or selected)
+        if power.fraction() < 0.70 || selected {
+            draw_mini_bar(
+                &mut gizmos,
+                pos + Vec2::new(0.0, r + 9.0),
+                r * 2.0,
+                power.fraction(),
+                Color::srgb(0.3, 0.85, 1.0),
+            );
+        }
+
+        // Ammo bar for combat units (show when below 85% or selected)
+        if let Some(c) = combat {
+            if c.ammo_fraction() < 0.85 || selected {
+                draw_mini_bar(
+                    &mut gizmos,
+                    pos + Vec2::new(0.0, r + 13.0),
+                    r * 2.0,
+                    c.ammo_fraction(),
+                    Color::srgb(1.0, 0.78, 0.2),
+                );
+            }
+            if selected && drone.kind == DroneKind::Artillery {
+                if let Some(aim) = c.artillery_sector_target {
+                    gizmos.line_2d(pos, aim, Color::srgba(1.0, 0.65, 0.2, 0.6));
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(aim),
+                        55.0,
+                        Color::srgba(1.0, 0.55, 0.15, 0.55),
+                    );
+                }
+            }
+        }
+
+        // Disabled (Heavy damage) indicator
+        if tier == DamageTier::Heavy {
+            gizmos.circle_2d(
+                Isometry2d::from_translation(pos),
+                r + 3.0,
+                Color::srgb(1.0, 0.35, 0.1),
+            );
+        }
+        // Offline (0% power) indicator
+        if power.is_offline() {
+            gizmos.circle_2d(
+                Isometry2d::from_translation(pos),
+                r + 5.0,
+                Color::srgb(0.65, 0.65, 0.65),
+            );
+        }
+        // Parked indicator
+        if let Some(wt) = worker {
+            if matches!(wt.state, WorkerBehavior::Parked(_)) {
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(pos),
+                    r * 0.45,
+                    Color::srgb(0.55, 0.6, 0.65),
+                );
+            }
+        }
+
+        if selected {
+            gizmos.circle_2d(
+                Isometry2d::from_translation(pos),
+                r + 6.0,
+                Color::srgb(1.0, 0.95, 0.3),
+            );
+            if let Some(asgn) = assign {
+                let target_pos = bldgs_q
+                    .get(asgn.building)
+                    .ok()
+                    .map(|(_, _, _, btf, br, ..)| (btf.translation.truncate(), br.0))
+                    .or_else(|| {
+                        drones_q
+                            .get(asgn.building)
+                            .ok()
+                            .map(|(_, _, _, htf, hbr, ..)| (htf.translation.truncate(), hbr.0))
+                    });
+                if let Some((tpos, trad)) = target_pos {
+                    let link_col = Color::srgba(0.35, 0.95, 1.0, 0.85);
+                    gizmos.line_2d(pos, tpos, link_col);
+                    gizmos.circle_2d(Isometry2d::from_translation(tpos), trad + 8.0, link_col);
+                }
+            }
+        }
+    }
+
+    // 7. Projectiles & Explosions
+    for (tf, proj) in proj_q.iter() {
+        let pos = tf.translation.truncate();
+        if !fog.is_visible(Faction::Blue, pos) {
+            continue;
+        }
+        let col = if proj.is_indirect {
+            Color::srgb(1.0, 0.72, 0.22)
+        } else if proj.faction == Faction::Blue {
+            Color::srgb(0.65, 0.92, 1.0)
+        } else {
+            Color::srgb(1.0, 0.55, 0.45)
+        };
+        gizmos.circle_2d(Isometry2d::from_translation(pos), proj.size, col);
+        let tail = pos - proj.velocity.normalize_or_zero() * (proj.size * 2.5);
+        gizmos.line_2d(pos, tail, col);
+    }
+
+    for (tf, fx) in fx_q.iter() {
+        let pos = tf.translation.truncate();
+        if !fog.is_visible(Faction::Blue, pos) {
+            continue;
+        }
+        let t = 1.0 - (fx.timer / fx.max_time.max(0.01)).clamp(0.0, 1.0);
+        let cur_r = fx.radius * (0.25 + 0.75 * t);
+        gizmos.circle_2d(
+            Isometry2d::from_translation(pos),
+            cur_r,
+            Color::srgba(1.0, 0.6, 0.15, 1.0 - t),
+        );
+    }
+
+    // 8. Building placement ghost under cursor
+    if let (Some(kind), Some(cpos)) = (control.placing, control.cursor_world) {
+        let stats = kind.stats(&cfg);
+        let obstacles = ores_q
+            .iter()
+            .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+            .chain(
+                bldgs_q
+                    .iter()
+                    .map(|(_, _, _, tf, br, _, _, _, _, _)| (tf.translation.truncate(), br.0)),
+            )
+            .chain(
+                sites_q
+                    .iter()
+                    .map(|(_, _, tf, br, _)| (tf.translation.truncate(), br.0)),
+            )
+            .chain(drones_q.iter().filter_map(|(_, _, _, tf, br, _, _, hs, _, _, _, _)| {
+                hs.filter(|h| h.mode == HubMode::Building)
+                    .map(|_| (tf.translation.truncate(), br.0))
+            }));
+        let blocked = overlaps_any_obstacle(cpos, stats.radius, obstacles);
+        let ghost_col = if blocked {
+            Color::srgba(1.0, 0.25, 0.22, 0.95)
+        } else {
+            Color::srgba(0.45, 0.95, 0.55, 0.9)
+        };
+        gizmos.circle_2d(
+            Isometry2d::from_translation(cpos),
+            stats.radius,
+            ghost_col,
+        );
+        if blocked {
+            let s = stats.radius * 0.7;
+            gizmos.line_2d(cpos + Vec2::new(-s, -s), cpos + Vec2::new(s, s), ghost_col);
+            gizmos.line_2d(cpos + Vec2::new(-s, s), cpos + Vec2::new(s, -s), ghost_col);
+        }
+        if stats.service_radius > stats.radius + 5.0 {
+            let ring_col = if blocked {
+                Color::srgba(1.0, 0.25, 0.22, 0.35)
+            } else if kind == BuildingKind::PowerPlant {
+                Color::srgba(1.0, 0.92, 0.3, 0.45)
+            } else {
+                Color::srgba(0.45, 0.85, 1.0, 0.38)
+            };
+            gizmos.circle_2d(
+                Isometry2d::from_translation(cpos),
+                stats.service_radius,
+                ring_col,
+            );
+        }
+    }
+
+    // 9. Transport assignment targeting reticle under cursor
+    if control.assigning_transport.is_some() {
+        if let Some(cpos) = control.cursor_world {
+            gizmos.circle_2d(
+                Isometry2d::from_translation(cpos),
+                22.0,
+                Color::srgba(0.35, 0.95, 1.0, 0.9),
+            );
+        }
+    }
+}
+
+fn draw_mini_bar(gizmos: &mut Gizmos, center: Vec2, width: f32, frac: f32, color: Color) {
+    let half = width * 0.5;
+    let left = center - Vec2::new(half, 0.0);
+    let right = center + Vec2::new(half, 0.0);
+    gizmos.line_2d(left, right, Color::srgba(0.1, 0.1, 0.1, 0.85));
+    let fill_end = left + Vec2::new(width * frac.clamp(0.0, 1.0), 0.0);
+    gizmos.line_2d(left, fill_end, color);
+}
+
+fn tier_color(tier: DamageTier) -> Color {
+    match tier {
+        DamageTier::Nominal => Color::srgb(0.25, 0.92, 0.42),
+        DamageTier::Minor => Color::srgb(0.88, 0.92, 0.25),
+        DamageTier::Moderate => Color::srgb(1.0, 0.58, 0.15),
+        DamageTier::Heavy | DamageTier::Catastrophic => Color::srgb(0.95, 0.22, 0.22),
+    }
+}

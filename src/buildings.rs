@@ -1,0 +1,453 @@
+use bevy::prelude::*;
+use rand::RngExt;
+
+use crate::config::GameConfig;
+use crate::map::{clamp_to_map, spawn_completed_building, spawn_drone};
+use crate::nav::{steer_with_nav, NavGrid, NavPath};
+use crate::types::*;
+
+pub struct BuildingsPlugin;
+
+impl Plugin for BuildingsPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(
+            Update,
+            (
+                update_hub_vehicle_and_production,
+                update_smelters,
+                update_drone_factories,
+                update_ammo_factories,
+                update_ammo_depots_and_hub_ammo,
+                update_repair_stations,
+                complete_finished_constructions,
+                cleanup_destroyed_buildings,
+            ),
+        );
+    }
+}
+
+fn update_hub_vehicle_and_production(
+    mut commands: Commands,
+    time: Res<Time>,
+    sim: Res<SimSpeed>,
+    outcome: Res<MatchOutcome>,
+    cfg: Res<GameConfig>,
+    assets: Res<VisualAssets>,
+    nav: Res<NavGrid>,
+    mut hub_q: Query<(
+        &Faction,
+        &mut Transform,
+        &Health,
+        &Power,
+        &mut Inventory,
+        &mut HubState,
+        &ProductionPaused,
+        &mut MovementFlag,
+        &mut NavPath,
+    )>,
+) {
+    if sim.paused || *outcome != MatchOutcome::Playing {
+        return;
+    }
+    let dt = time.delta_secs() * sim.multiplier;
+    let hub_stats = &cfg.drones.hub;
+    let mut rng = rand::rng();
+
+    for (faction, mut tf, health, power, mut inv, mut hub, paused, mut moved, mut nav_path) in
+        hub_q.iter_mut()
+    {
+        if health.is_disabled(&cfg.health) || health.is_destroyed() {
+            continue;
+        }
+
+        match hub.mode {
+            HubMode::Vehicle => {
+                if power.is_offline() {
+                    continue;
+                }
+                if let Some(raw_target) = hub.move_target {
+                    let pos = tf.translation.truncate();
+                    let target = nav.nearest_clear_point(raw_target, hub_stats.body_radius, Some(pos));
+                    let dist = pos.distance(target);
+                    if dist <= 10.0 {
+                        hub.move_target = None;
+                        nav_path.waypoints.clear();
+                    } else {
+                        let speed = hub_stats.speed * health.mobility_multiplier(&cfg.health);
+                        let (next, _) = steer_with_nav(
+                            &nav,
+                            &mut nav_path,
+                            pos,
+                            target,
+                            speed,
+                            dt,
+                            &cfg,
+                            hub_stats.body_radius,
+                        );
+                        tf.translation.x = next.x;
+                        tf.translation.y = next.y;
+                        moved.moved = true;
+                    }
+                }
+            }
+            HubMode::Building => {
+                if paused.0 {
+                    continue;
+                }
+                let Some(&kind) = hub.build_queue.front() else {
+                    hub.production_progress = 0.0;
+                    continue;
+                };
+                if !DroneKind::HUB_BUILDABLE.contains(&kind) {
+                    hub.build_queue.pop_front();
+                    hub.production_progress = 0.0;
+                    continue;
+                }
+                let dstats = kind.stats(&cfg);
+                let build_time = dstats.build_time * hub_stats.hub_build_time_mult;
+                if inv.amount(ResourceKind::Metal) < dstats.metal_cost
+                    && hub.production_progress <= 0.0
+                {
+                    continue;
+                }
+                hub.production_progress += dt;
+                if hub.production_progress >= build_time {
+                    if inv.amount(ResourceKind::Metal) >= dstats.metal_cost {
+                        inv.take(ResourceKind::Metal, dstats.metal_cost);
+                        hub.build_queue.pop_front();
+                        hub.production_progress = 0.0;
+                        let angle = rng.random_range(0.0..std::f32::consts::TAU);
+                        let offset = Vec2::from_angle(angle)
+                            * (hub_stats.body_radius + dstats.body_radius + 10.0);
+                        let spawn_pos =
+                            clamp_to_map(tf.translation.truncate() + offset, &cfg, 20.0);
+                        spawn_drone(&mut commands, &cfg, &assets, *faction, kind, spawn_pos);
+                    } else {
+                        hub.production_progress = build_time;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn building_prod_mult(health: &Health, power: &PowerStatus, cfg: &GameConfig) -> f32 {
+    let dmg = if health.tier(&cfg.health) == DamageTier::Heavy {
+        cfg.health.building_heavy_damage_prod_mult
+    } else {
+        1.0
+    };
+    power.efficiency * dmg
+}
+
+fn update_smelters(
+    time: Res<Time>,
+    sim: Res<SimSpeed>,
+    outcome: Res<MatchOutcome>,
+    cfg: Res<GameConfig>,
+    mut q: Query<(
+        &Building,
+        &Health,
+        &PowerStatus,
+        &ProductionPaused,
+        &mut Inventory,
+        &mut SmelterState,
+    )>,
+) {
+    if sim.paused || *outcome != MatchOutcome::Playing {
+        return;
+    }
+    let dt = time.delta_secs() * sim.multiplier;
+    let stats = &cfg.buildings.smelter;
+
+    for (bldg, health, power, paused, mut inv, mut state) in q.iter_mut() {
+        if bldg.kind != BuildingKind::Smelter || paused.0 {
+            continue;
+        }
+        let mult = building_prod_mult(health, power, &cfg);
+        if mult <= 0.0 {
+            continue;
+        }
+        let has_ore = inv.amount(ResourceKind::Ore) >= stats.ore_per_batch;
+        let has_output_space = inv.free_space_for(ResourceKind::Metal) >= stats.metal_per_batch;
+        if !has_ore || !has_output_space {
+            continue;
+        }
+        state.progress += dt * mult;
+        if state.progress >= stats.production_time {
+            state.progress -= stats.production_time;
+            inv.take(ResourceKind::Ore, stats.ore_per_batch);
+            inv.add_unfiltered(ResourceKind::Metal, stats.metal_per_batch);
+        }
+    }
+}
+
+fn update_drone_factories(
+    mut commands: Commands,
+    time: Res<Time>,
+    sim: Res<SimSpeed>,
+    outcome: Res<MatchOutcome>,
+    cfg: Res<GameConfig>,
+    assets: Res<VisualAssets>,
+    mut q: Query<(
+        &Faction,
+        &Building,
+        &Transform,
+        &Health,
+        &PowerStatus,
+        &ProductionPaused,
+        &mut Inventory,
+        &mut DroneFactoryState,
+    )>,
+) {
+    if sim.paused || *outcome != MatchOutcome::Playing {
+        return;
+    }
+    let dt = time.delta_secs() * sim.multiplier;
+    let fstats = &cfg.buildings.drone_factory;
+    let mut rng = rand::rng();
+
+    for (faction, bldg, tf, health, power, paused, mut inv, mut state) in q.iter_mut() {
+        if bldg.kind != BuildingKind::DroneFactory || paused.0 {
+            continue;
+        }
+        let mult = building_prod_mult(health, power, &cfg);
+        if mult <= 0.0 {
+            continue;
+        }
+
+        // Handle switching downtime (design.txt L34)
+        if state.selected != state.active {
+            if state.switch_timer <= 0.0 {
+                state.switch_timer = fstats.switch_downtime;
+                state.progress = 0.0;
+            }
+            state.switch_timer -= dt * mult;
+            if state.switch_timer <= 0.0 {
+                state.active = state.selected;
+                state.switch_timer = 0.0;
+                state.progress = 0.0;
+            }
+            continue;
+        }
+
+        let Some(kind) = state.active else {
+            continue;
+        };
+        if !DroneKind::FACTORY_BUILDABLE.contains(&kind) {
+            continue;
+        }
+        let dstats = kind.stats(&cfg);
+        if inv.amount(ResourceKind::Metal) < dstats.metal_cost {
+            continue;
+        }
+
+        state.progress += dt * mult;
+        if state.progress >= dstats.build_time {
+            inv.take(ResourceKind::Metal, dstats.metal_cost);
+            state.progress = 0.0;
+            let angle = rng.random_range(0.0..std::f32::consts::TAU);
+            let offset = Vec2::from_angle(angle) * (fstats.radius + dstats.body_radius + 8.0);
+            let spawn_pos = clamp_to_map(tf.translation.truncate() + offset, &cfg, 20.0);
+            spawn_drone(&mut commands, &cfg, &assets, *faction, kind, spawn_pos);
+        }
+    }
+}
+
+fn update_ammo_factories(
+    time: Res<Time>,
+    sim: Res<SimSpeed>,
+    outcome: Res<MatchOutcome>,
+    cfg: Res<GameConfig>,
+    mut q: Query<(
+        &Building,
+        &Health,
+        &PowerStatus,
+        &ProductionPaused,
+        &mut Inventory,
+        &mut AmmoFactoryState,
+    )>,
+) {
+    if sim.paused || *outcome != MatchOutcome::Playing {
+        return;
+    }
+    let dt = time.delta_secs() * sim.multiplier;
+    let stats = &cfg.buildings.ammo_factory;
+
+    for (bldg, health, power, paused, mut inv, mut state) in q.iter_mut() {
+        if bldg.kind != BuildingKind::AmmoFactory || paused.0 {
+            continue;
+        }
+        let mult = building_prod_mult(health, power, &cfg);
+        if mult <= 0.0 {
+            continue;
+        }
+        let has_metal = inv.amount(ResourceKind::Metal) >= stats.metal_per_batch;
+        let has_output_space = inv.free_space_for(state.selected) >= stats.ammo_per_batch;
+        if !has_metal || !has_output_space {
+            continue;
+        }
+        state.progress += dt * mult;
+        if state.progress >= stats.production_time {
+            state.progress -= stats.production_time;
+            inv.take(ResourceKind::Metal, stats.metal_per_batch);
+            inv.add_unfiltered(state.selected, stats.ammo_per_batch);
+        }
+    }
+}
+
+fn update_ammo_depots_and_hub_ammo(
+    time: Res<Time>,
+    sim: Res<SimSpeed>,
+    outcome: Res<MatchOutcome>,
+    cfg: Res<GameConfig>,
+    mut depots_q: Query<(&Faction, &Building, &Transform, &mut Inventory), Without<CombatUnit>>,
+    mut hubs_q: Query<(&Faction, &HubState, &Transform, &mut Inventory), (Without<Building>, Without<CombatUnit>)>,
+    mut combat_q: Query<(&Faction, &Transform, &Health, &mut CombatUnit)>,
+) {
+    if sim.paused || *outcome != MatchOutcome::Playing {
+        return;
+    }
+    let dt = time.delta_secs() * sim.multiplier;
+    let depot_stats = &cfg.buildings.ammo_depot;
+
+    // Ammo Depots supply units in radius
+    for (dfaction, bldg, dtf, mut dinv) in depots_q.iter_mut() {
+        if bldg.kind != BuildingKind::AmmoDepot {
+            continue;
+        }
+        let dpos = dtf.translation.truncate();
+        for (cfaction, ctf, health, mut combat) in combat_q.iter_mut() {
+            if cfaction != dfaction || health.is_disabled(&cfg.health) {
+                continue;
+            }
+            let need = (combat.max_ammo - combat.ammo).max(0.0);
+            if need <= 0.1 {
+                continue;
+            }
+            if ctf.translation.truncate().distance(dpos) <= depot_stats.service_radius {
+                let want = (depot_stats.transfer_rate * dt).min(need);
+                let taken = dinv.take(combat.ammo_kind, want);
+                combat.ammo += taken;
+                if combat.ammo >= combat.max_ammo * 0.95 {
+                    combat.ready_to_deploy = true;
+                }
+            }
+        }
+    }
+
+    // Deployed Hubs also supply their stored ammo in hub_service_radius
+    for (hfaction, hub, htf, mut hinv) in hubs_q.iter_mut() {
+        if hub.mode != HubMode::Building {
+            continue;
+        }
+        let hpos = htf.translation.truncate();
+        for (cfaction, ctf, health, mut combat) in combat_q.iter_mut() {
+            if cfaction != hfaction || health.is_disabled(&cfg.health) {
+                continue;
+            }
+            let need = (combat.max_ammo - combat.ammo).max(0.0);
+            if need <= 0.1 {
+                continue;
+            }
+            if ctf.translation.truncate().distance(hpos) <= cfg.power.hub_service_radius {
+                let want = (depot_stats.transfer_rate * dt).min(need);
+                let taken = hinv.take(combat.ammo_kind, want);
+                combat.ammo += taken;
+                if combat.ammo >= combat.max_ammo * 0.85 {
+                    combat.ready_to_deploy = true;
+                }
+            }
+        }
+    }
+}
+
+fn update_repair_stations(
+    time: Res<Time>,
+    sim: Res<SimSpeed>,
+    outcome: Res<MatchOutcome>,
+    cfg: Res<GameConfig>,
+    mut stations_q: Query<(&Faction, &Building, &Transform, &Health, &PowerStatus, &mut Inventory), Without<Drone>>,
+    mut drones_q: Query<(&Faction, &Transform, &mut Health), (With<Drone>, Without<CarriedBy>)>,
+) {
+    if sim.paused || *outcome != MatchOutcome::Playing {
+        return;
+    }
+    let dt = time.delta_secs() * sim.multiplier;
+    let rstats = &cfg.buildings.repair_station;
+
+    for (sfaction, bldg, stf, shealth, power, mut sinv) in stations_q.iter_mut() {
+        if bldg.kind != BuildingKind::RepairStation {
+            continue;
+        }
+        let mult = building_prod_mult(shealth, power, &cfg);
+        if mult <= 0.0 || sinv.amount(ResourceKind::Metal) <= 0.01 {
+            continue;
+        }
+        let spos = stf.translation.truncate();
+        let mut repaired = 0usize;
+
+        for (dfaction, dtf, mut dhealth) in drones_q.iter_mut() {
+            if repaired >= rstats.max_simultaneous_drones.max(1) {
+                break;
+            }
+            if dfaction != sfaction || dhealth.is_destroyed() {
+                continue;
+            }
+            // Repairs disabled units (or any unit docked there below max HP)
+            if dhealth.current >= dhealth.max - 0.1 {
+                continue;
+            }
+            if dtf.translation.truncate().distance(spos) <= rstats.service_radius {
+                let max_hp = (rstats.repair_rate * mult * dt).min(dhealth.max - dhealth.current);
+                let metal_needed = max_hp * rstats.metal_per_hp;
+                let metal_used = sinv.take(ResourceKind::Metal, metal_needed);
+                if metal_used > 0.0 {
+                    let hp_restored = metal_used / rstats.metal_per_hp.max(0.001);
+                    dhealth.current = (dhealth.current + hp_restored).min(dhealth.max);
+                    repaired += 1;
+                }
+            }
+        }
+    }
+}
+
+fn complete_finished_constructions(
+    mut commands: Commands,
+    cfg: Res<GameConfig>,
+    assets: Res<VisualAssets>,
+    sites_q: Query<(Entity, &Faction, &Transform, &ConstructionSite)>,
+) {
+    for (entity, faction, tf, site) in sites_q.iter() {
+        if site.work_done >= site.work_required && site.metal_delivered >= site.metal_required - 0.01 {
+            let pos = tf.translation.truncate();
+            let kind = site.kind;
+            commands.entity(entity).despawn();
+            spawn_completed_building(&mut commands, &cfg, &assets, *faction, kind, pos);
+        }
+    }
+}
+
+fn cleanup_destroyed_buildings(
+    mut commands: Commands,
+    bldgs_q: Query<(Entity, &Health), With<Building>>,
+    sites_q: Query<(Entity, &Health), With<ConstructionSite>>,
+    mut control: ResMut<PlayerControl>,
+) {
+    for (entity, health) in bldgs_q.iter() {
+        if health.is_destroyed() {
+            if control.selected == Some(entity) {
+                control.selected = None;
+            }
+            commands.entity(entity).despawn();
+        }
+    }
+    for (entity, health) in sites_q.iter() {
+        if health.is_destroyed() {
+            if control.selected == Some(entity) {
+                control.selected = None;
+            }
+            commands.entity(entity).despawn();
+        }
+    }
+}

@@ -1,0 +1,481 @@
+# ==============================================================================
+# Sci-Fi Logistics RTS Prototype Configuration
+# All tunable simulation, economy, combat, logistics, and AI values live here.
+# ==============================================================================
+
+[map]
+# World dimensions in pixels/world units (centered at 0,0)
+width = 3200.0
+height = 2000.0
+# Light brown terrain color (linear/sRGB 0.0..1.0)
+ground_color = [0.68, 0.56, 0.42]
+# Starting X offset from center for Blue (-X) and Red (+X) hubs
+start_x_offset = 1150.0
+# Guaranteed starting ore deposit distance range from each player's Hub
+starting_ore_min_dist = 130.0
+starting_ore_max_dist = 220.0
+# Number of additional semi-random ore deposits scattered across the map
+extra_ore_deposits = 14
+# Amount of mineable ore in each starting deposit and extra deposit
+starting_ore_amount = 6000.0
+extra_ore_amount = 4800.0
+# Visual & mining interaction radius of an ore deposit
+ore_deposit_radius = 26.0
+
+[camera]
+pan_speed = 650.0
+# Exponential zoom sensitivity per normalized scroll tick
+zoom_speed = 0.14
+# Divisor converting smooth trackpad/pixel scroll deltas into normalized scroll ticks
+pixel_scroll_divisor = 60.0
+# Higher = snappier interpolation toward target zoom scale
+zoom_smoothing = 12.0
+min_zoom = 0.35
+max_zoom = 3.0
+initial_zoom = 1.25
+
+[fog_of_war]
+# Grid cell size in world units for Fog of War visibility tracking
+cell_size = 50.0
+# Seconds between FoW grid recomputations
+update_interval = 0.15
+
+[territory]
+# Grid cell size in world units for dynamic territory & frontline calculation
+cell_size = 64.0
+# Seconds between territory grid & frontline recomputations
+update_interval = 0.25
+# Initial circular territory radius claimed once when a Hub enters building mode
+hub_initial_radius = 290.0
+# Legacy Hub exertion parameter (initial Hub territory is now claimed once on deploy)
+hub_exertion = 1.2
+# Territory exertion projected by each combat-effective Light Combat Drone
+light_drone_exertion = 1.6
+# Radius over which a Light Combat Drone projects territorial exertion
+light_drone_exertion_radius = 155.0
+# Desired spacing between Light Combat Drones along the perimeter
+light_perimeter_spacing = 52.0
+# Distance behind the light perimeter where Heavy Combat Drones position
+heavy_offset_behind = 72.0
+# Distance behind the light perimeter where Artillery Drones position
+artillery_offset_behind = 150.0
+# Slow expansion speed (world units/sec) when surplus light drones push perimeter outward
+perimeter_expand_rate = 18.0
+# Minimum enemy-to-friendly pressure ratio in a sector to trigger coordinated retreat
+retreat_pressure_ratio = 2.0
+# Distance (world units) a sector retreats toward its Hub when overwhelmed
+retreat_distance = 130.0
+# Seconds a retreating sector holds its retreat offset before resuming normal advance
+retreat_duration = 6.0
+# Maximum distance from perimeter where Light Combat Drones will auto-occupy a trench
+trench_search_radius = 95.0
+# Seconds before a disconnected, undefended territory pocket decays
+pocket_decay_time = 2.0
+
+[power]
+# Worker drones seek a recharge station at or below this power fraction (higher if far away)
+worker_recharge_threshold = 0.30
+# Safety multiplier applied to estimated return-trip power cost
+return_power_safety_margin = 1.35
+# Fraction of max power reserved by mobile Recharge & Repair drones to return to base
+support_return_reserve_fraction = 0.25
+# Rate at which the deployed Hub recharges 1 nearby unit (power/sec)
+hub_recharge_rate = 22.0
+# Radius around deployed Hub for its single recharge bay and ammo/metal transfers
+hub_service_radius = 95.0
+# Rate at which a Recharge Drone charges itself while docked at a Power Plant (power/sec)
+power_plant_dock_charge_rate = 45.0
+
+[health]
+# Damage tier upper thresholds (as fraction of max health remaining)
+# > minor_threshold      => Nominal
+# moderate..=minor       => Minor damage
+# heavy..moderate        => Moderate damage
+# > 0..heavy             => Heavy damage (disabled, recoverable by hauler)
+# <= 0                   => Catastrophic damage (instantly destroyed)
+minor_threshold = 0.75
+moderate_threshold = 0.45
+heavy_threshold = 0.20
+# Multipliers applied in Minor damage state
+minor_combat_mult = 0.80
+minor_mobility_mult = 1.00
+# Multipliers applied in Moderate damage state
+moderate_combat_mult = 0.50
+moderate_mobility_mult = 0.55
+# Production speed multiplier on heavily damaged buildings
+building_heavy_damage_prod_mult = 0.40
+# Fraction of metal cost refunded when a constructor demolishes a built structure
+demolition_refund_fraction = 0.50
+# Seconds required for a constructor drone to demolish a building
+demolition_time = 4.0
+
+# ==============================================================================
+# Buildable Structures
+# ==============================================================================
+[buildings.warehouse]
+metal_cost = 35.0
+build_time = 4.0
+max_health = 350.0
+storage_capacity = 300.0
+power_draw = 0.0
+radius = 28.0
+vision_radius = 180.0
+service_radius = 65.0
+production_time = 0.0
+
+[buildings.smelter]
+metal_cost = 45.0
+build_time = 5.0
+max_health = 320.0
+storage_capacity = 120.0
+# Separate input (ore) and output (metal) storage capacities
+input_capacity = 60.0
+output_capacity = 60.0
+power_draw = 25.0
+radius = 28.0
+vision_radius = 180.0
+service_radius = 65.0
+# Seconds to smelt 1 batch of ore -> metal
+production_time = 2.5
+# Ore consumed and metal produced per batch
+ore_per_batch = 10.0
+metal_per_batch = 10.0
+
+[buildings.drone_factory]
+metal_cost = 65.0
+build_time = 6.5
+max_health = 400.0
+storage_capacity = 160.0
+power_draw = 35.0
+radius = 32.0
+vision_radius = 200.0
+service_radius = 70.0
+production_time = 1.0
+# Retooling downtime (seconds) when switching which drone type is produced
+switch_downtime = 4.0
+
+[buildings.ammo_factory]
+metal_cost = 50.0
+build_time = 5.0
+max_health = 320.0
+storage_capacity = 140.0
+# Separate input (metal) and output (ammo) storage capacities
+input_capacity = 60.0
+output_capacity = 80.0
+power_draw = 25.0
+radius = 28.0
+vision_radius = 180.0
+service_radius = 65.0
+# Seconds to produce 1 ammo batch
+production_time = 2.0
+metal_per_batch = 5.0
+ammo_per_batch = 20.0
+
+[buildings.power_plant]
+metal_cost = 40.0
+build_time = 4.5
+max_health = 280.0
+storage_capacity = 0.0
+power_draw = 0.0
+# Power output capacity shared among buildings in service_radius
+power_output = 110.0
+radius = 28.0
+vision_radius = 190.0
+service_radius = 340.0
+production_time = 0.0
+
+[buildings.recharge_station]
+metal_cost = 35.0
+build_time = 4.0
+max_health = 260.0
+storage_capacity = 0.0
+power_draw = 30.0
+radius = 24.0
+vision_radius = 180.0
+service_radius = 95.0
+production_time = 0.0
+# Power/sec delivered to each drone in radius (scaled by power efficiency)
+recharge_rate = 32.0
+max_simultaneous_drones = 4
+
+[buildings.repair_station]
+metal_cost = 55.0
+build_time = 5.5
+max_health = 350.0
+storage_capacity = 120.0
+power_draw = 30.0
+radius = 30.0
+vision_radius = 180.0
+service_radius = 85.0
+production_time = 0.0
+# Health restored per second to disabled units in radius
+repair_rate = 25.0
+# Metal consumed per point of health restored
+metal_per_hp = 0.12
+max_simultaneous_drones = 3
+
+[buildings.ammo_depot]
+metal_cost = 40.0
+build_time = 4.5
+max_health = 550.0
+storage_capacity = 400.0
+power_draw = 0.0
+radius = 26.0
+vision_radius = 180.0
+service_radius = 95.0
+production_time = 0.0
+# Ammo transferred per second to units in radius
+transfer_rate = 30.0
+
+[buildings.parking_station]
+metal_cost = 25.0
+build_time = 3.0
+max_health = 240.0
+storage_capacity = 0.0
+power_draw = 0.0
+radius = 28.0
+vision_radius = 170.0
+service_radius = 70.0
+production_time = 0.0
+# Maximum number of idle worker drones that can park and power down here
+parking_capacity = 8
+
+[buildings.trench]
+metal_cost = 10.0
+build_time = 2.5
+max_health = 9999.0
+storage_capacity = 0.0
+power_draw = 0.0
+radius = 22.0
+vision_radius = 60.0
+service_radius = 28.0
+production_time = 0.0
+# Maximum number of Light Combat Drones that can occupy one trench
+max_occupancy = 2
+# Fraction of direct-fire damage blocked while entrenched (0.75 = 75% blocked)
+direct_cover_reduction = 0.75
+# Fraction of indirect/explosive damage blocked while entrenched
+indirect_cover_reduction = 0.20
+
+# ==============================================================================
+# Drones (Workers & Combat)
+# ==============================================================================
+[drones.hub]
+speed = 42.0
+max_health = 1200.0
+max_power = 500.0
+move_power_drain = 1.2
+idle_power_drain = 0.05
+vision_radius = 340.0
+metal_cost = 0.0
+build_time = 0.0
+storage_capacity = 600.0
+body_radius = 36.0
+# Starting resources loaded in each player's Hub at match start
+starting_metal = 360.0
+starting_light_ammo = 160.0
+# Production speed multiplier when Hub produces drones (slow emergency/bootstrap factory)
+hub_build_time_mult = 1.9
+
+[drones.constructor]
+speed = 100.0
+max_health = 90.0
+max_power = 120.0
+move_power_drain = 2.4
+idle_power_drain = 0.08
+vision_radius = 180.0
+metal_cost = 25.0
+build_time = 4.5
+storage_capacity = 35.0
+body_radius = 11.0
+build_power_drain = 3.0
+
+[drones.miner]
+speed = 92.0
+max_health = 100.0
+max_power = 130.0
+move_power_drain = 2.6
+idle_power_drain = 0.08
+vision_radius = 190.0
+metal_cost = 25.0
+build_time = 4.5
+storage_capacity = 40.0
+body_radius = 12.0
+# Ore mined per second while at a deposit
+mine_rate = 12.0
+
+[drones.transport]
+speed = 112.0
+max_health = 85.0
+max_power = 130.0
+move_power_drain = 2.3
+idle_power_drain = 0.08
+vision_radius = 175.0
+metal_cost = 22.0
+build_time = 4.0
+storage_capacity = 45.0
+body_radius = 11.0
+
+[drones.recharge]
+speed = 68.0
+max_health = 180.0
+max_power = 360.0
+move_power_drain = 2.2
+idle_power_drain = 0.08
+vision_radius = 190.0
+metal_cost = 45.0
+build_time = 6.5
+storage_capacity = 0.0
+body_radius = 18.0
+service_radius = 65.0
+# Power/sec transferred from reserve to a friendly unit
+service_rate = 28.0
+max_simultaneous_targets = 1
+
+[drones.repair]
+speed = 66.0
+max_health = 190.0
+max_power = 260.0
+move_power_drain = 2.2
+idle_power_drain = 0.08
+vision_radius = 190.0
+metal_cost = 50.0
+build_time = 7.0
+storage_capacity = 60.0
+body_radius = 18.0
+service_radius = 65.0
+# Health/sec restored (minor/moderate units or buildings)
+service_rate = 18.0
+metal_per_hp = 0.10
+power_per_hp = 0.35
+max_simultaneous_targets = 1
+
+[drones.ammo]
+speed = 70.0
+max_health = 180.0
+max_power = 240.0
+move_power_drain = 2.2
+idle_power_drain = 0.08
+vision_radius = 190.0
+metal_cost = 45.0
+build_time = 6.5
+storage_capacity = 120.0
+body_radius = 18.0
+service_radius = 65.0
+# Ammo units/sec transferred to friendly combat units
+service_rate = 26.0
+max_simultaneous_targets = 1
+
+[drones.hauler]
+speed = 72.0
+max_health = 210.0
+max_power = 250.0
+move_power_drain = 2.6
+idle_power_drain = 0.08
+vision_radius = 200.0
+metal_cost = 45.0
+build_time = 6.5
+storage_capacity = 0.0
+body_radius = 19.0
+# Speed multiplier when carrying a disabled unit
+carry_speed_mult = 0.72
+
+[drones.light_combat]
+speed = 115.0
+max_health = 110.0
+max_power = 150.0
+move_power_drain = 2.4
+idle_power_drain = 0.10
+vision_radius = 230.0
+metal_cost = 24.0
+build_time = 4.2
+storage_capacity = 36.0
+body_radius = 11.0
+
+[drones.heavy_combat]
+speed = 64.0
+max_health = 320.0
+max_power = 220.0
+move_power_drain = 3.2
+idle_power_drain = 0.14
+vision_radius = 250.0
+metal_cost = 65.0
+build_time = 8.0
+storage_capacity = 24.0
+body_radius = 16.0
+
+[drones.artillery]
+speed = 48.0
+max_health = 200.0
+max_power = 220.0
+move_power_drain = 3.0
+idle_power_drain = 0.14
+vision_radius = 220.0
+metal_cost = 85.0
+build_time = 10.0
+storage_capacity = 16.0
+body_radius = 17.0
+
+# ==============================================================================
+# Weapons
+# ==============================================================================
+[weapons.light_gun]
+damage = 14.0
+range = 195.0
+# Shots per second
+fire_rate = 1.6
+# Accuracy 0.0..1.0 (1.0 = pinpoint, lower adds angular spread)
+accuracy = 0.88
+projectile_speed = 480.0
+projectile_size = 3.0
+explosion_radius = 0.0
+# Self-inflicted combat wear (HP lost per shot fired)
+combat_wear_per_shot = 0.45
+
+[weapons.heavy_gun]
+damage = 28.0
+range = 230.0
+fire_rate = 1.1
+accuracy = 0.84
+projectile_speed = 460.0
+projectile_size = 4.0
+explosion_radius = 0.0
+combat_wear_per_shot = 0.75
+
+[weapons.light_cannon]
+damage = 52.0
+range = 275.0
+fire_rate = 0.55
+accuracy = 0.82
+projectile_speed = 420.0
+projectile_size = 5.5
+explosion_radius = 0.0
+combat_wear_per_shot = 1.6
+
+[weapons.heavy_cannon]
+damage = 78.0
+range = 430.0
+fire_rate = 0.25
+accuracy = 0.55
+projectile_speed = 320.0
+projectile_size = 7.0
+explosion_radius = 58.0
+combat_wear_per_shot = 2.4
+
+# ==============================================================================
+# Enemy (Red) AI Parameters
+# ==============================================================================
+[enemy_ai]
+# Seconds between AI strategic decision ticks
+decision_interval = 1.5
+# Target worker counts before prioritizing combat production
+target_constructors = 2
+target_miners = 4
+target_transports = 5
+target_recharge_drones = 2
+target_repair_drones = 2
+target_ammo_drones = 2
+target_haulers = 1
+# Ratio of heavy and artillery drones relative to light combat drones
+heavy_per_lights = 4
+artillery_per_lights = 7

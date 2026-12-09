@@ -1,0 +1,333 @@
+use bevy::prelude::*;
+use serde::Deserialize;
+use std::fs;
+
+#[derive(Resource, Deserialize, Clone, Debug)]
+pub struct GameConfig {
+    pub map: MapConfig,
+    pub camera: CameraConfig,
+    pub fog_of_war: FogConfig,
+    pub territory: TerritoryConfig,
+    pub power: PowerConfig,
+    pub health: HealthConfig,
+    pub buildings: BuildingsConfig,
+    pub drones: DronesConfig,
+    pub weapons: WeaponsConfig,
+    pub enemy_ai: EnemyAiConfig,
+}
+
+impl GameConfig {
+    pub fn load_from_disk() -> Self {
+        let raw = fs::read_to_string("config.toml")
+            .expect("Failed to read config.toml from working directory");
+        toml::from_str(&raw).expect("Failed to parse config.toml")
+    }
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct MapConfig {
+    pub width: f32,
+    pub height: f32,
+    pub ground_color: [f32; 3],
+    pub start_x_offset: f32,
+    pub starting_ore_min_dist: f32,
+    pub starting_ore_max_dist: f32,
+    pub extra_ore_deposits: usize,
+    pub starting_ore_amount: f32,
+    pub extra_ore_amount: f32,
+    pub ore_deposit_radius: f32,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct CameraConfig {
+    pub pan_speed: f32,
+    pub zoom_speed: f32,
+    pub pixel_scroll_divisor: f32,
+    pub zoom_smoothing: f32,
+    pub min_zoom: f32,
+    pub max_zoom: f32,
+    pub initial_zoom: f32,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct FogConfig {
+    pub cell_size: f32,
+    pub update_interval: f32,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct TerritoryConfig {
+    pub cell_size: f32,
+    pub update_interval: f32,
+    pub hub_initial_radius: f32,
+    #[allow(dead_code)]
+    pub hub_exertion: f32,
+    pub light_drone_exertion: f32,
+    pub light_drone_exertion_radius: f32,
+    pub light_perimeter_spacing: f32,
+    pub heavy_offset_behind: f32,
+    pub artillery_offset_behind: f32,
+    pub perimeter_expand_rate: f32,
+    pub retreat_pressure_ratio: f32,
+    pub retreat_distance: f32,
+    pub retreat_duration: f32,
+    pub trench_search_radius: f32,
+    pub pocket_decay_time: f32,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct PowerConfig {
+    pub worker_recharge_threshold: f32,
+    pub return_power_safety_margin: f32,
+    pub support_return_reserve_fraction: f32,
+    pub hub_recharge_rate: f32,
+    pub hub_service_radius: f32,
+    pub power_plant_dock_charge_rate: f32,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct HealthConfig {
+    pub minor_threshold: f32,
+    pub moderate_threshold: f32,
+    pub heavy_threshold: f32,
+    pub minor_combat_mult: f32,
+    pub minor_mobility_mult: f32,
+    pub moderate_combat_mult: f32,
+    pub moderate_mobility_mult: f32,
+    pub building_heavy_damage_prod_mult: f32,
+    pub demolition_refund_fraction: f32,
+    pub demolition_time: f32,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct BuildingStats {
+    pub metal_cost: f32,
+    pub build_time: f32,
+    pub max_health: f32,
+    pub storage_capacity: f32,
+    #[serde(default)]
+    pub input_capacity: f32,
+    #[serde(default)]
+    pub output_capacity: f32,
+    pub power_draw: f32,
+    pub radius: f32,
+    pub vision_radius: f32,
+    pub service_radius: f32,
+    pub production_time: f32,
+    #[serde(default)]
+    pub ore_per_batch: f32,
+    #[serde(default)]
+    pub metal_per_batch: f32,
+    #[serde(default)]
+    pub ammo_per_batch: f32,
+    #[serde(default)]
+    pub switch_downtime: f32,
+    #[serde(default)]
+    pub power_output: f32,
+    #[serde(default)]
+    pub recharge_rate: f32,
+    #[serde(default)]
+    pub repair_rate: f32,
+    #[serde(default)]
+    pub metal_per_hp: f32,
+    #[serde(default)]
+    pub transfer_rate: f32,
+    #[serde(default)]
+    pub max_simultaneous_drones: usize,
+    #[serde(default)]
+    pub parking_capacity: usize,
+    #[serde(default)]
+    pub max_occupancy: usize,
+    #[serde(default)]
+    pub direct_cover_reduction: f32,
+    #[serde(default)]
+    pub indirect_cover_reduction: f32,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct BuildingsConfig {
+    pub warehouse: BuildingStats,
+    pub smelter: BuildingStats,
+    pub drone_factory: BuildingStats,
+    pub ammo_factory: BuildingStats,
+    pub power_plant: BuildingStats,
+    pub recharge_station: BuildingStats,
+    pub repair_station: BuildingStats,
+    pub ammo_depot: BuildingStats,
+    pub parking_station: BuildingStats,
+    pub trench: BuildingStats,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct DroneStats {
+    pub speed: f32,
+    pub max_health: f32,
+    pub max_power: f32,
+    pub move_power_drain: f32,
+    pub idle_power_drain: f32,
+    pub vision_radius: f32,
+    pub metal_cost: f32,
+    pub build_time: f32,
+    pub storage_capacity: f32,
+    pub body_radius: f32,
+    #[serde(default)]
+    pub starting_metal: f32,
+    #[serde(default)]
+    pub starting_light_ammo: f32,
+    #[serde(default)]
+    pub hub_build_time_mult: f32,
+    #[serde(default)]
+    pub build_power_drain: f32,
+    #[serde(default)]
+    pub mine_rate: f32,
+    #[serde(default)]
+    pub service_radius: f32,
+    #[serde(default)]
+    pub service_rate: f32,
+    #[serde(default)]
+    pub metal_per_hp: f32,
+    #[serde(default)]
+    pub power_per_hp: f32,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub max_simultaneous_targets: usize,
+    #[serde(default)]
+    pub carry_speed_mult: f32,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct DronesConfig {
+    pub hub: DroneStats,
+    pub constructor: DroneStats,
+    pub miner: DroneStats,
+    pub transport: DroneStats,
+    pub recharge: DroneStats,
+    pub repair: DroneStats,
+    pub ammo: DroneStats,
+    pub hauler: DroneStats,
+    pub light_combat: DroneStats,
+    pub heavy_combat: DroneStats,
+    pub artillery: DroneStats,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct WeaponStats {
+    pub damage: f32,
+    pub range: f32,
+    pub fire_rate: f32,
+    pub accuracy: f32,
+    pub projectile_speed: f32,
+    pub projectile_size: f32,
+    pub explosion_radius: f32,
+    pub combat_wear_per_shot: f32,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct WeaponsConfig {
+    pub light_gun: WeaponStats,
+    #[allow(dead_code)]
+    pub heavy_gun: WeaponStats,
+    pub light_cannon: WeaponStats,
+    pub heavy_cannon: WeaponStats,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct EnemyAiConfig {
+    pub decision_interval: f32,
+    pub target_constructors: usize,
+    pub target_miners: usize,
+    pub target_transports: usize,
+    pub target_recharge_drones: usize,
+    pub target_repair_drones: usize,
+    pub target_ammo_drones: usize,
+    pub target_haulers: usize,
+    pub heavy_per_lights: usize,
+    pub artillery_per_lights: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{BuildingKind, DroneKind, Health, Inventory, ResourceKind, SizeClass};
+
+    #[test]
+    fn config_toml_loads_and_satisfies_invariants() {
+        let cfg = GameConfig::load_from_disk();
+        // Guaranteed starting ore spawns inside Hub's initial vision radius (design.txt L18)
+        assert!(cfg.map.starting_ore_max_dist < cfg.drones.hub.vision_radius);
+        // Damage tier thresholds are strictly ordered
+        assert!(cfg.health.minor_threshold > cfg.health.moderate_threshold);
+        assert!(cfg.health.moderate_threshold > cfg.health.heavy_threshold);
+        assert!(cfg.health.heavy_threshold > 0.0);
+        // Passive storage/parking structures do not require power (design.txt L32, L39, L40)
+        assert!(!BuildingKind::Warehouse.requires_power());
+        assert!(!BuildingKind::AmmoDepot.requires_power());
+        assert!(!BuildingKind::ParkingStation.requires_power());
+        assert!(BuildingKind::Smelter.requires_power());
+        assert!(BuildingKind::DroneFactory.requires_power());
+        assert!(BuildingKind::AmmoFactory.requires_power());
+        // Constructor, Miner, Transport only at Hub; support + combat drones only at Drone Factory
+        for &hk in &[DroneKind::Constructor, DroneKind::Miner, DroneKind::Transport] {
+            assert!(DroneKind::HUB_BUILDABLE.contains(&hk));
+            assert!(!DroneKind::FACTORY_BUILDABLE.contains(&hk));
+        }
+        for &fk in &[
+            DroneKind::Recharge,
+            DroneKind::Repair,
+            DroneKind::Ammo,
+            DroneKind::Hauler,
+            DroneKind::LightCombat,
+            DroneKind::HeavyCombat,
+            DroneKind::Artillery,
+        ] {
+            assert!(DroneKind::FACTORY_BUILDABLE.contains(&fk));
+            assert!(!DroneKind::HUB_BUILDABLE.contains(&fk));
+        }
+        // Hauler size limits match design.txt L61-L66
+        assert!(DroneKind::LightCombat.size_class() <= SizeClass::Medium);
+        assert!(DroneKind::HeavyCombat.size_class() <= SizeClass::Medium);
+        assert!(DroneKind::Artillery.size_class() <= SizeClass::Medium);
+        assert!(DroneKind::Hub.size_class() > SizeClass::Medium);
+    }
+
+    #[test]
+    fn health_damage_tiers_and_inventory_filters_work() {
+        let cfg = GameConfig::load_from_disk();
+        let mut h = Health::new(100.0);
+        assert_eq!(h.tier(&cfg.health), crate::types::DamageTier::Nominal);
+        h.current = 70.0;
+        assert_eq!(h.tier(&cfg.health), crate::types::DamageTier::Minor);
+        h.current = 40.0;
+        assert_eq!(h.tier(&cfg.health), crate::types::DamageTier::Moderate);
+        h.current = 15.0;
+        assert_eq!(h.tier(&cfg.health), crate::types::DamageTier::Heavy);
+        assert!(h.is_disabled(&cfg.health));
+        h.current = 0.0;
+        assert_eq!(h.tier(&cfg.health), crate::types::DamageTier::Catastrophic);
+        assert!(h.is_destroyed());
+
+        let mut inv = Inventory::new(50.0);
+        // Empty storage must never be negative or format as "-0"
+        assert_eq!(format!("{:.0}", inv.total()), "0");
+        assert_eq!(inv.add(ResourceKind::Ore, -10.0), 0.0);
+        assert_eq!(inv.add(ResourceKind::Ore, 30.0), 30.0);
+        inv.toggle_filter(ResourceKind::Ore, &ResourceKind::ALL);
+        assert!(!inv.accepts(ResourceKind::Ore));
+        assert_eq!(inv.add(ResourceKind::Ore, 10.0), 0.0);
+        assert_eq!(inv.add(ResourceKind::Metal, 30.0), 20.0);
+        assert_eq!(inv.take(ResourceKind::Metal, 5.0), 5.0);
+        assert_eq!(inv.take(ResourceKind::Metal, 999.0), 15.0);
+        assert_eq!(inv.amount(ResourceKind::Metal), 0.0);
+        assert_eq!(format!("{:.0}", inv.amount(ResourceKind::Metal)), "0");
+
+        // Producer inventory enforces separate input and output caps
+        let mut smelter_inv = Inventory::new_producer(ResourceKind::Ore, 60.0, 60.0);
+        assert_eq!(format!("{:.0}", smelter_inv.total()), "0");
+        assert_eq!(smelter_inv.add_unfiltered(ResourceKind::Ore, 100.0), 60.0);
+        assert_eq!(smelter_inv.free_space_for(ResourceKind::Ore), 0.0);
+        // Output still has its own independent 60 capacity even when input is full
+        assert_eq!(smelter_inv.free_space_for(ResourceKind::Metal), 60.0);
+        assert_eq!(smelter_inv.add_unfiltered(ResourceKind::Metal, 80.0), 60.0);
+        assert_eq!(smelter_inv.free_space_for(ResourceKind::Metal), 0.0);
+    }
+}
