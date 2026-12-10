@@ -2,7 +2,7 @@ use bevy::prelude::*;
 use rand::RngExt;
 
 use crate::config::GameConfig;
-use crate::map::{clamp_to_map, spawn_completed_building, spawn_drone};
+use crate::map::{clamp_to_map, spawn_completed_building_with_rotation, spawn_drone};
 use crate::nav::{steer_with_nav, NavGrid, NavPath};
 use crate::types::*;
 
@@ -422,8 +422,9 @@ fn complete_finished_constructions(
         if site.work_done >= site.work_required && site.metal_delivered >= site.metal_required - 0.01 {
             let pos = tf.translation.truncate();
             let kind = site.kind;
+            let rot = site.rotation;
             commands.entity(entity).despawn();
-            spawn_completed_building(&mut commands, &cfg, &assets, *faction, kind, pos);
+            spawn_completed_building_with_rotation(&mut commands, &cfg, &assets, *faction, kind, pos, rot);
         }
     }
 }

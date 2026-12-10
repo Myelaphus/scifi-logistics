@@ -2,7 +2,7 @@ use bevy::prelude::*;
 
 use crate::config::GameConfig;
 use crate::fog::FogOfWar;
-use crate::map::{clamp_to_map, overlaps_ore_deposit, spawn_construction_site};
+use crate::map::{clamp_to_map, overlaps_ore_deposit, snap_to_build_grid, spawn_construction_site};
 use crate::power::PowerSummary;
 use crate::territory::TerritoryState;
 use crate::types::*;
@@ -154,6 +154,7 @@ fn run_enemy_ai(
     let mut underpowered_positions: Vec<Vec2> = Vec::new();
     let mut depot_ammo = std::collections::HashMap::<ResourceKind, f32>::new();
     let mut red_queued_sites = 0usize;
+    let mut pending_power_plants = 0usize;
 
     for (f, b, tf, pstatus, inv, _, _, _) in bldgs_q.iter() {
         let p = tf.translation.truncate();
@@ -181,27 +182,47 @@ fn run_enemy_ai(
         occupied_positions.push((tf.translation.truncate(), site.kind.stats(&cfg).radius + 14.0));
         if *f == Faction::Red {
             red_queued_sites += 1;
+            if site.kind == BuildingKind::PowerPlant {
+                pending_power_plants += 1;
+            }
             *bldg_counts.entry(site.kind).or_insert(0) += 1;
         }
     }
     let count_b = |k: BuildingKind| bldg_counts.get(&k).copied().unwrap_or(0);
 
     // -------------------------------------------------------------------------
-    // 3. Hub production queue (1 Constructor -> 1 Miner -> 1 Transport FIRST to guarantee
-    //    a working metal economy before scaling up workers)
+    // 3. Hub production queue: bootstrap 1 Constructor, 2 Miners, 2 Transports,
+    //    then pause extra worker scaling until an initial LightCombat wave is out
+    //    so the Hub doesn't starve the Drone Factory for Metal.
     // -------------------------------------------------------------------------
-    let hub_target = if count_d(DroneKind::Constructor) < 1 {
+    let lights_now = count_d(DroneKind::LightCombat);
+    let heavies_now = count_d(DroneKind::HeavyCombat);
+    let miners_now = count_d(DroneKind::Miner);
+    let transports_now = count_d(DroneKind::Transport);
+    let constructors_now = count_d(DroneKind::Constructor);
+
+    let hub_target = if constructors_now < 1 {
         Some(DroneKind::Constructor)
-    } else if count_d(DroneKind::Miner) < 1 {
+    } else if miners_now < 1 {
         Some(DroneKind::Miner)
-    } else if count_d(DroneKind::Transport) < 1 {
+    } else if transports_now < 1 {
         Some(DroneKind::Transport)
-    } else if count_d(DroneKind::Constructor) < cfg.enemy_ai.target_constructors {
+    } else if miners_now < 2.min(cfg.enemy_ai.target_miners) {
+        Some(DroneKind::Miner)
+    } else if transports_now < 2.min(cfg.enemy_ai.target_transports) {
+        Some(DroneKind::Transport)
+    } else if lights_now < 3 {
+        // Hold further worker scaling until the Drone Factory outputs our opening combat screen
+        None
+    } else if constructors_now < cfg.enemy_ai.target_constructors {
         Some(DroneKind::Constructor)
-    } else if count_d(DroneKind::Miner) < cfg.enemy_ai.target_miners {
-        Some(DroneKind::Miner)
-    } else if count_d(DroneKind::Transport) < cfg.enemy_ai.target_transports {
+    } else if transports_now < cfg.enemy_ai.target_transports
+        && (transports_now <= miners_now || miners_now >= cfg.enemy_ai.target_miners)
+    {
+        // Interleave Transports with Miners so hauling keeps pace with Ore intake
         Some(DroneKind::Transport)
+    } else if miners_now < cfg.enemy_ai.target_miners {
+        Some(DroneKind::Miner)
     } else {
         None
     };
@@ -215,13 +236,14 @@ fn run_enemy_ai(
 
     // -------------------------------------------------------------------------
     // 4. Structure placement progression (cap concurrent queued sites to 2, react
-    //    to BOTH global and local power deficits, and zone the base cleanly)
+    //    to BOTH global and local power deficits without queueing duplicate Power
+    //    Plants, and let DroneFactory produce opening LightCombat before expanding)
     // -------------------------------------------------------------------------
-    let has_bootstrap_econ = count_d(DroneKind::Miner) >= 1 && count_d(DroneKind::Transport) >= 1;
-    let lights_now = count_d(DroneKind::LightCombat);
-    let heavies_now = count_d(DroneKind::HeavyCombat);
-    let needs_power = (power_sum.red_demand > power_sum.red_supply * 0.80
-        || !underpowered_positions.is_empty())
+    let has_bootstrap_econ = miners_now >= 1 && transports_now >= 1;
+    let projected_supply =
+        power_sum.red_supply + pending_power_plants as f32 * cfg.buildings.power_plant.power_output;
+    let needs_power = pending_power_plants == 0
+        && (power_sum.red_demand > projected_supply * 0.85 || !underpowered_positions.is_empty())
         && count_b(BuildingKind::PowerPlant) < 6;
 
     if red_queued_sites < 2 {
@@ -238,31 +260,35 @@ fn run_enemy_ai(
             Some(BuildingKind::PowerPlant)
         } else if count_b(BuildingKind::DroneFactory) == 0 {
             Some(BuildingKind::DroneFactory)
-        } else if count_b(BuildingKind::RechargeStation) == 0 {
-            Some(BuildingKind::RechargeStation)
+        } else if lights_now < 2 {
+            // Let the first 2 LightCombat drones build before spending metal on support buildings
+            // (Hub starts with 160 LightAmmo and an emergency recharge bay).
+            None
         } else if count_b(BuildingKind::AmmoFactory) == 0 {
             Some(BuildingKind::AmmoFactory)
+        } else if count_b(BuildingKind::RechargeStation) == 0 {
+            Some(BuildingKind::RechargeStation)
         } else if count_b(BuildingKind::AmmoDepot) == 0 {
             Some(BuildingKind::AmmoDepot)
-        } else if count_b(BuildingKind::Smelter) < 2 && count_d(DroneKind::Miner) >= 2 {
+        } else if count_b(BuildingKind::Smelter) < 2 && miners_now >= 2 {
             Some(BuildingKind::Smelter)
+        } else if count_b(BuildingKind::Warehouse) < 2 && miners_now >= 2 {
+            Some(BuildingKind::Warehouse)
         } else if count_b(BuildingKind::AmmoFactory) < 2
-            && (lights_now >= 4 || heavies_now >= 1 || red_waiting_for_ammo >= 3)
+            && (lights_now >= 8 || heavies_now >= 1 || red_waiting_for_ammo >= 4)
         {
             Some(BuildingKind::AmmoFactory)
         } else if count_b(BuildingKind::AmmoDepot) < 2
             && (lights_now >= 6 || heavies_now >= 1)
         {
             Some(BuildingKind::AmmoDepot)
-        } else if count_b(BuildingKind::ParkingStation) == 0 && lights_now >= 3 {
-            Some(BuildingKind::ParkingStation)
-        } else if count_b(BuildingKind::RepairStation) == 0 && lights_now >= 4 {
-            Some(BuildingKind::RepairStation)
-        } else if count_b(BuildingKind::DroneFactory) < 2 && lights_now >= 4 {
+        } else if count_b(BuildingKind::DroneFactory) < 2 && lights_now >= 6 {
             Some(BuildingKind::DroneFactory)
-        } else if count_b(BuildingKind::Warehouse) < 2 && count_d(DroneKind::Miner) >= 3 {
-            Some(BuildingKind::Warehouse)
-        } else if count_b(BuildingKind::Trench) < 6 && lights_now >= 5 {
+        } else if count_b(BuildingKind::RepairStation) == 0 && lights_now >= 6 {
+            Some(BuildingKind::RepairStation)
+        } else if count_b(BuildingKind::ParkingStation) == 0 && lights_now >= 7 {
+            Some(BuildingKind::ParkingStation)
+        } else if count_b(BuildingKind::Trench) < 6 && lights_now >= 8 {
             Some(BuildingKind::Trench)
         } else {
             None
@@ -526,22 +552,23 @@ fn find_build_spot(
     power_cover: Option<(&[Vec2], f32)>,
     cfg: &GameConfig,
 ) -> Option<Vec2> {
-    // Try wide 56-unit corridors first (prevents base congestion), then fall back to 42 units
+    // Always prioritize PowerPlant coverage first (trying wide 56u roads then 42u)
+    // before ever falling back to uncovered spots.
     let edge_margin = radius + 64.0;
-    for &road_clearance in &[56.0_f32, 42.0_f32] {
-        for require_power in [true, false] {
-            if require_power && power_cover.is_none() {
-                continue;
-            }
+    for require_power in [true, false] {
+        if require_power && power_cover.is_none() {
+            continue;
+        }
+        for &road_clearance in &[56.0_f32, 42.0_f32] {
             for ring in 0..7 {
                 let r = min_r + (max_r - min_r) * (ring as f32 / 6.0);
                 for step in 0..24 {
                     let angle =
                         (step as f32 / 24.0) * std::f32::consts::TAU + ring as f32 * 0.19;
                     let raw = anchor + Vec2::from_angle(angle) * r;
-                    let cand = clamp_to_map(raw, cfg, edge_margin);
+                    let cand = snap_to_build_grid(clamp_to_map(raw, cfg, edge_margin), cfg);
                     // Reject points that got heavily squashed against the map edge
-                    if cand.distance(raw) > 20.0 {
+                    if cand.distance(raw) > cfg.map.build_grid_size + 12.0 {
                         continue;
                     }
                     if require_power {

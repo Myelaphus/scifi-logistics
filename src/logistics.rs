@@ -16,20 +16,33 @@ impl Plugin for LogisticsPlugin {
 
 fn sync_carried_units(
     mut commands: Commands,
-    haulers_q: Query<(&Transform, &Health, &Power, &WorkerTask), With<Drone>>,
-    mut carried_q: Query<(Entity, &CarriedBy, &mut Transform), Without<WorkerTask>>,
+    mut drones_q: Query<
+        (Entity, &mut Transform, &Health, Option<&WorkerTask>, Option<&CarriedBy>),
+        With<Drone>,
+    >,
 ) {
-    for (unit_entity, carried_by, mut utf) in carried_q.iter_mut() {
-        match haulers_q.get(carried_by.0) {
-            Ok((htf, hhealth, _hpower, htask))
-                if !hhealth.is_destroyed() && htask.carrying_unit == Some(unit_entity) =>
-            {
-                utf.translation.x = htf.translation.x;
-                utf.translation.y = htf.translation.y;
+    let mut active_haulers: HashMap<Entity, (Vec2, Entity)> = HashMap::new();
+    for (entity, tf, health, task_opt, _) in drones_q.iter() {
+        if let Some(task) = task_opt {
+            if !health.is_destroyed() {
+                if let Some(carried) = task.carrying_unit {
+                    active_haulers.insert(entity, (tf.translation.truncate(), carried));
+                }
             }
-            _ => {
-                // Hauler was destroyed or dropped the unit
-                commands.entity(unit_entity).remove::<CarriedBy>();
+        }
+    }
+
+    for (unit_entity, mut utf, _, _, carried_opt) in drones_q.iter_mut() {
+        if let Some(carried_by) = carried_opt {
+            match active_haulers.get(&carried_by.0) {
+                Some(&(hpos, carried)) if carried == unit_entity => {
+                    utf.translation.x = hpos.x;
+                    utf.translation.y = hpos.y;
+                }
+                _ => {
+                    // Hauler was destroyed or dropped the unit
+                    commands.entity(unit_entity).remove::<CarriedBy>();
+                }
             }
         }
     }
@@ -165,6 +178,7 @@ fn run_worker_logistics(
             &mut NavPath,
             Option<&CarriedBy>,
             Option<&TransportAssignment>,
+            Option<&MinerAssignment>,
         ),
         (Without<Building>, Without<CombatUnit>),
     >,
@@ -176,6 +190,7 @@ fn run_worker_logistics(
     if dt <= 0.0 {
         return;
     }
+    let xfer_budget = (cfg.logistics.transfer_rate * dt).max(0.0);
 
     // -------------------------------------------------------------------------
     // 1. Build lightweight snapshots of world state for dispatch decisions
@@ -302,7 +317,7 @@ fn run_worker_logistics(
             ammo_frac: c.ammo_fraction(),
         });
     }
-    for (e, f, d, tf, h, p, _, _, _, _, carried, _) in workers_q.iter() {
+    for (e, f, d, tf, h, p, _, _, _, _, carried, _, _) in workers_q.iter() {
         all_units.push(UnitSnap {
             entity: e,
             faction: *f,
@@ -324,9 +339,10 @@ fn run_worker_logistics(
     let mut claimed_ammo: HashSet<Entity> = HashSet::new();
     let mut in_flight_to_dest: HashMap<(Entity, ResourceKind), f32> = HashMap::new();
     let mut in_flight_from_src: HashMap<(Entity, ResourceKind), f32> = HashMap::new();
-    for (_, _, _, _, _, _, winv, wt, _, _, _, _) in workers_q.iter() {
+    for (_, _, _, _, _, _, winv, wt, _, _, _, _, _) in workers_q.iter() {
         match wt.state {
-            WorkerBehavior::FetchingDisabledUnit(u) => {
+            WorkerBehavior::FetchingDisabledUnit(u)
+            | WorkerBehavior::DeliveringDisabledUnit { unit: u, .. } => {
                 claimed_haul.insert(u);
             }
             WorkerBehavior::RechargingUnit(u) => {
@@ -344,7 +360,8 @@ fn run_worker_logistics(
                 resource,
                 amount,
             } => {
-                *in_flight_to_dest.entry((dest, resource)).or_insert(0.0) += amount;
+                let already_loaded = winv.amount(resource);
+                *in_flight_to_dest.entry((dest, resource)).or_insert(0.0) += amount + already_loaded;
                 *in_flight_from_src.entry((source, resource)).or_insert(0.0) += amount;
             }
             WorkerBehavior::TransportDeliver { dest, resource } => {
@@ -393,6 +410,7 @@ fn run_worker_logistics(
         DemolishTick { building: Entity, dt: f32, faction: Faction },
     }
     let mut effects: Vec<DeferredEffect> = Vec::new();
+    let mut picked_up_this_tick: HashSet<Entity> = HashSet::new();
 
     // -------------------------------------------------------------------------
     // 2. Step each worker drone
@@ -410,6 +428,7 @@ fn run_worker_logistics(
         mut nav_path,
         carried,
         transport_assign,
+        miner_assign,
     ) in workers_q.iter_mut()
     {
         if carried.is_some()
@@ -439,73 +458,44 @@ fn run_worker_logistics(
                 1.0
             };
 
-        // Helper closure: find nearest power charger (RechargeStation or deployed Hub)
+        // Helper closure: prefer any available powered RechargeStation over the Hub
+        // (falling back to Hub only if no powered RechargeStation exists or is unreachable on remaining power).
         let nearest_charger = |from: Vec2| -> Option<(Entity, Vec2, f32)> {
-            let mut best: Option<(Entity, Vec2, f32, f32)> = None;
-            for b in &bldgs {
-                if b.faction == faction && b.kind == BuildingKind::RechargeStation && b.power_eff > 0.05 {
-                    let d = from.distance(b.pos);
-                    if best.is_none_or(|x| d < x.3) {
-                        best = Some((b.entity, b.pos, b.service_radius, d));
-                    }
-                }
-            }
-            for h in &hubs {
-                if h.faction == faction {
-                    let d = from.distance(h.pos);
-                    if best.is_none_or(|x| d < x.3) {
-                        best = Some((h.entity, h.pos, cfg.power.hub_service_radius, d));
-                    }
-                }
-            }
-            best.map(|(e, p, r, _)| (e, p, r))
-        };
-
-        let nearest_power_plant = |from: Vec2| -> Option<(Entity, Vec2, f32)> {
-            bldgs
-                .iter()
-                .filter(|b| b.faction == faction && b.kind == BuildingKind::PowerPlant)
-                .min_by(|a, b| from.distance(a.pos).total_cmp(&from.distance(b.pos)))
-                .map(|b| (b.entity, b.pos, b.radius + stats.body_radius + 10.0))
+            pick_preferred_charger(
+                faction,
+                from,
+                power.current,
+                speed,
+                stats.move_power_drain,
+                &bldgs,
+                &hubs,
+                &cfg,
+            )
         };
 
         // Check dynamic return-to-base power threshold (design.txt L86, L58, L59)
-        let needs_recharge = if kind == DroneKind::Recharge {
-            let return_cost = nearest_power_plant(pos)
-                .map(|(_, pp, _)| {
-                    (pos.distance(pp) / speed.max(1.0))
-                        * stats.move_power_drain
-                        * cfg.power.return_power_safety_margin
-                })
-                .unwrap_or(0.0);
-            let reserve = (power.max * cfg.power.support_return_reserve_fraction).max(return_cost);
-            power.current <= reserve
+        let base_thresh = if matches!(kind, DroneKind::Recharge | DroneKind::Repair) {
+            cfg.power
+                .worker_recharge_threshold
+                .max(cfg.power.support_return_reserve_fraction)
         } else {
-            let base_thresh = if kind == DroneKind::Repair {
-                cfg.power
-                    .worker_recharge_threshold
-                    .max(cfg.power.support_return_reserve_fraction)
-            } else {
-                cfg.power.worker_recharge_threshold
-            };
-            let return_cost = nearest_charger(pos)
-                .map(|(_, cp, _)| {
-                    (pos.distance(cp) / speed.max(1.0))
-                        * stats.move_power_drain
-                        * cfg.power.return_power_safety_margin
-                })
-                .unwrap_or(0.0);
-            let thresh_power = (power.max * base_thresh).max(return_cost);
-            power.current <= thresh_power
+            cfg.power.worker_recharge_threshold
         };
+        let return_cost = nearest_charger(pos)
+            .map(|(_, cp, _)| {
+                (pos.distance(cp) / speed.max(1.0))
+                    * stats.move_power_drain
+                    * cfg.power.return_power_safety_margin
+            })
+            .unwrap_or(0.0);
+        let thresh_power = (power.max * base_thresh).max(return_cost);
+        let needs_recharge = power.current <= thresh_power;
 
         // Interrupt non-charging task if power hits threshold
         if needs_recharge
             && !matches!(
                 task.state,
-                WorkerBehavior::SeekingRecharge(_)
-                    | WorkerBehavior::DockingPowerPlant(_)
-                    | WorkerBehavior::Parked(_)
+                WorkerBehavior::SeekingRecharge(_) | WorkerBehavior::Parked(_)
             )
             && task.carrying_unit.is_none()
         {
@@ -515,17 +505,26 @@ fn run_worker_logistics(
                     worker: w_entity,
                 });
             }
-            if kind == DroneKind::Recharge {
-                if let Some((pp, _, _)) = nearest_power_plant(pos) {
-                    task.state = WorkerBehavior::DockingPowerPlant(pp);
-                }
-            } else if let Some((ch, _, _)) = nearest_charger(pos) {
+            if let Some((ch, _, _)) = nearest_charger(pos) {
                 task.state = WorkerBehavior::SeekingRecharge(ch);
             }
         }
 
-        // Handle active recharge states
-        if let WorkerBehavior::SeekingRecharge(target) = task.state {
+        // Handle active recharge state (Recharge Stations preferred over Hub for all drones)
+        if let WorkerBehavior::SeekingRecharge(mut target) = task.state {
+            // If currently heading to the Hub and a powered RechargeStation is now available
+            // and reachable, redirect to the RechargeStation!
+            let targeting_station = bldgs
+                .iter()
+                .any(|b| b.entity == target && b.kind == BuildingKind::RechargeStation && b.power_eff > 0.05);
+            if !targeting_station {
+                if let Some((pref_e, _, _)) = nearest_charger(pos) {
+                    if pref_e != target {
+                        target = pref_e;
+                        task.state = WorkerBehavior::SeekingRecharge(target);
+                    }
+                }
+            }
             let target_info = bldgs
                 .iter()
                 .find(|b| b.entity == target && b.kind == BuildingKind::RechargeStation && b.power_eff > 0.05)
@@ -550,26 +549,6 @@ fn run_worker_logistics(
             }
         }
 
-        if let WorkerBehavior::DockingPowerPlant(plant) = task.state {
-            if power.fraction() >= 0.98 {
-                task.state = WorkerBehavior::Idle;
-            } else if let Some(b) = bldgs.iter().find(|b| b.entity == plant) {
-                let dock_dist = b.radius + stats.body_radius + 16.0;
-                if pos.distance(b.pos) > dock_dist {
-                    pos = move_toward(&nav, &mut nav_path, pos, b.pos, speed, dt, &cfg, stats.body_radius);
-                    moved.moved = true;
-                } else {
-                    power.current = (power.current + cfg.power.power_plant_dock_charge_rate * dt)
-                        .min(power.max);
-                }
-                tf.translation.x = pos.x;
-                tf.translation.y = pos.y;
-                continue;
-            } else {
-                task.state = WorkerBehavior::Idle;
-            }
-        }
-
         // If Idle or Parked or MovingToPark, try to acquire a job first
         let is_unassigned = matches!(
             task.state,
@@ -579,9 +558,35 @@ fn run_worker_logistics(
         if is_unassigned {
             let new_job = match kind {
                 DroneKind::Constructor => pick_constructor_job(
-                    faction, pos, &inv, &bldgs, &hubs, &sites,
+                    faction,
+                    pos,
+                    &inv,
+                    &bldgs,
+                    &hubs,
+                    &sites,
+                    &mut claimed_repair,
                 ),
-                DroneKind::Miner => pick_miner_job(faction, pos, &inv, &bldgs, &ores, &fog),
+                DroneKind::Miner => {
+                    if let Some(&assign) = miner_assign {
+                        let exists = ores.iter().any(|o| o.entity == assign.ore_deposit);
+                        if !exists {
+                            commands.entity(w_entity).remove::<MinerAssignment>();
+                            pick_miner_job(faction, pos, &inv, &bldgs, &ores, &fog, None)
+                        } else {
+                            pick_miner_job(
+                                faction,
+                                pos,
+                                &inv,
+                                &bldgs,
+                                &ores,
+                                &fog,
+                                Some(assign.ore_deposit),
+                            )
+                        }
+                    } else {
+                        pick_miner_job(faction, pos, &inv, &bldgs, &ores, &fog, None)
+                    }
+                }
                 DroneKind::Transport => {
                     if let Some(&assign) = transport_assign {
                         let exists = bldgs
@@ -604,8 +609,11 @@ fn run_worker_logistics(
                     faction,
                     pos,
                     &power,
+                    speed,
+                    stats.move_power_drain,
                     &cfg,
                     &bldgs,
+                    &hubs,
                     &all_units,
                     &mut claimed_recharge,
                 ),
@@ -709,7 +717,7 @@ fn run_worker_logistics(
                         pos = move_toward(&nav, &mut nav_path, pos, spos, speed, dt, &cfg, stats.body_radius);
                         moved.moved = true;
                     } else {
-                        let want = inv.free_space();
+                        let want = inv.free_space().min(xfer_budget);
                         let taken = take_from_source(
                             source,
                             ResourceKind::Metal,
@@ -718,10 +726,12 @@ fn run_worker_logistics(
                             &mut hubs_q,
                         );
                         inv.add_unfiltered(ResourceKind::Metal, taken);
-                        if inv.amount(ResourceKind::Metal) > 0.1 {
-                            task.state = WorkerBehavior::BuildingSite(site);
-                        } else {
-                            task.state = WorkerBehavior::Idle;
+                        if inv.free_space() <= 0.1 || taken <= 0.001 {
+                            if inv.amount(ResourceKind::Metal) > 0.1 {
+                                task.state = WorkerBehavior::BuildingSite(site);
+                            } else {
+                                task.state = WorkerBehavior::Idle;
+                            }
                         }
                     }
                 } else {
@@ -738,9 +748,12 @@ fn run_worker_logistics(
                     } else {
                         let need = (site.metal_required - site.metal_delivered).max(0.0);
                         if need > 0.01 {
-                            let give = inv.take(ResourceKind::Metal, need);
+                            let step = need.min(xfer_budget);
+                            let give = inv.take(ResourceKind::Metal, step);
                             site.metal_delivered += give;
-                            if site.metal_required - site.metal_delivered > 0.01 {
+                            if site.metal_required - site.metal_delivered > 0.01
+                                && inv.amount(ResourceKind::Metal) <= 0.01
+                            {
                                 task.state = WorkerBehavior::Idle; // fetch more metal
                             }
                         } else {
@@ -809,13 +822,16 @@ fn run_worker_logistics(
                         moved.moved = true;
                     } else {
                         let carry = inv.amount(ResourceKind::Ore);
+                        let step = carry.min(xfer_budget);
                         let deposited = if dest_bldg.kind == BuildingKind::Smelter {
-                            dinv.add_unfiltered(ResourceKind::Ore, carry)
+                            dinv.add_unfiltered(ResourceKind::Ore, step)
                         } else {
-                            dinv.add(ResourceKind::Ore, carry)
+                            dinv.add(ResourceKind::Ore, step)
                         };
                         inv.take(ResourceKind::Ore, deposited);
-                        task.state = WorkerBehavior::Idle;
+                        if inv.amount(ResourceKind::Ore) <= 0.05 || deposited <= 0.001 {
+                            task.state = WorkerBehavior::Idle;
+                        }
                     }
                 } else {
                     task.state = WorkerBehavior::Idle;
@@ -849,22 +865,41 @@ fn run_worker_logistics(
                         } else {
                             0.0
                         };
-                        let want = amount.min(inv.free_space()).min(dest_live_space);
-                        if want <= 0.1 {
-                            task.state = WorkerBehavior::Idle;
-                        } else {
-                            let taken = take_from_source(
-                                source,
-                                resource,
-                                want,
-                                &mut bldgs_q,
-                                &mut hubs_q,
-                            );
-                            inv.add_unfiltered(resource, taken);
+                        let remaining = amount.min(inv.free_space()).min(dest_live_space);
+                        if remaining <= 0.1 {
                             if inv.amount(resource) > 0.1 {
                                 task.state = WorkerBehavior::TransportDeliver { dest, resource };
                             } else {
                                 task.state = WorkerBehavior::Idle;
+                            }
+                        } else {
+                            let step = remaining.min(xfer_budget);
+                            let taken = take_from_source(
+                                source,
+                                resource,
+                                step,
+                                &mut bldgs_q,
+                                &mut hubs_q,
+                            );
+                            inv.add_unfiltered(resource, taken);
+                            let new_amount = (amount - taken).max(0.0);
+                            let done = new_amount <= 0.1
+                                || inv.free_space() <= 0.1
+                                || (dest_live_space - taken) <= 0.1
+                                || taken <= 0.001;
+                            if done {
+                                if inv.amount(resource) > 0.1 {
+                                    task.state = WorkerBehavior::TransportDeliver { dest, resource };
+                                } else {
+                                    task.state = WorkerBehavior::Idle;
+                                }
+                            } else {
+                                task.state = WorkerBehavior::TransportPickup {
+                                    source,
+                                    dest,
+                                    resource,
+                                    amount: new_amount,
+                                };
                             }
                         }
                     }
@@ -884,15 +919,18 @@ fn run_worker_logistics(
                         pos = move_toward(&nav, &mut nav_path, pos, dpos, speed, dt, &cfg, stats.body_radius);
                         moved.moved = true;
                     } else {
+                        let step = carry.min(xfer_budget);
                         let delivered = if bldg.kind == BuildingKind::Warehouse
                             || bldg.kind == BuildingKind::AmmoDepot
                         {
-                            dinv.add(resource, carry)
+                            dinv.add(resource, step)
                         } else {
-                            dinv.add_unfiltered(resource, carry)
+                            dinv.add_unfiltered(resource, step)
                         };
                         inv.take(resource, delivered);
-                        task.state = WorkerBehavior::Idle;
+                        if inv.amount(resource) <= 0.05 || delivered <= 0.001 {
+                            task.state = WorkerBehavior::Idle;
+                        }
                     }
                 } else if let Ok((_, _, htf, _, _, mut hinv)) = hubs_q.get_mut(dest) {
                     let dpos = htf.translation.truncate();
@@ -901,9 +939,12 @@ fn run_worker_logistics(
                         pos = move_toward(&nav, &mut nav_path, pos, dpos, speed, dt, &cfg, stats.body_radius);
                         moved.moved = true;
                     } else {
-                        let delivered = hinv.add_unfiltered(resource, carry);
+                        let step = carry.min(xfer_budget);
+                        let delivered = hinv.add_unfiltered(resource, step);
                         inv.take(resource, delivered);
-                        task.state = WorkerBehavior::Idle;
+                        if inv.amount(resource) <= 0.05 || delivered <= 0.001 {
+                            task.state = WorkerBehavior::Idle;
+                        }
                     }
                 } else {
                     task.state = WorkerBehavior::Idle;
@@ -936,7 +977,7 @@ fn run_worker_logistics(
                         pos = move_toward(&nav, &mut nav_path, pos, spos, speed, dt, &cfg, stats.body_radius);
                         moved.moved = true;
                     } else {
-                        let want = inv.free_space();
+                        let want = inv.free_space().min(xfer_budget);
                         let taken = take_from_source(
                             src_e,
                             ResourceKind::Metal,
@@ -945,7 +986,9 @@ fn run_worker_logistics(
                             &mut hubs_q,
                         );
                         inv.add_unfiltered(ResourceKind::Metal, taken);
-                        task.state = WorkerBehavior::Idle;
+                        if inv.free_space() <= 0.5 || taken <= 0.001 {
+                            task.state = WorkerBehavior::Idle;
+                        }
                     }
                 } else {
                     task.state = WorkerBehavior::Idle;
@@ -954,40 +997,50 @@ fn run_worker_logistics(
             WorkerBehavior::RepairingTarget(target_e) => {
                 if inv.amount(ResourceKind::Metal) < 0.2 {
                     task.state = WorkerBehavior::Idle;
-                } else if let Some(u) = all_units.iter().find(|u| u.entity == target_e) {
-                    // Cut off at Moderate damage; cannot repair Heavy/disabled (design.txt L74, L82)
-                    if !matches!(u.health_tier, DamageTier::Minor | DamageTier::Moderate)
-                        || u.is_carried
-                    {
-                        task.state = WorkerBehavior::Idle;
-                    } else if pos.distance(u.pos) > stats.service_radius * 0.85 {
-                        pos = move_toward(&nav, &mut nav_path, pos, u.pos, speed, dt, &cfg, stats.body_radius);
-                        moved.moved = true;
+                } else if kind == DroneKind::Repair {
+                    if let Some(u) = all_units.iter().find(|u| u.entity == target_e) {
+                        // Cut off at Moderate damage; cannot repair Heavy/disabled (design.txt L74, L82)
+                        if !matches!(u.health_tier, DamageTier::Minor | DamageTier::Moderate)
+                            || u.is_carried
+                        {
+                            task.state = WorkerBehavior::Idle;
+                        } else if pos.distance(u.pos) > stats.service_radius * 0.85 {
+                            pos = move_toward(&nav, &mut nav_path, pos, u.pos, speed, dt, &cfg, stats.body_radius);
+                            moved.moved = true;
+                        } else {
+                            let max_hp = stats.service_rate * dt;
+                            let metal_used = inv.take(ResourceKind::Metal, max_hp * stats.metal_per_hp);
+                            let hp = metal_used / stats.metal_per_hp.max(0.001);
+                            power.current = (power.current - hp * stats.power_per_hp).max(0.0);
+                            effects.push(DeferredEffect::RepairUnit {
+                                target: target_e,
+                                amount: hp,
+                            });
+                        }
                     } else {
-                        let max_hp = stats.service_rate * dt;
-                        let metal_used = inv.take(ResourceKind::Metal, max_hp * stats.metal_per_hp);
-                        let hp = metal_used / stats.metal_per_hp.max(0.001);
-                        power.current = (power.current - hp * stats.power_per_hp).max(0.0);
-                        effects.push(DeferredEffect::RepairUnit {
-                            target: target_e,
-                            amount: hp,
-                        });
+                        task.state = WorkerBehavior::Idle;
                     }
-                } else if let Some(b) = bldgs.iter().find(|b| b.entity == target_e) {
-                    if b.health >= b.max_health - 0.5 {
-                        task.state = WorkerBehavior::Idle;
-                    } else if pos.distance(b.pos) > stats.service_radius + b.radius * 0.5 {
-                        pos = move_toward(&nav, &mut nav_path, pos, b.pos, speed, dt, &cfg, stats.body_radius);
-                        moved.moved = true;
+                } else if kind == DroneKind::Constructor {
+                    if let Some(b) = bldgs.iter().find(|b| b.entity == target_e && !b.has_demo) {
+                        let repair_range =
+                            (b.radius + stats.body_radius + 16.0).max(stats.service_radius + b.radius * 0.5);
+                        if b.health >= b.max_health - 0.5 {
+                            task.state = WorkerBehavior::Idle;
+                        } else if pos.distance(b.pos) > repair_range {
+                            pos = move_toward(&nav, &mut nav_path, pos, b.pos, speed, dt, &cfg, stats.body_radius);
+                            moved.moved = true;
+                        } else {
+                            let max_hp = (stats.service_rate * dt).min(b.max_health - b.health);
+                            let metal_used = inv.take(ResourceKind::Metal, max_hp * stats.metal_per_hp);
+                            let hp = metal_used / stats.metal_per_hp.max(0.001);
+                            power.current = (power.current - hp * stats.power_per_hp).max(0.0);
+                            effects.push(DeferredEffect::RepairBuilding {
+                                target: target_e,
+                                amount: hp,
+                            });
+                        }
                     } else {
-                        let max_hp = (stats.service_rate * dt).min(b.max_health - b.health);
-                        let metal_used = inv.take(ResourceKind::Metal, max_hp * stats.metal_per_hp);
-                        let hp = metal_used / stats.metal_per_hp.max(0.001);
-                        power.current = (power.current - hp * stats.power_per_hp).max(0.0);
-                        effects.push(DeferredEffect::RepairBuilding {
-                            target: target_e,
-                            amount: hp,
-                        });
+                        task.state = WorkerBehavior::Idle;
                     }
                 } else {
                     task.state = WorkerBehavior::Idle;
@@ -1001,19 +1054,27 @@ fn run_worker_logistics(
                         pos = move_toward(&nav, &mut nav_path, pos, spos, speed, dt, &cfg, stats.body_radius);
                         moved.moved = true;
                     } else {
-                        // Withdraw a balanced mix of allowed available ammo types (design.txt L60)
+                        // Stream a balanced mix of allowed available ammo types (design.txt L60)
                         let allowed_types: Vec<ResourceKind> = ResourceKind::ACTIVE_AMMO_TYPES
                             .iter()
                             .copied()
                             .filter(|ak| inv.accepts(*ak))
                             .collect();
+                        let mut budget = xfer_budget;
+                        let mut total_taken = 0.0_f32;
                         if !allowed_types.is_empty() {
                             let target_per_type = inv.capacity / allowed_types.len() as f32;
                             // First pass: bring each allowed type up to balanced share
                             for &ak in &allowed_types {
+                                if budget <= 0.001 {
+                                    break;
+                                }
                                 let cur = inv.amount(ak);
-                                let want = (target_per_type - cur).max(0.0).min(inv.free_space());
-                                if want > 0.1 {
+                                let want = (target_per_type - cur)
+                                    .max(0.0)
+                                    .min(inv.free_space())
+                                    .min(budget);
+                                if want > 0.01 {
                                     let taken = take_from_source(
                                         src_e,
                                         ak,
@@ -1022,12 +1083,16 @@ fn run_worker_logistics(
                                         &mut hubs_q,
                                     );
                                     inv.add_unfiltered(ak, taken);
+                                    if taken > 0.001 {
+                                        budget -= taken;
+                                        total_taken += taken;
+                                    }
                                 }
                             }
                             // Second pass: top off any remaining space with whatever allowed ammo is available
                             for &ak in &allowed_types {
-                                let want = inv.free_space();
-                                if want <= 0.1 {
+                                let want = inv.free_space().min(budget);
+                                if want <= 0.01 {
                                     break;
                                 }
                                 let taken = take_from_source(
@@ -1038,9 +1103,15 @@ fn run_worker_logistics(
                                     &mut hubs_q,
                                 );
                                 inv.add_unfiltered(ak, taken);
+                                if taken > 0.001 {
+                                    budget -= taken;
+                                    total_taken += taken;
+                                }
                             }
                         }
-                        task.state = WorkerBehavior::Idle;
+                        if inv.free_space() <= 0.5 || total_taken <= 0.001 {
+                            task.state = WorkerBehavior::Idle;
+                        }
                     }
                 } else {
                     task.state = WorkerBehavior::Idle;
@@ -1072,7 +1143,16 @@ fn run_worker_logistics(
             }
             WorkerBehavior::FetchingDisabledUnit(u_entity) => {
                 if let Some(u) = all_units.iter().find(|u| u.entity == u_entity) {
-                    if u.health_tier != DamageTier::Heavy || u.is_carried {
+                    let already_at_station = bldgs.iter().any(|b| {
+                        b.faction == faction
+                            && b.kind == BuildingKind::RepairStation
+                            && u.pos.distance(b.pos) <= b.service_radius
+                    });
+                    if u.health_tier != DamageTier::Heavy
+                        || u.is_carried
+                        || already_at_station
+                        || picked_up_this_tick.contains(&u_entity)
+                    {
                         task.state = WorkerBehavior::Idle;
                     } else if pos.distance(u.pos) > stats.body_radius + 18.0 {
                         pos = move_toward(&nav, &mut nav_path, pos, u.pos, speed, dt, &cfg, stats.body_radius);
@@ -1082,6 +1162,7 @@ fn run_worker_logistics(
                         .filter(|b| b.faction == faction && b.kind == BuildingKind::RepairStation)
                         .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
                     {
+                        picked_up_this_tick.insert(u_entity);
                         task.carrying_unit = Some(u_entity);
                         task.state = WorkerBehavior::DeliveringDisabledUnit {
                             unit: u_entity,
@@ -1109,10 +1190,47 @@ fn run_worker_logistics(
                         task.carrying_unit = None;
                         task.state = WorkerBehavior::Idle;
                         let drop_dir = (pos - st.pos).normalize_or_zero();
-                        let dir = if drop_dir.length_squared() < 0.01 { Vec2::X } else { drop_dir };
+                        let base_angle = if drop_dir.length_squared() < 0.01 {
+                            0.0
+                        } else {
+                            drop_dir.y.atan2(drop_dir.x)
+                        };
+                        let max_r = (st.service_radius - 10.0).max(st.radius + 18.0);
+                        let ring_r = (st.radius + 22.0).min(max_r);
+                        // Spread delivered units around the Repair Station ring so they don't pile up
+                        // and push each other outside service_radius.
+                        let mut best_pos: Option<Vec2> = None;
+                        let mut best_score = f32::NEG_INFINITY;
+                        for step in 0..12 {
+                            let angle = base_angle + (step as f32) * std::f32::consts::TAU / 12.0;
+                            let cand = st.pos + Vec2::from_angle(angle) * ring_r;
+                            if nav.exact_clearance(cand) < 18.0 {
+                                continue;
+                            }
+                            let mut min_unit_dist = cand.distance(pos);
+                            for other in &all_units {
+                                if other.entity == unit || other.entity == w_entity || other.is_carried {
+                                    continue;
+                                }
+                                min_unit_dist = min_unit_dist.min(cand.distance(other.pos));
+                            }
+                            if min_unit_dist > best_score {
+                                best_score = min_unit_dist;
+                                best_pos = Some(cand);
+                            }
+                        }
+                        let mut drop_pos = best_pos.unwrap_or_else(|| {
+                            let dir = if drop_dir.length_squared() < 0.01 { Vec2::X } else { drop_dir };
+                            nav.nearest_clear_point(st.pos + dir * ring_r, 14.0, Some(st.pos))
+                        });
+                        // Guarantee dropped unit stays strictly inside the Repair Station's service radius
+                        let off = drop_pos - st.pos;
+                        if off.length() > max_r {
+                            drop_pos = st.pos + off.normalize_or_zero() * max_r;
+                        }
                         effects.push(DeferredEffect::DropCarry {
                             unit,
-                            pos: st.pos + dir * (st.radius + 18.0),
+                            pos: drop_pos,
                         });
                     }
                 } else {
@@ -1137,14 +1255,14 @@ fn run_worker_logistics(
             DeferredEffect::PowerUnit { target, amount } => {
                 if let Ok((_, _, _, _, _, mut p, _, _)) = combat_q.get_mut(target) {
                     p.current = (p.current + amount).min(p.max);
-                } else if let Ok((_, _, _, _, _, mut p, _, _, _, _, _, _)) = workers_q.get_mut(target) {
+                } else if let Ok((_, _, _, _, _, mut p, _, _, _, _, _, _, _)) = workers_q.get_mut(target) {
                     p.current = (p.current + amount).min(p.max);
                 }
             }
             DeferredEffect::RepairUnit { target, amount } => {
                 if let Ok((_, _, _, _, mut h, _, _, _)) = combat_q.get_mut(target) {
                     h.current = (h.current + amount).min(h.max);
-                } else if let Ok((_, _, _, _, mut h, _, _, _, _, _, _, _)) = workers_q.get_mut(target) {
+                } else if let Ok((_, _, _, _, mut h, _, _, _, _, _, _, _, _)) = workers_q.get_mut(target) {
                     h.current = (h.current + amount).min(h.max);
                 }
             }
@@ -1181,7 +1299,7 @@ fn run_worker_logistics(
                 if let Ok((_, _, _, mut tf, _, _, _, _)) = combat_q.get_mut(unit) {
                     tf.translation.x = pos.x;
                     tf.translation.y = pos.y;
-                } else if let Ok((_, _, _, mut tf, _, _, _, _, _, _, _, _)) = workers_q.get_mut(unit) {
+                } else if let Ok((_, _, _, mut tf, _, _, _, _, _, _, _, _, _)) = workers_q.get_mut(unit) {
                     tf.translation.x = pos.x;
                     tf.translation.y = pos.y;
                 }
@@ -1226,6 +1344,44 @@ fn run_worker_logistics(
 // =============================================================================
 // Helper Functions
 // =============================================================================
+
+/// Picks the preferred recharge destination for a unit: always prefers the nearest
+/// powered `RechargeStation` over the Hub when available (falling back to the deployed
+/// Hub only if no powered RechargeStation exists or the drone lacks power to reach it).
+fn pick_preferred_charger(
+    faction: Faction,
+    from: Vec2,
+    power_current: f32,
+    speed: f32,
+    move_power_drain: f32,
+    bldgs: &[BuildingSnap],
+    hubs: &[HubSnap],
+    cfg: &GameConfig,
+) -> Option<(Entity, Vec2, f32)> {
+    let best_station = bldgs
+        .iter()
+        .filter(|b| b.faction == faction && b.kind == BuildingKind::RechargeStation && b.power_eff > 0.05)
+        .min_by(|a, b| from.distance(a.pos).total_cmp(&from.distance(b.pos)))
+        .map(|b| (b.entity, b.pos, b.service_radius));
+
+    let best_hub = hubs
+        .iter()
+        .filter(|h| h.faction == faction)
+        .min_by(|a, b| from.distance(a.pos).total_cmp(&from.distance(b.pos)))
+        .map(|h| (h.entity, h.pos, cfg.power.hub_service_radius));
+
+    if let Some((se, spos, srad)) = best_station {
+        let dist = from.distance(spos);
+        let travel_cost = (dist / speed.max(1.0)) * move_power_drain;
+        let hub_closer = best_hub.is_some_and(|(_, hpos, _)| from.distance(hpos) < dist);
+        // Always choose the Recharge Station unless the drone would literally run out of power
+        // before reaching it while the Hub is closer.
+        if !hub_closer || travel_cost <= power_current * 0.95 {
+            return Some((se, spos, srad));
+        }
+    }
+    best_hub
+}
 
 fn move_toward(
     nav: &NavGrid,
@@ -1324,8 +1480,9 @@ fn pick_constructor_job(
     bldgs: &[BuildingSnap],
     hubs: &[HubSnap],
     sites: &[SiteSnap],
+    claimed_repair: &mut HashSet<Entity>,
 ) -> Option<WorkerBehavior> {
-    // 1. Check demolition orders first
+    // 1. Check demolition orders first (Constructor-only)
     if let Some(b) = bldgs
         .iter()
         .filter(|b| b.faction == faction && b.has_demo)
@@ -1334,13 +1491,8 @@ fn pick_constructor_job(
         return Some(WorkerBehavior::Demolishing(b.entity));
     }
 
-    // 2. Strict FIFO order for queued construction sites (design.txt L48)
-    let site = sites.iter().find(|s| s.faction == faction)?;
-    if site.metal_needed > 0.01 {
-        if inv.amount(ResourceKind::Metal) > 0.1 {
-            return Some(WorkerBehavior::BuildingSite(site.entity));
-        }
-        let src = find_metal_source(faction, pos, bldgs, hubs, 1.0).or_else(|| {
+    let find_ctor_metal = || {
+        find_metal_source(faction, pos, bldgs, hubs, 1.0).or_else(|| {
             bldgs
                 .iter()
                 .filter(|b| {
@@ -1348,13 +1500,49 @@ fn pick_constructor_job(
                 })
                 .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
                 .map(|b| b.entity)
-        })?;
-        return Some(WorkerBehavior::FetchingMetalForBuild {
-            source: src,
-            site: site.entity,
-        });
+        })
+    };
+
+    // 2. Strict FIFO order for queued construction sites (design.txt L48)
+    if let Some(site) = sites.iter().find(|s| s.faction == faction) {
+        if site.metal_needed > 0.01 {
+            if inv.amount(ResourceKind::Metal) > 0.1 {
+                return Some(WorkerBehavior::BuildingSite(site.entity));
+            }
+            if let Some(src) = find_ctor_metal() {
+                return Some(WorkerBehavior::FetchingMetalForBuild {
+                    source: src,
+                    site: site.entity,
+                });
+            }
+            return None;
+        }
+        return Some(WorkerBehavior::BuildingSite(site.entity));
     }
-    Some(WorkerBehavior::BuildingSite(site.entity))
+
+    // 3. Repair damaged friendly buildings (Constructor-only; excluding trenches & demolition targets)
+    if let Some(b) = bldgs
+        .iter()
+        .filter(|b| {
+            b.faction == faction
+                && b.kind != BuildingKind::Trench
+                && !b.has_demo
+                && b.health < b.max_health - 2.0
+                && !claimed_repair.contains(&b.entity)
+        })
+        .min_by(|a, b| (a.health / a.max_health).total_cmp(&(b.health / b.max_health)))
+    {
+        if inv.amount(ResourceKind::Metal) < 1.0 {
+            if let Some(src) = find_ctor_metal() {
+                return Some(WorkerBehavior::RefillingRepairMetal(src));
+            }
+            return None;
+        }
+        claimed_repair.insert(b.entity);
+        return Some(WorkerBehavior::RepairingTarget(b.entity));
+    }
+
+    None
 }
 
 fn pick_miner_job(
@@ -1364,6 +1552,7 @@ fn pick_miner_job(
     bldgs: &[BuildingSnap],
     ores: &[OreSnap],
     fog: &FogOfWar,
+    assigned_ore: Option<Entity>,
 ) -> Option<WorkerBehavior> {
     let carrying_ore = inv.amount(ResourceKind::Ore);
 
@@ -1391,11 +1580,15 @@ fn pick_miner_job(
         return dropoff.map(|d| WorkerBehavior::DepositingOre(d.entity));
     }
 
-    // Find nearest revealed ore deposit
-    let deposit = ores
-        .iter()
-        .filter(|o| o.remaining > 0.05 && fog.is_revealed(faction, o.pos))
-        .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
+    // If assigned to a specific ore deposit, mine strictly from that deposit
+    let deposit = if let Some(target_ore) = assigned_ore {
+        ores.iter()
+            .find(|o| o.entity == target_ore && o.remaining > 0.05)
+    } else {
+        ores.iter()
+            .filter(|o| o.remaining > 0.05 && fog.is_revealed(faction, o.pos))
+            .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+    };
 
     if let Some(d) = deposit {
         if dropoff.is_some() || inv.free_space() > 0.5 {
@@ -2139,6 +2332,14 @@ fn pick_transport_job(
 
     // Helper: feed Metal to DroneFactory, AmmoFactory, RepairStation (filtering by paused state)
     let try_feed_metal_consumer = |want_paused: bool| -> Option<WorkerBehavior> {
+        let target_metal = |kind: BuildingKind| -> f32 {
+            match kind {
+                BuildingKind::DroneFactory => 100.0,
+                BuildingKind::AmmoFactory => 35.0,
+                BuildingKind::RepairStation => 55.0,
+                _ => 100.0,
+            }
+        };
         let dest = bldgs
             .iter()
             .filter(|b| {
@@ -2152,7 +2353,11 @@ fn pick_transport_job(
                         _ => false,
                     }
             })
-            .min_by(|a, b| a.metal.total_cmp(&b.metal))?;
+            .min_by(|a, b| {
+                let fa = a.metal / target_metal(a.kind);
+                let fb = b.metal / target_metal(b.kind);
+                fa.total_cmp(&fb)
+            })?;
 
         // Prefer Warehouse; fall back to Smelter output (prevents circular deadlock if Warehouses
         // fill up 100% with Ore), then Hub surplus (never stealing Metal reserved for Hub queue)
@@ -2174,10 +2379,18 @@ fn pick_transport_job(
             })
             .or_else(|| {
                 hubs.iter()
-                    .find(|h| {
-                        h.faction == faction && (h.metal - h.queued_metal_needed) > 60.0
+                    .find_map(|h| {
+                        if h.faction != faction {
+                            return None;
+                        }
+                        let reserve = if h.queued_metal_needed > 0.1 {
+                            h.queued_metal_needed + 20.0
+                        } else {
+                            10.0
+                        };
+                        let surplus = h.metal - reserve;
+                        (surplus >= 15.0).then_some((h.entity, surplus))
                     })
-                    .map(|h| (h.entity, (h.metal - h.queued_metal_needed - 20.0).max(0.0)))
             })?;
 
         if src.1 < 1.0 {
@@ -2461,19 +2674,27 @@ fn pick_recharge_job(
     faction: Faction,
     pos: Vec2,
     power: &Power,
+    speed: f32,
+    move_power_drain: f32,
     cfg: &GameConfig,
     bldgs: &[BuildingSnap],
+    hubs: &[HubSnap],
     units: &[UnitSnap],
     claimed: &mut HashSet<Entity>,
 ) -> Option<WorkerBehavior> {
-    // If below 50% power and idle, top up at a power plant first
+    // If below 55% power and idle, top up at a Recharge Station (or Hub fallback), never a Power Plant
     if power.fraction() < 0.55 {
-        if let Some(pp) = bldgs
-            .iter()
-            .filter(|b| b.faction == faction && b.kind == BuildingKind::PowerPlant)
-            .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
-        {
-            return Some(WorkerBehavior::DockingPowerPlant(pp.entity));
+        if let Some((ch, _, _)) = pick_preferred_charger(
+            faction,
+            pos,
+            power.current,
+            speed,
+            move_power_drain,
+            bldgs,
+            hubs,
+            cfg,
+        ) {
+            return Some(WorkerBehavior::SeekingRecharge(ch));
         }
     }
     if power.fraction() <= cfg.power.support_return_reserve_fraction + 0.05 {
@@ -2545,21 +2766,7 @@ fn pick_repair_job(
         return Some(WorkerBehavior::RepairingTarget(u.entity));
     }
 
-    // Priority 3: Damaged friendly buildings (excluding trenches)
-    if let Some(b) = bldgs
-        .iter()
-        .filter(|b| {
-            b.faction == faction
-                && b.kind != BuildingKind::Trench
-                && b.health < b.max_health - 2.0
-                && !claimed.contains(&b.entity)
-        })
-        .min_by(|a, b| (a.health / a.max_health).total_cmp(&(b.health / b.max_health)))
-    {
-        claimed.insert(b.entity);
-        return Some(WorkerBehavior::RepairingTarget(b.entity));
-    }
-
+    // Buildings are repaired exclusively by Constructor Drones.
     None
 }
 
@@ -2636,14 +2843,21 @@ fn pick_hauler_job(
         return None;
     }
 
-    // Pick up medium or smaller disabled (Heavy damage) units (design.txt L61, L74)
+    // Pick up medium or smaller disabled (Heavy damage) units that are NOT already
+    // inside a friendly RepairStation's service radius (prevents hauler juggling!).
     let target = units
         .iter()
         .filter(|u| {
+            let at_repair_station = bldgs.iter().any(|b| {
+                b.faction == faction
+                    && b.kind == BuildingKind::RepairStation
+                    && u.pos.distance(b.pos) <= b.service_radius
+            });
             u.faction == faction
                 && u.kind.size_class() <= SizeClass::Medium
                 && u.health_tier == DamageTier::Heavy
                 && !u.is_carried
+                && !at_repair_station
                 && !claimed.contains(&u.entity)
         })
         .min_by(|a, b| {
@@ -2802,6 +3016,7 @@ mod tests {
             queue_order: 0,
             metal_needed: 25.0,
         };
+        let mut claimed = HashSet::new();
         let cjob = pick_constructor_job(
             Faction::Blue,
             Vec2::ZERO,
@@ -2809,6 +3024,7 @@ mod tests {
             &[wh1, smelter],
             &[empty_hub],
             &[site],
+            &mut claimed,
         );
         assert!(matches!(
             cjob,
@@ -2951,6 +3167,311 @@ mod tests {
             ),
             "Expected direct Smelter -> DroneFactory Metal job when Warehouses are full of Ore, got {:?}",
             job
+        );
+    }
+
+    #[test]
+    fn units_prefer_recharge_station_over_closer_hub_when_available() {
+        let cfg = GameConfig::load_from_disk();
+        let hub = HubSnap {
+            entity: Entity::from_bits(50),
+            faction: Faction::Blue,
+            pos: Vec2::new(40.0, 0.0), // very close to drone at (0, 0)
+            radius: 36.0,
+            metal: 100.0,
+            free_space: 500.0,
+            queued_metal_needed: 0.0,
+            is_paused: false,
+            ammo_amounts: HashMap::new(),
+        };
+        let mut rc = mk_bldg(51, BuildingKind::RechargeStation, 0.0, 0.0, false);
+        rc.pos = Vec2::new(280.0, 0.0); // farther than Hub, but powered!
+        rc.power_eff = 1.0;
+
+        let speed = cfg.drones.transport.speed;
+        let drain = cfg.drones.transport.move_power_drain;
+
+        // 1. Powered Recharge Station available -> preferred even though Hub is much closer
+        let pick = pick_preferred_charger(
+            Faction::Blue,
+            Vec2::ZERO,
+            40.0,
+            speed,
+            drain,
+            &[rc.clone()],
+            &[hub.clone()],
+            &cfg,
+        );
+        assert_eq!(pick.map(|x| x.0), Some(rc.entity));
+
+        // 2. Unpowered Recharge Station -> falls back to Hub
+        let mut unpowered_rc = rc.clone();
+        unpowered_rc.power_eff = 0.0;
+        let fallback = pick_preferred_charger(
+            Faction::Blue,
+            Vec2::ZERO,
+            40.0,
+            speed,
+            drain,
+            &[unpowered_rc],
+            &[hub.clone()],
+            &cfg,
+        );
+        assert_eq!(fallback.map(|x| x.0), Some(hub.entity));
+    }
+
+    #[test]
+    fn assigned_miner_only_mines_its_assigned_ore_deposit() {
+        let fog = FogOfWar {
+            cols: 4,
+            rows: 4,
+            cell_size: 200.0,
+            map_width: 800.0,
+            map_height: 800.0,
+            blue: vec![crate::fog::FogCellState::Visible; 16],
+            red: vec![crate::fog::FogCellState::Visible; 16],
+            debug_reveal_all: true,
+            timer: 0.0,
+            overlay_image: Handle::default(),
+            blue_seen_buildings: HashSet::new(),
+        };
+
+        let empty_inv = Inventory::new(30.0);
+        let mut smelter = mk_bldg(60, BuildingKind::Smelter, 0.0, 60.0, false);
+        smelter.ore_free_space = 60.0;
+
+        let near_ore = OreSnap {
+            entity: Entity::from_bits(61),
+            pos: Vec2::new(50.0, 0.0),
+            remaining: 2000.0,
+        };
+        let far_ore = OreSnap {
+            entity: Entity::from_bits(62),
+            pos: Vec2::new(400.0, 0.0),
+            remaining: 2000.0,
+        };
+
+        // Unassigned miner picks the closer ore deposit
+        let auto_job = pick_miner_job(
+            Faction::Blue,
+            Vec2::ZERO,
+            &empty_inv,
+            &[smelter.clone()],
+            &[near_ore.clone(), far_ore.clone()],
+            &fog,
+            None,
+        );
+        assert!(matches!(auto_job, Some(WorkerBehavior::Mining(e)) if e == near_ore.entity));
+
+        // Miner assigned to `far_ore` strictly mines `far_ore`, ignoring `near_ore`
+        let assigned_job = pick_miner_job(
+            Faction::Blue,
+            Vec2::ZERO,
+            &empty_inv,
+            &[smelter],
+            &[near_ore, far_ore.clone()],
+            &fog,
+            Some(far_ore.entity),
+        );
+        assert!(matches!(assigned_job, Some(WorkerBehavior::Mining(e)) if e == far_ore.entity));
+    }
+
+    #[test]
+    fn recharge_drone_recharges_at_recharge_station_or_hub_never_power_plant() {
+        let cfg = GameConfig::load_from_disk();
+        let mut pp = mk_bldg(70, BuildingKind::PowerPlant, 0.0, 0.0, false);
+        pp.pos = Vec2::new(20.0, 0.0); // right next to Recharge Drone
+        let mut rc = mk_bldg(71, BuildingKind::RechargeStation, 0.0, 0.0, false);
+        rc.pos = Vec2::new(220.0, 0.0);
+        rc.power_eff = 1.0;
+        let hub = HubSnap {
+            entity: Entity::from_bits(72),
+            faction: Faction::Blue,
+            pos: Vec2::new(120.0, 0.0),
+            radius: 36.0,
+            metal: 100.0,
+            free_space: 500.0,
+            queued_metal_needed: 0.0,
+            is_paused: false,
+            ammo_amounts: HashMap::new(),
+        };
+
+        let mut low_power = Power::new(cfg.drones.recharge.max_power);
+        low_power.current = low_power.max * 0.45;
+        let speed = cfg.drones.recharge.speed;
+        let drain = cfg.drones.recharge.move_power_drain;
+        let mut claimed = HashSet::new();
+
+        let rc_e = rc.entity;
+        let hub_e = hub.entity;
+
+        // With PowerPlant + Hub + powered RechargeStation -> picks RechargeStation
+        let job_rc = pick_recharge_job(
+            Faction::Blue,
+            Vec2::ZERO,
+            &low_power,
+            speed,
+            drain,
+            &cfg,
+            &[pp.clone(), rc],
+            &[hub.clone()],
+            &[],
+            &mut claimed,
+        );
+        assert!(matches!(job_rc, Some(WorkerBehavior::SeekingRecharge(e)) if e == rc_e));
+
+        // With only PowerPlant + Hub (no RechargeStation) -> falls back to Hub, NEVER PowerPlant
+        let job_hub = pick_recharge_job(
+            Faction::Blue,
+            Vec2::ZERO,
+            &low_power,
+            speed,
+            drain,
+            &cfg,
+            &[pp.clone()],
+            &[hub],
+            &[],
+            &mut claimed,
+        );
+        assert!(matches!(job_hub, Some(WorkerBehavior::SeekingRecharge(e)) if e == hub_e));
+
+        // With ONLY PowerPlant (no RechargeStation, no Hub) -> returns None (never docks at PowerPlant)
+        let job_none = pick_recharge_job(
+            Faction::Blue,
+            Vec2::ZERO,
+            &low_power,
+            speed,
+            drain,
+            &cfg,
+            &[pp],
+            &[],
+            &[],
+            &mut claimed,
+        );
+        assert!(job_none.is_none());
+    }
+
+    #[test]
+    fn only_constructors_repair_and_demolish_buildings() {
+        let mut loaded_inv = Inventory::new(35.0);
+        loaded_inv.add_unfiltered(ResourceKind::Metal, 20.0);
+
+        let mut damaged_bldg = mk_bldg(80, BuildingKind::Smelter, 0.0, 60.0, false);
+        damaged_bldg.health = 150.0;
+        damaged_bldg.max_health = 320.0;
+
+        let mut demo_bldg = mk_bldg(81, BuildingKind::Warehouse, 0.0, 300.0, false);
+        demo_bldg.has_demo = true;
+
+        let mut claimed = HashSet::new();
+
+        // Repair Drone MUST ignore damaged buildings (unit-only repair)
+        let repair_drone_job = pick_repair_job(
+            Faction::Blue,
+            Vec2::ZERO,
+            &loaded_inv,
+            &[damaged_bldg.clone()],
+            &[],
+            &[],
+            &mut claimed,
+        );
+        assert!(
+            repair_drone_job.is_none(),
+            "Repair Drones must not repair buildings, got {:?}",
+            repair_drone_job
+        );
+
+        // Constructor Drone repairs damaged buildings
+        let ctor_repair = pick_constructor_job(
+            Faction::Blue,
+            Vec2::ZERO,
+            &loaded_inv,
+            &[damaged_bldg.clone()],
+            &[],
+            &[],
+            &mut claimed,
+        );
+        assert!(
+            matches!(ctor_repair, Some(WorkerBehavior::RepairingTarget(e)) if e == damaged_bldg.entity),
+            "Constructor Drone should repair damaged building, got {:?}",
+            ctor_repair
+        );
+
+        // Constructor Drone handles demolition orders
+        let ctor_demo = pick_constructor_job(
+            Faction::Blue,
+            Vec2::ZERO,
+            &loaded_inv,
+            &[demo_bldg.clone()],
+            &[],
+            &[],
+            &mut claimed,
+        );
+        assert!(
+            matches!(ctor_demo, Some(WorkerBehavior::Demolishing(e)) if e == demo_bldg.entity),
+            "Constructor Drone should demolish marked building, got {:?}",
+            ctor_demo
+        );
+    }
+
+    #[test]
+    fn hauler_ignores_disabled_unit_already_inside_repair_station_radius() {
+        let mut repair_st = mk_bldg(90, BuildingKind::RepairStation, 50.0, 70.0, false);
+        repair_st.pos = Vec2::new(100.0, 0.0);
+        repair_st.service_radius = 85.0;
+
+        let unit_at_station = UnitSnap {
+            entity: Entity::from_raw_u32(91).unwrap(),
+            faction: Faction::Blue,
+            kind: DroneKind::LightCombat,
+            pos: Vec2::new(148.0, 0.0), // 48u from Repair Station (< 85u service_radius!)
+            health_frac: 0.10,
+            health_tier: DamageTier::Heavy,
+            power_frac: 0.5,
+            is_carried: false,
+            ammo_kind: Some(ResourceKind::LightAmmo),
+            ammo_frac: 0.5,
+        };
+        let unit_in_field = UnitSnap {
+            entity: Entity::from_raw_u32(92).unwrap(),
+            faction: Faction::Blue,
+            kind: DroneKind::LightCombat,
+            pos: Vec2::new(500.0, 0.0), // far from Repair Station
+            health_frac: 0.10,
+            health_tier: DamageTier::Heavy,
+            power_frac: 0.5,
+            is_carried: false,
+            ammo_kind: Some(ResourceKind::LightAmmo),
+            ammo_frac: 0.5,
+        };
+
+        let mut claimed = HashSet::new();
+        // Unit already at Repair Station must NOT be re-picked up (no juggling!)
+        let job_none = pick_hauler_job(
+            Faction::Blue,
+            Vec2::new(150.0, 0.0),
+            &[repair_st.clone()],
+            &[unit_at_station.clone()],
+            &mut claimed,
+        );
+        assert!(
+            job_none.is_none(),
+            "Hauler should ignore disabled unit already inside Repair Station radius, got {:?}",
+            job_none
+        );
+
+        // Unit out in the field IS picked up
+        let job_field = pick_hauler_job(
+            Faction::Blue,
+            Vec2::new(150.0, 0.0),
+            &[repair_st],
+            &[unit_at_station, unit_in_field.clone()],
+            &mut claimed,
+        );
+        assert!(
+            matches!(job_field, Some(WorkerBehavior::FetchingDisabledUnit(e)) if e == unit_in_field.entity),
+            "Hauler should still pick up disabled units outside Repair Station radius, got {:?}",
+            job_field
         );
     }
 }

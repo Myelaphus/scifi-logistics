@@ -8,6 +8,7 @@ pub struct GameConfig {
     pub camera: CameraConfig,
     pub fog_of_war: FogConfig,
     pub territory: TerritoryConfig,
+    pub logistics: LogisticsConfig,
     pub power: PowerConfig,
     pub health: HealthConfig,
     pub buildings: BuildingsConfig,
@@ -17,10 +18,14 @@ pub struct GameConfig {
 }
 
 impl GameConfig {
-    pub fn load_from_disk() -> Self {
+    pub fn try_load_from_disk() -> Result<Self, String> {
         let raw = fs::read_to_string("config.toml")
-            .expect("Failed to read config.toml from working directory");
-        toml::from_str(&raw).expect("Failed to parse config.toml")
+            .map_err(|e| format!("Failed to read config.toml from working directory: {e}"))?;
+        toml::from_str(&raw).map_err(|e| format!("Failed to parse config.toml: {e}"))
+    }
+
+    pub fn load_from_disk() -> Self {
+        Self::try_load_from_disk().unwrap_or_else(|e| panic!("{e}"))
     }
 }
 
@@ -36,6 +41,7 @@ pub struct MapConfig {
     pub starting_ore_amount: f32,
     pub extra_ore_amount: f32,
     pub ore_deposit_radius: f32,
+    pub build_grid_size: f32,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -73,6 +79,14 @@ pub struct TerritoryConfig {
     pub retreat_duration: f32,
     pub trench_search_radius: f32,
     pub pocket_decay_time: f32,
+    pub envelop_curve_bow: f32,
+    pub envelop_normal_weight: f32,
+    pub envelop_max_stretch_mult: f32,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct LogisticsConfig {
+    pub transfer_rate: f32,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -82,6 +96,7 @@ pub struct PowerConfig {
     pub support_return_reserve_fraction: f32,
     pub hub_recharge_rate: f32,
     pub hub_service_radius: f32,
+    #[allow(dead_code)]
     pub power_plant_dock_charge_rate: f32,
 }
 
@@ -283,6 +298,8 @@ mod tests {
             assert!(DroneKind::FACTORY_BUILDABLE.contains(&fk));
             assert!(!DroneKind::HUB_BUILDABLE.contains(&fk));
         }
+        // Recharge Station must recharge faster than the Hub's emergency bay
+        assert!(cfg.buildings.recharge_station.recharge_rate > cfg.power.hub_recharge_rate);
         // Hauler size limits match design.txt L61-L66
         assert!(DroneKind::LightCombat.size_class() <= SizeClass::Medium);
         assert!(DroneKind::HeavyCombat.size_class() <= SizeClass::Medium);

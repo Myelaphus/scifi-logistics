@@ -1,0 +1,22 @@
+buildings have loading/unloading bays
+roads?
+grid-based movement?
+isometric camera?
+more resources
+    oil
+    methane?
+    wood
+more complicated supply chain
+    wood pulp
+    nitrocellulose
+    nitroglycerin
+    nitroguanidine
+    sulfuric acid
+    nitric acid
+    gunpowder
+    armor panel
+    explosives
+    battery
+train tracks
+trains
+artillery train cars

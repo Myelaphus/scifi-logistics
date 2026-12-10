@@ -14,6 +14,10 @@ pub enum FogCellState {
     Visible,
 }
 
+/// Marker for the world-space Fog of War overlay sprite.
+#[derive(Component)]
+pub struct FogOverlay;
+
 #[derive(Resource)]
 pub struct FogOfWar {
     pub cols: usize,
@@ -62,11 +66,24 @@ impl FogOfWar {
         self.state_at(faction, pos) != FogCellState::Unexplored
     }
 
-    pub fn reset(&mut self) {
-        self.blue.fill(FogCellState::Unexplored);
-        self.red.fill(FogCellState::Unexplored);
+    pub fn rebuild(&mut self, cfg: &GameConfig, images: &mut Assets<Image>) -> Handle<Image> {
+        let cell = cfg.fog_of_war.cell_size;
+        let cols = (cfg.map.width / cell).ceil() as usize;
+        let rows = (cfg.map.height / cell).ceil() as usize;
+        let total = cols * rows;
+
+        let handle = create_fog_image(cols, rows, images);
+        self.cols = cols;
+        self.rows = rows;
+        self.cell_size = cell;
+        self.map_width = cfg.map.width;
+        self.map_height = cfg.map.height;
+        self.blue = vec![FogCellState::Unexplored; total];
+        self.red = vec![FogCellState::Unexplored; total];
         self.blue_seen_buildings.clear();
         self.timer = 999.0;
+        self.overlay_image = handle.clone();
+        handle
     }
 
     fn grid_mut(&mut self, faction: Faction) -> &mut Vec<FogCellState> {
@@ -86,16 +103,8 @@ impl Plugin for FogPlugin {
     }
 }
 
-fn setup_fog_of_war(
-    mut commands: Commands,
-    cfg: Res<GameConfig>,
-    mut images: ResMut<Assets<Image>>,
-) {
-    let cell = cfg.fog_of_war.cell_size;
-    let cols = (cfg.map.width / cell).ceil() as usize;
-    let rows = (cfg.map.height / cell).ceil() as usize;
+fn create_fog_image(cols: usize, rows: usize, images: &mut Assets<Image>) -> Handle<Image> {
     let total = cols * rows;
-
     let mut data = vec![0u8; total * 4];
     for px in data.chunks_exact_mut(4) {
         px[0] = 16;
@@ -115,9 +124,22 @@ fn setup_fog_of_war(
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
     );
-    let handle = images.add(image);
+    images.add(image)
+}
+
+fn setup_fog_of_war(
+    mut commands: Commands,
+    cfg: Res<GameConfig>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let cell = cfg.fog_of_war.cell_size;
+    let cols = (cfg.map.width / cell).ceil() as usize;
+    let rows = (cfg.map.height / cell).ceil() as usize;
+    let total = cols * rows;
+    let handle = create_fog_image(cols, rows, &mut images);
 
     commands.spawn((
+        FogOverlay,
         Sprite {
             image: handle.clone(),
             custom_size: Some(Vec2::new(cfg.map.width, cfg.map.height)),

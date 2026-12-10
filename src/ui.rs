@@ -5,10 +5,13 @@ use bevy::prelude::*;
 
 use crate::config::GameConfig;
 use crate::enemy_ai::EnemyAiState;
-use crate::fog::FogOfWar;
+use crate::fog::{FogOfWar, FogOverlay};
 use crate::map::{
-    overlaps_any_obstacle, spawn_construction_site, spawn_initial_match_entities, MatchEntity,
+    compute_trench_line, effective_start_x_offset, is_trench_cell_blocked, overlaps_any_obstacle,
+    snap_to_build_grid, spawn_construction_site, spawn_construction_site_with_rotation,
+    spawn_initial_match_entities, CameraZoomTarget, MapGround, MatchEntity,
 };
+use crate::nav::NavGrid;
 use crate::power::PowerSummary;
 use crate::territory::TerritoryState;
 use crate::types::*;
@@ -19,6 +22,8 @@ impl Plugin for UiPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SelectionUiTracker>()
             .init_resource::<PendingUiActions>()
+            .init_resource::<MatchRestartRequest>()
+            .init_resource::<MatchClock>()
             .add_systems(Startup, setup_hud_ui)
             .add_systems(
                 Update,
@@ -29,6 +34,7 @@ impl Plugin for UiPlugin {
                     handle_hotkeys,
                     handle_world_mouse_input,
                     process_pending_ui_actions,
+                    handle_match_restart,
                     update_top_hud_text,
                     sync_selection_panel,
                     sync_victory_banner,
@@ -36,6 +42,38 @@ impl Plugin for UiPlugin {
                     .chain(),
             );
     }
+}
+
+#[derive(Resource, Default)]
+pub struct MatchRestartRequest {
+    pub requested: bool,
+    /// When true, reloads `config.toml` from disk before rebuilding the match world.
+    pub reload_config_from_disk: bool,
+}
+
+#[derive(Resource, Default)]
+pub struct MatchClock {
+    pub elapsed_secs: f64,
+}
+
+impl MatchClock {
+    pub fn formatted(&self) -> String {
+        let total = self.elapsed_secs.max(0.0) as u64;
+        let hours = total / 3600;
+        let mins = (total % 3600) / 60;
+        let secs = total % 60;
+        if hours > 0 {
+            format!("{}:{:02}:{:02}", hours, mins, secs)
+        } else {
+            format!("{:02}:{:02}", mins, secs)
+        }
+    }
+}
+
+#[derive(Component)]
+struct BuildToolbarLabel {
+    hotkey: usize,
+    kind: BuildingKind,
 }
 
 #[derive(Resource, Default)]
@@ -79,6 +117,7 @@ enum UiAction {
     QueueHubDrone(DroneKind),
     CancelHubLast,
     ClearHubQueue,
+    SetPerimeterFormation(PerimeterFormation),
     SetDroneFactory(Option<DroneKind>),
     SetAmmoFactory(ResourceKind),
     ToggleBuildingPause,
@@ -90,6 +129,8 @@ enum UiAction {
     StartAssignTransport,
     SetTransportFocus(TransportFocus),
     ClearTransportAssignment,
+    StartAssignMiner,
+    ClearMinerAssignment,
     QueueDemolition,
     CancelConstruction,
 }
@@ -181,7 +222,28 @@ fn setup_hud_ui(mut commands: Commands, cfg: Res<GameConfig>) {
                 let hotkey = if idx == 9 { 0 } else { idx + 1 };
                 let cost = kind.stats(&cfg).metal_cost as i32;
                 let label = format!("[{}] {} ({}m)", hotkey, kind.short_tag(), cost);
-                spawn_small_button(bar, &label, UiAction::SelectBuild(kind));
+                let bg = Color::srgb(0.18, 0.22, 0.30);
+                bar.spawn((
+                    UiAction::SelectBuild(kind),
+                    ButtonBaseColor(bg),
+                    Hovered::default(),
+                    Node {
+                        padding: UiRect::axes(Val::Px(7.0), Val::Px(4.0)),
+                        ..default()
+                    },
+                    BackgroundColor(bg),
+                ))
+                .with_children(|b| {
+                    b.spawn((
+                        BuildToolbarLabel { hotkey, kind },
+                        Text::new(label),
+                        TextFont {
+                            font_size: FontSize::Px(11.5),
+                            ..default()
+                        },
+                        TextColor(Color::WHITE),
+                    ));
+                });
             }
             spawn_small_button(bar, "[Esc] Cancel", UiAction::CancelPlacement);
         });
@@ -335,7 +397,9 @@ fn handle_hotkeys(
 ) {
     if keys.just_pressed(KeyCode::Escape) {
         control.placing = None;
+        control.trench_start = None;
         control.assigning_transport = None;
+        control.assigning_miner = None;
     }
     if keys.just_pressed(KeyCode::Space) {
         sim.paused = !sim.paused;
@@ -365,6 +429,9 @@ fn handle_hotkeys(
     for (kc, kind) in build_keys {
         if keys.just_pressed(kc) {
             control.placing = Some(kind);
+            control.trench_start = None;
+            control.assigning_transport = None;
+            control.assigning_miner = None;
         }
     }
 }
@@ -379,9 +446,12 @@ fn handle_world_mouse_input(
     mut control: ResMut<PlayerControl>,
     mut queue_counter: ResMut<BuildQueueCounter>,
     mut hubs_q: Query<(Entity, &Faction, &Transform, &BodyRadius, &mut HubState), With<Drone>>,
-    bldgs_q: Query<(Entity, &Faction, &Transform, &BodyRadius), With<Building>>,
-    sites_q: Query<(Entity, &Faction, &Transform, &BodyRadius), With<ConstructionSite>>,
-    drones_q: Query<(Entity, &Faction, &Transform, &BodyRadius), (With<Drone>, Without<HubState>)>,
+    bldgs_q: Query<(Entity, &Faction, &Building, &Transform, &BodyRadius)>,
+    sites_q: Query<(Entity, &Faction, &ConstructionSite, &Transform, &BodyRadius)>,
+    mut drones_q: Query<
+        (Entity, &Faction, &Transform, &BodyRadius, Option<&mut WorkerTask>),
+        (With<Drone>, Without<HubState>),
+    >,
     ores_q: Query<(Entity, &Transform, &BodyRadius), With<OreDeposit>>,
 ) {
     if control.pointer_over_ui {
@@ -391,11 +461,111 @@ fn handle_world_mouse_input(
         return;
     };
 
-    // Right click: cancel placement/assignment OR move selected Blue Hub (vehicle mode)
+    // Interactive Trench drawing controls:
+    // - Left-click once: start trench at snapped grid cell
+    // - Move cursor: extends trench live from start to cursor
+    // - Left-click again: finalize trench shape (spawning sites for each valid segment)
+    // - Right-click in between: cancel active trench (or exit trench placement)
+    if control.placing == Some(BuildingKind::Trench) {
+        let snapped = snap_to_build_grid(wpos, &cfg);
+        if mouse.just_pressed(MouseButton::Right) {
+            if control.trench_start.is_some() {
+                control.trench_start = None;
+            } else {
+                control.placing = None;
+            }
+            return;
+        }
+        if mouse.just_pressed(MouseButton::Left) {
+            if let Some(start) = control.trench_start.take() {
+                let solid_obstacles: Vec<(Vec2, f32)> = ores_q
+                    .iter()
+                    .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+                    .chain(bldgs_q.iter().filter_map(|(_, _, b, tf, br)| {
+                        if b.kind != BuildingKind::Trench {
+                            Some((tf.translation.truncate(), br.0))
+                        } else {
+                            None
+                        }
+                    }))
+                    .chain(sites_q.iter().filter_map(|(_, _, s, tf, br)| {
+                        if s.kind != BuildingKind::Trench {
+                            Some((tf.translation.truncate(), br.0))
+                        } else {
+                            None
+                        }
+                    }))
+                    .chain(hubs_q.iter().filter_map(|(_, _, tf, br, hs)| {
+                        if hs.mode == HubMode::Building {
+                            Some((tf.translation.truncate(), br.0))
+                        } else {
+                            None
+                        }
+                    }))
+                    .collect();
+
+                let mut existing_trenches: Vec<Vec2> = bldgs_q
+                    .iter()
+                    .filter_map(|(_, _, b, tf, _)| {
+                        if b.kind == BuildingKind::Trench {
+                            Some(tf.translation.truncate())
+                        } else {
+                            None
+                        }
+                    })
+                    .chain(sites_q.iter().filter_map(|(_, _, s, tf, _)| {
+                        if s.kind == BuildingKind::Trench {
+                            Some(tf.translation.truncate())
+                        } else {
+                            None
+                        }
+                    }))
+                    .collect();
+
+                let cells = compute_trench_line(start, snapped, &cfg);
+                for (cpos, rot) in cells {
+                    if !is_trench_cell_blocked(
+                        cpos,
+                        &cfg,
+                        solid_obstacles.iter().copied(),
+                        existing_trenches.iter().copied(),
+                    ) {
+                        spawn_construction_site_with_rotation(
+                            &mut commands,
+                            &cfg,
+                            &assets,
+                            &mut queue_counter,
+                            Faction::Blue,
+                            BuildingKind::Trench,
+                            cpos,
+                            rot,
+                        );
+                        existing_trenches.push(cpos);
+                    }
+                }
+                let keep_placing =
+                    keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+                if !keep_placing {
+                    control.placing = None;
+                }
+            } else {
+                control.trench_start = Some(snapped);
+            }
+            return;
+        }
+        return;
+    }
+
+    // Right click: cancel non-trench placement/assignment OR move selected Blue Hub (vehicle mode)
     if mouse.just_pressed(MouseButton::Right) {
-        if control.placing.is_some() || control.assigning_transport.is_some() {
+        if control.placing.is_some()
+            || control.assigning_transport.is_some()
+            || control.assigning_miner.is_some()
+        {
             control.placing = None;
+            control.trench_start = None;
             control.assigning_transport = None;
+            control.assigning_miner = None;
             return;
         }
         if let Some(sel) = control.selected {
@@ -408,12 +578,12 @@ fn handle_world_mouse_input(
         return;
     }
 
-    // Left click: assign transport, place queued structure, OR select Blue entity
+    // Left click: assign transport, place grid-snapped structure, OR select Blue entity
     if mouse.just_pressed(MouseButton::Left) {
         if let Some(transport_e) = control.assigning_transport {
             // Find clicked Blue building or deployed Blue Hub
             let mut best_target: Option<(Entity, f32)> = None;
-            for (e, f, tf, br) in bldgs_q.iter() {
+            for (e, f, _, tf, br) in bldgs_q.iter() {
                 if *f == Faction::Blue {
                     let d = tf.translation.truncate().distance(wpos);
                     if d <= br.0 + 12.0 && best_target.is_none_or(|b| d < b.1) {
@@ -440,19 +610,46 @@ fn handle_world_mouse_input(
             return;
         }
 
+        if let Some(miner_e) = control.assigning_miner {
+            let mut best_ore: Option<(Entity, f32)> = None;
+            for (e, tf, br) in ores_q.iter() {
+                let opos = tf.translation.truncate();
+                if fog.is_revealed(Faction::Blue, opos) {
+                    let d = opos.distance(wpos);
+                    if d <= br.0 + 14.0 && best_ore.is_none_or(|b| d < b.1) {
+                        best_ore = Some((e, d));
+                    }
+                }
+            }
+            if let Some((target_ore, _)) = best_ore {
+                commands.entity(miner_e).insert(MinerAssignment {
+                    ore_deposit: target_ore,
+                });
+                if let Ok((_, _, _, _, Some(mut wt))) = drones_q.get_mut(miner_e) {
+                    if matches!(wt.state, WorkerBehavior::Mining(_)) {
+                        wt.state = WorkerBehavior::Idle;
+                    }
+                }
+                control.assigning_miner = None;
+                control.selected = Some(miner_e);
+            }
+            return;
+        }
+
         if let Some(kind) = control.placing {
+            let snapped = snap_to_build_grid(wpos, &cfg);
             let obstacles = ores_q
                 .iter()
                 .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
                 .chain(
                     bldgs_q
                         .iter()
-                        .map(|(_, _, tf, br)| (tf.translation.truncate(), br.0)),
+                        .map(|(_, _, _, tf, br)| (tf.translation.truncate(), br.0)),
                 )
                 .chain(
                     sites_q
                         .iter()
-                        .map(|(_, _, tf, br)| (tf.translation.truncate(), br.0)),
+                        .map(|(_, _, _, tf, br)| (tf.translation.truncate(), br.0)),
                 )
                 .chain(hubs_q.iter().filter_map(|(_, _, tf, br, hs)| {
                     if hs.mode == HubMode::Building {
@@ -461,7 +658,7 @@ fn handle_world_mouse_input(
                         None
                     }
                 }));
-            let blocked = overlaps_any_obstacle(wpos, kind.stats(&cfg).radius, obstacles);
+            let blocked = overlaps_any_obstacle(snapped, kind.stats(&cfg).radius, obstacles);
             if blocked {
                 return;
             }
@@ -472,7 +669,7 @@ fn handle_world_mouse_input(
                 &mut queue_counter,
                 Faction::Blue,
                 kind,
-                wpos,
+                snapped,
             );
             let keep_placing = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
             if !keep_placing {
@@ -495,17 +692,17 @@ fn handle_world_mouse_input(
                 consider(e, tf.translation.truncate(), br.0);
             }
         }
-        for (e, f, tf, br) in bldgs_q.iter() {
+        for (e, f, _, tf, br) in bldgs_q.iter() {
             if *f == Faction::Blue {
                 consider(e, tf.translation.truncate(), br.0);
             }
         }
-        for (e, f, tf, br) in sites_q.iter() {
+        for (e, f, _, tf, br) in sites_q.iter() {
             if *f == Faction::Blue {
                 consider(e, tf.translation.truncate(), br.0);
             }
         }
-        for (e, f, tf, br) in drones_q.iter() {
+        for (e, f, tf, br, _) in drones_q.iter() {
             if *f == Faction::Blue {
                 consider(e, tf.translation.truncate(), br.0);
             }
@@ -524,20 +721,16 @@ fn handle_world_mouse_input(
 #[derive(SystemParam)]
 struct UiWorldState<'w> {
     cfg: Res<'w, GameConfig>,
-    assets: Res<'w, VisualAssets>,
     control: ResMut<'w, PlayerControl>,
     sim: ResMut<'w, SimSpeed>,
     fog: ResMut<'w, FogOfWar>,
     territory: ResMut<'w, TerritoryState>,
-    ai: ResMut<'w, EnemyAiState>,
-    outcome: ResMut<'w, MatchOutcome>,
-    queue_counter: ResMut<'w, BuildQueueCounter>,
+    restart: ResMut<'w, MatchRestartRequest>,
     tracker: ResMut<'w, SelectionUiTracker>,
 }
 
 #[derive(SystemParam)]
 struct UiEntityQueries<'w, 's> {
-    match_entities_q: Query<'w, 's, Entity, With<MatchEntity>>,
     hubs_q: Query<'w, 's, (Entity, &'static Transform, &'static BodyRadius, &'static mut HubState)>,
     ores_q: Query<'w, 's, &'static Transform, With<OreDeposit>>,
     df_q: Query<'w, 's, &'static mut DroneFactoryState>,
@@ -562,18 +755,21 @@ fn process_pending_ui_actions(
         return;
     }
     let actions: Vec<UiAction> = pending.queue.drain(..).collect();
-    let mut trigger_restart = false;
 
     for action in actions {
         state.tracker.last_signature = u64::MAX; // force selection panel refresh
         match action {
             UiAction::SelectBuild(kind) => {
                 state.control.assigning_transport = None;
+                state.control.assigning_miner = None;
+                state.control.trench_start = None;
                 state.control.placing = Some(kind);
             }
             UiAction::CancelPlacement => {
                 state.control.placing = None;
+                state.control.trench_start = None;
                 state.control.assigning_transport = None;
+                state.control.assigning_miner = None;
             }
             UiAction::TogglePause => {
                 state.sim.paused = !state.sim.paused;
@@ -592,7 +788,8 @@ fn process_pending_ui_actions(
                 state.fog.timer = 999.0;
             }
             UiAction::RestartMatch => {
-                trigger_restart = true;
+                state.restart.requested = true;
+                state.restart.reload_config_from_disk = true;
             }
             UiAction::DeployHub => {
                 if let Some(sel) = state.control.selected {
@@ -657,6 +854,14 @@ fn process_pending_ui_actions(
                     }
                 }
             }
+            UiAction::SetPerimeterFormation(formation) => {
+                state.territory.blue_front.formation = formation;
+                if formation == PerimeterFormation::Envelop {
+                    // Clear so `update_territory_and_frontline` initializes the shallow curve
+                    // sized to Blue's actual armed Light Combat count on the next tick.
+                    state.territory.blue_front.envelop_nodes.clear();
+                }
+            }
             UiAction::SetDroneFactory(opt) => {
                 if let Some(sel) = state.control.selected {
                     if let Ok(mut df) = queries.df_q.get_mut(sel) {
@@ -716,6 +921,7 @@ fn process_pending_ui_actions(
             UiAction::StartAssignTransport => {
                 if let Some(sel) = state.control.selected {
                     state.control.placing = None;
+                    state.control.assigning_miner = None;
                     state.control.assigning_transport = Some(sel);
                 }
             }
@@ -741,6 +947,19 @@ fn process_pending_ui_actions(
                     state.control.assigning_transport = None;
                 }
             }
+            UiAction::StartAssignMiner => {
+                if let Some(sel) = state.control.selected {
+                    state.control.placing = None;
+                    state.control.assigning_transport = None;
+                    state.control.assigning_miner = Some(sel);
+                }
+            }
+            UiAction::ClearMinerAssignment => {
+                if let Some(sel) = state.control.selected {
+                    commands.entity(sel).remove::<MinerAssignment>();
+                    state.control.assigning_miner = None;
+                }
+            }
             UiAction::QueueDemolition => {
                 if let Some(sel) = state.control.selected {
                     if queries.bldgs_q.get(sel).is_ok() {
@@ -761,27 +980,117 @@ fn process_pending_ui_actions(
             }
         }
     }
+}
 
-    if trigger_restart {
-        for e in queries.match_entities_q.iter() {
-            commands.entity(e).despawn();
-        }
-        state.control.selected = None;
-        state.control.placing = None;
-        state.control.assigning_transport = None;
-        state.fog.reset();
-        state.territory.reset();
-        state.ai.timer = 0.0;
-        state.ai.elapsed = 0.0;
-        state.queue_counter.next_order = 0;
-        *state.outcome = MatchOutcome::Playing;
-        state.sim.paused = false;
-        spawn_initial_match_entities(&mut commands, &state.cfg, &state.assets);
+#[derive(SystemParam)]
+struct RestartResources<'w> {
+    restart: ResMut<'w, MatchRestartRequest>,
+    cfg: ResMut<'w, GameConfig>,
+    assets: Res<'w, VisualAssets>,
+    control: ResMut<'w, PlayerControl>,
+    sim: ResMut<'w, SimSpeed>,
+    fog: ResMut<'w, FogOfWar>,
+    territory: ResMut<'w, TerritoryState>,
+    nav: ResMut<'w, NavGrid>,
+    power: ResMut<'w, PowerSummary>,
+    ai: ResMut<'w, EnemyAiState>,
+    outcome: ResMut<'w, MatchOutcome>,
+    queue_counter: ResMut<'w, BuildQueueCounter>,
+    tracker: ResMut<'w, SelectionUiTracker>,
+    meshes: ResMut<'w, Assets<Mesh>>,
+    materials: ResMut<'w, Assets<ColorMaterial>>,
+    images: ResMut<'w, Assets<Image>>,
+}
+
+fn handle_match_restart(
+    mut commands: Commands,
+    mut res: RestartResources,
+    mut clock: ResMut<MatchClock>,
+    match_entities_q: Query<Entity, With<MatchEntity>>,
+    mut fog_overlay_q: Query<&mut Sprite, With<FogOverlay>>,
+    mut ground_q: Query<(&mut Mesh2d, &mut MeshMaterial2d<ColorMaterial>), With<MapGround>>,
+    mut cam_q: Query<(&mut Transform, &mut CameraZoomTarget, &mut Projection), With<Camera2d>>,
+    mut build_labels_q: Query<(&BuildToolbarLabel, &mut Text)>,
+) {
+    if !res.restart.requested {
+        return;
     }
+    let reload_disk = res.restart.reload_config_from_disk;
+    res.restart.requested = false;
+    res.restart.reload_config_from_disk = false;
+
+    if reload_disk {
+        match GameConfig::try_load_from_disk() {
+            Ok(reloaded) => {
+                *res.cfg = reloaded;
+            }
+            Err(err) => {
+                warn!("Failed to reload config.toml on restart (keeping current config): {err}");
+            }
+        }
+    }
+
+    for e in match_entities_q.iter() {
+        commands.entity(e).despawn();
+    }
+
+    res.control.selected = None;
+    res.control.placing = None;
+    res.control.trench_start = None;
+    res.control.assigning_transport = None;
+    res.control.assigning_miner = None;
+    res.tracker.last_signature = u64::MAX;
+
+    // Rebuild all world-size-dependent grids & overlays from the active GameConfig
+    let new_fog_img = res.fog.rebuild(&res.cfg, &mut res.images);
+    for mut sprite in fog_overlay_q.iter_mut() {
+        sprite.image = new_fog_img.clone();
+        sprite.custom_size = Some(Vec2::new(res.cfg.map.width, res.cfg.map.height));
+    }
+    res.territory.rebuild(&res.cfg);
+    *res.nav = NavGrid::new(&res.cfg);
+
+    // Resize & recolor ground plane
+    let [r, g, b] = res.cfg.map.ground_color;
+    for (mut mesh, mut mat) in ground_q.iter_mut() {
+        mesh.0 = res
+            .meshes
+            .add(Rectangle::new(res.cfg.map.width, res.cfg.map.height));
+        mat.0 = res.materials.add(Color::srgb(r, g, b));
+    }
+
+    // Re-center camera on Blue's starting Hub with configured initial zoom
+    let start_x = effective_start_x_offset(&res.cfg);
+    for (mut tf, mut zoom_target, mut proj) in cam_q.iter_mut() {
+        tf.translation.x = -start_x + 120.0;
+        tf.translation.y = 0.0;
+        zoom_target.target_scale = res.cfg.camera.initial_zoom;
+        if let Projection::Orthographic(ref mut ortho) = *proj {
+            ortho.scale = res.cfg.camera.initial_zoom;
+        }
+    }
+
+    // Refresh build toolbar button cost labels in case costs changed in config.toml
+    for (lbl, mut text) in build_labels_q.iter_mut() {
+        let cost = lbl.kind.stats(&res.cfg).metal_cost as i32;
+        **text = format!("[{}] {} ({}m)", lbl.hotkey, lbl.kind.short_tag(), cost);
+    }
+
+    *res.power = PowerSummary::default();
+    *res.ai = EnemyAiState::default();
+    res.queue_counter.next_order = 0;
+    *res.outcome = MatchOutcome::Playing;
+    res.sim.paused = false;
+    clock.elapsed_secs = 0.0;
+
+    spawn_initial_match_entities(&mut commands, &res.cfg, &res.assets);
 }
 
 fn update_top_hud_text(
+    time: Res<Time>,
     sim: Res<SimSpeed>,
+    outcome: Res<MatchOutcome>,
+    mut clock: ResMut<MatchClock>,
     fog: Res<FogOfWar>,
     power: Res<PowerSummary>,
     control: Res<PlayerControl>,
@@ -790,6 +1099,10 @@ fn update_top_hud_text(
     inv_q: Query<(&Faction, &Inventory)>,
     drones_q: Query<(&Faction, &Drone, &Health)>,
 ) {
+    if !sim.paused && *outcome == MatchOutcome::Playing {
+        clock.elapsed_secs += (time.delta_secs() * sim.multiplier) as f64;
+    }
+
     let Ok(mut text) = text_q.single_mut() else {
         return;
     };
@@ -833,10 +1146,18 @@ fn update_top_hud_text(
     let fog_tag = if fog.debug_reveal_all { "LIFTED" } else { "ON" };
     let place_tag = if control.assigning_transport.is_some() {
         " | ASSIGN TRANSPORT: Click a friendly building (Esc/RMB cancel)".to_string()
+    } else if control.assigning_miner.is_some() {
+        " | ASSIGN MINER: Click a revealed Ore Deposit (Esc/RMB cancel)".to_string()
+    } else if control.placing == Some(BuildingKind::Trench) {
+        if control.trench_start.is_some() {
+            " | TRENCH: Move to extend, LMB finalize, RMB cancel".to_string()
+        } else {
+            " | TRENCH: LMB start, RMB/Esc cancel".to_string()
+        }
     } else {
         control
             .placing
-            .map(|k| format!(" | PLACING: {}", k.label()))
+            .map(|k| format!(" | PLACING: {} (Grid)", k.label()))
             .unwrap_or_default()
     };
 
@@ -846,8 +1167,10 @@ fn update_top_hud_text(
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
 
+    let time_tag = clock.formatted();
+
     text.0 = format!(
-        "BLUE | Metal: {:.0}  Ore: {:.0}  Ammo(L/LS/ES): {:.0}/{:.0}/{:.0} | Power: {:.0}/{:.0} | Drones W:{} L:{} H:{} A:{} | {} | FoW: {} | FPS: {:.0}{}",
+        "BLUE | Metal: {:.0}  Ore: {:.0}  Ammo(L/LS/ES): {:.0}/{:.0}/{:.0} | Power: {:.0}/{:.0} | Drones W:{} L:{} H:{} A:{} | {} | FoW: {} | FPS: {:.0} | Time: {}{}",
         metal,
         ore,
         l_ammo,
@@ -862,6 +1185,7 @@ fn update_top_hud_text(
         mode_tag,
         fog_tag,
         fps,
+        time_tag,
         place_tag,
     );
 }
@@ -871,6 +1195,7 @@ fn sync_selection_panel(
     time: Res<Time>,
     cfg: Res<GameConfig>,
     control: Res<PlayerControl>,
+    territory: Res<TerritoryState>,
     mut tracker: ResMut<SelectionUiTracker>,
     mut header_q: Query<&mut Text, (With<SelectionHeaderText>, Without<SelectionBodyText>)>,
     mut body_q: Query<&mut Text, (With<SelectionBodyText>, Without<SelectionHeaderText>)>,
@@ -913,6 +1238,7 @@ fn sync_selection_panel(
             Option<&CombatUnit>,
             Option<&WorkerTask>,
             Option<&TransportAssignment>,
+            Option<&MinerAssignment>,
         ),
         Without<HubState>,
     >,
@@ -964,6 +1290,7 @@ fn sync_selection_panel(
                     + (hs.build_queue.len() as u64) * 3
                     + (blocked as u64) * 997
                     + (hp.0 as u64) * 4099
+                    + (territory.blue_front.formation as u64) * 8191
             } else if let Ok((_, _, b, _, _, inv, df, af, park, demo, _, bp)) = bldg_q.get(e) {
                 let mut s = 1000 + b.kind as u64;
                 if let Some(d) = df {
@@ -995,7 +1322,7 @@ fn sync_selection_panel(
                 s
             } else if site_q.get(e).is_ok() {
                 2000
-            } else if let Ok((d, _, _, inv, c, _, assign)) = drone_q.get(e) {
+            } else if let Ok((d, _, _, inv, c, _, assign, miner_assign)) = drone_q.get(e) {
                 let mut s = 3000 + d.kind as u64;
                 if d.kind == DroneKind::Ammo {
                     let mask = ResourceKind::ACTIVE_AMMO_TYPES
@@ -1010,8 +1337,14 @@ fn sync_selection_panel(
                 if let Some(a) = assign {
                     s = s.wrapping_mul(31) ^ (a.building.to_bits() ^ ((a.focus as u64) << 40));
                 }
+                if let Some(ma) = miner_assign {
+                    s = s.wrapping_mul(31) ^ ma.ore_deposit.to_bits();
+                }
                 if control.assigning_transport == Some(e) {
                     s ^= 0xCAFE;
+                }
+                if control.assigning_miner == Some(e) {
+                    s ^= 0xF00D;
                 }
                 s
             } else if ores_q.get(e).is_ok() {
@@ -1039,8 +1372,30 @@ fn sync_selection_panel(
     }
 
     let Some(entity) = sel else {
-        header.0 = "No Selection".into();
-        body.0 = "Click Blue Hub, building, Ammo Drone, or Artillery.\nRight-click to move Hub (Vehicle mode).\nKeys 1-0: Queue structures & trenches (Shift: multi).".into();
+        if let Some(kind) = control.placing {
+            header.0 = format!("Placing: {}", kind.label());
+            if kind == BuildingKind::Trench {
+                if let (Some(start), Some(cur)) = (control.trench_start, control.cursor_world) {
+                    let cells = compute_trench_line(start, cur, &cfg);
+                    let cost = cells.len() as f32 * cfg.buildings.trench.metal_cost;
+                    body.0 = format!(
+                        "Extending trench: {} segments ({:.0}m total)\nMove cursor to extend.\nLeft-click to finalize | Right-click to cancel.",
+                        cells.len(),
+                        cost
+                    );
+                } else {
+                    body.0 = "Left-click to start trench on grid.\nMove cursor to extend, then left-click to finalize.\nRight-click or Esc to cancel.".into();
+                }
+            } else {
+                body.0 = format!(
+                    "Cost: {:.0} Metal (grid-snapped)\nLeft-click to place (Shift: multi).\nRight-click or Esc to cancel.",
+                    kind.stats(&cfg).metal_cost
+                );
+            }
+        } else {
+            header.0 = "No Selection".into();
+            body.0 = "Click Blue Hub, building, Ammo Drone, or Artillery.\nRight-click to move Hub (Vehicle mode).\nKeys 1-9: Structures | Key 0: Trench (Left-click draw).".into();
+        }
         return;
     };
 
@@ -1075,6 +1430,10 @@ fn sync_selection_panel(
             lines.push_str("\nCannot deploy: Area obstructed");
         }
         if hub.mode == HubMode::Building {
+            lines.push_str(&format!(
+                "\nFormation: {}",
+                territory.blue_front.formation.label()
+            ));
             if let Some(&front) = hub.build_queue.front() {
                 let total_t = (front.stats(&cfg).build_time * cfg.drones.hub.hub_build_time_mult)
                     .max(0.1);
@@ -1115,6 +1474,28 @@ fn sync_selection_panel(
                         "Pause Production"
                     };
                     spawn_styled_button(a, pause_lbl, UiAction::ToggleBuildingPause, hub_paused.0);
+                    // Perimeter Formation section
+                    a.spawn((
+                        Node {
+                            width: Val::Percent(100.0),
+                            margin: UiRect::top(Val::Px(4.0)),
+                            ..default()
+                        },
+                        Text::new("Perimeter Formation:"),
+                        TextFont {
+                            font_size: FontSize::Px(11.5),
+                            ..default()
+                        },
+                        TextColor(Color::srgb(0.68, 0.82, 0.96)),
+                    ));
+                    for &fmt in &PerimeterFormation::ALL {
+                        spawn_styled_button(
+                            a,
+                            fmt.label(),
+                            UiAction::SetPerimeterFormation(fmt),
+                            territory.blue_front.formation == fmt,
+                        );
+                    }
                 }
             });
         }
@@ -1316,7 +1697,7 @@ fn sync_selection_panel(
     }
 
     // Other Drone (Ammo Drone, Artillery, Combat, Workers)
-    if let Ok((drone, health, power, inv, combat, worker, assign)) = drone_q.get(entity) {
+    if let Ok((drone, health, power, inv, combat, worker, assign, miner_assign)) = drone_q.get(entity) {
         header.0 = drone.kind.label().to_string();
         let mut lines = format!(
             "HP: {:.0}/{:.0} ({})\nPower: {:.0}/{:.0}{}",
@@ -1363,6 +1744,20 @@ fn sync_selection_panel(
                 lines.push_str("\nAssigned: Auto (All Jobs)");
             }
         }
+        if drone.kind == DroneKind::Miner {
+            if let Some(ma) = miner_assign {
+                if let Ok((_, ore)) = ores_q.get(ma.ore_deposit) {
+                    lines.push_str(&format!(
+                        "\nAssigned: Ore Deposit ({:.0} rem)",
+                        ore.remaining
+                    ));
+                } else {
+                    lines.push_str("\nAssigned: Ore Deposit (Depleted)");
+                }
+            } else {
+                lines.push_str("\nAssigned: Auto (Nearest Ore)");
+            }
+        }
         if let Some(wt) = worker {
             lines.push_str(&format!("\nTask: {:?}", wt.state));
         }
@@ -1395,6 +1790,23 @@ fn sync_selection_panel(
                             a,
                             "Clear Assignment",
                             UiAction::ClearTransportAssignment,
+                            false,
+                        );
+                    }
+                }
+                if drone.kind == DroneKind::Miner {
+                    let picking = control.assigning_miner == Some(entity);
+                    let lbl = if picking {
+                        "Click Ore Deposit..."
+                    } else {
+                        "Assign Ore Deposit"
+                    };
+                    spawn_styled_button(a, lbl, UiAction::StartAssignMiner, picking);
+                    if miner_assign.is_some() {
+                        spawn_styled_button(
+                            a,
+                            "Clear Assignment",
+                            UiAction::ClearMinerAssignment,
                             false,
                         );
                     }

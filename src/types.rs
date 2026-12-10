@@ -627,6 +627,7 @@ pub struct ConstructionSite {
     pub metal_delivered: f32,
     pub work_done: f32,
     pub work_required: f32,
+    pub rotation: f32,
 }
 
 #[derive(Component, Clone, Debug)]
@@ -669,6 +670,12 @@ impl TransportFocus {
 pub struct TransportAssignment {
     pub building: Entity,
     pub focus: TransportFocus,
+}
+
+/// Optional manual assignment pinning a Miner Drone to a specific OreDeposit.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct MinerAssignment {
+    pub ore_deposit: Entity,
 }
 
 #[derive(Component, Clone, Debug)]
@@ -826,7 +833,6 @@ pub enum WorkerBehavior {
         resource: ResourceKind,
     },
     // Recharge drone
-    DockingPowerPlant(Entity),
     RechargingUnit(Entity),
     // Repair drone
     RefillingRepairMetal(Entity),
@@ -945,13 +951,45 @@ impl Default for SimSpeed {
     }
 }
 
+/// Perimeter shape used by a faction's combat drones around its Hub.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum PerimeterFormation {
+    #[default]
+    Circle,
+    /// Half-circle (180 degrees) facing the enemy base.
+    Arc,
+    /// Shallow deformable front whose unobstructed wings continue advancing and curling
+    /// inward around a stalled enemy center (emergent envelopment).
+    Envelop,
+}
+
+impl PerimeterFormation {
+    pub const ALL: [PerimeterFormation; 3] = [
+        PerimeterFormation::Circle,
+        PerimeterFormation::Arc,
+        PerimeterFormation::Envelop,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Circle => "Circle",
+            Self::Arc => "Arc (Front)",
+            Self::Envelop => "Envelop",
+        }
+    }
+}
+
 /// Resource tracking what the player has selected and whether they are placing a building.
 #[derive(Resource, Default)]
 pub struct PlayerControl {
     pub selected: Option<Entity>,
     pub placing: Option<BuildingKind>,
+    /// Start point (snapped to build grid) while drawing a custom trench line.
+    pub trench_start: Option<Vec2>,
     /// If Some(transport_entity), the next left-click on a friendly building assigns that transport.
     pub assigning_transport: Option<Entity>,
+    /// If Some(miner_entity), the next left-click on a revealed ore deposit assigns that miner.
+    pub assigning_miner: Option<Entity>,
     pub cursor_world: Option<Vec2>,
     pub pointer_over_ui: bool,
 }

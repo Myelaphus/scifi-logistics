@@ -457,8 +457,33 @@ mod ecs_integration_tests {
         ));
         app.update();
 
-        // Advance simulation with deterministic fixed dt (0.1s per step * 2200 steps = 220s game time)
-        for _ in 0..2200 {
+        // Advance simulation with deterministic fixed dt (0.1s per step * 1200 steps = 120s game time)
+        for _ in 0..1200 {
+            app.update();
+        }
+        let lights_at_2m = app
+            .world_mut()
+            .query::<(&Faction, &Drone)>()
+            .iter(app.world())
+            .filter(|(f, d)| **f == Faction::Red && d.kind == DroneKind::LightCombat)
+            .count();
+        let pp_at_2m = app
+            .world_mut()
+            .query::<(&Faction, &crate::types::Building)>()
+            .iter(app.world())
+            .filter(|(f, b)| **f == Faction::Red && b.kind == BuildingKind::PowerPlant)
+            .count();
+        assert!(
+            lights_at_2m >= 3,
+            "Red AI should produce at least 3 LightCombat drones by 2:00 (got {lights_at_2m})"
+        );
+        assert!(
+            pp_at_2m <= 2,
+            "Red AI should not over-build duplicate PowerPlants by 2:00 (got {pp_at_2m})"
+        );
+
+        // Continue to 220s total game time
+        for _ in 0..1000 {
             app.update();
         }
 
@@ -582,5 +607,371 @@ mod ecs_integration_tests {
             "Red AI should keep its powered buildings supplied without chronic power starvation\nBuildings: {:#?}",
             df_diag
         );
+    }
+
+    #[test]
+    fn streamed_loading_and_unloading_transfers_gradually_over_time() {
+        let mut app = build_headless_app();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(200),
+        ));
+        app.update();
+
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let assets = app.world().resource::<VisualAssets>().clone();
+        let expected_step = cfg.logistics.transfer_rate * 0.2;
+
+        // Spawn Warehouse (with 100 Metal), DroneFactory (0 Metal), and Transport next to Warehouse
+        let (wh, df, tr) = {
+            let mut commands = app.world_mut().commands();
+            let wh = crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::Warehouse,
+                Vec2::new(-400.0, 400.0),
+            );
+            let df = crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::DroneFactory,
+                Vec2::new(-200.0, 400.0),
+            );
+            let tr = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Transport,
+                Vec2::new(-360.0, 400.0),
+            );
+            (wh, df, tr)
+        };
+        app.world_mut().flush();
+
+        app.world_mut()
+            .get_mut::<crate::types::Inventory>(wh)
+            .unwrap()
+            .add_unfiltered(crate::types::ResourceKind::Metal, 100.0);
+        app.world_mut()
+            .get_mut::<crate::types::WorkerTask>(tr)
+            .unwrap()
+            .state = crate::types::WorkerBehavior::TransportPickup {
+            source: wh,
+            dest: df,
+            resource: crate::types::ResourceKind::Metal,
+            amount: 45.0,
+        };
+
+        // Tick 1 (0.2s): Transport should stream ONLY ~expected_step (5.0), NOT all 45 at once!
+        app.update();
+        let loaded_after_1 = app
+            .world()
+            .get::<crate::types::Inventory>(tr)
+            .unwrap()
+            .amount(crate::types::ResourceKind::Metal);
+        assert!(
+            (loaded_after_1 - expected_step).abs() < 0.5,
+            "Expected streamed pickup of ~{:.1} after 0.2s, got {:.1}",
+            expected_step,
+            loaded_after_1
+        );
+        assert!(
+            matches!(
+                app.world().get::<crate::types::WorkerTask>(tr).unwrap().state,
+                crate::types::WorkerBehavior::TransportPickup { .. }
+            ),
+            "Transport should remain in TransportPickup while loading gradually"
+        );
+
+        // Finish loading over the remaining ~1.8s
+        for _ in 0..10 {
+            app.update();
+        }
+        let loaded_full = app
+            .world()
+            .get::<crate::types::Inventory>(tr)
+            .unwrap()
+            .amount(crate::types::ResourceKind::Metal);
+        assert!(
+            (loaded_full - 45.0).abs() < 0.5,
+            "Transport should finish streaming full 45 Metal, got {:.1}",
+            loaded_full
+        );
+        assert!(
+            matches!(
+                app.world().get::<crate::types::WorkerTask>(tr).unwrap().state,
+                crate::types::WorkerBehavior::TransportDeliver { .. }
+            ),
+            "Transport should switch to TransportDeliver once fully loaded"
+        );
+
+        // Place Transport beside DroneFactory and verify unloading ALSO streams gradually
+        app.world_mut()
+            .get_mut::<Transform>(tr)
+            .unwrap()
+            .translation = Vec3::new(-240.0, 400.0, 3.0);
+        app.update();
+        let df_after_1 = app
+            .world()
+            .get::<crate::types::Inventory>(df)
+            .unwrap()
+            .amount(crate::types::ResourceKind::Metal);
+        assert!(
+            (df_after_1 - expected_step).abs() < 0.5,
+            "Expected streamed unload of ~{:.1} after 0.2s, got {:.1}",
+            expected_step,
+            df_after_1
+        );
+        assert!(
+            matches!(
+                app.world().get::<crate::types::WorkerTask>(tr).unwrap().state,
+                crate::types::WorkerBehavior::TransportDeliver { .. }
+            ),
+            "Transport should stay in TransportDeliver while streaming unload"
+        );
+
+        for _ in 0..10 {
+            app.update();
+        }
+        let df_final = app
+            .world()
+            .get::<crate::types::Inventory>(df)
+            .unwrap()
+            .amount(crate::types::ResourceKind::Metal);
+        assert!(
+            (df_final - 45.0).abs() < 0.5,
+            "DroneFactory should receive all 45 streamed Metal, got {:.1}",
+            df_final
+        );
+    }
+
+    #[test]
+    fn grid_based_building_and_interactive_trench_drawing_work() {
+        let mut app = build_headless_app();
+        app.update();
+
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let g = cfg.map.build_grid_size;
+
+        // 1. Verify grid snapping aligns arbitrary coordinates to build-grid cell centers
+        let snapped = crate::map::snap_to_build_grid(Vec2::new(13.7, -91.2), &cfg);
+        assert_eq!(snapped, Vec2::new(0.5 * g, -2.5 * g));
+
+        // 2. Verify compute_trench_line creates continuous grid-aligned oriented segments
+        let diag = crate::map::compute_trench_line(Vec2::new(0.0, 0.0), Vec2::new(160.0, 160.0), &cfg);
+        assert_eq!(diag.len(), 5);
+        for i in 1..diag.len() {
+            let step = diag[i].0 - diag[i - 1].0;
+            assert!(
+                step.x.abs() <= g + 0.01 && step.y.abs() <= g + 0.01,
+                "Trench cells must be 8-connected on the build grid"
+            );
+        }
+        assert!((diag[0].1 - std::f32::consts::FRAC_PI_4).abs() < 0.01);
+
+        // 3. Verify interactive Trench mouse controls in UiPlugin:
+        //    Left-click start -> Move -> Right-click cancels; then Left-click start -> Move -> Left-click finalizes!
+        app.world_mut().resource_mut::<PlayerControl>().placing = Some(BuildingKind::Trench);
+        app.world_mut().resource_mut::<PlayerControl>().pointer_over_ui = false;
+        app.world_mut().resource_mut::<PlayerControl>().cursor_world = Some(Vec2::new(-800.0, 600.0));
+
+        // Left-click #1: start trench
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear_just_pressed(MouseButton::Left);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        assert!(
+            app.world().resource::<PlayerControl>().trench_start.is_some(),
+            "First left-click should start drawing a trench"
+        );
+
+        // Right-click in between: cancels active trench draw without placing sites
+        app.world_mut().resource_mut::<PlayerControl>().cursor_world = Some(Vec2::new(-640.0, 600.0));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear_just_pressed(MouseButton::Right);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Right);
+        assert!(
+            app.world().resource::<PlayerControl>().trench_start.is_none(),
+            "Right-click in between should cancel the active trench"
+        );
+        let sites_after_cancel = app
+            .world_mut()
+            .query::<&crate::types::ConstructionSite>()
+            .iter(app.world())
+            .filter(|s| s.kind == BuildingKind::Trench)
+            .count();
+        assert_eq!(sites_after_cancel, 0);
+
+        // Now Left-click #1 at (-800, 600), move to (-640, 600), Left-click #2 to finalize!
+        app.world_mut().resource_mut::<PlayerControl>().cursor_world = Some(Vec2::new(-800.0, 600.0));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear_just_pressed(MouseButton::Left);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+
+        app.world_mut().resource_mut::<PlayerControl>().cursor_world = Some(Vec2::new(-640.0, 600.0));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+
+        let sites_after_finalize = app
+            .world_mut()
+            .query::<&crate::types::ConstructionSite>()
+            .iter(app.world())
+            .filter(|s| s.kind == BuildingKind::Trench)
+            .count();
+        assert_eq!(
+            sites_after_finalize, 5,
+            "Left-click finalize should queue all 5 grid-aligned trench segments"
+        );
+        assert!(app.world().resource::<PlayerControl>().trench_start.is_none());
+    }
+
+    #[test]
+    fn play_again_restart_rebuilds_world_size_and_config_settings() {
+        assert!(
+            GameConfig::try_load_from_disk().is_ok(),
+            "try_load_from_disk must succeed on config.toml"
+        );
+
+        let mut app = build_headless_app();
+        app.update();
+
+        // Simulate post-victory state + modified world size / config settings
+        {
+            let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+            cfg.map.width = 4800.0;
+            cfg.map.height = 2400.0;
+            cfg.map.start_x_offset = 800.0;
+            cfg.map.starting_ore_amount = 7777.0;
+            cfg.camera.initial_zoom = 2.0;
+            cfg.fog_of_war.cell_size = 60.0;
+            cfg.territory.cell_size = 80.0;
+            cfg.buildings.warehouse.metal_cost = 99.0;
+        }
+        *app.world_mut().resource_mut::<MatchOutcome>() = MatchOutcome::Victory(Faction::Blue);
+        app.world_mut().resource_mut::<SimSpeed>().paused = true;
+        app.world_mut().resource_mut::<crate::enemy_ai::EnemyAiState>().elapsed = 123.0;
+        app.world_mut().resource_mut::<crate::ui::MatchClock>().elapsed_secs = 245.0;
+        app.world_mut().resource_mut::<BuildQueueCounter>().next_order = 42;
+        {
+            let mut cam_q = app
+                .world_mut()
+                .query_filtered::<(&mut Transform, &mut crate::map::CameraZoomTarget), With<Camera2d>>();
+            for (mut tf, mut z) in cam_q.iter_mut(app.world_mut()) {
+                tf.translation = Vec3::new(3500.0, 1200.0, 999.0);
+                z.target_scale = 4.5;
+            }
+        }
+
+        // Trigger restart (using the modified in-memory GameConfig)
+        {
+            let mut req = app
+                .world_mut()
+                .resource_mut::<crate::ui::MatchRestartRequest>();
+            req.requested = true;
+            req.reload_config_from_disk = false;
+        }
+        app.update();
+        app.update();
+
+        assert_eq!(*app.world().resource::<MatchOutcome>(), MatchOutcome::Playing);
+        assert!(!app.world().resource::<SimSpeed>().paused);
+        assert_eq!(app.world().resource::<BuildQueueCounter>().next_order, 0);
+        assert!(
+            app.world().resource::<crate::ui::MatchClock>().elapsed_secs < 1.0,
+            "MatchClock should reset to 0 on restart"
+        );
+
+        // Fog of War & overlay sprite rebuilt to 4800x2400 @ cell_size 60
+        let fog = app.world().resource::<crate::fog::FogOfWar>();
+        assert!((fog.map_width - 4800.0).abs() < 0.01);
+        assert!((fog.map_height - 2400.0).abs() < 0.01);
+        assert_eq!(fog.cols, 80);
+        assert_eq!(fog.rows, 40);
+        let fog_size = app
+            .world_mut()
+            .query_filtered::<&Sprite, With<crate::fog::FogOverlay>>()
+            .iter(app.world())
+            .next()
+            .and_then(|s| s.custom_size)
+            .expect("FogOverlay sprite should exist");
+        assert_eq!(fog_size, Vec2::new(4800.0, 2400.0));
+
+        // Territory & NavGrid rebuilt to 4800x2400
+        let terr = app.world().resource::<crate::territory::TerritoryState>();
+        assert!((terr.map_width - 4800.0).abs() < 0.01);
+        assert!((terr.map_height - 2400.0).abs() < 0.01);
+        assert_eq!(terr.cols, 60);
+        assert_eq!(terr.rows, 30);
+
+        let nav = app.world().resource::<crate::nav::NavGrid>();
+        assert!((nav.map_width - 4800.0).abs() < 0.01);
+        assert!((nav.map_height - 2400.0).abs() < 0.01);
+
+        // Camera re-centered on Blue Hub with initial_zoom = 2.0
+        let (cam_pos, cam_target_zoom, cam_ortho_scale) = {
+            let mut cam_q = app.world_mut().query_filtered::<(
+                &Transform,
+                &crate::map::CameraZoomTarget,
+                &Projection,
+            ), With<Camera2d>>();
+            let (tf, z, p) = cam_q.iter(app.world()).next().expect("Camera2d should exist");
+            let s = match p {
+                Projection::Orthographic(o) => o.scale,
+                _ => 0.0,
+            };
+            (tf.translation.truncate(), z.target_scale, s)
+        };
+        assert!((cam_pos.x - (-800.0 + 120.0)).abs() < 1.0, "cam_pos={cam_pos:?}");
+        assert!(cam_pos.y.abs() < 1.0);
+        assert!((cam_target_zoom - 2.0).abs() < 0.01);
+        assert!((cam_ortho_scale - 2.0).abs() < 0.01);
+
+        // Hubs respawned at +/-800 and starting ores have 7777 ore
+        let hubs: Vec<(Faction, Vec2)> = app
+            .world_mut()
+            .query::<(&Faction, &Drone, &Transform)>()
+            .iter(app.world())
+            .filter(|(_, d, _)| d.kind == DroneKind::Hub)
+            .map(|(f, _, tf)| (*f, tf.translation.truncate()))
+            .collect();
+        assert_eq!(hubs.len(), 2);
+        let blue_hub = hubs.iter().find(|(f, _)| *f == Faction::Blue).unwrap().1;
+        let red_hub = hubs.iter().find(|(f, _)| *f == Faction::Red).unwrap().1;
+        assert!((blue_hub.x + 800.0).abs() < 1.0, "blue_hub={blue_hub:?}");
+        assert!((red_hub.x - 800.0).abs() < 1.0, "red_hub={red_hub:?}");
+
+        let starting_ores = app
+            .world_mut()
+            .query::<&OreDeposit>()
+            .iter(app.world())
+            .filter(|o| (o.max_ore - 7777.0).abs() < 0.01)
+            .count();
+        assert_eq!(starting_ores, 2, "Both starting ore deposits should use updated starting_ore_amount");
     }
 }

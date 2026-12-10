@@ -5,22 +5,24 @@
 
 [map]
 # World dimensions in pixels/world units (centered at 0,0)
-width = 3200.0
-height = 2000.0
+width = 10000.0
+height = 5000.0
 # Light brown terrain color (linear/sRGB 0.0..1.0)
 ground_color = [0.68, 0.56, 0.42]
 # Starting X offset from center for Blue (-X) and Red (+X) hubs
-start_x_offset = 1150.0
+start_x_offset = 4000.0
 # Guaranteed starting ore deposit distance range from each player's Hub
 starting_ore_min_dist = 130.0
 starting_ore_max_dist = 220.0
 # Number of additional semi-random ore deposits scattered across the map
 extra_ore_deposits = 14
 # Amount of mineable ore in each starting deposit and extra deposit
-starting_ore_amount = 6000.0
-extra_ore_amount = 4800.0
+starting_ore_amount = 15000.0
+extra_ore_amount = 10000.0
 # Visual & mining interaction radius of an ore deposit
 ore_deposit_radius = 26.0
+# Grid cell size in world units for grid-based building & trench placement
+build_grid_size = 40.0
 
 [camera]
 pan_speed = 650.0
@@ -31,7 +33,7 @@ pixel_scroll_divisor = 60.0
 # Higher = snappier interpolation toward target zoom scale
 zoom_smoothing = 12.0
 min_zoom = 0.35
-max_zoom = 3.0
+max_zoom = 8.0
 initial_zoom = 1.25
 
 [fog_of_war]
@@ -71,6 +73,16 @@ retreat_duration = 6.0
 trench_search_radius = 95.0
 # Seconds before a disconnected, undefended territory pocket decays
 pocket_decay_time = 2.0
+# Initial forward bow of the Envelop shallow-arc formation (fraction of half-span)
+envelop_curve_bow = 0.18
+# Weight (0..0.9) blending local curve normal + inward wrap vs straight forward advance
+envelop_normal_weight = 0.50
+# Max average drone spacing multiplier allowed during trailing-edge envelopment catch-up
+envelop_max_stretch_mult = 2.50
+
+[logistics]
+# Rate (units/sec) at which worker drones stream resources while loading/unloading at buildings
+transfer_rate = 25.0
 
 [power]
 # Worker drones seek a recharge station at or below this power fraction (higher if far away)
@@ -79,11 +91,11 @@ worker_recharge_threshold = 0.30
 return_power_safety_margin = 1.35
 # Fraction of max power reserved by mobile Recharge & Repair drones to return to base
 support_return_reserve_fraction = 0.25
-# Rate at which the deployed Hub recharges 1 nearby unit (power/sec)
-hub_recharge_rate = 22.0
+# Rate at which the deployed Hub recharges 1 nearby unit (power/sec; slower than Recharge Station)
+hub_recharge_rate = 14.0
 # Radius around deployed Hub for its single recharge bay and ammo/metal transfers
 hub_service_radius = 95.0
-# Rate at which a Recharge Drone charges itself while docked at a Power Plant (power/sec)
+# Legacy setting (Recharge Drones now recharge at Recharge Stations or the Hub Drone)
 power_plant_dock_charge_rate = 45.0
 
 [health]
@@ -194,8 +206,8 @@ radius = 24.0
 vision_radius = 180.0
 service_radius = 95.0
 production_time = 0.0
-# Power/sec delivered to each drone in radius (scaled by power efficiency)
-recharge_rate = 32.0
+# Power/sec delivered to each drone in radius (scaled by power efficiency; faster than Hub)
+recharge_rate = 42.0
 max_simultaneous_drones = 4
 
 [buildings.repair_station]
@@ -289,6 +301,10 @@ build_time = 4.5
 storage_capacity = 35.0
 body_radius = 11.0
 build_power_drain = 3.0
+# Building repair rate (HP/sec) and resource costs for Constructor Drones
+service_rate = 22.0
+metal_per_hp = 0.12
+power_per_hp = 0.08
 
 [drones.miner]
 speed = 92.0

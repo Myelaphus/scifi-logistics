@@ -7,6 +7,7 @@ use crate::nav::NavGrid;
 use crate::types::*;
 
 pub const NUM_SECTORS: usize = 36;
+pub const NUM_ENVELOP_NODES: usize = 21;
 
 #[derive(Clone, Debug)]
 pub struct SectorState {
@@ -18,12 +19,23 @@ pub struct SectorState {
 }
 
 #[derive(Clone, Debug)]
+pub struct FrontNode {
+    pub pos: Vec2,
+    pub stalled: bool,
+    pub contested: bool,
+    pub retreat_timer: f32,
+}
+
+#[derive(Clone, Debug)]
 pub struct FactionFrontline {
     pub hub_pos: Option<Vec2>,
     pub front_dir: Vec2,
+    pub formation: PerimeterFormation,
     pub map_half_w: f32,
     pub map_half_h: f32,
     pub sectors: Vec<SectorState>,
+    /// Deformable polyline control nodes used when `formation == PerimeterFormation::Envelop`.
+    pub envelop_nodes: Vec<FrontNode>,
 }
 
 impl FactionFrontline {
@@ -31,9 +43,11 @@ impl FactionFrontline {
         Self {
             hub_pos: None,
             front_dir: Vec2::X,
+            formation: PerimeterFormation::Circle,
             map_half_w: 1755.0,
             map_half_h: 1155.0,
             sectors: Vec::new(),
+            envelop_nodes: Vec::new(),
         }
     }
 
@@ -44,6 +58,7 @@ impl FactionFrontline {
             Faction::Red => -Vec2::X,
         };
         self.sectors.clear();
+        self.envelop_nodes.clear();
         let hw = cfg.map.width * 0.5 - 45.0;
         let hh = cfg.map.height * 0.5 - 45.0;
         self.map_half_w = hw;
@@ -89,7 +104,105 @@ impl FactionFrontline {
         }
     }
 
+    /// Initializes (or resets) the deformable `Envelop` polyline as a shallow forward-bowed
+    /// curve positioned at the frontline's current forward depth facing `front_dir`,
+    /// sized proportionally to `armed_light_count` so the army isn't spread too thin on huge maps.
+    pub fn init_envelop_from_current(&mut self, cfg: &GameConfig, armed_light_count: usize) {
+        let Some(hub) = self.hub_pos else {
+            return;
+        };
+        let fwd = if self.front_dir.length_squared() > 0.01 {
+            self.front_dir.normalize()
+        } else {
+            Vec2::X
+        };
+        // Lateral axis (+90 deg CCW from fwd: +Y for Blue, -Y for Red)
+        let lat = Vec2::new(-fwd.y, fwd.x);
+
+        // Anchor the shallow curve's leading center at the current forward sector's radius
+        let r_center = self
+            .sectors
+            .iter()
+            .max_by(|a, b| {
+                Vec2::from_angle(a.angle)
+                    .dot(fwd)
+                    .total_cmp(&Vec2::from_angle(b.angle).dot(fwd))
+            })
+            .map(|s| s.radius)
+            .unwrap_or(cfg.territory.hub_initial_radius)
+            .max(cfg.territory.hub_initial_radius);
+
+        // Size lateral span to fit the active armed light army (keeps density healthy even on huge maps)
+        let army_half_span =
+            (armed_light_count.max(12) as f32 * cfg.territory.light_perimeter_spacing * 0.48)
+                .max(cfg.territory.hub_initial_radius * 0.95);
+        let half_span = army_half_span
+            .min(r_center * 0.85)
+            .clamp(cfg.territory.hub_initial_radius * 0.95, cfg.map.height * 0.42);
+        let bow = half_span * cfg.territory.envelop_curve_bow.clamp(0.02, 0.6);
+
+        self.envelop_nodes.clear();
+        for i in 0..NUM_ENVELOP_NODES {
+            let u = (i as f32 / (NUM_ENVELOP_NODES - 1) as f32) * 2.0 - 1.0; // -1..+1
+            let forward_depth = (r_center - (u * u) * bow).max(80.0);
+            let raw = hub + fwd * forward_depth + lat * (u * half_span);
+            let pos = clamp_to_map(raw, cfg, 45.0);
+            self.envelop_nodes.push(FrontNode {
+                pos,
+                stalled: false,
+                contested: false,
+                retreat_timer: 0.0,
+            });
+        }
+    }
+
+    /// Computes outward (enemy-facing) unit normals for every node in `envelop_nodes`.
+    /// Because nodes are ordered from `-lat` to `+lat`, `right_perp(tangent)` points along
+    /// `+fwd` on a flat front and naturally curls inward behind a stalled center on the wings.
+    pub fn envelop_normals(&self) -> Vec<Vec2> {
+        let n = self.envelop_nodes.len();
+        let fallback = if self.front_dir.length_squared() > 0.01 {
+            self.front_dir.normalize()
+        } else {
+            Vec2::X
+        };
+        if n < 2 {
+            return vec![fallback; n];
+        }
+        let mut normals = Vec::with_capacity(n);
+        for i in 0..n {
+            let tang = if i == 0 {
+                self.envelop_nodes[1].pos - self.envelop_nodes[0].pos
+            } else if i + 1 == n {
+                self.envelop_nodes[n - 1].pos - self.envelop_nodes[n - 2].pos
+            } else {
+                self.envelop_nodes[i + 1].pos - self.envelop_nodes[i - 1].pos
+            };
+            let norm = if tang.length_squared() > 0.001 {
+                Vec2::new(tang.y, -tang.x).normalize()
+            } else {
+                fallback
+            };
+            normals.push(norm);
+        }
+        normals
+    }
+
+    /// Returns true if this sector belongs to the active `PerimeterFormation`
+    /// (all sectors for `Circle`; the 180-degree enemy-facing half-circle for `Arc`).
+    pub fn is_in_formation(&self, idx: usize) -> bool {
+        match self.formation {
+            PerimeterFormation::Circle => true,
+            PerimeterFormation::Arc | PerimeterFormation::Envelop => {
+                Vec2::from_angle(self.sectors[idx].angle).dot(self.front_dir) >= -0.01
+            }
+        }
+    }
+
     pub fn is_valid_sector(&self, idx: usize) -> bool {
+        if !self.is_in_formation(idx) {
+            return false;
+        }
         let s = &self.sectors[idx];
         s.radius < s.max_map_radius - 12.0 || self.is_opposite_edge_sector(idx)
     }
@@ -144,16 +257,8 @@ impl TerritoryState {
         }
     }
 
-    pub fn reset(&mut self) {
-        self.blue_exertion.fill(0.0);
-        self.red_exertion.fill(0.0);
-        self.owners.fill(None);
-        self.pocket_decay.fill(0.0);
-        self.blue_border_segments.clear();
-        self.red_border_segments.clear();
-        self.blue_front = FactionFrontline::new();
-        self.red_front = FactionFrontline::new();
-        self.timer = 999.0;
+    pub fn rebuild(&mut self, cfg: &GameConfig) {
+        *self = Self::new(cfg);
     }
 
     #[allow(dead_code)]
@@ -573,7 +678,7 @@ fn update_territory_and_frontline(
         let Some(hub) = front.hub_pos else {
             continue;
         };
-        if front.sectors.is_empty() {
+        if front.sectors.is_empty() || front.formation == PerimeterFormation::Envelop {
             continue;
         }
         let sector_step = std::f32::consts::TAU / front.sectors.len() as f32;
@@ -637,6 +742,24 @@ fn update_territory_and_frontline(
             if to_e.length_squared() > 1.0 {
                 front.front_dir = to_e.normalize();
             }
+        }
+
+        // Deformable Polyline evolution for `PerimeterFormation::Envelop`
+        if front.formation == PerimeterFormation::Envelop {
+            if front.envelop_nodes.len() < 2 {
+                front.init_envelop_from_current(&cfg, my_armed_lights.len());
+            }
+            evolve_envelop_polyline(
+                front,
+                hub,
+                faction,
+                my_armed_lights,
+                enemy_combat,
+                &owner_lookup,
+                step_dt,
+                &cfg,
+            );
+            continue;
         }
 
         // Measure true Euclidean polyline length of the active perimeter arc and count ONLY
@@ -761,16 +884,18 @@ fn update_territory_and_frontline(
 
             let prev_idx = (i + NUM_SECTORS - 1) % NUM_SECTORS;
             let next_idx = (i + 1) % NUM_SECTORS;
-            let prev_capped = old_radii[prev_idx] >= front.sectors[prev_idx].max_map_radius - 12.0;
-            let next_capped = old_radii[next_idx] >= front.sectors[next_idx].max_map_radius - 12.0;
+            let prev_inactive = !front.is_in_formation(prev_idx)
+                || old_radii[prev_idx] >= front.sectors[prev_idx].max_map_radius - 12.0;
+            let next_inactive = !front.is_in_formation(next_idx)
+                || old_radii[next_idx] >= front.sectors[next_idx].max_map_radius - 12.0;
 
-            // Side/rear sectors capped at shorter map walls must not drag longer front sectors inward.
-            let eff_prev = if prev_capped && old_radii[prev_idx] < r_i {
+            // Side/rear wall-capped or out-of-formation neighbors must not drag active front sectors inward.
+            let eff_prev = if prev_inactive && old_radii[prev_idx] < r_i {
                 r_i
             } else {
                 old_radii[prev_idx]
             };
-            let eff_next = if next_capped && old_radii[next_idx] < r_i {
+            let eff_next = if next_inactive && old_radii[next_idx] < r_i {
                 r_i
             } else {
                 old_radii[next_idx]
@@ -1016,11 +1141,30 @@ fn assign_combat_positions(
             }
         }
 
-        // Extract the primary contiguous non-map-edge arc (discarding tiny rear-corner slivers)
-        let (valid_sectors, is_closed_ring) = primary_valid_arc(front);
-        if valid_sectors.is_empty() {
+        // Extract active perimeter geometry:
+        // - For `Envelop`: deformable polyline + outward curve normals
+        // - For `Circle` / `Arc`: primary contiguous non-map-edge sector arc
+        let use_envelop =
+            front.formation == PerimeterFormation::Envelop && front.envelop_nodes.len() >= 2;
+        let (valid_sectors, is_closed_ring) = if use_envelop {
+            (Vec::new(), false)
+        } else {
+            primary_valid_arc(front)
+        };
+        if !use_envelop && valid_sectors.is_empty() {
             continue;
         }
+
+        let envelop_pts: Vec<Vec2> = if use_envelop {
+            front.envelop_nodes.iter().map(|n| n.pos).collect()
+        } else {
+            Vec::new()
+        };
+        let envelop_normals: Vec<Vec2> = if use_envelop {
+            front.envelop_normals()
+        } else {
+            Vec::new()
+        };
 
         // Active "front" sectors: contested sectors, or sectors facing enemy Hub
         let front_dir = enemy_hub_pos
@@ -1049,7 +1193,11 @@ fn assign_combat_positions(
         if !lights.is_empty() {
             let n = lights.len();
             let light_r = cfg.drones.light_combat.body_radius;
-            let raw_slots = sample_arc_length_slots(front, &valid_sectors, is_closed_ring, n);
+            let raw_slots = if use_envelop {
+                sample_polyline_with_normals(&envelop_pts, &envelop_normals, n, 0.0)
+            } else {
+                sample_arc_length_slots(front, &valid_sectors, is_closed_ring, n)
+            };
             let mut slots: Vec<Vec2> = Vec::with_capacity(n);
             for raw_pt in raw_slots {
                 let outward = raw_pt + (raw_pt - hub_pos).normalize_or_zero() * 40.0;
@@ -1143,20 +1291,28 @@ fn assign_combat_positions(
         }
 
         // 2. Heavy Combat Drone positioning: evenly spaced along a continuous arc behind
-        //    the Light Combat perimeter (prevents multiple heavies sharing the same discrete sector
-        //    point and colliding after losses/reforming), using greedy nearest-slot assignment.
+        //    the Light Combat perimeter (offset along local inward normal in Envelop mode).
         let front_is_closed = is_closed_ring && front_sectors.len() == valid_sectors.len();
         if !heavies.is_empty() {
             heavies.sort_by_key(|(e, _)| e.index());
             let n = heavies.len();
             let heavy_r = cfg.drones.heavy_combat.body_radius;
-            let raw_slots = sample_arc_length_slots_with_offset(
-                front,
-                &front_sectors,
-                front_is_closed,
-                n,
-                -cfg.territory.heavy_offset_behind,
-            );
+            let raw_slots = if use_envelop {
+                sample_polyline_with_normals(
+                    &envelop_pts,
+                    &envelop_normals,
+                    n,
+                    -cfg.territory.heavy_offset_behind,
+                )
+            } else {
+                sample_arc_length_slots_with_offset(
+                    front,
+                    &front_sectors,
+                    front_is_closed,
+                    n,
+                    -cfg.territory.heavy_offset_behind,
+                )
+            };
             let slots: Vec<Vec2> = raw_slots
                 .into_iter()
                 .map(|raw| {
@@ -1203,20 +1359,28 @@ fn assign_combat_positions(
                 .min(arty_range * 0.58);
             let target_beyond = (arty_range - desired_behind) * 0.55;
 
-            let raw_positions = sample_arc_length_slots_with_offset(
-                front,
-                &front_sectors,
-                front_is_closed,
-                n,
-                -desired_behind,
-            );
-            let raw_aims = sample_arc_length_slots_with_offset(
-                front,
-                &front_sectors,
-                front_is_closed,
-                n,
-                target_beyond,
-            );
+            let raw_positions = if use_envelop {
+                sample_polyline_with_normals(&envelop_pts, &envelop_normals, n, -desired_behind)
+            } else {
+                sample_arc_length_slots_with_offset(
+                    front,
+                    &front_sectors,
+                    front_is_closed,
+                    n,
+                    -desired_behind,
+                )
+            };
+            let raw_aims = if use_envelop {
+                sample_polyline_with_normals(&envelop_pts, &envelop_normals, n, target_beyond)
+            } else {
+                sample_arc_length_slots_with_offset(
+                    front,
+                    &front_sectors,
+                    front_is_closed,
+                    n,
+                    target_beyond,
+                )
+            };
             let slots: Vec<(Vec2, Vec2)> = raw_positions
                 .into_iter()
                 .zip(raw_aims.into_iter())
@@ -1311,6 +1475,318 @@ pub fn primary_valid_arc(front: &FactionFrontline) -> (Vec<usize>, bool) {
     }
 
     (best_run, false)
+}
+
+/// Evolves the deformable `Envelop` polyline:
+/// - Nodes contacting enemy resistance stall in place (or retreat if overwhelmed).
+/// - Unobstructed trailing/flanking nodes continue advancing forward until they match
+///   or pass the stalled front, then curl inward into enemy territory around the flanks.
+fn evolve_envelop_polyline(
+    front: &mut FactionFrontline,
+    hub: Vec2,
+    faction: Faction,
+    my_armed_lights: &[Vec2],
+    enemy_combat: &[Vec2],
+    owner_lookup: &impl Fn(Vec2) -> Option<Faction>,
+    step_dt: f32,
+    cfg: &GameConfig,
+) {
+    let n_nodes = front.envelop_nodes.len();
+    if n_nodes < 2 {
+        return;
+    }
+
+    let fwd = if front.front_dir.length_squared() > 0.01 {
+        front.front_dir.normalize()
+    } else {
+        Vec2::X
+    };
+    let lat = Vec2::new(-fwd.y, fwd.x);
+    let normals = front.envelop_normals();
+
+    let pts: Vec<Vec2> = front.envelop_nodes.iter().map(|n| n.pos).collect();
+    let arc_len = polyline_length(&pts, false);
+    let capacity = (arc_len / cfg.territory.light_perimeter_spacing).max(4.0);
+    let occupied_on_perimeter = my_armed_lights
+        .iter()
+        .filter(|&&p| dist_to_polyline(p, &pts, false) <= 165.0)
+        .count();
+    let occupancy_ratio = occupied_on_perimeter as f32 / capacity;
+    let surplus = occupied_on_perimeter as f32 - capacity;
+
+    let at_opposite_edge = |p: Vec2| -> bool {
+        if fwd.x.abs() >= fwd.y.abs() {
+            if fwd.x >= 0.0 {
+                p.x >= front.map_half_w - 8.0
+            } else {
+                p.x <= -front.map_half_w + 8.0
+            }
+        } else if fwd.y >= 0.0 {
+            p.y >= front.map_half_h - 8.0
+        } else {
+            p.y <= -front.map_half_h + 8.0
+        }
+    };
+
+    // Pass 1: evaluate enemy contact, stalling, and coordinated retreat per node
+    let mut retreat_triggers: Vec<usize> = Vec::new();
+    for i in 0..n_nodes {
+        let node = &mut front.envelop_nodes[i];
+        if node.retreat_timer > 0.0 {
+            node.retreat_timer = (node.retreat_timer - step_dt).max(0.0);
+        }
+        let p = node.pos;
+        let probe = clamp_to_map(p + normals[i] * 145.0, cfg, 20.0);
+        let probe_fwd = clamp_to_map(p + fwd * 145.0, cfg, 20.0);
+        let local_friends = my_armed_lights.iter().filter(|fp| fp.distance(p) < 220.0).count();
+        let local_enemies = enemy_combat.iter().filter(|ep| ep.distance(p) < 300.0).count();
+        let probe_enemy_terr =
+            owner_lookup(probe) == Some(faction.enemy()) || owner_lookup(probe_fwd) == Some(faction.enemy());
+
+        node.contested = local_enemies > 0 || probe_enemy_terr;
+        // Stall at enemy contact unless locally outnumbering defenders decisively (~1.6x)
+        node.stalled =
+            local_enemies > 0 && (local_friends as f32) < (local_enemies as f32) * 1.6;
+
+        if local_enemies >= 2
+            && (local_enemies as f32)
+                >= (local_friends.max(1) as f32) * cfg.territory.retreat_pressure_ratio
+            && node.retreat_timer <= 0.0
+        {
+            retreat_triggers.push(i);
+        }
+    }
+
+    for idx in retreat_triggers {
+        for offset in [-1isize, 0, 1] {
+            let ni = idx as isize + offset;
+            if ni < 0 || ni >= n_nodes as isize {
+                continue;
+            }
+            let ni = ni as usize;
+            let back_dir = (-normals[ni] * 0.65 + (hub - front.envelop_nodes[ni].pos).normalize_or_zero() * 0.35)
+                .normalize_or_zero();
+            let next_pos = clamp_to_map(
+                front.envelop_nodes[ni].pos + back_dir * cfg.territory.retreat_distance,
+                cfg,
+                45.0,
+            );
+            front.envelop_nodes[ni].pos = next_pos;
+            front.envelop_nodes[ni].retreat_timer = cfg.territory.retreat_duration;
+        }
+    }
+
+    // Pass 2: advance unobstructed nodes (including trailing-edge envelopment & inward curl!)
+    // Anchor envelopment around stalled nodes if any exist, or contested nodes if the center has
+    // made contact with enemy territory while the flanks are still in open space.
+    let mut stalled_count = 0usize;
+    let mut stalled_sum = Vec2::ZERO;
+    let mut stalled_max_fwd = f32::NEG_INFINITY;
+    let mut contested_count = 0usize;
+    let mut contested_sum = Vec2::ZERO;
+    let mut contested_max_fwd = f32::NEG_INFINITY;
+    for node in &front.envelop_nodes {
+        let nf = (node.pos - hub).dot(fwd);
+        if node.stalled {
+            stalled_count += 1;
+            stalled_sum += node.pos;
+            stalled_max_fwd = stalled_max_fwd.max(nf);
+        }
+        if node.contested {
+            contested_count += 1;
+            contested_sum += node.pos;
+            contested_max_fwd = contested_max_fwd.max(nf);
+        }
+    }
+    let any_stalled = stalled_count > 0;
+    let any_contact = any_stalled || contested_count > 0;
+    let (anchor_centroid, anchor_max_fwd) = if any_stalled {
+        (stalled_sum / stalled_count as f32, stalled_max_fwd)
+    } else if contested_count > 0 {
+        (contested_sum / contested_count as f32, contested_max_fwd)
+    } else {
+        (hub + fwd * 400.0, 400.0)
+    };
+
+    let avg_spacing = if occupied_on_perimeter > 0 {
+        arc_len / occupied_on_perimeter as f32
+    } else {
+        f32::MAX
+    };
+    let can_stretch_envelop = occupied_on_perimeter > 0
+        && avg_spacing
+            <= cfg.territory.light_perimeter_spacing
+                * cfg.territory.envelop_max_stretch_mult.max(1.0);
+
+    let snap_pos: Vec<Vec2> = front.envelop_nodes.iter().map(|n| n.pos).collect();
+    let w_norm = cfg.territory.envelop_normal_weight.clamp(0.0, 0.9);
+
+    for i in 0..n_nodes {
+        if front.envelop_nodes[i].stalled || front.envelop_nodes[i].retreat_timer > 0.0 {
+            continue;
+        }
+        let p = snap_pos[i];
+        if at_opposite_edge(p) {
+            continue;
+        }
+
+        let local_friends = my_armed_lights.iter().filter(|fp| fp.distance(p) < 220.0).count();
+        let local_enemies = enemy_combat.iter().filter(|ep| ep.distance(p) < 300.0).count();
+        if local_friends == 0
+            || (local_enemies > 0 && (local_friends as f32) < (local_enemies as f32) * 1.6)
+        {
+            continue;
+        }
+
+        let n = normals[i];
+        let is_uncontested_flank = !front.envelop_nodes[i].contested && local_enemies == 0;
+        let envelop_active = any_stalled || (any_contact && is_uncontested_flank);
+
+        let mut move_dir = if envelop_active {
+            let node_fwd = (p - hub).dot(fwd);
+            if node_fwd < anchor_max_fwd - 30.0 {
+                // Trailing wing behind stalled/contact center: push briskly forward to catch up
+                (fwd * 0.85 + n * 0.15).normalize_or_zero()
+            } else {
+                // Level with or past stalled enemy front: curl inward into enemy territory!
+                let behind_target = anchor_centroid + fwd * 260.0;
+                let to_behind = (behind_target - p).normalize_or_zero();
+                (fwd * (1.0 - w_norm) + n * (w_norm * 0.70) + to_behind * (w_norm * 0.30))
+                    .normalize_or_zero()
+            }
+        } else {
+            let w_open = w_norm * 0.35;
+            (fwd * (1.0 - w_open) + n * w_open).normalize_or_zero()
+        };
+
+        // Gentle lateral widening on outer tips when surplus drones are available
+        if surplus > 0.0 && !any_contact {
+            if i == 0 {
+                move_dir = (move_dir - lat * 0.22).normalize_or_zero();
+            } else if i + 1 == n_nodes {
+                move_dir = (move_dir + lat * 0.22).normalize_or_zero();
+            }
+        }
+
+        if move_dir.length_squared() < 0.001 {
+            continue;
+        }
+
+        // Anti-self-intersection / pincer-closure guard: stop if approaching the opposing wing
+        let closes_pincer = snap_pos.iter().enumerate().any(|(j, &other)| {
+            i.abs_diff(j) >= 5
+                && p.distance(other) < 130.0
+                && (other - p).dot(move_dir) > 0.0
+        });
+        if closes_pincer {
+            continue;
+        }
+
+        let probe = clamp_to_map(p + move_dir * 120.0, cfg, 20.0);
+        let salient_mult = if owner_lookup(probe) == Some(faction.enemy()) && local_enemies == 0 {
+            1.45
+        } else {
+            1.0
+        };
+
+        let advance_dist = if surplus > 0.0 {
+            let speed_scale = (surplus / 6.0).clamp(0.65, 2.2);
+            cfg.territory.perimeter_expand_rate * speed_scale * salient_mult * step_dt
+        } else if envelop_active && can_stretch_envelop {
+            // Trailing-edge envelopment: unobstructed wings keep advancing & curling inward
+            // until they themselves encounter enemy defenders and stall!
+            cfg.territory.perimeter_expand_rate * 1.15 * salient_mult * step_dt
+        } else if !any_stalled
+            && occupancy_ratio >= 0.70
+            && local_friends >= 3
+            && local_enemies == 0
+            && front.envelop_nodes[i].contested
+        {
+            cfg.territory.perimeter_expand_rate * 0.85 * step_dt
+        } else {
+            0.0
+        };
+
+        if advance_dist > 0.0 {
+            front.envelop_nodes[i].pos = clamp_to_map(p + move_dir * advance_dist, cfg, 45.0);
+        }
+    }
+
+    // Pass 3: tangential regularization + micro-smoothing on non-stalled interior nodes
+    // Keeps spacing even as wings curve around an enemy without flattening the pincers!
+    let old_pos: Vec<Vec2> = front.envelop_nodes.iter().map(|n| n.pos).collect();
+    for i in 1..(n_nodes - 1) {
+        if front.envelop_nodes[i].stalled
+            || front.envelop_nodes[i].retreat_timer > 0.0
+            || at_opposite_edge(old_pos[i])
+        {
+            continue;
+        }
+        let mid = (old_pos[i - 1] + old_pos[i + 1]) * 0.5;
+        let to_mid = mid - old_pos[i];
+        let tang = (old_pos[i + 1] - old_pos[i - 1]).normalize_or_zero();
+        let tang_comp = tang * to_mid.dot(tang);
+        let norm_comp = to_mid - tang_comp;
+        let adjusted = old_pos[i] + tang_comp * 0.35 + norm_comp * 0.05;
+        front.envelop_nodes[i].pos = clamp_to_map(adjusted, cfg, 45.0);
+    }
+}
+
+/// Samples `count` evenly spaced points along an open polyline `pts`, shifted along
+/// each interpolated outward normal by `normal_offset` (negative = behind the line,
+/// positive = ahead of the line).
+pub fn sample_polyline_with_normals(
+    pts: &[Vec2],
+    normals: &[Vec2],
+    count: usize,
+    normal_offset: f32,
+) -> Vec<Vec2> {
+    if count == 0 || pts.is_empty() {
+        return Vec::new();
+    }
+    if pts.len() == 1 {
+        let n = normals.first().copied().unwrap_or(Vec2::X);
+        return vec![pts[0] + n * normal_offset; count];
+    }
+
+    let seg_count = pts.len() - 1;
+    let mut seg_lens: Vec<f32> = Vec::with_capacity(seg_count);
+    let mut total_len = 0.0_f32;
+    for i in 0..seg_count {
+        let len = pts[i].distance(pts[i + 1]);
+        seg_lens.push(len);
+        total_len += len;
+    }
+    if total_len <= 0.001 {
+        let n = normals.first().copied().unwrap_or(Vec2::X);
+        return vec![pts[0] + n * normal_offset; count];
+    }
+
+    let mut out = Vec::with_capacity(count);
+    for k in 0..count {
+        let target_d = ((k as f32 + 0.5) / count as f32) * total_len;
+        let mut accum = 0.0_f32;
+        let mut placed = *pts.last().unwrap() + normals.last().copied().unwrap_or(Vec2::X) * normal_offset;
+        for i in 0..seg_count {
+            let len = seg_lens[i];
+            if accum + len >= target_d || i + 1 == seg_count {
+                let local_t = if len > 0.001 {
+                    ((target_d - accum) / len).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let p = pts[i].lerp(pts[i + 1], local_t);
+                let n0 = normals.get(i).copied().unwrap_or(Vec2::X);
+                let n1 = normals.get(i + 1).copied().unwrap_or(n0);
+                let n = n0.lerp(n1, local_t).normalize_or_zero();
+                placed = p + n * normal_offset;
+                break;
+            }
+            accum += len;
+        }
+        out.push(placed);
+    }
+    out
 }
 
 /// Returns the total Euclidean length of a polyline (open or closed).
@@ -1473,10 +1949,13 @@ mod tests {
     fn large_frontline_eliminates_rear_corners_and_distributes_slots_evenly() {
         let cfg = GameConfig::load_from_disk();
         let mut front = FactionFrontline::new();
-        // Blue Hub on the left side, expanded to R = 1400 (past left/top/bottom walls)
-        front.init(Vec2::new(-cfg.map.start_x_offset, 0.0), Faction::Blue, &cfg);
+        // Blue Hub on the left side, expanded past the left/top/bottom walls (map-size independent)
+        let hub_pos = Vec2::new(-cfg.map.start_x_offset, 0.0);
+        front.init(hub_pos, Faction::Blue, &cfg);
+        let expand_r = (cfg.map.height * 0.7)
+            .max(cfg.map.width * 0.5 - cfg.map.start_x_offset + 250.0);
         for s in &mut front.sectors {
-            s.radius = 1400.0_f32.min(s.max_map_radius);
+            s.radius = expand_r.min(s.max_map_radius);
         }
 
         let (arc, closed) = primary_valid_arc(&front);
@@ -1947,19 +2426,21 @@ mod tests {
             let hh = ts.map_height * 0.5;
             let cell = ts.cell_size;
             for cy in 0..rows {
-                for cx in (cols / 3)..cols {
+                for cx in (cols / 2)..cols {
                     ts.owners[cy * cols + cx] = Some(Faction::Red);
                 }
             }
             let top = rows - 1;
-            ts.owners[top * cols + 30] = Some(Faction::Blue);
-            ts.owners[top * cols + 31] = Some(Faction::Blue);
+            let p1 = (cols * 5) / 8;
+            let p2 = (cols * 3) / 4;
+            ts.owners[top * cols + p1] = Some(Faction::Blue);
+            ts.owners[top * cols + p1 + 1] = Some(Faction::Blue);
 
-            ts.owners[top * cols + 40] = Some(Faction::Blue);
-            ts.owners[top * cols + 41] = Some(Faction::Blue);
+            ts.owners[top * cols + p2] = Some(Faction::Blue);
+            ts.owners[top * cols + p2 + 1] = Some(Faction::Blue);
 
-            let up = Vec2::new((30.5 * cell) - hw, hh - 16.0);
-            let dp = Vec2::new((40.5 * cell) - hw, hh - 16.0);
+            let up = Vec2::new(((p1 as f32 + 0.5) * cell) - hw, hh - 16.0);
+            let dp = Vec2::new(((p2 as f32 + 0.5) * cell) - hw, hh - 16.0);
             (up, dp)
         };
 
@@ -1986,6 +2467,263 @@ mod tests {
             ts.owner_at(blue_hub),
             Some(Faction::Blue),
             "Connected Blue territory around Blue's Hub must NOT decay"
+        );
+    }
+
+    #[test]
+    fn arc_formation_places_half_circle_facing_enemy_base() {
+        let cfg = GameConfig::load_from_disk();
+        let mut front = FactionFrontline::new();
+        let hub_pos = Vec2::new(-cfg.map.start_x_offset, 0.0);
+        front.init(hub_pos, Faction::Blue, &cfg);
+
+        // Default formation is Circle (full 360-degree closed ring when inside map bounds)
+        assert_eq!(front.formation, PerimeterFormation::Circle);
+        let (circle_arc, circle_closed) = primary_valid_arc(&front);
+        assert!(circle_closed);
+        assert_eq!(circle_arc.len(), NUM_SECTORS);
+
+        // Switching to Arc forms an open 180-degree half-circle facing right (+X toward enemy)
+        front.formation = PerimeterFormation::Arc;
+        let (arc_sectors, arc_closed) = primary_valid_arc(&front);
+        assert!(!arc_closed);
+        assert_eq!(arc_sectors.len(), NUM_SECTORS / 2 + 1);
+        for &s_idx in &arc_sectors {
+            let dir = Vec2::from_angle(front.sectors[s_idx].angle);
+            assert!(
+                dir.x >= -0.01,
+                "Arc formation sector {} should face toward enemy (+X), got dir={:?}",
+                s_idx,
+                dir
+            );
+        }
+
+        // All sampled slots must lie on or to the right of the Hub
+        let slots = sample_arc_length_slots(&front, &arc_sectors, arc_closed, 12);
+        assert_eq!(slots.len(), 12);
+        for pt in slots {
+            assert!(
+                pt.x >= hub_pos.x - 1.0,
+                "Arc formation slot {:?} should be in front of Hub {:?}",
+                pt,
+                hub_pos
+            );
+        }
+    }
+
+    #[test]
+    fn envelop_formation_starts_shallow_and_curls_wings_around_stalled_center() {
+        let cfg = GameConfig::load_from_disk();
+        let mut app = make_territory_test_app();
+        let blue_hub = Vec2::new(-cfg.map.start_x_offset, 0.0);
+        let red_hub = Vec2::new(cfg.map.start_x_offset, 0.0);
+        spawn_deployed_hub(&mut app, Faction::Blue, blue_hub, &cfg);
+        spawn_deployed_hub(&mut app, Faction::Red, red_hub, &cfg);
+        app.update();
+
+        // Switch Blue to `Envelop` and initialize its shallow front at mid-field
+        let (init_center, init_top_wing, init_bot_wing, node_positions) = {
+            let mut ts = app.world_mut().resource_mut::<TerritoryState>();
+            for s in &mut ts.blue_front.sectors {
+                s.radius = 800.0_f32.min(s.max_map_radius);
+            }
+            ts.blue_front.formation = PerimeterFormation::Envelop;
+            ts.blue_front.init_envelop_from_current(&cfg, 21);
+
+            let n = ts.blue_front.envelop_nodes.len();
+            assert_eq!(n, NUM_ENVELOP_NODES);
+            let center = ts.blue_front.envelop_nodes[n / 2].pos;
+            let bot = ts.blue_front.envelop_nodes[0].pos;
+            let top = ts.blue_front.envelop_nodes[n - 1].pos;
+
+            // Verify initial curve is shallow (much shallower than a 180-deg semicircle!)
+            let bow_depth = center.x - top.x;
+            let half_span = top.y.abs();
+            assert!(
+                bow_depth > 10.0 && bow_depth < half_span * 0.35,
+                "Initial Envelop curve should be shallow: bow={:.1}, half_span={:.1}",
+                bow_depth,
+                half_span
+            );
+            let positions: Vec<Vec2> = ts.blue_front.envelop_nodes.iter().map(|fn_| fn_.pos).collect();
+            (center, top, bot, positions)
+        };
+
+        // Spawn armed Blue Light Combat drones along every Envelop node (plus 2 Heavy Combat drones)
+        let mut blue_lights = Vec::new();
+        for &p in &node_positions {
+            blue_lights.push(spawn_ready_light_drone(&mut app, Faction::Blue, p, &cfg));
+        }
+
+        // Place Red defenders blocking ONLY the center around `init_center` (strong enough to stall
+        // the center without triggering a full retreat, while the wings have zero enemies!)
+        for offset_y in [-125.0, -75.0, -25.0, 25.0, 75.0, 125.0] {
+            spawn_ready_light_drone(
+                &mut app,
+                Faction::Red,
+                init_center + Vec2::new(110.0, offset_y),
+                &cfg,
+            );
+        }
+
+        // Advance simulation: move Blue drones along with their assigned slots so wings keep pushing!
+        for _ in 0..50 {
+            app.update();
+            let targets: Vec<(Entity, Option<Vec2>)> = blue_lights
+                .iter()
+                .map(|&e| (e, app.world().get::<CombatUnit>(e).unwrap().move_target))
+                .collect();
+            for (e, tgt) in targets {
+                if let Some(t) = tgt {
+                    app.world_mut().get_mut::<Transform>(e).unwrap().translation = t.extend(2.0);
+                }
+            }
+        }
+
+        let ts = app.world().resource::<TerritoryState>();
+        let nodes = &ts.blue_front.envelop_nodes;
+        let n = nodes.len();
+        let center_after = nodes[n / 2].pos;
+        let top_wing_after = nodes[n - 2].pos;
+        let bot_wing_after = nodes[1].pos;
+
+        // 1. Center stalled near its initial contact X
+        assert!(
+            nodes[n / 2].stalled,
+            "Center node facing Red defenders should be stalled"
+        );
+        assert!(
+            (center_after.x - init_center.x).abs() < 40.0,
+            "Stalled center should hold near initial X={:.1}, got {:.1}",
+            init_center.x,
+            center_after.x
+        );
+
+        // 2. Unobstructed trailing wings pushed PAST the stalled center -> emergent envelopment!
+        assert!(
+            top_wing_after.x > center_after.x + 50.0,
+            "North wing ({:?}) should envelop past stalled center ({:?})",
+            top_wing_after,
+            center_after
+        );
+        assert!(
+            bot_wing_after.x > center_after.x + 50.0,
+            "South wing ({:?}) should envelop past stalled center ({:?})",
+            bot_wing_after,
+            center_after
+        );
+
+        // 3. Wings curled inward toward the enemy center (|y| decreased relative to initial tips)
+        assert!(
+            top_wing_after.y < init_top_wing.y - 10.0 && bot_wing_after.y > init_bot_wing.y + 10.0,
+            "Enveloping wings should curl inward: top_y {:.1}->{:.1}, bot_y {:.1}->{:.1}",
+            init_top_wing.y,
+            top_wing_after.y,
+            init_bot_wing.y,
+            bot_wing_after.y
+        );
+    }
+
+    #[test]
+    fn envelop_uncontested_wings_advance_on_large_map_when_center_contacts_enemy_territory() {
+        let cfg = GameConfig::load_from_disk();
+        let mut app = make_territory_test_app();
+        let blue_hub = Vec2::new(-cfg.map.start_x_offset, 0.0);
+        let red_hub = Vec2::new(cfg.map.start_x_offset, 0.0);
+        spawn_deployed_hub(&mut app, Faction::Blue, blue_hub, &cfg);
+        spawn_deployed_hub(&mut app, Faction::Red, red_hub, &cfg);
+        app.update();
+
+        // Simulate late-game large-map contact (like 10000x5000): Blue's sectors are at r = 2400,
+        // Blue switches to Envelop with 40 Light Combat drones, and Red territory sits strictly
+        // in front of Blue's center (y in -350..350) while the north & south wings are uncontested.
+        {
+            let mut ts = app.world_mut().resource_mut::<TerritoryState>();
+            for s in &mut ts.blue_front.sectors {
+                s.radius = 2400.0_f32.min(s.max_map_radius);
+            }
+            ts.blue_front.formation = PerimeterFormation::Envelop;
+            ts.blue_front.envelop_nodes.clear();
+        }
+
+        // First initialize nodes via 40 spawned Blue drones along the front
+        let mut blue_lights = Vec::new();
+        for i in 0..40 {
+            let y = -950.0 + (i as f32 / 39.0) * 1900.0;
+            blue_lights.push(spawn_ready_light_drone(
+                &mut app,
+                Faction::Blue,
+                Vec2::new(blue_hub.x + 2350.0, y),
+                &cfg,
+            ));
+        }
+        app.update();
+
+        // Paint a Red territory salient directly ahead of the center (y in -320..320) + 3 Red center defenders
+        let (init_center, init_top_x, init_bot_x) = {
+            let mut ts = app.world_mut().resource_mut::<TerritoryState>();
+            let n = ts.blue_front.envelop_nodes.len();
+            let center = ts.blue_front.envelop_nodes[n / 2].pos;
+            let top = ts.blue_front.envelop_nodes[n - 1].pos;
+            let bot = ts.blue_front.envelop_nodes[0].pos;
+            // Verify span scaled sensibly to 40 drones (not stretched across the full 5000-tall map!)
+            assert!(
+                (top.y - bot.y) < 2600.0,
+                "Envelop span for 40 drones should not stretch across full map height: {:.1}",
+                top.y - bot.y
+            );
+            let cols = ts.cols;
+            let rows = ts.rows;
+            let cell = ts.cell_size;
+            let hw = ts.map_width * 0.5;
+            let hh = ts.map_height * 0.5;
+            for cy in 0..rows {
+                let wy = (cy as f32 + 0.5) * cell - hh;
+                if wy.abs() <= 320.0 {
+                    for cx in 0..cols {
+                        let wx = (cx as f32 + 0.5) * cell - hw;
+                        if wx >= center.x + 30.0 && wx <= center.x + 400.0 {
+                            ts.owners[cy * cols + cx] = Some(Faction::Red);
+                        }
+                    }
+                }
+            }
+            (center, top.x, bot.x)
+        };
+        for dy in [-120.0, 0.0, 120.0] {
+            spawn_ready_light_drone(
+                &mut app,
+                Faction::Red,
+                init_center + Vec2::new(150.0, dy),
+                &cfg,
+            );
+        }
+
+        // Advance simulation, keeping Blue drones tracking their assigned slots
+        for _ in 0..40 {
+            app.update();
+            let targets: Vec<(Entity, Option<Vec2>)> = blue_lights
+                .iter()
+                .map(|&e| (e, app.world().get::<CombatUnit>(e).unwrap().move_target))
+                .collect();
+            for (e, tgt) in targets {
+                if let Some(t) = tgt {
+                    app.world_mut().get_mut::<Transform>(e).unwrap().translation = t.extend(2.0);
+                }
+            }
+        }
+
+        let ts = app.world().resource::<TerritoryState>();
+        let nodes = &ts.blue_front.envelop_nodes;
+        let top_after = nodes[nodes.len() - 2].pos;
+        let bot_after = nodes[1].pos;
+        assert!(
+            top_after.x > init_top_x + 120.0 && bot_after.x > init_bot_x + 120.0,
+            "Uncontested wings should advance decisively on large maps! top_x {:.1}->{:.1}, bot_x {:.1}->{:.1}",
+            init_top_x,
+            top_after.x,
+            init_bot_x,
+            bot_after.x
         );
     }
 }

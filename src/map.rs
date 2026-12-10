@@ -60,6 +60,12 @@ fn init_visual_assets(
     commands.insert_resource(assets);
 }
 
+pub fn effective_start_x_offset(cfg: &GameConfig) -> f32 {
+    cfg.map
+        .start_x_offset
+        .min((cfg.map.width * 0.5 - 120.0).max(120.0))
+}
+
 fn setup_camera_and_match(
     mut commands: Commands,
     cfg: Res<GameConfig>,
@@ -67,6 +73,7 @@ fn setup_camera_and_match(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
 ) {
+    let start_x = effective_start_x_offset(&cfg);
     // Camera centered near Blue's starting Hub
     commands.spawn((
         Camera2d,
@@ -77,7 +84,7 @@ fn setup_camera_and_match(
             scale: cfg.camera.initial_zoom,
             ..OrthographicProjection::default_2d()
         }),
-        Transform::from_xyz(-cfg.map.start_x_offset + 120.0, 0.0, 999.0),
+        Transform::from_xyz(-start_x + 120.0, 0.0, 999.0),
     ));
 
     // Ground plane (light brown per design.txt)
@@ -99,8 +106,9 @@ pub fn spawn_initial_match_entities(
 ) {
     let mut rng = rand::rng();
 
-    let blue_start = Vec2::new(-cfg.map.start_x_offset, 0.0);
-    let red_start = Vec2::new(cfg.map.start_x_offset, 0.0);
+    let start_x = effective_start_x_offset(cfg);
+    let blue_start = Vec2::new(-start_x, 0.0);
+    let red_start = Vec2::new(start_x, 0.0);
 
     // Spawn both Hubs in Vehicle mode with starting metal & light ammo
     spawn_drone(commands, cfg, assets, Faction::Blue, DroneKind::Hub, blue_start);
@@ -270,8 +278,30 @@ pub fn spawn_construction_site(
     kind: BuildingKind,
     pos: Vec2,
 ) -> Entity {
+    spawn_construction_site_with_rotation(
+        commands,
+        cfg,
+        assets,
+        queue_counter,
+        faction,
+        kind,
+        pos,
+        0.0,
+    )
+}
+
+pub fn spawn_construction_site_with_rotation(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    assets: &VisualAssets,
+    queue_counter: &mut BuildQueueCounter,
+    faction: Faction,
+    kind: BuildingKind,
+    pos: Vec2,
+    rotation: f32,
+) -> Entity {
     let stats = kind.stats(cfg);
-    let pos = clamp_to_map(pos, cfg, stats.radius + 8.0);
+    let pos = snap_to_build_grid(clamp_to_map(pos, cfg, stats.radius + 8.0), cfg);
     let (mesh, _) = building_mesh_and_mat(assets, faction, kind);
     let ghost_mat = match faction {
         Faction::Blue => assets.ghost_blue_mat.clone(),
@@ -289,17 +319,21 @@ pub fn spawn_construction_site(
                 metal_delivered: 0.0,
                 work_done: 0.0,
                 work_required: stats.build_time,
+                rotation,
             },
             Health::new((stats.max_health * 0.25).max(30.0)),
             BodyRadius(stats.radius),
             Mesh2d(mesh),
             MeshMaterial2d(ghost_mat),
-            Transform::from_xyz(pos.x, pos.y, 1.5).with_scale(Vec3::splat(stats.radius)),
+            Transform::from_xyz(pos.x, pos.y, 1.5)
+                .with_rotation(Quat::from_rotation_z(rotation))
+                .with_scale(Vec3::splat(stats.radius)),
             Visibility::Visible,
         ))
         .id()
 }
 
+#[allow(dead_code)]
 pub fn spawn_completed_building(
     commands: &mut Commands,
     cfg: &GameConfig,
@@ -307,6 +341,18 @@ pub fn spawn_completed_building(
     faction: Faction,
     kind: BuildingKind,
     pos: Vec2,
+) -> Entity {
+    spawn_completed_building_with_rotation(commands, cfg, assets, faction, kind, pos, 0.0)
+}
+
+pub fn spawn_completed_building_with_rotation(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    assets: &VisualAssets,
+    faction: Faction,
+    kind: BuildingKind,
+    pos: Vec2,
+    rotation: f32,
 ) -> Entity {
     let stats = kind.stats(cfg);
     let (mesh, mat) = building_mesh_and_mat(assets, faction, kind);
@@ -338,7 +384,9 @@ pub fn spawn_completed_building(
         BodyRadius(stats.radius),
         Mesh2d(mesh),
         MeshMaterial2d(mat),
-        Transform::from_xyz(pos.x, pos.y, z).with_scale(Vec3::splat(stats.radius)),
+        Transform::from_xyz(pos.x, pos.y, z)
+            .with_rotation(Quat::from_rotation_z(rotation))
+            .with_scale(Vec3::splat(stats.radius)),
         Visibility::Visible,
     ));
 
@@ -368,6 +416,93 @@ pub fn clamp_to_map(pos: Vec2, cfg: &GameConfig, margin: f32) -> Vec2 {
     let hw = cfg.map.width * 0.5 - margin;
     let hh = cfg.map.height * 0.5 - margin;
     Vec2::new(pos.x.clamp(-hw, hw), pos.y.clamp(-hh, hh))
+}
+
+/// Converts a world position into integer build-grid cell coordinates `(gx, gy)`.
+pub fn world_to_build_grid(pos: Vec2, cfg: &GameConfig) -> (i32, i32) {
+    let g = cfg.map.build_grid_size.max(8.0);
+    let half_cols = ((cfg.map.width * 0.5) / g).floor() as i32;
+    let half_rows = ((cfg.map.height * 0.5) / g).floor() as i32;
+    let gx = (pos.x / g).floor() as i32;
+    let gy = (pos.y / g).floor() as i32;
+    (
+        gx.clamp(-half_cols, half_cols - 1),
+        gy.clamp(-half_rows, half_rows - 1),
+    )
+}
+
+/// Converts integer build-grid cell coordinates `(gx, gy)` to the cell's world-space center.
+pub fn build_grid_to_world(gx: i32, gy: i32, cfg: &GameConfig) -> Vec2 {
+    let g = cfg.map.build_grid_size.max(8.0);
+    Vec2::new((gx as f32 + 0.5) * g, (gy as f32 + 0.5) * g)
+}
+
+/// Snaps a world position to the center of the nearest valid build-grid cell.
+pub fn snap_to_build_grid(pos: Vec2, cfg: &GameConfig) -> Vec2 {
+    let (gx, gy) = world_to_build_grid(pos, cfg);
+    build_grid_to_world(gx, gy, cfg)
+}
+
+/// Computes an 8-connected grid-aligned trench line from `start` to `end`, returning
+/// `(cell_world_center, rotation_radians)` pairs (capped at 40 segments per draw).
+pub fn compute_trench_line(start: Vec2, end: Vec2, cfg: &GameConfig) -> Vec<(Vec2, f32)> {
+    let (mut x0, mut y0) = world_to_build_grid(start, cfg);
+    let (x1, y1) = world_to_build_grid(end, cfg);
+
+    let start_w = build_grid_to_world(x0, y0, cfg);
+    let end_w = build_grid_to_world(x1, y1, cfg);
+    let delta = end_w - start_w;
+    let angle = if delta.length_squared() > 0.01 {
+        delta.y.atan2(delta.x)
+    } else {
+        0.0
+    };
+
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+
+    let mut cells = Vec::new();
+    let max_segments = 40usize;
+    loop {
+        cells.push((build_grid_to_world(x0, y0, cfg), angle));
+        if (x0 == x1 && y0 == y1) || cells.len() >= max_segments {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+    cells
+}
+
+/// Returns true if placing a Trench segment at grid-snapped `pos` is blocked by a solid
+/// obstacle (ore, non-trench building/site, deployed Hub) or an existing trench on the same cell.
+pub fn is_trench_cell_blocked(
+    pos: Vec2,
+    cfg: &GameConfig,
+    solid_obstacles: impl IntoIterator<Item = (Vec2, f32)>,
+    existing_trenches: impl IntoIterator<Item = Vec2>,
+) -> bool {
+    let tr = cfg.buildings.trench.radius;
+    if solid_obstacles
+        .into_iter()
+        .any(|(op, or)| pos.distance(op) < tr + or + 4.0)
+    {
+        return true;
+    }
+    let same_cell_dist = cfg.map.build_grid_size * 0.5;
+    existing_trenches
+        .into_iter()
+        .any(|tp| pos.distance(tp) < same_cell_dist)
 }
 
 /// Returns true if a building or Hub footprint at `pos` would overlap any ore deposit.

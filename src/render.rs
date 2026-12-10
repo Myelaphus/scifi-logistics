@@ -2,7 +2,10 @@ use bevy::prelude::*;
 
 use crate::config::GameConfig;
 use crate::fog::FogOfWar;
-use crate::map::overlaps_any_obstacle;
+use crate::map::{
+    build_grid_to_world, compute_trench_line, is_trench_cell_blocked, overlaps_any_obstacle,
+    snap_to_build_grid, world_to_build_grid,
+};
 use crate::territory::TerritoryState;
 use crate::types::*;
 
@@ -47,6 +50,7 @@ fn draw_world_overlays(
         Option<&WorkerTask>,
         Option<&ProductionPaused>,
         Option<&TransportAssignment>,
+        Option<&MinerAssignment>,
     )>,
     proj_q: Query<(&Transform, &Projectile)>,
     fx_q: Query<(&Transform, &ExplosionFx)>,
@@ -235,11 +239,18 @@ fn draw_world_overlays(
                 );
             }
             BuildingKind::Trench => {
+                let (_, _, angle) = tf.rotation.to_euler(EulerRot::XYZ);
+                let iso = Isometry2d::new(pos, Rot2::radians(angle));
+                gizmos.rect_2d(
+                    iso,
+                    Vec2::new(r * 1.9, r * 0.9),
+                    Color::srgba(0.62, 0.50, 0.34, 0.85),
+                );
                 if let Some(ts) = trench {
                     if !ts.occupants.is_empty() {
                         gizmos.rect_2d(
-                            Isometry2d::from_translation(pos),
-                            Vec2::new(r * 1.9, r * 0.95),
+                            iso,
+                            Vec2::new(r * 2.05, r * 1.05),
                             faction.accent_color(),
                         );
                     }
@@ -294,7 +305,7 @@ fn draw_world_overlays(
     }
 
     // 6. Drones: bars, status rings, Hub mode/move lines, Artillery sector targets, Transport links
-    for (entity, faction, drone, tf, br, health, power, hub, combat, worker, prod_paused, assign) in
+    for (entity, faction, drone, tf, br, health, power, hub, combat, worker, prod_paused, assign, miner_assign) in
         drones_q.iter()
     {
         let pos = tf.translation.truncate();
@@ -434,6 +445,18 @@ fn draw_world_overlays(
                     gizmos.circle_2d(Isometry2d::from_translation(tpos), trad + 8.0, link_col);
                 }
             }
+            if let Some(ma) = miner_assign {
+                if let Ok((_, otf, _)) = ores_q.get(ma.ore_deposit) {
+                    let opos = otf.translation.truncate();
+                    let link_col = Color::srgba(0.95, 0.78, 0.25, 0.9);
+                    gizmos.line_2d(pos, opos, link_col);
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(opos),
+                        cfg.map.ore_deposit_radius + 8.0,
+                        link_col,
+                    );
+                }
+            }
         }
     }
 
@@ -469,65 +492,188 @@ fn draw_world_overlays(
         );
     }
 
-    // 8. Building placement ghost under cursor
-    if let (Some(kind), Some(cpos)) = (control.placing, control.cursor_world) {
-        let stats = kind.stats(&cfg);
-        let obstacles = ores_q
-            .iter()
-            .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
-            .chain(
-                bldgs_q
-                    .iter()
-                    .map(|(_, _, _, tf, br, _, _, _, _, _)| (tf.translation.truncate(), br.0)),
-            )
-            .chain(
-                sites_q
-                    .iter()
-                    .map(|(_, _, tf, br, _)| (tf.translation.truncate(), br.0)),
-            )
-            .chain(drones_q.iter().filter_map(|(_, _, _, tf, br, _, _, hs, _, _, _, _)| {
-                hs.filter(|h| h.mode == HubMode::Building)
-                    .map(|_| (tf.translation.truncate(), br.0))
-            }));
-        let blocked = overlaps_any_obstacle(cpos, stats.radius, obstacles);
-        let ghost_col = if blocked {
-            Color::srgba(1.0, 0.25, 0.22, 0.95)
-        } else {
-            Color::srgba(0.45, 0.95, 0.55, 0.9)
-        };
-        gizmos.circle_2d(
-            Isometry2d::from_translation(cpos),
-            stats.radius,
-            ghost_col,
-        );
-        if blocked {
-            let s = stats.radius * 0.7;
-            gizmos.line_2d(cpos + Vec2::new(-s, -s), cpos + Vec2::new(s, s), ghost_col);
-            gizmos.line_2d(cpos + Vec2::new(-s, s), cpos + Vec2::new(s, -s), ghost_col);
+    // 8. Build grid + placement ghost / interactive trench preview under cursor
+    if let (Some(kind), Some(raw_cpos)) = (control.placing, control.cursor_world) {
+        let g = cfg.map.build_grid_size.max(8.0);
+        let cpos = snap_to_build_grid(raw_cpos, &cfg);
+        let (cgx, cgy) = world_to_build_grid(cpos, &cfg);
+
+        // Subtle local tactical grid around the snapped cursor
+        let span = 7i32;
+        let hw = cfg.map.width * 0.5;
+        let hh = cfg.map.height * 0.5;
+        let grid_col = Color::srgba(0.75, 0.85, 0.95, 0.14);
+        let min_x = ((cgx - span) as f32 * g).clamp(-hw, hw);
+        let max_x = ((cgx + span + 1) as f32 * g).clamp(-hw, hw);
+        let min_y = ((cgy - span) as f32 * g).clamp(-hh, hh);
+        let max_y = ((cgy + span + 1) as f32 * g).clamp(-hh, hh);
+        for gx in (cgx - span)..=(cgx + span + 1) {
+            let x = gx as f32 * g;
+            if x >= -hw - 0.1 && x <= hw + 0.1 {
+                gizmos.line_2d(Vec2::new(x, min_y), Vec2::new(x, max_y), grid_col);
+            }
         }
-        if stats.service_radius > stats.radius + 5.0 {
-            let ring_col = if blocked {
-                Color::srgba(1.0, 0.25, 0.22, 0.35)
-            } else if kind == BuildingKind::PowerPlant {
-                Color::srgba(1.0, 0.92, 0.3, 0.45)
+        for gy in (cgy - span)..=(cgy + span + 1) {
+            let y = gy as f32 * g;
+            if y >= -hh - 0.1 && y <= hh + 0.1 {
+                gizmos.line_2d(Vec2::new(min_x, y), Vec2::new(max_x, y), grid_col);
+            }
+        }
+
+        if kind == BuildingKind::Trench {
+            let solid_obstacles: Vec<(Vec2, f32)> = ores_q
+                .iter()
+                .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+                .chain(bldgs_q.iter().filter_map(|(_, _, b, tf, br, ..)| {
+                    if b.kind != BuildingKind::Trench {
+                        Some((tf.translation.truncate(), br.0))
+                    } else {
+                        None
+                    }
+                }))
+                .chain(sites_q.iter().filter_map(|(_, _, tf, br, s)| {
+                    if s.kind != BuildingKind::Trench {
+                        Some((tf.translation.truncate(), br.0))
+                    } else {
+                        None
+                    }
+                }))
+                .chain(drones_q.iter().filter_map(|(_, _, _, tf, br, _, _, hs, ..)| {
+                    hs.filter(|h| h.mode == HubMode::Building)
+                        .map(|_| (tf.translation.truncate(), br.0))
+                }))
+                .collect();
+
+            let existing_trenches: Vec<Vec2> = bldgs_q
+                .iter()
+                .filter_map(|(_, _, b, tf, ..)| {
+                    if b.kind == BuildingKind::Trench {
+                        Some(tf.translation.truncate())
+                    } else {
+                        None
+                    }
+                })
+                .chain(sites_q.iter().filter_map(|(_, _, tf, _, s)| {
+                    if s.kind == BuildingKind::Trench {
+                        Some(tf.translation.truncate())
+                    } else {
+                        None
+                    }
+                }))
+                .collect();
+
+            let preview_cells: Vec<(Vec2, f32)> = if let Some(start) = control.trench_start {
+                compute_trench_line(start, cpos, &cfg)
             } else {
-                Color::srgba(0.45, 0.85, 1.0, 0.38)
+                vec![(cpos, 0.0)]
             };
+
+            let tr = cfg.buildings.trench.radius;
+            if let Some(start) = control.trench_start {
+                gizmos.line_2d(start, cpos, Color::srgba(0.65, 0.95, 0.55, 0.45));
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(start),
+                    6.0,
+                    Color::srgba(0.45, 0.98, 0.55, 0.95),
+                );
+            }
+            for (p, rot) in preview_cells {
+                let blocked = is_trench_cell_blocked(
+                    p,
+                    &cfg,
+                    solid_obstacles.iter().copied(),
+                    existing_trenches.iter().copied(),
+                );
+                let col = if blocked {
+                    Color::srgba(1.0, 0.25, 0.22, 0.95)
+                } else {
+                    Color::srgba(0.45, 0.95, 0.55, 0.9)
+                };
+                gizmos.rect_2d(
+                    Isometry2d::new(p, Rot2::radians(rot)),
+                    Vec2::new(tr * 1.9, tr * 0.9),
+                    col,
+                );
+                if blocked {
+                    let s = tr * 0.6;
+                    gizmos.line_2d(p + Vec2::new(-s, -s), p + Vec2::new(s, s), col);
+                    gizmos.line_2d(p + Vec2::new(-s, s), p + Vec2::new(s, -s), col);
+                }
+            }
+        } else {
+            let stats = kind.stats(&cfg);
+            let obstacles = ores_q
+                .iter()
+                .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+                .chain(
+                    bldgs_q
+                        .iter()
+                        .map(|(_, _, _, tf, br, _, _, _, _, _)| (tf.translation.truncate(), br.0)),
+                )
+                .chain(
+                    sites_q
+                        .iter()
+                        .map(|(_, _, tf, br, _)| (tf.translation.truncate(), br.0)),
+                )
+                .chain(drones_q.iter().filter_map(|(_, _, _, tf, br, _, _, hs, _, _, _, _, _)| {
+                    hs.filter(|h| h.mode == HubMode::Building)
+                        .map(|_| (tf.translation.truncate(), br.0))
+                }));
+            let blocked = overlaps_any_obstacle(cpos, stats.radius, obstacles);
+            let ghost_col = if blocked {
+                Color::srgba(1.0, 0.25, 0.22, 0.95)
+            } else {
+                Color::srgba(0.45, 0.95, 0.55, 0.9)
+            };
+            // Highlight snapped grid cell under building
+            let cell_center = build_grid_to_world(cgx, cgy, &cfg);
+            gizmos.rect_2d(
+                Isometry2d::from_translation(cell_center),
+                Vec2::splat(g),
+                ghost_col.with_alpha(0.35),
+            );
             gizmos.circle_2d(
                 Isometry2d::from_translation(cpos),
-                stats.service_radius,
-                ring_col,
+                stats.radius,
+                ghost_col,
             );
+            if blocked {
+                let s = stats.radius * 0.7;
+                gizmos.line_2d(cpos + Vec2::new(-s, -s), cpos + Vec2::new(s, s), ghost_col);
+                gizmos.line_2d(cpos + Vec2::new(-s, s), cpos + Vec2::new(s, -s), ghost_col);
+            }
+            if stats.service_radius > stats.radius + 5.0 {
+                let ring_col = if blocked {
+                    Color::srgba(1.0, 0.25, 0.22, 0.35)
+                } else if kind == BuildingKind::PowerPlant {
+                    Color::srgba(1.0, 0.92, 0.3, 0.45)
+                } else {
+                    Color::srgba(0.45, 0.85, 1.0, 0.38)
+                };
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(cpos),
+                    stats.service_radius,
+                    ring_col,
+                );
+            }
         }
     }
 
-    // 9. Transport assignment targeting reticle under cursor
+    // 9. Transport / Miner assignment targeting reticle under cursor
     if control.assigning_transport.is_some() {
         if let Some(cpos) = control.cursor_world {
             gizmos.circle_2d(
                 Isometry2d::from_translation(cpos),
                 22.0,
                 Color::srgba(0.35, 0.95, 1.0, 0.9),
+            );
+        }
+    } else if control.assigning_miner.is_some() {
+        if let Some(cpos) = control.cursor_world {
+            gizmos.circle_2d(
+                Isometry2d::from_translation(cpos),
+                22.0,
+                Color::srgba(0.95, 0.78, 0.25, 0.9),
             );
         }
     }
