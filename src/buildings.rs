@@ -20,7 +20,8 @@ impl Plugin for BuildingsPlugin {
                 update_repair_stations,
                 complete_finished_constructions,
                 cleanup_destroyed_buildings,
-            ),
+            )
+                .chain(),
         );
     }
 }
@@ -425,14 +426,17 @@ fn complete_finished_constructions(
     mut commands: Commands,
     cfg: Res<GameConfig>,
     assets: Res<VisualAssets>,
-    sites_q: Query<(Entity, &Faction, &Transform, &ConstructionSite)>,
+    sites_q: Query<(Entity, &Faction, &Transform, &Health, &ConstructionSite)>,
 ) {
-    for (entity, faction, tf, site) in sites_q.iter() {
+    for (entity, faction, tf, health, site) in sites_q.iter() {
+        if health.is_destroyed() {
+            continue;
+        }
         if site.work_done >= site.work_required && site.metal_delivered >= site.metal_required - 0.01 {
             let pos = tf.translation.truncate();
             let kind = site.kind;
             let rot = site.rotation;
-            commands.entity(entity).despawn();
+            commands.entity(entity).try_despawn();
             spawn_completed_building_with_rotation(&mut commands, &cfg, &assets, *faction, kind, pos, rot);
         }
     }
@@ -449,7 +453,7 @@ fn cleanup_destroyed_buildings(
             if control.selected == Some(entity) {
                 control.selected = None;
             }
-            commands.entity(entity).despawn();
+            commands.entity(entity).try_despawn();
         }
     }
     for (entity, health) in sites_q.iter() {
@@ -457,7 +461,7 @@ fn cleanup_destroyed_buildings(
             if control.selected == Some(entity) {
                 control.selected = None;
             }
-            commands.entity(entity).despawn();
+            commands.entity(entity).try_despawn();
         }
     }
 }

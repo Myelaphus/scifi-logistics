@@ -598,12 +598,14 @@ fn handle_world_mouse_input(
                 }
             }
             if let Some((target_bldg, _)) = best_target {
-                commands.entity(transport_e).insert(TransportAssignment {
-                    building: target_bldg,
-                    focus: TransportFocus::Both,
-                });
+                if drones_q.get(transport_e).is_ok() {
+                    commands.entity(transport_e).try_insert(TransportAssignment {
+                        building: target_bldg,
+                        focus: TransportFocus::Both,
+                    });
+                    control.selected = Some(transport_e);
+                }
                 control.assigning_transport = None;
-                control.selected = Some(transport_e);
             }
             return;
         }
@@ -620,16 +622,16 @@ fn handle_world_mouse_input(
                 }
             }
             if let Some((target_ore, _)) = best_ore {
-                commands.entity(miner_e).insert(MinerAssignment {
-                    ore_deposit: target_ore,
-                });
                 if let Ok((_, _, _, _, Some(mut wt))) = drones_q.get_mut(miner_e) {
+                    commands.entity(miner_e).try_insert(MinerAssignment {
+                        ore_deposit: target_ore,
+                    });
                     if matches!(wt.state, WorkerBehavior::Mining(_)) {
                         wt.state = WorkerBehavior::Idle;
                     }
+                    control.selected = Some(miner_e);
                 }
                 control.assigning_miner = None;
-                control.selected = Some(miner_e);
             }
             return;
         }
@@ -933,7 +935,9 @@ fn process_pending_ui_actions(
             }
             UiAction::ClearTransportAssignment => {
                 if let Some(sel) = state.control.selected {
-                    commands.entity(sel).remove::<TransportAssignment>();
+                    if queries.worker_q.get(sel).is_ok() {
+                        commands.entity(sel).try_remove::<TransportAssignment>();
+                    }
                     state.control.assigning_transport = None;
                 }
             }
@@ -946,14 +950,16 @@ fn process_pending_ui_actions(
             }
             UiAction::ClearMinerAssignment => {
                 if let Some(sel) = state.control.selected {
-                    commands.entity(sel).remove::<MinerAssignment>();
+                    if queries.worker_q.get(sel).is_ok() {
+                        commands.entity(sel).try_remove::<MinerAssignment>();
+                    }
                     state.control.assigning_miner = None;
                 }
             }
             UiAction::QueueDemolition => {
                 if let Some(sel) = state.control.selected {
                     if queries.bldgs_q.get(sel).is_ok() {
-                        commands.entity(sel).insert(DemolitionOrder {
+                        commands.entity(sel).try_insert(DemolitionOrder {
                             progress: 0.0,
                             duration: state.cfg.health.demolition_time,
                         });
@@ -963,7 +969,7 @@ fn process_pending_ui_actions(
             UiAction::CancelConstruction => {
                 if let Some(sel) = state.control.selected {
                     if queries.sites_q.get(sel).is_ok() {
-                        commands.entity(sel).despawn();
+                        commands.entity(sel).try_despawn();
                         state.control.selected = None;
                     }
                 }
@@ -1021,7 +1027,7 @@ fn handle_match_restart(
     }
 
     for e in match_entities_q.iter() {
-        commands.entity(e).despawn();
+        commands.entity(e).try_despawn();
     }
 
     res.control.selected = None;
@@ -1361,7 +1367,7 @@ fn sync_selection_panel(
         tracker.last_signature = sig;
         if let Some(kids) = children {
             for kid in kids.iter() {
-                commands.entity(kid).despawn();
+                commands.entity(kid).try_despawn();
             }
         }
     }

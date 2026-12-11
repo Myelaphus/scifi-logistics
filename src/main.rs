@@ -1269,4 +1269,248 @@ mod ecs_integration_tests {
             "Station should NOT recharge 4th drone s4 when max_simultaneous_drones=3 (got {sp4:.2})"
         );
     }
+
+    #[test]
+    fn hauler_aborts_cleanly_when_carried_unit_dies_in_transit() {
+        let mut app = build_headless_app();
+        app.set_error_handler(bevy::ecs::error::panic);
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(100),
+        ));
+        app.update();
+
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let assets = app.world().resource::<VisualAssets>().clone();
+        let base = Vec2::new(-500.0, 200.0);
+        let (station, hauler, carried) = {
+            let mut commands = app.world_mut().commands();
+            let st = crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::RepairStation,
+                base,
+            );
+            let h = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Hauler,
+                base + Vec2::new(35.0, 0.0),
+            );
+            let u = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::LightCombat,
+                base + Vec2::new(35.0, 0.0),
+            );
+            (st, h, u)
+        };
+        app.world_mut().flush();
+
+        // Put hauler right at the drop-off radius carrying the unit
+        {
+            let mut w = app.world_mut().entity_mut(hauler);
+            let mut task = w.get_mut::<crate::types::WorkerTask>().unwrap();
+            task.carrying_unit = Some(carried);
+            task.state = crate::types::WorkerBehavior::DeliveringDisabledUnit {
+                unit: carried,
+                station,
+            };
+        }
+        app.world_mut()
+            .entity_mut(carried)
+            .insert(crate::types::CarriedBy(hauler));
+
+        // Kill the carried unit before the hauler drops it off
+        app.world_mut().entity_mut(carried).despawn();
+
+        // Tick several frames; panic error handler will fail if any command targets despawned `carried`
+        for _ in 0..3 {
+            app.update();
+        }
+
+        let task = app
+            .world()
+            .entity(hauler)
+            .get::<crate::types::WorkerTask>()
+            .unwrap();
+        assert_eq!(
+            task.carrying_unit, None,
+            "Hauler should clear stale carrying_unit when cargo is destroyed"
+        );
+        assert!(
+            !matches!(
+                task.state,
+                crate::types::WorkerBehavior::DeliveringDisabledUnit { .. }
+            ),
+            "Hauler should abort DeliveringDisabledUnit when cargo is destroyed"
+        );
+    }
+
+    #[test]
+    fn two_constructors_finishing_demolition_despawn_and_refund_once() {
+        let mut app = build_headless_app();
+        app.set_error_handler(bevy::ecs::error::panic);
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(200),
+        ));
+        app.update();
+
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let assets = app.world().resource::<VisualAssets>().clone();
+        let base = Vec2::new(-500.0, -250.0);
+
+        // Drain any existing Blue warehouses/hubs or place a fresh Warehouse to measure exact refund
+        let (warehouse, smelter, c1, c2) = {
+            let mut commands = app.world_mut().commands();
+            let wh = crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::Warehouse,
+                base + Vec2::new(-120.0, 0.0),
+            );
+            let sm = crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::Smelter,
+                base,
+            );
+            let con1 = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Constructor,
+                base + Vec2::new(35.0, 0.0),
+            );
+            let con2 = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Constructor,
+                base + Vec2::new(-35.0, 0.0),
+            );
+            (wh, sm, con1, con2)
+        };
+        app.world_mut().flush();
+
+        // Mark smelter almost done demolishing and assign both constructors directly to it
+        let demo_dur = cfg.health.demolition_time;
+        app.world_mut()
+            .entity_mut(smelter)
+            .insert(crate::types::DemolitionOrder {
+                progress: demo_dur - 0.05,
+                duration: demo_dur,
+            });
+        for con in [c1, c2] {
+            app.world_mut()
+                .entity_mut(con)
+                .get_mut::<crate::types::WorkerTask>()
+                .unwrap()
+                .state = crate::types::WorkerBehavior::Demolishing(smelter);
+        }
+
+        // Measure total Blue warehouse metal before demolition
+        let metal_before: f32 = {
+            let mut q = app
+                .world_mut()
+                .query::<(&Faction, &crate::types::Building, &crate::types::Inventory)>();
+            q.iter(app.world())
+                .filter(|(f, b, _)| **f == Faction::Blue && b.kind == BuildingKind::Warehouse)
+                .map(|(_, _, inv)| inv.amount(crate::types::ResourceKind::Metal))
+                .sum()
+        };
+
+        // Single tick where both constructors push DemolishTick on `smelter`
+        app.update();
+
+        assert!(
+            app.world().get_entity(smelter).is_err(),
+            "Demolished smelter should be despawned"
+        );
+        let metal_after: f32 = {
+            let mut q = app
+                .world_mut()
+                .query::<(&Faction, &crate::types::Building, &crate::types::Inventory)>();
+            q.iter(app.world())
+                .filter(|(f, b, _)| **f == Faction::Blue && b.kind == BuildingKind::Warehouse)
+                .map(|(_, _, inv)| inv.amount(crate::types::ResourceKind::Metal))
+                .sum()
+        };
+        let expected_refund =
+            BuildingKind::Smelter.stats(&cfg).metal_cost * cfg.health.demolition_refund_fraction;
+        let gained = metal_after - metal_before;
+        assert!(
+            (gained - expected_refund).abs() < 0.1,
+            "Demolition should refund exactly once ({expected_refund:.1}), got {gained:.1} (warehouse={warehouse:?})"
+        );
+    }
+
+    #[test]
+    fn destroyed_and_finished_construction_site_does_not_double_despawn() {
+        let mut app = build_headless_app();
+        app.set_error_handler(bevy::ecs::error::panic);
+        app.update();
+
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let assets = app.world().resource::<VisualAssets>().clone();
+        let pos = Vec2::new(-400.0, 300.0);
+        let mut counter = BuildQueueCounter::default();
+        let site = {
+            let mut commands = app.world_mut().commands();
+            crate::map::spawn_construction_site(
+                &mut commands,
+                &cfg,
+                &assets,
+                &mut counter,
+                Faction::Blue,
+                BuildingKind::Smelter,
+                pos,
+            )
+        };
+        app.world_mut().flush();
+
+        // Mark construction site simultaneously completed AND destroyed
+        {
+            let mut e = app.world_mut().entity_mut(site);
+            let mut cs = e.get_mut::<crate::types::ConstructionSite>().unwrap();
+            cs.work_done = cs.work_required;
+            cs.metal_delivered = cs.metal_required;
+            e.get_mut::<crate::types::Health>().unwrap().current = 0.0;
+        }
+
+        let smelters_before = {
+            let mut q = app.world_mut().query::<&crate::types::Building>();
+            q.iter(app.world())
+                .filter(|b| b.kind == BuildingKind::Smelter)
+                .count()
+        };
+
+        app.update();
+
+        assert!(
+            app.world().get_entity(site).is_err(),
+            "Destroyed construction site should be despawned"
+        );
+        let smelters_after = {
+            let mut q = app.world_mut().query::<&crate::types::Building>();
+            q.iter(app.world())
+                .filter(|b| b.kind == BuildingKind::Smelter)
+                .count()
+        };
+        assert_eq!(
+            smelters_after, smelters_before,
+            "Destroyed construction site should not spawn a completed building"
+        );
+    }
 }

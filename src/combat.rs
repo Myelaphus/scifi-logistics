@@ -347,7 +347,7 @@ fn update_projectiles_and_explosions(
     for (e, mut fx) in fx_q.iter_mut() {
         fx.timer -= dt;
         if fx.timer <= 0.0 {
-            commands.entity(e).despawn();
+            commands.entity(e).try_despawn();
         }
     }
 
@@ -396,7 +396,7 @@ fn update_projectiles_and_explosions(
                     },
                     Transform::from_xyz(ppos.x, ppos.y, 9.0),
                 ));
-                commands.entity(pe).despawn();
+                commands.entity(pe).try_despawn();
             }
             continue;
         }
@@ -438,7 +438,7 @@ fn update_projectiles_and_explosions(
         }
 
         if hit || proj.remaining_life <= 0.0 {
-            commands.entity(pe).despawn();
+            commands.entity(pe).try_despawn();
         }
     }
 }
@@ -479,7 +479,13 @@ fn cleanup_destroyed_drones_and_check_victory(
             if control.selected == Some(entity) {
                 control.selected = None;
             }
-            commands.entity(entity).despawn();
+            if control.assigning_transport == Some(entity) {
+                control.assigning_transport = None;
+            }
+            if control.assigning_miner == Some(entity) {
+                control.assigning_miner = None;
+            }
+            commands.entity(entity).try_despawn();
         }
     }
 

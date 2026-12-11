@@ -32,8 +32,11 @@ fn sync_carried_units(
         }
     }
 
-    for (unit_entity, mut utf, _, _, carried_opt) in drones_q.iter_mut() {
+    for (unit_entity, mut utf, uhealth, _, carried_opt) in drones_q.iter_mut() {
         if let Some(carried_by) = carried_opt {
+            if uhealth.is_destroyed() {
+                continue;
+            }
             match active_haulers.get(&carried_by.0) {
                 Some(&(hpos, carried)) if carried == unit_entity => {
                     utf.translation.x = hpos.x;
@@ -41,7 +44,7 @@ fn sync_carried_units(
                 }
                 _ => {
                     // Hauler was destroyed or dropped the unit
-                    commands.entity(unit_entity).remove::<CarriedBy>();
+                    commands.entity(unit_entity).try_remove::<CarriedBy>();
                 }
             }
         }
@@ -203,6 +206,9 @@ fn run_worker_logistics(
     // -------------------------------------------------------------------------
     let mut bldgs: Vec<BuildingSnap> = Vec::new();
     for (e, f, b, tf, br, h, ps, inv, demo, park, paused, factory_state) in bldgs_q.iter_mut() {
+        if h.is_destroyed() {
+            continue;
+        }
         let stats = b.kind.stats(&cfg);
         let mut ammo_amounts = HashMap::new();
         let mut accepts_ammo = HashSet::new();
@@ -319,6 +325,9 @@ fn run_worker_logistics(
 
     let mut all_units: Vec<UnitSnap> = Vec::new();
     for (e, f, d, tf, h, p, c, carried) in combat_q.iter() {
+        if h.is_destroyed() {
+            continue;
+        }
         all_units.push(UnitSnap {
             entity: e,
             faction: *f,
@@ -333,6 +342,9 @@ fn run_worker_logistics(
         });
     }
     for (e, f, d, tf, h, p, _, _, _, _, carried, _, _) in workers_q.iter() {
+        if h.is_destroyed() {
+            continue;
+        }
         all_units.push(UnitSnap {
             entity: e,
             faction: *f,
@@ -471,6 +483,16 @@ fn run_worker_logistics(
             continue;
         }
 
+        // If our carried unit was destroyed in transit, clear the stale handle immediately
+        if let Some(carried_u) = task.carrying_unit {
+            if !all_units.iter().any(|u| u.entity == carried_u) {
+                task.carrying_unit = None;
+                if matches!(task.state, WorkerBehavior::DeliveringDisabledUnit { .. }) {
+                    task.state = WorkerBehavior::Idle;
+                }
+            }
+        }
+
         let faction = *faction;
         let kind = drone.kind;
         let stats = kind.stats(&cfg);
@@ -595,7 +617,7 @@ fn run_worker_logistics(
                     if let Some(&assign) = miner_assign {
                         let exists = ores.iter().any(|o| o.entity == assign.ore_deposit);
                         if !exists {
-                            commands.entity(w_entity).remove::<MinerAssignment>();
+                            commands.entity(w_entity).try_remove::<MinerAssignment>();
                             pick_miner_job(faction, pos, &inv, &bldgs, &ores, &fog, None)
                         } else {
                             pick_miner_job(
@@ -621,7 +643,7 @@ fn run_worker_logistics(
                                 .iter()
                                 .any(|h| h.entity == assign.building && h.faction == faction);
                         if !exists {
-                            commands.entity(w_entity).remove::<TransportAssignment>();
+                            commands.entity(w_entity).try_remove::<TransportAssignment>();
                             pick_transport_job(faction, pos, &inv, &bldgs, &hubs)
                         } else {
                             pick_assigned_transport_job(faction, pos, &inv, &bldgs, &hubs, assign)
@@ -1231,7 +1253,11 @@ fn run_worker_logistics(
                 }
             }
             WorkerBehavior::DeliveringDisabledUnit { unit, station } => {
-                if let Some(st) = bldgs.iter().find(|b| b.entity == station) {
+                if !all_units.iter().any(|u| u.entity == unit) {
+                    // Carried unit was destroyed in transit; abort delivery
+                    task.carrying_unit = None;
+                    task.state = WorkerBehavior::Idle;
+                } else if let Some(st) = bldgs.iter().find(|b| b.entity == station) {
                     let drop_dist = (st.radius + stats.body_radius + 16.0)
                         .min(st.service_radius * 0.90);
                     if pos.distance(st.pos) > drop_dist {
@@ -1301,6 +1327,7 @@ fn run_worker_logistics(
     // -------------------------------------------------------------------------
     // 4. Apply deferred cross-entity effects cleanly
     // -------------------------------------------------------------------------
+    let mut demolished_buildings: HashSet<Entity> = HashSet::new();
     for eff in effects {
         match eff {
             DeferredEffect::PowerUnit { target, amount } => {
@@ -1343,16 +1370,25 @@ fn run_worker_logistics(
                 }
             }
             DeferredEffect::AttachCarry { unit, hauler } => {
-                commands.entity(unit).insert(CarriedBy(hauler));
+                commands.entity(unit).try_insert(CarriedBy(hauler));
             }
             DeferredEffect::DropCarry { unit, pos } => {
-                commands.entity(unit).remove::<CarriedBy>();
-                if let Ok((_, _, _, mut tf, _, _, _, _)) = combat_q.get_mut(unit) {
-                    tf.translation.x = pos.x;
-                    tf.translation.y = pos.y;
-                } else if let Ok((_, _, _, mut tf, _, _, _, _, _, _, _, _, _)) = workers_q.get_mut(unit) {
-                    tf.translation.x = pos.x;
-                    tf.translation.y = pos.y;
+                let mut alive = false;
+                if let Ok((_, _, _, mut tf, h, _, _, _)) = combat_q.get_mut(unit) {
+                    if !h.is_destroyed() {
+                        tf.translation.x = pos.x;
+                        tf.translation.y = pos.y;
+                        alive = true;
+                    }
+                } else if let Ok((_, _, _, mut tf, h, _, _, _, _, _, _, _, _)) = workers_q.get_mut(unit) {
+                    if !h.is_destroyed() {
+                        tf.translation.x = pos.x;
+                        tf.translation.y = pos.y;
+                        alive = true;
+                    }
+                }
+                if alive {
+                    commands.entity(unit).try_remove::<CarriedBy>();
                 }
             }
             DeferredEffect::DemolishTick {
@@ -1360,10 +1396,16 @@ fn run_worker_logistics(
                 dt: ddt,
                 faction,
             } => {
+                if demolished_buildings.contains(&building) {
+                    continue;
+                }
                 let mut finished_refund: Option<f32> = None;
-                if let Ok((_, _, bldg, _, _, _, _, _, Some(mut demo), _, _, _)) =
+                if let Ok((_, _, bldg, _, _, h, _, _, Some(mut demo), _, _, _)) =
                     bldgs_q.get_mut(building)
                 {
+                    if h.is_destroyed() {
+                        continue;
+                    }
                     demo.progress += ddt;
                     if demo.progress >= demo.duration {
                         let cost = bldg.kind.stats(&cfg).metal_cost;
@@ -1371,11 +1413,18 @@ fn run_worker_logistics(
                     }
                 }
                 if let Some(refund) = finished_refund {
-                    commands.entity(building).despawn();
+                    demolished_buildings.insert(building);
+                    commands.entity(building).try_despawn();
                     // Refund metal to nearest accepting Warehouse or deployed Hub
                     let mut rem = refund;
-                    for (_, bf, bb, _, _, _, _, mut binv, _, _, _, _) in bldgs_q.iter_mut() {
-                        if *bf == faction && bb.kind == BuildingKind::Warehouse && rem > 0.01 {
+                    for (be, bf, bb, _, _, bh, _, mut binv, _, _, _, _) in bldgs_q.iter_mut() {
+                        if be != building
+                            && !bh.is_destroyed()
+                            && !demolished_buildings.contains(&be)
+                            && *bf == faction
+                            && bb.kind == BuildingKind::Warehouse
+                            && rem > 0.01
+                        {
                             rem -= binv.add(ResourceKind::Metal, rem);
                         }
                     }
