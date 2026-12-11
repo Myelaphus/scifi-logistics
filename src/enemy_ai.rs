@@ -45,8 +45,7 @@ fn run_enemy_ai(
             &Transform,
             &PowerStatus,
             &mut Inventory,
-            Option<&mut DroneFactoryState>,
-            Option<&mut AmmoFactoryState>,
+            Option<&mut FactoryState>,
             Option<&mut ProductionPaused>,
         ),
         Without<Drone>,
@@ -153,14 +152,16 @@ fn run_enemy_ai(
     let mut powered_bldg_positions: Vec<Vec2> = Vec::new();
     let mut underpowered_positions: Vec<Vec2> = Vec::new();
     let mut depot_ammo = std::collections::HashMap::<ResourceKind, f32>::new();
+    let mut red_armor_plates = 0.0_f32;
     let mut red_queued_sites = 0usize;
     let mut pending_power_plants = 0usize;
 
-    for (f, b, tf, pstatus, inv, _, _, _) in bldgs_q.iter() {
+    for (f, b, tf, pstatus, inv, _, _) in bldgs_q.iter() {
         let p = tf.translation.truncate();
         occupied_positions.push((p, b.kind.stats(&cfg).radius + 18.0));
         if *f == Faction::Red {
             *bldg_counts.entry(b.kind).or_insert(0) += 1;
+            red_armor_plates += inv.amount(ResourceKind::ArmorPlate);
             if b.kind == BuildingKind::PowerPlant {
                 power_plants.push(p);
             }
@@ -258,14 +259,16 @@ fn run_enemy_ai(
             None
         } else if needs_power {
             Some(BuildingKind::PowerPlant)
-        } else if count_b(BuildingKind::DroneFactory) == 0 {
-            Some(BuildingKind::DroneFactory)
+        } else if count_b(BuildingKind::Factory) == 0 {
+            // Factory #1: dedicated Drones production
+            Some(BuildingKind::Factory)
         } else if lights_now < 2 {
             // Let the first 2 LightCombat drones build before spending metal on support buildings
             // (Hub starts with 160 LightAmmo and an emergency recharge bay).
             None
-        } else if count_b(BuildingKind::AmmoFactory) == 0 {
-            Some(BuildingKind::AmmoFactory)
+        } else if count_b(BuildingKind::Factory) < 2 {
+            // Factory #2: dedicated Ammo production
+            Some(BuildingKind::Factory)
         } else if count_b(BuildingKind::RechargeStation) == 0 {
             Some(BuildingKind::RechargeStation)
         } else if count_b(BuildingKind::AmmoDepot) == 0 {
@@ -274,16 +277,18 @@ fn run_enemy_ai(
             Some(BuildingKind::Smelter)
         } else if count_b(BuildingKind::Warehouse) < 2 && miners_now >= 2 {
             Some(BuildingKind::Warehouse)
-        } else if count_b(BuildingKind::AmmoFactory) < 2
-            && (lights_now >= 8 || heavies_now >= 1 || red_waiting_for_ammo >= 4)
-        {
-            Some(BuildingKind::AmmoFactory)
+        } else if count_b(BuildingKind::Factory) < 3 && lights_now >= 6 {
+            // Factory #3: dedicated Armor Plate production for Heavy Combat drones
+            Some(BuildingKind::Factory)
         } else if count_b(BuildingKind::AmmoDepot) < 2
             && (lights_now >= 6 || heavies_now >= 1)
         {
             Some(BuildingKind::AmmoDepot)
-        } else if count_b(BuildingKind::DroneFactory) < 2 && lights_now >= 6 {
-            Some(BuildingKind::DroneFactory)
+        } else if count_b(BuildingKind::Factory) < 4
+            && (lights_now >= 8 || heavies_now >= 1 || red_waiting_for_ammo >= 4)
+        {
+            // Factory #4: second combat drone / shell ammo factory
+            Some(BuildingKind::Factory)
         } else if count_b(BuildingKind::RepairStation) == 0 && lights_now >= 6 {
             Some(BuildingKind::RepairStation)
         } else if count_b(BuildingKind::ParkingStation) == 0 && lights_now >= 7 {
@@ -339,19 +344,29 @@ fn run_enemy_ai(
                     let y_off = if ammo_depots.is_empty() { 145.0 } else { -145.0 };
                     hub_pos + Vec2::new(-245.0, y_off)
                 }
-                BuildingKind::AmmoFactory => {
-                    // Keep Ammo Factories near the Ammo Depots and Power Plants for fast ammo hauls
-                    if let Some(&dp) = ammo_depots.first() {
-                        let near_pp = power_plants
+                BuildingKind::Factory => {
+                    // Anchor Factories near Power Plants (and toward Ammo Depots once 2+ exist)
+                    if count_b(BuildingKind::Factory) == 1 {
+                        if let Some(&dp) = ammo_depots.first() {
+                            let near_pp = power_plants
+                                .iter()
+                                .copied()
+                                .min_by(|a, b| dp.distance(*a).total_cmp(&dp.distance(*b)))
+                                .unwrap_or(hub_pos);
+                            dp.lerp(near_pp, 0.5)
+                        } else {
+                            power_plants
+                                .iter()
+                                .copied()
+                                .min_by(|a, b| hub_pos.distance(*a).total_cmp(&hub_pos.distance(*b)))
+                                .unwrap_or(hub_pos)
+                        }
+                    } else {
+                        power_plants
                             .iter()
                             .copied()
-                            .min_by(|a, b| dp.distance(*a).total_cmp(&dp.distance(*b)))
-                            .unwrap_or(hub_pos);
-                        dp.lerp(near_pp, 0.5)
-                    } else if let Some(&pp) = power_plants.first() {
-                        pp
-                    } else {
-                        hub_pos
+                            .min_by(|a, b| hub_pos.distance(*a).total_cmp(&hub_pos.distance(*b)))
+                            .unwrap_or(hub_pos)
                     }
                 }
                 _ => {
@@ -401,18 +416,21 @@ fn run_enemy_ai(
     }
 
     // -------------------------------------------------------------------------
-    // 5. Select recipes on Red's Drone Factories (early LightCombat first,
-    //    never abort mid-build, dedicated LightAmmo vs Shell Ammo Factories)
+    // 5. Assign unified Factories across Drones, Ammo, and Metals (Armor Plates)
+    //    to minimize cross-section retooling downtime.
     // -------------------------------------------------------------------------
     let lights = count_d(DroneKind::LightCombat);
     let heavies = count_d(DroneKind::HeavyCombat);
     let artys = count_d(DroneKind::Artillery);
-    let built_ammo_factories = bldgs_q
+    let built_factories = bldgs_q
         .iter()
-        .filter(|(f, b, _, _, _, _, _, _)| **f == Faction::Red && b.kind == BuildingKind::AmmoFactory)
+        .filter(|(f, b, _, _, _, _, _)| **f == Faction::Red && b.kind == BuildingKind::Factory)
         .count();
 
-    let ready_for_heavy = lights >= 6 && built_ammo_factories >= 2;
+    let heavy_plate_cost = cfg.drones.heavy_combat.armor_plate_cost;
+    let has_plates_for_heavy = red_armor_plates >= heavy_plate_cost;
+    let ready_for_heavy = lights >= 6 && built_factories >= 3 && has_plates_for_heavy;
+    let ready_for_arty = lights >= 7 && built_factories >= 3;
 
     let desired_factory_drone = if lights < 4 {
         // Establish an early defensive/expanding Light Combat screen first
@@ -441,7 +459,7 @@ fn run_enemy_ai(
         && heavies < lights / cfg.enemy_ai.heavy_per_lights.max(1)
     {
         DroneKind::HeavyCombat
-    } else if ready_for_heavy
+    } else if ready_for_arty
         && lights >= cfg.enemy_ai.artillery_per_lights
         && artys < lights / cfg.enemy_ai.artillery_per_lights.max(1)
     {
@@ -460,84 +478,83 @@ fn run_enemy_ai(
 
     let built_warehouses = bldgs_q
         .iter()
-        .filter(|(f, b, _, _, _, _, _, _)| **f == Faction::Red && b.kind == BuildingKind::Warehouse)
+        .filter(|(f, b, _, _, _, _, _)| **f == Faction::Red && b.kind == BuildingKind::Warehouse)
         .count();
-    let mut df_index = 0usize;
-    let mut af_index = 0usize;
+    let mut fac_index = 0usize;
     let mut wh_index = 0usize;
-    // Pause Drone Factories if unarmed combat drones start piling up waiting for ammo
+    // Pause drone-producing Factories if unarmed combat drones start piling up waiting for ammo
     let throttle_drone_factories = red_waiting_for_ammo >= 5;
 
-    for (f, b, _, _, mut inv, df_state, af_state, prod_paused) in bldgs_q.iter_mut() {
+    for (f, b, _, _, mut inv, fac_state, prod_paused) in bldgs_q.iter_mut() {
         if *f != Faction::Red {
             continue;
         }
         if b.kind == BuildingKind::Warehouse {
-            // When Red has 2+ Warehouses, reserve Warehouse #1 for Metal & Ammo (exclude Ore)
+            // When Red has 2+ Warehouses, reserve Warehouse #1 for Metal, Armor Plates & Ammo (exclude Ore)
             // so Miners can never fill all storage buffers with excess Ore.
             if built_warehouses >= 2 && wh_index == 1 && inv.accepts(ResourceKind::Ore) {
                 let mut set = std::collections::HashSet::new();
                 set.insert(ResourceKind::Metal);
+                set.insert(ResourceKind::ArmorPlate);
                 for &ak in &ResourceKind::ACTIVE_AMMO_TYPES {
                     set.insert(ak);
                 }
                 inv.allowed = Some(set);
             }
             wh_index += 1;
-        } else if b.kind == BuildingKind::DroneFactory {
-            if let Some(mut pp) = prod_paused {
-                pp.0 = throttle_drone_factories;
-            }
-            if let Some(mut df) = df_state {
-                let pick = if df_index == 0 {
-                    desired_factory_drone
-                } else if ready_for_heavy
-                    && heavies < lights / cfg.enemy_ai.heavy_per_lights.max(1) + 1
-                {
-                    DroneKind::HeavyCombat
-                } else if ready_for_heavy
-                    && artys < lights / cfg.enemy_ai.artillery_per_lights.max(1) + 1
-                {
-                    DroneKind::Artillery
-                } else {
-                    DroneKind::LightCombat
-                };
-                // Never abort a drone mid-construction or during retooling downtime
-                if df.switch_timer <= 0.0 && df.progress <= 0.01 && df.selected != Some(pick) {
-                    df.selected = Some(pick);
-                }
-                df_index += 1;
-            }
-        } else if b.kind == BuildingKind::AmmoFactory {
-            if let Some(mut af) = af_state {
-                // With 2+ Ammo Factories: #0 stays dedicated to LightAmmo so LightCombat never
-                // starves, while #1+ handles Heavy/Artillery shells (or helps with LightAmmo).
-                af.selected = if built_ammo_factories >= 2 {
-                    if af_index == 0 {
-                        if light_ammo >= 240.0 && artys > 0 && exp_shell < 40.0 {
+        } else if b.kind == BuildingKind::Factory {
+            if let Some(mut fac) = fac_state {
+                // Dedicated per-factory roles keep each factory inside one section:
+                // #0 -> Drones, #1 -> Ammo, #2 -> Metals (Armor Plates), #3+ -> Drones / Shells
+                let pick = match fac_index {
+                    0 => FactoryRecipe::Drone(desired_factory_drone),
+                    1 => {
+                        let ammo_pick = if light_ammo >= 240.0 && artys > 0 && exp_shell < 45.0 {
                             ResourceKind::ExplodingShell
-                        } else if light_ammo >= 240.0 && heavies > 0 && light_shell < 50.0 {
+                        } else if light_ammo >= 240.0 && heavies > 0 && light_shell < 60.0 {
                             ResourceKind::LightShell
                         } else {
                             ResourceKind::LightAmmo
-                        }
-                    } else if artys > 0 && exp_shell < 70.0 && exp_shell <= light_shell {
-                        ResourceKind::ExplodingShell
-                    } else if heavies > 0 && light_shell < 100.0 {
-                        ResourceKind::LightShell
-                    } else {
-                        ResourceKind::LightAmmo
+                        };
+                        FactoryRecipe::Ammo(ammo_pick)
                     }
-                } else if light_ammo < 100.0 {
-                    ResourceKind::LightAmmo
-                } else if artys > 0 && exp_shell < 45.0 {
-                    ResourceKind::ExplodingShell
-                } else if heavies > 0 && light_shell < 60.0 {
-                    ResourceKind::LightShell
-                } else {
-                    ResourceKind::LightAmmo
+                    2 => FactoryRecipe::ArmorPlate,
+                    _ => {
+                        if (artys > 0 && exp_shell < 70.0) || (heavies > 0 && light_shell < 100.0) {
+                            let shell = if artys > 0 && exp_shell <= light_shell {
+                                ResourceKind::ExplodingShell
+                            } else {
+                                ResourceKind::LightShell
+                            };
+                            FactoryRecipe::Ammo(shell)
+                        } else if ready_for_heavy
+                            && heavies < lights / cfg.enemy_ai.heavy_per_lights.max(1) + 1
+                        {
+                            FactoryRecipe::Drone(DroneKind::HeavyCombat)
+                        } else if ready_for_arty
+                            && artys < lights / cfg.enemy_ai.artillery_per_lights.max(1) + 1
+                        {
+                            FactoryRecipe::Drone(DroneKind::Artillery)
+                        } else {
+                            FactoryRecipe::Drone(DroneKind::LightCombat)
+                        }
+                    }
                 };
-                af_index += 1;
+
+                let should_pause = match pick.section() {
+                    FactorySection::Drones => throttle_drone_factories,
+                    FactorySection::Metals => red_armor_plates >= 48.0,
+                    FactorySection::Ammo => false,
+                };
+                if let Some(mut pp) = prod_paused {
+                    pp.0 = should_pause;
+                }
+
+                // Never abort a batch mid-construction or during retooling downtime
+                if fac.switch_timer <= 0.0 && fac.progress <= 0.01 && fac.selected != Some(pick) {
+                    fac.selected = Some(pick);
+                }
+                fac_index += 1;
             }
         }
     }

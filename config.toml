@@ -153,35 +153,29 @@ production_time = 2.5
 ore_per_batch = 10.0
 metal_per_batch = 10.0
 
-[buildings.drone_factory]
-metal_cost = 65.0
-build_time = 6.5
-max_health = 400.0
-storage_capacity = 160.0
-power_draw = 35.0
-radius = 32.0
+[buildings.factory]
+metal_cost = 60.0
+build_time = 6.0
+max_health = 380.0
+storage_capacity = 240.0
+# Separate input (metal) and secondary/output (ammo / armor plates) storage capacities
+input_capacity = 140.0
+output_capacity = 100.0
+power_draw = 30.0
+radius = 30.0
 vision_radius = 200.0
 service_radius = 70.0
-production_time = 1.0
-# Retooling downtime (seconds) when switching which drone type is produced
-switch_downtime = 4.0
-
-[buildings.ammo_factory]
-metal_cost = 50.0
-build_time = 5.0
-max_health = 320.0
-storage_capacity = 140.0
-# Separate input (metal) and output (ammo) storage capacities
-input_capacity = 60.0
-output_capacity = 80.0
-power_draw = 25.0
-radius = 28.0
-vision_radius = 180.0
-service_radius = 65.0
 # Seconds to produce 1 ammo batch
 production_time = 2.0
 metal_per_batch = 5.0
 ammo_per_batch = 20.0
+# Metals section: Armor Plate batch timing & yield
+armor_plate_time = 2.5
+armor_plate_metal_per_batch = 8.0
+armor_plate_per_batch = 2.0
+# Retooling downtime (seconds) when switching within the same section vs across sections
+switch_downtime = 4.0
+section_switch_downtime = 12.0
 
 [buildings.power_plant]
 metal_cost = 40.0
@@ -416,6 +410,8 @@ move_power_drain = 3.2
 idle_power_drain = 0.14
 vision_radius = 250.0
 metal_cost = 65.0
+# Additional Armor Plates required to construct a Heavy Combat Drone
+armor_plate_cost = 6.0
 build_time = 8.0
 storage_capacity = 24.0
 body_radius = 16.0

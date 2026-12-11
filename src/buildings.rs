@@ -15,8 +15,7 @@ impl Plugin for BuildingsPlugin {
             (
                 update_hub_vehicle_and_production,
                 update_smelters,
-                update_drone_factories,
-                update_ammo_factories,
+                update_factories,
                 update_ammo_depots_and_hub_ammo,
                 update_repair_stations,
                 complete_finished_constructions,
@@ -182,7 +181,7 @@ fn update_smelters(
     }
 }
 
-fn update_drone_factories(
+fn update_factories(
     mut commands: Commands,
     time: Res<Time>,
     sim: Res<SimSpeed>,
@@ -197,18 +196,18 @@ fn update_drone_factories(
         &PowerStatus,
         &ProductionPaused,
         &mut Inventory,
-        &mut DroneFactoryState,
+        &mut FactoryState,
     )>,
 ) {
     if sim.paused || *outcome != MatchOutcome::Playing {
         return;
     }
     let dt = time.delta_secs() * sim.multiplier;
-    let fstats = &cfg.buildings.drone_factory;
+    let fstats = &cfg.buildings.factory;
     let mut rng = rand::rng();
 
     for (faction, bldg, tf, health, power, paused, mut inv, mut state) in q.iter_mut() {
-        if bldg.kind != BuildingKind::DroneFactory || paused.0 {
+        if bldg.kind != BuildingKind::Factory || paused.0 {
             continue;
         }
         let mult = building_prod_mult(health, power, &cfg);
@@ -216,82 +215,92 @@ fn update_drone_factories(
             continue;
         }
 
-        // Handle switching downtime (design.txt L34)
+        // Retooling downtime: small penalty within the same section, larger penalty across sections.
         if state.selected != state.active {
-            if state.switch_timer <= 0.0 {
-                state.switch_timer = fstats.switch_downtime;
+            if state.switching_to != state.selected {
+                state.switching_to = state.selected;
+                state.switch_timer =
+                    FactoryState::switch_downtime_for(state.active, state.selected, fstats);
                 state.progress = 0.0;
             }
-            state.switch_timer -= dt * mult;
             if state.switch_timer <= 0.0 {
                 state.active = state.selected;
+                state.switching_to = None;
                 state.switch_timer = 0.0;
                 state.progress = 0.0;
+            } else {
+                state.switch_timer -= dt * mult;
+                if state.switch_timer <= 0.0 {
+                    state.active = state.selected;
+                    state.switching_to = None;
+                    state.switch_timer = 0.0;
+                    state.progress = 0.0;
+                }
+                continue;
             }
-            continue;
+        } else {
+            state.switching_to = None;
+            state.switch_timer = 0.0;
         }
 
-        let Some(kind) = state.active else {
-            continue;
-        };
-        if !DroneKind::FACTORY_BUILDABLE.contains(&kind) {
-            continue;
-        }
-        let dstats = kind.stats(&cfg);
-        if inv.amount(ResourceKind::Metal) < dstats.metal_cost {
-            continue;
-        }
+        match state.active {
+            None => {}
+            Some(FactoryRecipe::Drone(kind)) => {
+                if !DroneKind::FACTORY_BUILDABLE.contains(&kind) {
+                    continue;
+                }
+                let dstats = kind.stats(&cfg);
+                if inv.amount(ResourceKind::Metal) < dstats.metal_cost
+                    || inv.amount(ResourceKind::ArmorPlate) < dstats.armor_plate_cost
+                {
+                    continue;
+                }
 
-        state.progress += dt * mult;
-        if state.progress >= dstats.build_time {
-            inv.take(ResourceKind::Metal, dstats.metal_cost);
-            state.progress = 0.0;
-            let angle = rng.random_range(0.0..std::f32::consts::TAU);
-            let offset = Vec2::from_angle(angle) * (fstats.radius + dstats.body_radius + 8.0);
-            let spawn_pos = clamp_to_map(tf.translation.truncate() + offset, &cfg, 20.0);
-            spawn_drone(&mut commands, &cfg, &assets, *faction, kind, spawn_pos);
-        }
-    }
-}
-
-fn update_ammo_factories(
-    time: Res<Time>,
-    sim: Res<SimSpeed>,
-    outcome: Res<MatchOutcome>,
-    cfg: Res<GameConfig>,
-    mut q: Query<(
-        &Building,
-        &Health,
-        &PowerStatus,
-        &ProductionPaused,
-        &mut Inventory,
-        &mut AmmoFactoryState,
-    )>,
-) {
-    if sim.paused || *outcome != MatchOutcome::Playing {
-        return;
-    }
-    let dt = time.delta_secs() * sim.multiplier;
-    let stats = &cfg.buildings.ammo_factory;
-
-    for (bldg, health, power, paused, mut inv, mut state) in q.iter_mut() {
-        if bldg.kind != BuildingKind::AmmoFactory || paused.0 {
-            continue;
-        }
-        let mult = building_prod_mult(health, power, &cfg);
-        if mult <= 0.0 {
-            continue;
-        }
-        let has_metal = inv.amount(ResourceKind::Metal) >= stats.metal_per_batch;
-        let has_output_space = inv.free_space_for(state.selected) >= stats.ammo_per_batch;
-        if !has_metal || !has_output_space {
-            continue;
-        }
-        state.progress += dt * mult;
-        if state.progress >= stats.production_time {
-            state.progress -= stats.production_time;
-            inv.take(ResourceKind::Metal, stats.metal_per_batch);
-            inv.add_unfiltered(state.selected, stats.ammo_per_batch);
+                state.progress += dt * mult;
+                if state.progress >= dstats.build_time {
+                    inv.take(ResourceKind::Metal, dstats.metal_cost);
+                    if dstats.armor_plate_cost > 0.0 {
+                        inv.take(ResourceKind::ArmorPlate, dstats.armor_plate_cost);
+                    }
+                    state.progress = 0.0;
+                    let angle = rng.random_range(0.0..std::f32::consts::TAU);
+                    let offset =
+                        Vec2::from_angle(angle) * (fstats.radius + dstats.body_radius + 8.0);
+                    let spawn_pos = clamp_to_map(tf.translation.truncate() + offset, &cfg, 20.0);
+                    spawn_drone(&mut commands, &cfg, &assets, *faction, kind, spawn_pos);
+                }
+            }
+            Some(FactoryRecipe::Ammo(ammo_kind)) => {
+                if !ammo_kind.is_ammo() {
+                    continue;
+                }
+                let has_metal = inv.amount(ResourceKind::Metal) >= fstats.metal_per_batch;
+                let has_output_space = inv.free_space_for(ammo_kind) >= fstats.ammo_per_batch;
+                if !has_metal || !has_output_space {
+                    continue;
+                }
+                state.progress += dt * mult;
+                if state.progress >= fstats.production_time {
+                    state.progress -= fstats.production_time;
+                    inv.take(ResourceKind::Metal, fstats.metal_per_batch);
+                    inv.add_unfiltered(ammo_kind, fstats.ammo_per_batch);
+                }
+            }
+            Some(FactoryRecipe::ArmorPlate) => {
+                let has_metal =
+                    inv.amount(ResourceKind::Metal) >= fstats.armor_plate_metal_per_batch;
+                let has_output_space = inv.free_space_for(ResourceKind::ArmorPlate)
+                    >= fstats.armor_plate_per_batch;
+                if !has_metal || !has_output_space {
+                    continue;
+                }
+                state.progress += dt * mult;
+                if state.progress >= fstats.armor_plate_time {
+                    state.progress -= fstats.armor_plate_time;
+                    inv.take(ResourceKind::Metal, fstats.armor_plate_metal_per_batch);
+                    inv.add_unfiltered(ResourceKind::ArmorPlate, fstats.armor_plate_per_batch);
+                }
+            }
         }
     }
 }

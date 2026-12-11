@@ -136,7 +136,15 @@ pub struct BuildingStats {
     #[serde(default)]
     pub ammo_per_batch: f32,
     #[serde(default)]
+    pub armor_plate_time: f32,
+    #[serde(default)]
+    pub armor_plate_metal_per_batch: f32,
+    #[serde(default)]
+    pub armor_plate_per_batch: f32,
+    #[serde(default)]
     pub switch_downtime: f32,
+    #[serde(default)]
+    pub section_switch_downtime: f32,
     #[serde(default)]
     pub power_output: f32,
     #[serde(default)]
@@ -163,8 +171,7 @@ pub struct BuildingStats {
 pub struct BuildingsConfig {
     pub warehouse: BuildingStats,
     pub smelter: BuildingStats,
-    pub drone_factory: BuildingStats,
-    pub ammo_factory: BuildingStats,
+    pub factory: BuildingStats,
     pub power_plant: BuildingStats,
     pub recharge_station: BuildingStats,
     pub repair_station: BuildingStats,
@@ -182,6 +189,8 @@ pub struct DroneStats {
     pub idle_power_drain: f32,
     pub vision_radius: f32,
     pub metal_cost: f32,
+    #[serde(default)]
+    pub armor_plate_cost: f32,
     pub build_time: f32,
     pub storage_capacity: f32,
     pub body_radius: f32,
@@ -279,8 +288,15 @@ mod tests {
         assert!(!BuildingKind::AmmoDepot.requires_power());
         assert!(!BuildingKind::ParkingStation.requires_power());
         assert!(BuildingKind::Smelter.requires_power());
-        assert!(BuildingKind::DroneFactory.requires_power());
-        assert!(BuildingKind::AmmoFactory.requires_power());
+        assert!(BuildingKind::Factory.requires_power());
+        assert!(
+            cfg.buildings.factory.section_switch_downtime > cfg.buildings.factory.switch_downtime,
+            "Cross-section factory retool penalty must exceed same-section penalty"
+        );
+        assert!(
+            cfg.drones.heavy_combat.armor_plate_cost > 0.0,
+            "Heavy Combat drones must require Armor Plates"
+        );
         // Constructor, Miner, Transport only at Hub; support + combat drones only at Drone Factory
         for &hk in &[DroneKind::Constructor, DroneKind::Miner, DroneKind::Transport] {
             assert!(DroneKind::HUB_BUILDABLE.contains(&hk));

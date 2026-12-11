@@ -51,6 +51,7 @@ impl Faction {
 pub enum ResourceKind {
     Ore,
     Metal,
+    ArmorPlate,
     LightAmmo,
     HeavyAmmo,
     LightShell,
@@ -59,9 +60,10 @@ pub enum ResourceKind {
 }
 
 impl ResourceKind {
-    pub const ALL: [ResourceKind; 7] = [
+    pub const ALL: [ResourceKind; 8] = [
         ResourceKind::Ore,
         ResourceKind::Metal,
+        ResourceKind::ArmorPlate,
         ResourceKind::LightAmmo,
         ResourceKind::HeavyAmmo,
         ResourceKind::LightShell,
@@ -99,6 +101,7 @@ impl ResourceKind {
         match self {
             ResourceKind::Ore => "Ore",
             ResourceKind::Metal => "Metal",
+            ResourceKind::ArmorPlate => "Armor Plate",
             ResourceKind::LightAmmo => "Light Ammo",
             ResourceKind::HeavyAmmo => "Heavy Ammo",
             ResourceKind::LightShell => "Light Shell",
@@ -120,8 +123,7 @@ pub enum SizeClass {
 pub enum BuildingKind {
     Warehouse,
     Smelter,
-    DroneFactory,
-    AmmoFactory,
+    Factory,
     PowerPlant,
     RechargeStation,
     RepairStation,
@@ -131,11 +133,10 @@ pub enum BuildingKind {
 }
 
 impl BuildingKind {
-    pub const ALL: [BuildingKind; 10] = [
+    pub const ALL: [BuildingKind; 9] = [
         BuildingKind::Warehouse,
         BuildingKind::Smelter,
-        BuildingKind::DroneFactory,
-        BuildingKind::AmmoFactory,
+        BuildingKind::Factory,
         BuildingKind::PowerPlant,
         BuildingKind::RechargeStation,
         BuildingKind::RepairStation,
@@ -149,8 +150,7 @@ impl BuildingKind {
         match self {
             BuildingKind::Warehouse => "Warehouse",
             BuildingKind::Smelter => "Smelter",
-            BuildingKind::DroneFactory => "Drone Factory",
-            BuildingKind::AmmoFactory => "Ammo Factory",
+            BuildingKind::Factory => "Factory",
             BuildingKind::PowerPlant => "Power Plant",
             BuildingKind::RechargeStation => "Recharge Stn",
             BuildingKind::RepairStation => "Repair Stn",
@@ -164,8 +164,7 @@ impl BuildingKind {
         match self {
             BuildingKind::Warehouse => "WH",
             BuildingKind::Smelter => "SM",
-            BuildingKind::DroneFactory => "DF",
-            BuildingKind::AmmoFactory => "AF",
+            BuildingKind::Factory => "FA",
             BuildingKind::PowerPlant => "PP",
             BuildingKind::RechargeStation => "RC",
             BuildingKind::RepairStation => "RP",
@@ -190,8 +189,7 @@ impl BuildingKind {
         match self {
             BuildingKind::Warehouse => &cfg.buildings.warehouse,
             BuildingKind::Smelter => &cfg.buildings.smelter,
-            BuildingKind::DroneFactory => &cfg.buildings.drone_factory,
-            BuildingKind::AmmoFactory => &cfg.buildings.ammo_factory,
+            BuildingKind::Factory => &cfg.buildings.factory,
             BuildingKind::PowerPlant => &cfg.buildings.power_plant,
             BuildingKind::RechargeStation => &cfg.buildings.recharge_station,
             BuildingKind::RepairStation => &cfg.buildings.repair_station,
@@ -636,7 +634,7 @@ pub struct DemolitionOrder {
     pub duration: f32,
 }
 
-/// Manual pause toggle for production structures (Hub, Smelter, Drone Factory, Ammo Factory).
+/// Manual pause toggle for production structures (Hub, Smelter, Factory).
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct ProductionPaused(pub bool);
 
@@ -678,35 +676,95 @@ pub struct MinerAssignment {
     pub ore_deposit: Entity,
 }
 
-#[derive(Component, Clone, Debug)]
-pub struct DroneFactoryState {
-    pub selected: Option<DroneKind>,
-    pub active: Option<DroneKind>,
-    pub switch_timer: f32,
-    pub progress: f32,
+/// Logical production sections inside the unified Factory building.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FactorySection {
+    Drones,
+    Ammo,
+    Metals,
 }
 
-impl Default for DroneFactoryState {
-    fn default() -> Self {
-        Self {
-            selected: Some(DroneKind::LightCombat),
-            active: Some(DroneKind::LightCombat),
-            switch_timer: 0.0,
-            progress: 0.0,
+impl FactorySection {
+    pub fn label(self) -> &'static str {
+        match self {
+            FactorySection::Drones => "Drones",
+            FactorySection::Ammo => "Ammo",
+            FactorySection::Metals => "Metals",
+        }
+    }
+}
+
+/// Recipe selectable inside a unified Factory (divided across Drones, Ammo, and Metals sections).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FactoryRecipe {
+    Drone(DroneKind),
+    Ammo(ResourceKind),
+    ArmorPlate,
+}
+
+impl FactoryRecipe {
+    pub fn section(self) -> FactorySection {
+        match self {
+            FactoryRecipe::Drone(_) => FactorySection::Drones,
+            FactoryRecipe::Ammo(_) => FactorySection::Ammo,
+            FactoryRecipe::ArmorPlate => FactorySection::Metals,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FactoryRecipe::Drone(dk) => dk.label(),
+            FactoryRecipe::Ammo(rk) => rk.label(),
+            FactoryRecipe::ArmorPlate => ResourceKind::ArmorPlate.label(),
+        }
+    }
+
+    pub fn armor_plate_input_needed(self, cfg: &GameConfig) -> f32 {
+        match self {
+            FactoryRecipe::Drone(dk) => dk.stats(cfg).armor_plate_cost,
+            _ => 0.0,
         }
     }
 }
 
 #[derive(Component, Clone, Debug)]
-pub struct AmmoFactoryState {
-    pub selected: ResourceKind,
+pub struct FactoryState {
+    pub selected: Option<FactoryRecipe>,
+    pub active: Option<FactoryRecipe>,
+    /// Target recipe currently being retooled toward (used to recalc timer if selection changes mid-retool).
+    pub switching_to: Option<FactoryRecipe>,
+    pub switch_timer: f32,
     pub progress: f32,
 }
 
-impl Default for AmmoFactoryState {
+impl FactoryState {
+    pub fn switch_downtime_for(
+        from: Option<FactoryRecipe>,
+        to: Option<FactoryRecipe>,
+        stats: &crate::config::BuildingStats,
+    ) -> f32 {
+        if from == to || to.is_none() {
+            return 0.0;
+        }
+        match (from, to) {
+            (Some(a), Some(b)) if a.section() != b.section() => stats.section_switch_downtime,
+            _ => stats.switch_downtime,
+        }
+    }
+
+    /// The recipe this Factory is effectively working toward (selected if any, else active).
+    pub fn effective_recipe(&self) -> Option<FactoryRecipe> {
+        self.selected.or(self.active)
+    }
+}
+
+impl Default for FactoryState {
     fn default() -> Self {
         Self {
-            selected: ResourceKind::LightAmmo,
+            selected: Some(FactoryRecipe::Drone(DroneKind::LightCombat)),
+            active: Some(FactoryRecipe::Drone(DroneKind::LightCombat)),
+            switching_to: None,
+            switch_timer: 0.0,
             progress: 0.0,
         }
     }

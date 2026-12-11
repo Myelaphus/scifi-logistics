@@ -36,6 +36,7 @@ fn draw_world_overlays(
         Option<&DemolitionOrder>,
         Option<&TrenchState>,
         Option<&ProductionPaused>,
+        Option<&FactoryState>,
     )>,
     drones_q: Query<(
         Entity,
@@ -133,7 +134,9 @@ fn draw_world_overlays(
     }
 
     // 5. Completed buildings: type emblems, bars, power deficit, selection radius
-    for (entity, faction, bldg, tf, br, health, pstatus, demo, trench, prod_paused) in bldgs_q.iter() {
+    for (entity, faction, bldg, tf, br, health, pstatus, demo, trench, prod_paused, factory_state) in
+        bldgs_q.iter()
+    {
         let pos = tf.translation.truncate();
         let is_vis = *faction == Faction::Blue || fog.is_visible(Faction::Blue, pos);
         if !is_vis {
@@ -198,13 +201,6 @@ fn draw_world_overlays(
                     );
                 }
             }
-            BuildingKind::AmmoFactory => {
-                gizmos.circle_2d(
-                    Isometry2d::from_translation(pos),
-                    r * 0.36,
-                    Color::srgb(1.0, 0.65, 0.15),
-                );
-            }
             BuildingKind::Smelter => {
                 gizmos.circle_2d(
                     Isometry2d::from_translation(pos),
@@ -212,12 +208,37 @@ fn draw_world_overlays(
                     Color::srgb(1.0, 0.42, 0.15),
                 );
             }
-            BuildingKind::DroneFactory => {
+            BuildingKind::Factory => {
                 gizmos.rect_2d(
                     Isometry2d::from_translation(pos),
                     Vec2::splat(r * 0.9),
                     Color::srgb(0.92, 0.95, 1.0),
                 );
+                // Section indicator inside Factory emblem: Drones (cyan), Ammo (orange), Metals (silver)
+                match factory_state.and_then(|f| f.effective_recipe()).map(|r| r.section()) {
+                    Some(FactorySection::Drones) => {
+                        gizmos.circle_2d(
+                            Isometry2d::from_translation(pos),
+                            r * 0.24,
+                            Color::srgb(0.45, 0.85, 1.0),
+                        );
+                    }
+                    Some(FactorySection::Ammo) => {
+                        gizmos.circle_2d(
+                            Isometry2d::from_translation(pos),
+                            r * 0.24,
+                            Color::srgb(1.0, 0.65, 0.15),
+                        );
+                    }
+                    Some(FactorySection::Metals) => {
+                        gizmos.rect_2d(
+                            Isometry2d::from_translation(pos),
+                            Vec2::splat(r * 0.42),
+                            Color::srgb(0.76, 0.82, 0.88),
+                        );
+                    }
+                    None => {}
+                }
             }
             BuildingKind::Warehouse => {
                 gizmos.line_2d(
@@ -608,7 +629,7 @@ fn draw_world_overlays(
                 .chain(
                     bldgs_q
                         .iter()
-                        .map(|(_, _, _, tf, br, _, _, _, _, _)| (tf.translation.truncate(), br.0)),
+                        .map(|(_, _, _, tf, br, _, _, _, _, _, _)| (tf.translation.truncate(), br.0)),
                 )
                 .chain(
                     sites_q

@@ -118,8 +118,7 @@ enum UiAction {
     CancelHubLast,
     ClearHubQueue,
     SetPerimeterFormation(PerimeterFormation),
-    SetDroneFactory(Option<DroneKind>),
-    SetAmmoFactory(ResourceKind),
+    SetFactoryRecipe(Option<FactoryRecipe>),
     ToggleBuildingPause,
     ToggleWarehouseFilter(ResourceKind),
     ToggleAmmoDepotFilter(ResourceKind),
@@ -417,14 +416,13 @@ fn handle_hotkeys(
     let build_keys = [
         (KeyCode::Digit1, BuildingKind::Warehouse),
         (KeyCode::Digit2, BuildingKind::Smelter),
-        (KeyCode::Digit3, BuildingKind::DroneFactory),
-        (KeyCode::Digit4, BuildingKind::AmmoFactory),
-        (KeyCode::Digit5, BuildingKind::PowerPlant),
-        (KeyCode::Digit6, BuildingKind::RechargeStation),
-        (KeyCode::Digit7, BuildingKind::RepairStation),
-        (KeyCode::Digit8, BuildingKind::AmmoDepot),
-        (KeyCode::Digit9, BuildingKind::ParkingStation),
-        (KeyCode::Digit0, BuildingKind::Trench),
+        (KeyCode::Digit3, BuildingKind::Factory),
+        (KeyCode::Digit4, BuildingKind::PowerPlant),
+        (KeyCode::Digit5, BuildingKind::RechargeStation),
+        (KeyCode::Digit6, BuildingKind::RepairStation),
+        (KeyCode::Digit7, BuildingKind::AmmoDepot),
+        (KeyCode::Digit8, BuildingKind::ParkingStation),
+        (KeyCode::Digit9, BuildingKind::Trench),
     ];
     for (kc, kind) in build_keys {
         if keys.just_pressed(kc) {
@@ -733,8 +731,7 @@ struct UiWorldState<'w> {
 struct UiEntityQueries<'w, 's> {
     hubs_q: Query<'w, 's, (Entity, &'static Transform, &'static BodyRadius, &'static mut HubState)>,
     ores_q: Query<'w, 's, &'static Transform, With<OreDeposit>>,
-    df_q: Query<'w, 's, &'static mut DroneFactoryState>,
-    af_q: Query<'w, 's, &'static mut AmmoFactoryState>,
+    factory_q: Query<'w, 's, &'static mut FactoryState>,
     inv_q: Query<'w, 's, &'static mut Inventory>,
     park_q: Query<'w, 's, &'static mut ParkingStationState>,
     combat_q: Query<'w, 's, &'static mut CombatUnit>,
@@ -862,17 +859,10 @@ fn process_pending_ui_actions(
                     state.territory.blue_front.envelop_nodes.clear();
                 }
             }
-            UiAction::SetDroneFactory(opt) => {
+            UiAction::SetFactoryRecipe(opt) => {
                 if let Some(sel) = state.control.selected {
-                    if let Ok(mut df) = queries.df_q.get_mut(sel) {
-                        df.selected = opt;
-                    }
-                }
-            }
-            UiAction::SetAmmoFactory(ak) => {
-                if let Some(sel) = state.control.selected {
-                    if let Ok(mut af) = queries.af_q.get_mut(sel) {
-                        af.selected = ak;
+                    if let Ok(mut fac) = queries.factory_q.get_mut(sel) {
+                        fac.selected = opt;
                     }
                 }
             }
@@ -1109,6 +1099,7 @@ fn update_top_hud_text(
 
     let mut ore = 0.0;
     let mut metal = 0.0;
+    let mut plates = 0.0;
     let mut l_ammo = 0.0;
     let mut l_shell = 0.0;
     let mut e_shell = 0.0;
@@ -1116,6 +1107,7 @@ fn update_top_hud_text(
         if *f == Faction::Blue {
             ore += inv.amount(ResourceKind::Ore);
             metal += inv.amount(ResourceKind::Metal);
+            plates += inv.amount(ResourceKind::ArmorPlate);
             l_ammo += inv.amount(ResourceKind::LightAmmo);
             l_shell += inv.amount(ResourceKind::LightShell);
             e_shell += inv.amount(ResourceKind::ExplodingShell);
@@ -1170,8 +1162,9 @@ fn update_top_hud_text(
     let time_tag = clock.formatted();
 
     text.0 = format!(
-        "BLUE | Metal: {:.0}  Ore: {:.0}  Ammo(L/LS/ES): {:.0}/{:.0}/{:.0} | Power: {:.0}/{:.0} | Drones W:{} L:{} H:{} A:{} | {} | FoW: {} | FPS: {:.0} | Time: {}{}",
+        "BLUE | Metal: {:.0}  Plates: {:.0}  Ore: {:.0}  Ammo(L/LS/ES): {:.0}/{:.0}/{:.0} | Power: {:.0}/{:.0} | Drones W:{} L:{} H:{} A:{} | {} | FoW: {} | FPS: {:.0} | Time: {}{}",
         metal,
+        plates,
         ore,
         l_ammo,
         l_shell,
@@ -1221,8 +1214,7 @@ fn sync_selection_panel(
         &Health,
         &PowerStatus,
         &Inventory,
-        Option<&DroneFactoryState>,
-        Option<&AmmoFactoryState>,
+        Option<&FactoryState>,
         Option<&ParkingStationState>,
         Option<&DemolitionOrder>,
         Option<&TrenchState>,
@@ -1263,7 +1255,7 @@ fn sync_selection_panel(
             .chain(
                 bldg_q
                     .iter()
-                    .map(|(tf, br, _, _, _, _, _, _, _, _, _, _)| (tf.translation.truncate(), br.0)),
+                    .map(|(tf, br, _, _, _, _, _, _, _, _, _)| (tf.translation.truncate(), br.0)),
             )
             .chain(
                 site_q
@@ -1291,13 +1283,16 @@ fn sync_selection_panel(
                     + (blocked as u64) * 997
                     + (hp.0 as u64) * 4099
                     + (territory.blue_front.formation as u64) * 8191
-            } else if let Ok((_, _, b, _, _, inv, df, af, park, demo, _, bp)) = bldg_q.get(e) {
+            } else if let Ok((_, _, b, _, _, inv, fac, park, demo, _, bp)) = bldg_q.get(e) {
                 let mut s = 1000 + b.kind as u64;
-                if let Some(d) = df {
-                    s = s.wrapping_mul(31) ^ d.selected.map(|k| k as u64 + 1).unwrap_or(0);
-                }
-                if let Some(a) = af {
-                    s = s.wrapping_mul(31) ^ (a.selected as u64 + 1);
+                if let Some(f) = fac {
+                    let recipe_code: u64 = match f.selected {
+                        None => 0,
+                        Some(FactoryRecipe::Drone(dk)) => 100 + dk as u64,
+                        Some(FactoryRecipe::Ammo(rk)) => 200 + rk as u64,
+                        Some(FactoryRecipe::ArmorPlate) => 300,
+                    };
+                    s = s.wrapping_mul(31) ^ recipe_code;
                 }
                 if let Some(p) = park {
                     let mask = DroneKind::WORKER_TYPES
@@ -1503,7 +1498,7 @@ fn sync_selection_panel(
     }
 
     // Completed Building
-    if let Ok((_, _, bldg, health, pstatus, inv, df, af, park, demo, trench, prod_paused)) =
+    if let Ok((_, _, bldg, health, pstatus, inv, fac, park, demo, trench, prod_paused)) =
         bldg_q.get(entity)
     {
         header.0 = if prod_paused.is_some_and(|p| p.0) {
@@ -1522,7 +1517,7 @@ fn sync_selection_panel(
             let in_used = inv.input_used();
             let out_used = inv.output_used();
             lines.push_str(&format!(
-                "\nInput ({}): {:.0}/{:.0} | Output: {:.0}/{:.0}",
+                "\nInput ({}): {:.0}/{:.0} | Output/Sec: {:.0}/{:.0}",
                 in_kind.label(),
                 in_used,
                 in_cap,
@@ -1530,12 +1525,20 @@ fn sync_selection_panel(
                 out_cap,
             ));
             let batch_out = match bldg.kind {
-                BuildingKind::Smelter => cfg.buildings.smelter.metal_per_batch,
-                BuildingKind::AmmoFactory => cfg.buildings.ammo_factory.ammo_per_batch,
-                _ => 1.0,
+                BuildingKind::Smelter => Some(cfg.buildings.smelter.metal_per_batch),
+                BuildingKind::Factory => match fac.and_then(|f| f.active) {
+                    Some(FactoryRecipe::Ammo(_)) => Some(cfg.buildings.factory.ammo_per_batch),
+                    Some(FactoryRecipe::ArmorPlate) => {
+                        Some(cfg.buildings.factory.armor_plate_per_batch)
+                    }
+                    _ => None,
+                },
+                _ => None,
             };
-            if out_cap - out_used < batch_out {
-                lines.push_str("\nOutput FULL (production paused)");
+            if let Some(bo) = batch_out {
+                if out_cap - out_used < bo {
+                    lines.push_str("\nOutput FULL (production paused)");
+                }
             }
             for &rk in &ResourceKind::ALL {
                 if rk == in_kind {
@@ -1555,20 +1558,40 @@ fn sync_selection_panel(
                 }
             }
         }
-        if let Some(d) = df {
-            if d.switch_timer > 0.0 {
-                lines.push_str(&format!("\nRetooling: {:.1}s", d.switch_timer));
-            } else if let Some(act) = d.active {
-                let total_t = act.stats(&cfg).build_time.max(0.1);
+        if let Some(f) = fac {
+            if f.switch_timer > 0.0 {
+                let target_lbl = f
+                    .selected
+                    .map(|r| format!("{} ({})", r.label(), r.section().label()))
+                    .unwrap_or_else(|| "Idle".to_string());
+                lines.push_str(&format!("\nRetooling -> {}: {:.1}s", target_lbl, f.switch_timer));
+            } else if let Some(act) = f.active {
+                let total_t = match act {
+                    FactoryRecipe::Drone(dk) => dk.stats(&cfg).build_time.max(0.1),
+                    FactoryRecipe::Ammo(_) => cfg.buildings.factory.production_time.max(0.1),
+                    FactoryRecipe::ArmorPlate => cfg.buildings.factory.armor_plate_time.max(0.1),
+                };
                 lines.push_str(&format!(
-                    "\nBuilding {}: {:.0}%",
+                    "\n[{}] {}: {:.0}%",
+                    act.section().label(),
                     act.label(),
-                    (d.progress / total_t * 100.0).min(100.0)
+                    (f.progress / total_t * 100.0).min(100.0)
                 ));
+                let plate_req = act.armor_plate_input_needed(&cfg);
+                if plate_req > 0.0 {
+                    lines.push_str(&format!(
+                        "\nRequires: {:.0}m + {:.0} Armor Plates (have {:.0})",
+                        match act {
+                            FactoryRecipe::Drone(dk) => dk.stats(&cfg).metal_cost,
+                            _ => 0.0,
+                        },
+                        plate_req,
+                        inv.amount(ResourceKind::ArmorPlate)
+                    ));
+                }
+            } else {
+                lines.push_str("\nIdle (select a recipe below)");
             }
-        }
-        if let Some(a) = af {
-            lines.push_str(&format!("\nProducing: {}", a.selected.label()));
         }
         if let Some(p) = park {
             lines.push_str(&format!(
@@ -1594,25 +1617,72 @@ fn sync_selection_panel(
 
         if needs_button_rebuild {
             commands.entity(actions_root).with_children(|a| {
-                if let Some(d) = df {
+                if let Some(f) = fac {
+                    let spawn_section_hdr = |parent: &mut ChildSpawnerCommands, title: &str, color: Color| {
+                        parent.spawn((
+                            Node {
+                                width: Val::Percent(100.0),
+                                margin: UiRect::top(Val::Px(4.0)),
+                                ..default()
+                            },
+                            Text::new(title.to_string()),
+                            TextFont {
+                                font_size: FontSize::Px(11.5),
+                                ..default()
+                            },
+                            TextColor(color),
+                        ));
+                    };
+
+                    // Section 1: Drones
+                    spawn_section_hdr(a, "Drones:", Color::srgb(0.62, 0.84, 1.0));
                     for &dk in &DroneKind::FACTORY_BUILDABLE {
+                        let dstats = dk.stats(&cfg);
+                        let lbl = if dstats.armor_plate_cost > 0.0 {
+                            format!(
+                                "{} ({}m+{}p)",
+                                dk.label(),
+                                dstats.metal_cost as i32,
+                                dstats.armor_plate_cost as i32
+                            )
+                        } else {
+                            format!("{} ({}m)", dk.label(), dstats.metal_cost as i32)
+                        };
+                        let recipe = FactoryRecipe::Drone(dk);
                         spawn_styled_button(
                             a,
-                            dk.label(),
-                            UiAction::SetDroneFactory(Some(dk)),
-                            d.selected == Some(dk),
+                            &lbl,
+                            UiAction::SetFactoryRecipe(Some(recipe)),
+                            f.selected == Some(recipe),
                         );
                     }
-                }
-                if let Some(af_s) = af {
+
+                    // Section 2: Ammo
+                    spawn_section_hdr(a, "Ammo:", Color::srgb(1.0, 0.78, 0.42));
                     for &ak in &ResourceKind::AMMO_TYPES {
+                        let recipe = FactoryRecipe::Ammo(ak);
                         spawn_styled_button(
                             a,
                             ak.label(),
-                            UiAction::SetAmmoFactory(ak),
-                            af_s.selected == ak,
+                            UiAction::SetFactoryRecipe(Some(recipe)),
+                            f.selected == Some(recipe),
                         );
                     }
+
+                    // Section 3: Metals
+                    spawn_section_hdr(a, "Metals:", Color::srgb(0.78, 0.86, 0.92));
+                    spawn_styled_button(
+                        a,
+                        ResourceKind::ArmorPlate.label(),
+                        UiAction::SetFactoryRecipe(Some(FactoryRecipe::ArmorPlate)),
+                        f.selected == Some(FactoryRecipe::ArmorPlate),
+                    );
+                    spawn_styled_button(
+                        a,
+                        "Idle",
+                        UiAction::SetFactoryRecipe(None),
+                        f.selected.is_none(),
+                    );
                 }
                 if let Some(pp) = prod_paused {
                     let lbl = if pp.0 {
@@ -1626,6 +1696,7 @@ fn sync_selection_panel(
                     for &rk in &[
                         ResourceKind::Ore,
                         ResourceKind::Metal,
+                        ResourceKind::ArmorPlate,
                         ResourceKind::LightAmmo,
                         ResourceKind::LightShell,
                         ResourceKind::ExplodingShell,

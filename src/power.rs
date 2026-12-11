@@ -397,9 +397,9 @@ mod tests {
         let e2 = spawn_b(&mut app, BuildingKind::RepairStation, Vec2::new(-200.0, 80.0));
 
         // 4 covered by BOTH Plant A and Plant B (2*35 + 2*25 = 120 demand)
-        let s1 = spawn_b(&mut app, BuildingKind::DroneFactory, Vec2::new(140.0, 60.0));
-        let s2 = spawn_b(&mut app, BuildingKind::DroneFactory, Vec2::new(140.0, -60.0));
-        let s3 = spawn_b(&mut app, BuildingKind::AmmoFactory, Vec2::new(180.0, 120.0));
+        let s1 = spawn_b(&mut app, BuildingKind::Factory, Vec2::new(140.0, 60.0));
+        let s2 = spawn_b(&mut app, BuildingKind::Factory, Vec2::new(140.0, -60.0));
+        let s3 = spawn_b(&mut app, BuildingKind::Factory, Vec2::new(180.0, 120.0));
         let s4 = spawn_b(&mut app, BuildingKind::Smelter, Vec2::new(180.0, -120.0));
 
         app.update();

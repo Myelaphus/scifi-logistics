@@ -239,6 +239,8 @@ impl TerritoryState {
         let cols = (cfg.map.width / cell).ceil() as usize;
         let rows = (cfg.map.height / cell).ceil() as usize;
         let total = cols * rows;
+        let mut red_front = FactionFrontline::new();
+        red_front.formation = PerimeterFormation::Arc;
         Self {
             cols,
             rows,
@@ -252,7 +254,7 @@ impl TerritoryState {
             blue_border_segments: Vec::new(),
             red_border_segments: Vec::new(),
             blue_front: FactionFrontline::new(),
-            red_front: FactionFrontline::new(),
+            red_front,
             timer: 999.0,
         }
     }

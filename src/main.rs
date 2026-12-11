@@ -511,8 +511,8 @@ mod ecs_integration_tests {
             red_bldgs
         );
         assert!(
-            red_bldgs.get(&BuildingKind::DroneFactory).copied().unwrap_or(0) >= 1,
-            "Red AI should build a DroneFactory: {:?}",
+            red_bldgs.get(&BuildingKind::Factory).copied().unwrap_or(0) >= 1,
+            "Red AI should build a Factory: {:?}",
             red_bldgs
         );
 
@@ -539,7 +539,7 @@ mod ecs_integration_tests {
                 &crate::types::Building,
                 &crate::types::PowerStatus,
                 &crate::types::Inventory,
-                Option<&crate::types::DroneFactoryState>,
+                Option<&crate::types::FactoryState>,
             )>()
             .iter(world)
         {
@@ -637,7 +637,7 @@ mod ecs_integration_tests {
                 &cfg,
                 &assets,
                 Faction::Blue,
-                BuildingKind::DroneFactory,
+                BuildingKind::Factory,
                 Vec2::new(-200.0, 400.0),
             );
             let tr = crate::map::spawn_drone(
@@ -973,5 +973,153 @@ mod ecs_integration_tests {
             .filter(|o| (o.max_ore - 7777.0).abs() < 0.01)
             .count();
         assert_eq!(starting_ores, 2, "Both starting ore deposits should use updated starting_ore_amount");
+    }
+
+    #[test]
+    fn unified_factory_retool_penalties_armor_plates_and_red_arc_default() {
+        use crate::types::{FactoryRecipe, FactoryState, Inventory, PerimeterFormation, ResourceKind};
+
+        let mut app = build_headless_app();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(200),
+        ));
+        app.update();
+
+        // 1. Red defaults to Arc formation, Blue defaults to Circle
+        {
+            let terr = app.world().resource::<crate::territory::TerritoryState>();
+            assert_eq!(terr.red_front.formation, PerimeterFormation::Arc);
+            assert_eq!(terr.blue_front.formation, PerimeterFormation::Circle);
+        }
+
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let assets = app.world().resource::<VisualAssets>().clone();
+        let fstats = &cfg.buildings.factory;
+
+        // 2. Retool penalty: same-section < cross-section
+        let same_sec = FactoryState::switch_downtime_for(
+            Some(FactoryRecipe::Drone(DroneKind::LightCombat)),
+            Some(FactoryRecipe::Drone(DroneKind::HeavyCombat)),
+            fstats,
+        );
+        let cross_sec = FactoryState::switch_downtime_for(
+            Some(FactoryRecipe::Drone(DroneKind::LightCombat)),
+            Some(FactoryRecipe::Ammo(ResourceKind::LightAmmo)),
+            fstats,
+        );
+        let cross_metals = FactoryState::switch_downtime_for(
+            Some(FactoryRecipe::Ammo(ResourceKind::LightAmmo)),
+            Some(FactoryRecipe::ArmorPlate),
+            fstats,
+        );
+        assert!((same_sec - fstats.switch_downtime).abs() < 0.01);
+        assert!((cross_sec - fstats.section_switch_downtime).abs() < 0.01);
+        assert!((cross_metals - fstats.section_switch_downtime).abs() < 0.01);
+        assert!(cross_sec > same_sec);
+
+        // 3. Spawn a powered Factory + PowerPlant and test Metals -> ArmorPlate + HeavyCombat plate requirement
+        let fac = {
+            let mut commands = app.world_mut().commands();
+            crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::PowerPlant,
+                Vec2::new(0.0, 500.0),
+            );
+            crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::Factory,
+                Vec2::new(80.0, 500.0),
+            )
+        };
+        app.world_mut().flush();
+
+        // Stock Metal and switch to Metals -> ArmorPlate (cross-section penalty!)
+        app.world_mut()
+            .entity_mut(fac)
+            .get_mut::<Inventory>()
+            .unwrap()
+            .add_unfiltered(ResourceKind::Metal, 140.0);
+        app.world_mut()
+            .entity_mut(fac)
+            .get_mut::<FactoryState>()
+            .unwrap()
+            .selected = Some(FactoryRecipe::ArmorPlate);
+
+        app.update();
+        let timer_after_cross = app.world().entity(fac).get::<FactoryState>().unwrap().switch_timer;
+        assert!(
+            timer_after_cross > fstats.switch_downtime,
+            "Cross-section switch should incur larger downtime ({:.2}s > {:.2}s)",
+            timer_after_cross,
+            fstats.switch_downtime
+        );
+
+        // Advance through retooling + several ArmorPlate batches (12s retool + 10s production = 110 ticks @ 0.2s)
+        for _ in 0..120 {
+            app.update();
+        }
+        let plates_made = app
+            .world()
+            .entity(fac)
+            .get::<Inventory>()
+            .unwrap()
+            .amount(ResourceKind::ArmorPlate);
+        assert!(
+            plates_made >= cfg.drones.heavy_combat.armor_plate_cost,
+            "Metals section should produce Armor Plates, got {:.1}",
+            plates_made
+        );
+
+        // 4. Heavy Combat requires Armor Plates: clear plates, switch to HeavyCombat -> must NOT build!
+        {
+            let mut em = app.world_mut().entity_mut(fac);
+            let mut inv = em.get_mut::<Inventory>().unwrap();
+            inv.take(ResourceKind::ArmorPlate, 999.0);
+            inv.add_unfiltered(ResourceKind::Metal, 140.0);
+            let mut fs = em.get_mut::<FactoryState>().unwrap();
+            fs.selected = Some(FactoryRecipe::Drone(DroneKind::HeavyCombat));
+            fs.active = Some(FactoryRecipe::Drone(DroneKind::HeavyCombat));
+            fs.switch_timer = 0.0;
+            fs.progress = 0.0;
+        }
+        for _ in 0..60 {
+            app.update();
+        }
+        let heavies_without_plates = app
+            .world_mut()
+            .query::<(&Faction, &Drone)>()
+            .iter(app.world())
+            .filter(|(f, d)| **f == Faction::Blue && d.kind == DroneKind::HeavyCombat)
+            .count();
+        assert_eq!(
+            heavies_without_plates, 0,
+            "Heavy Combat drone must NOT be built without Armor Plates"
+        );
+
+        // Supply Armor Plates -> Heavy Combat drone builds and consumes both Metal and Armor Plates
+        app.world_mut()
+            .entity_mut(fac)
+            .get_mut::<Inventory>()
+            .unwrap()
+            .add_unfiltered(ResourceKind::ArmorPlate, cfg.drones.heavy_combat.armor_plate_cost);
+        for _ in 0..60 {
+            app.update();
+        }
+        let heavies_with_plates = app
+            .world_mut()
+            .query::<(&Faction, &Drone)>()
+            .iter(app.world())
+            .filter(|(f, d)| **f == Faction::Blue && d.kind == DroneKind::HeavyCombat)
+            .count();
+        assert_eq!(
+            heavies_with_plates, 1,
+            "Heavy Combat drone should build once Metal + Armor Plates are supplied"
+        );
     }
 }

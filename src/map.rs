@@ -362,7 +362,7 @@ pub fn spawn_completed_building_with_rotation(
         BuildingKind::Smelter => {
             Inventory::new_producer(ResourceKind::Ore, stats.input_capacity, stats.output_capacity)
         }
-        BuildingKind::AmmoFactory => Inventory::new_producer(
+        BuildingKind::Factory => Inventory::new_producer(
             ResourceKind::Metal,
             stats.input_capacity,
             stats.output_capacity,
@@ -394,11 +394,8 @@ pub fn spawn_completed_building_with_rotation(
         BuildingKind::Smelter => {
             cmd.insert((SmelterState { progress: 0.0 }, ProductionPaused::default()));
         }
-        BuildingKind::DroneFactory => {
-            cmd.insert((DroneFactoryState::default(), ProductionPaused::default()));
-        }
-        BuildingKind::AmmoFactory => {
-            cmd.insert((AmmoFactoryState::default(), ProductionPaused::default()));
+        BuildingKind::Factory => {
+            cmd.insert((FactoryState::default(), ProductionPaused::default()));
         }
         BuildingKind::ParkingStation => {
             cmd.insert(ParkingStationState::default());

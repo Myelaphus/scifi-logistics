@@ -14,7 +14,7 @@ more complicated supply chain
     sulfuric acid
     nitric acid
     gunpowder
-    armor panel
+    armor plate
     explosives
     battery
 train tracks
