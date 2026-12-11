@@ -1122,4 +1122,151 @@ mod ecs_integration_tests {
             "Heavy Combat drone should build once Metal + Armor Plates are supplied"
         );
     }
+
+    #[test]
+    fn recharge_drone_and_station_simultaneous_charging_limits() {
+        use crate::types::{Power, WorkerBehavior, WorkerTask};
+
+        let mut app = build_headless_app();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(100),
+        ));
+        app.update();
+
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let assets = app.world().resource::<VisualAssets>().clone();
+        assert_eq!(cfg.drones.recharge.max_simultaneous_targets, 2);
+        assert_eq!(cfg.buildings.recharge_station.max_simultaneous_drones, 3);
+
+        // 1. Recharge Drone with 3 low-power friendly drones in service_radius -> charges 2 at once
+        let (rc_drone, u1, u2, u3) = {
+            let mut commands = app.world_mut().commands();
+            let base = Vec2::new(-1800.0, 1200.0);
+            let rc = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Recharge,
+                base,
+            );
+            let d1 = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Transport,
+                base + Vec2::new(25.0, 0.0),
+            );
+            let d2 = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Transport,
+                base + Vec2::new(-25.0, 0.0),
+            );
+            let d3 = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Transport,
+                base + Vec2::new(0.0, 25.0),
+            );
+            (rc, d1, d2, d3)
+        };
+        app.world_mut().flush();
+
+        // Set staggered low power levels: u1 (20%) < u2 (35%) < u3 (60%)
+        app.world_mut().entity_mut(u1).get_mut::<Power>().unwrap().current = 26.0;
+        app.world_mut().entity_mut(u2).get_mut::<Power>().unwrap().current = 45.0;
+        app.world_mut().entity_mut(u3).get_mut::<Power>().unwrap().current = 78.0;
+        app.world_mut().entity_mut(rc_drone).get_mut::<WorkerTask>().unwrap().state =
+            WorkerBehavior::RechargingUnit(u1);
+
+        app.update();
+
+        let p1 = app.world().entity(u1).get::<Power>().unwrap().current;
+        let p2 = app.world().entity(u2).get::<Power>().unwrap().current;
+        let p3 = app.world().entity(u3).get::<Power>().unwrap().current;
+        assert!(p1 > 27.0, "Primary target u1 should recharge (got {p1:.2})");
+        assert!(p2 > 46.0, "Second-lowest target u2 should also recharge simultaneously (got {p2:.2})");
+        assert!(p3 <= 78.0, "Third target u3 should NOT be charged when max_simultaneous_targets=2 (got {p3:.2})");
+
+        // 2. Recharge Station with 4 low-power drones in service_radius -> charges 3 at once
+        let (s1, s2, s3, s4) = {
+            let mut commands = app.world_mut().commands();
+            let base = Vec2::new(-1800.0, -1200.0);
+            crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::PowerPlant,
+                base + Vec2::new(100.0, 0.0),
+            );
+            crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::RechargeStation,
+                base,
+            );
+            let a = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Miner,
+                base + Vec2::new(45.0, 0.0),
+            );
+            let b = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Miner,
+                base + Vec2::new(-45.0, 0.0),
+            );
+            let c = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Miner,
+                base + Vec2::new(0.0, 45.0),
+            );
+            let d = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Miner,
+                base + Vec2::new(0.0, -45.0),
+            );
+            (a, b, c, d)
+        };
+        app.world_mut().flush();
+
+        app.world_mut().entity_mut(s1).get_mut::<Power>().unwrap().current = 20.0;
+        app.world_mut().entity_mut(s2).get_mut::<Power>().unwrap().current = 35.0;
+        app.world_mut().entity_mut(s3).get_mut::<Power>().unwrap().current = 50.0;
+        app.world_mut().entity_mut(s4).get_mut::<Power>().unwrap().current = 80.0;
+
+        app.update();
+
+        let sp1 = app.world().entity(s1).get::<Power>().unwrap().current;
+        let sp2 = app.world().entity(s2).get::<Power>().unwrap().current;
+        let sp3 = app.world().entity(s3).get::<Power>().unwrap().current;
+        let sp4 = app.world().entity(s4).get::<Power>().unwrap().current;
+        assert!(sp1 > 22.0, "Station should recharge s1 (got {sp1:.2})");
+        assert!(sp2 > 37.0, "Station should recharge s2 (got {sp2:.2})");
+        assert!(sp3 > 52.0, "Station should recharge s3 (got {sp3:.2})");
+        assert!(
+            sp4 <= 80.0,
+            "Station should NOT recharge 4th drone s4 when max_simultaneous_drones=3 (got {sp4:.2})"
+        );
+    }
 }

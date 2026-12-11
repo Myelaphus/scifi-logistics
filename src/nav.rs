@@ -417,8 +417,11 @@ impl NavGrid {
         ];
 
         let mut expanded = 0usize;
-        let max_expansions = 5000;
+        let max_expansions = 15_000;
         let mut found = false;
+        let mut best_idx = start_idx;
+        let mut best_h = heuristic(start.0, start.1);
+        let mut best_g = 0u32;
 
         while let Some(cur) = open.pop() {
             if cur.idx == goal_idx {
@@ -428,13 +431,18 @@ impl NavGrid {
             if cur.g_cost > g_scores[cur.idx] {
                 continue;
             }
+            let cx = cur.idx % cols;
+            let cy = cur.idx / cols;
+            let ch = heuristic(cx, cy);
+            if ch < best_h || (ch == best_h && cur.g_cost < best_g) {
+                best_h = ch;
+                best_g = cur.g_cost;
+                best_idx = cur.idx;
+            }
             expanded += 1;
             if expanded >= max_expansions {
                 break;
             }
-
-            let cx = cur.idx % cols;
-            let cy = cur.idx / cols;
 
             for &(dx, dy, step_cost) in &dirs {
                 let nx = cx as isize + dx;
@@ -474,14 +482,19 @@ impl NavGrid {
             }
         }
 
-        if !found {
+        let target_idx = if found {
+            goal_idx
+        } else if best_idx != start_idx {
+            // Reconstruct the best obstacle-avoiding partial path instead of diving straight into walls
+            best_idx
+        } else {
             result.push_back(self.cell_to_world(goal.0, goal.1));
             return result;
-        }
+        };
 
         // Reconstruct raw cell path (include escaped `start` cell when starting in a pinch)
         let mut raw: Vec<Vec2> = Vec::new();
-        let mut cur = goal_idx;
+        let mut cur = target_idx;
         while cur != start_idx && cur != usize::MAX {
             raw.push(self.cell_to_world(cur % cols, cur / cols));
             cur = came_from[cur];
@@ -586,17 +599,26 @@ pub fn steer_with_nav(
         path.repath_timer = 0.50;
     }
 
-    // Pop reached waypoints (tighter reach radius on final waypoint so we don't cut into target building early)
+    // Pop reached waypoints without cutting corners back into narrow gaps between buildings
     while let Some(&wp) = path.waypoints.front() {
-        let reach_r = if path.waypoints.len() == 1 {
-            (body_radius * 0.65).max(8.0)
+        let d_wp = pos.distance(wp);
+        if path.waypoints.len() == 1 {
+            let reach_r = (body_radius * 0.65).max(8.0);
+            if d_wp <= reach_r {
+                path.waypoints.pop_front();
+            } else {
+                break;
+            }
         } else {
-            (body_radius * 0.9).max(14.0)
-        };
-        if pos.distance(wp) <= reach_r {
-            path.waypoints.pop_front();
-        } else {
-            break;
+            let next_wp = path.waypoints[1];
+            let reach_r = (body_radius * 0.9).max(14.0);
+            let can_pop = d_wp <= 6.0
+                || (d_wp <= reach_r && nav.line_of_sight_clear(pos, next_wp, body_radius));
+            if can_pop {
+                path.waypoints.pop_front();
+            } else {
+                break;
+            }
         }
     }
 
@@ -996,6 +1018,55 @@ mod tests {
             "Transport failed to reach warehouse across Hub/PP pinch! Final pos={:?}, dist={:.1}",
             pos,
             pos.distance(warehouse_pos)
+        );
+    }
+
+    #[test]
+    fn recharge_drone_escapes_narrow_smelter_pocket_for_near_and_far_targets() {
+        let cfg = GameConfig::load_from_disk();
+        let sm_r = cfg.buildings.smelter.radius;
+        let rc_r = cfg.drones.recharge.body_radius;
+        let rc_speed = cfg.drones.recharge.speed;
+
+        // Two Smelters placed 80u apart on the 40u grid (gap = 24u, too narrow for body_radius 18u)
+        let buildings = vec![(Vec2::new(-40.0, 0.0), sm_r), (Vec2::new(40.0, 0.0), sm_r)];
+        let mut nav = NavGrid::new(&cfg);
+        nav.rebuild_from_obstacles(&buildings);
+
+        // Case 1: nearby unit directly on the opposite side of the Smelter pair
+        let near_goal = Vec2::new(0.0, 160.0);
+        let mut pos = project_out_of_buildings(Vec2::new(0.0, -28.0), rc_r, &buildings);
+        let mut path = NavPath::default();
+        let dt = 1.0 / 60.0;
+        for _ in 0..(60 * 10) {
+            if pos.distance(near_goal) <= 45.0 {
+                break;
+            }
+            let (next, _) = steer_with_nav(&nav, &mut path, pos, near_goal, rc_speed, dt, &cfg, rc_r);
+            pos = project_out_of_buildings(next, rc_r, &buildings);
+        }
+        assert!(
+            pos.distance(near_goal) <= 45.0,
+            "Recharge drone got stuck between Smelters for near goal! Final pos={:?}",
+            pos
+        );
+
+        // Case 2: very distant cross-map unit (would exceed A* expansion cap and previously fell back to straight line!)
+        let far_goal = Vec2::new(0.0, 2200.0);
+        let mut pos_far = project_out_of_buildings(Vec2::new(0.0, -28.0), rc_r, &buildings);
+        let mut path_far = NavPath::default();
+        for _ in 0..(60 * 8) {
+            if pos_far.y > 120.0 {
+                break;
+            }
+            let (next, _) =
+                steer_with_nav(&nav, &mut path_far, pos_far, far_goal, rc_speed, dt, &cfg, rc_r);
+            pos_far = project_out_of_buildings(next, rc_r, &buildings);
+        }
+        assert!(
+            pos_far.y > 120.0,
+            "Recharge drone got stuck between Smelters for far goal! Final pos={:?}",
+            pos_far
         );
     }
 }

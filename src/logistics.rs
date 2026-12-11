@@ -983,12 +983,38 @@ fn run_worker_logistics(
                         pos = move_toward(&nav, &mut nav_path, pos, u.pos, speed, dt, &cfg, stats.body_radius);
                         moved.moved = true;
                     } else {
-                        let give = (stats.service_rate * dt).min(power.current);
-                        power.current = (power.current - give).max(0.0);
-                        effects.push(DeferredEffect::PowerUnit {
-                            target: target_e,
-                            amount: give,
-                        });
+                        let max_targets = stats.max_simultaneous_targets.max(1);
+                        let mut targets: Vec<Entity> = vec![target_e];
+                        if max_targets > 1 {
+                            let mut extras: Vec<(Entity, f32)> = all_units
+                                .iter()
+                                .filter(|o| {
+                                    o.entity != target_e
+                                        && o.entity != w_entity
+                                        && o.faction == faction
+                                        && o.kind != DroneKind::Hub
+                                        && !o.is_carried
+                                        && o.power_frac < 0.99
+                                        && pos.distance(o.pos) <= stats.service_radius
+                                })
+                                .map(|o| (o.entity, o.power_frac))
+                                .collect();
+                            extras.sort_by(|a, b| a.1.total_cmp(&b.1));
+                            for (extra_e, _) in extras.into_iter().take(max_targets - 1) {
+                                targets.push(extra_e);
+                            }
+                        }
+                        for tgt in targets {
+                            if power.current <= 0.01 {
+                                break;
+                            }
+                            let give = (stats.service_rate * dt).min(power.current);
+                            power.current = (power.current - give).max(0.0);
+                            effects.push(DeferredEffect::PowerUnit {
+                                target: tgt,
+                                amount: give,
+                            });
+                        }
                     }
                 } else {
                     task.state = WorkerBehavior::Idle;

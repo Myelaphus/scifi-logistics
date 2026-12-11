@@ -213,7 +213,6 @@ pub struct DroneStats {
     #[serde(default)]
     pub power_per_hp: f32,
     #[serde(default)]
-    #[allow(dead_code)]
     pub max_simultaneous_targets: usize,
     #[serde(default)]
     pub carry_speed_mult: f32,

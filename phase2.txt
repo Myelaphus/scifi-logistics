@@ -20,3 +20,5 @@ more complicated supply chain
 train tracks
 trains
 artillery train cars
+
+carrier drone, launches small flying drones, which return to recharge
