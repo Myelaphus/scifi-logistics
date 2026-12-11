@@ -50,8 +50,11 @@ impl Faction {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ResourceKind {
     Ore,
+    Scrap,
+    ScrapMetal,
     Metal,
     ArmorPlate,
+    BatteryPack,
     LightAmmo,
     HeavyAmmo,
     LightShell,
@@ -60,10 +63,13 @@ pub enum ResourceKind {
 }
 
 impl ResourceKind {
-    pub const ALL: [ResourceKind; 8] = [
+    pub const ALL: [ResourceKind; 11] = [
         ResourceKind::Ore,
+        ResourceKind::Scrap,
+        ResourceKind::ScrapMetal,
         ResourceKind::Metal,
         ResourceKind::ArmorPlate,
+        ResourceKind::BatteryPack,
         ResourceKind::LightAmmo,
         ResourceKind::HeavyAmmo,
         ResourceKind::LightShell,
@@ -100,8 +106,11 @@ impl ResourceKind {
     pub fn label(self) -> &'static str {
         match self {
             ResourceKind::Ore => "Ore",
+            ResourceKind::Scrap => "Scrap",
+            ResourceKind::ScrapMetal => "Scrap Metal",
             ResourceKind::Metal => "Metal",
             ResourceKind::ArmorPlate => "Armor Plate",
+            ResourceKind::BatteryPack => "Battery Pack",
             ResourceKind::LightAmmo => "Light Ammo",
             ResourceKind::HeavyAmmo => "Heavy Ammo",
             ResourceKind::LightShell => "Light Shell",
@@ -129,11 +138,12 @@ pub enum BuildingKind {
     RepairStation,
     AmmoDepot,
     ParkingStation,
+    RecyclingPlant,
     Trench,
 }
 
 impl BuildingKind {
-    pub const ALL: [BuildingKind; 9] = [
+    pub const ALL: [BuildingKind; 10] = [
         BuildingKind::Warehouse,
         BuildingKind::Smelter,
         BuildingKind::Factory,
@@ -142,6 +152,7 @@ impl BuildingKind {
         BuildingKind::RepairStation,
         BuildingKind::AmmoDepot,
         BuildingKind::ParkingStation,
+        BuildingKind::RecyclingPlant,
         BuildingKind::Trench,
     ];
 
@@ -156,6 +167,7 @@ impl BuildingKind {
             BuildingKind::RepairStation => "Repair Stn",
             BuildingKind::AmmoDepot => "Ammo Depot",
             BuildingKind::ParkingStation => "Parking Stn",
+            BuildingKind::RecyclingPlant => "Recycling Plant",
             BuildingKind::Trench => "Trench",
         }
     }
@@ -170,6 +182,7 @@ impl BuildingKind {
             BuildingKind::RepairStation => "RP",
             BuildingKind::AmmoDepot => "AD",
             BuildingKind::ParkingStation => "PK",
+            BuildingKind::RecyclingPlant => "RY",
             BuildingKind::Trench => "TR",
         }
     }
@@ -189,6 +202,7 @@ impl BuildingKind {
         match self {
             BuildingKind::Warehouse => &cfg.buildings.warehouse,
             BuildingKind::Smelter => &cfg.buildings.smelter,
+            BuildingKind::RecyclingPlant => &cfg.buildings.recycling_plant,
             BuildingKind::Factory => &cfg.buildings.factory,
             BuildingKind::PowerPlant => &cfg.buildings.power_plant,
             BuildingKind::RechargeStation => &cfg.buildings.recharge_station,
@@ -204,6 +218,7 @@ impl BuildingKind {
 pub enum DroneKind {
     Hub,
     Constructor,
+    Harvester,
     Miner,
     Transport,
     Recharge,
@@ -216,8 +231,9 @@ pub enum DroneKind {
 }
 
 impl DroneKind {
-    pub const HUB_BUILDABLE: [DroneKind; 3] = [
+    pub const HUB_BUILDABLE: [DroneKind; 4] = [
         DroneKind::Constructor,
+        DroneKind::Harvester,
         DroneKind::Miner,
         DroneKind::Transport,
     ];
@@ -232,8 +248,9 @@ impl DroneKind {
         DroneKind::Artillery,
     ];
 
-    pub const WORKER_TYPES: [DroneKind; 7] = [
+    pub const WORKER_TYPES: [DroneKind; 8] = [
         DroneKind::Constructor,
+        DroneKind::Harvester,
         DroneKind::Miner,
         DroneKind::Transport,
         DroneKind::Recharge,
@@ -247,6 +264,7 @@ impl DroneKind {
         match self {
             DroneKind::Hub => "Hub Drone",
             DroneKind::Constructor => "Constructor",
+            DroneKind::Harvester => "Harvester",
             DroneKind::Miner => "Miner",
             DroneKind::Transport => "Transport",
             DroneKind::Recharge => "Recharge Drone",
@@ -262,6 +280,7 @@ impl DroneKind {
     pub fn size_class(self) -> SizeClass {
         match self {
             DroneKind::Constructor
+            | DroneKind::Harvester
             | DroneKind::Miner
             | DroneKind::Transport
             | DroneKind::LightCombat => SizeClass::Small,
@@ -307,6 +326,7 @@ impl DroneKind {
         match self {
             DroneKind::Hub => &cfg.drones.hub,
             DroneKind::Constructor => &cfg.drones.constructor,
+            DroneKind::Harvester => &cfg.drones.harvester,
             DroneKind::Miner => &cfg.drones.miner,
             DroneKind::Transport => &cfg.drones.transport,
             DroneKind::Recharge => &cfg.drones.recharge,
@@ -443,8 +463,9 @@ pub struct Inventory {
     pub items: HashMap<ResourceKind, f32>,
     /// If Some, only resources in this set are accepted.
     pub allowed: Option<HashSet<ResourceKind>>,
-    /// For resource-producing buildings: separate input resource cap and output cap.
-    pub input_cap: Option<(ResourceKind, f32)>,
+    /// For resource-producing buildings: input resource kinds sharing `input_cap` and separate `output_cap`.
+    pub input_kinds: Vec<ResourceKind>,
+    pub input_cap: Option<f32>,
     pub output_cap: Option<f32>,
 }
 
@@ -454,21 +475,35 @@ impl Inventory {
             capacity: sanitize_non_neg(capacity),
             items: HashMap::new(),
             allowed: None,
+            input_kinds: Vec::new(),
             input_cap: None,
             output_cap: None,
         }
     }
 
     pub fn new_producer(input_kind: ResourceKind, input_cap: f32, output_cap: f32) -> Self {
+        Self::new_multi_input_producer(&[input_kind], input_cap, output_cap)
+    }
+
+    pub fn new_multi_input_producer(
+        input_kinds: &[ResourceKind],
+        input_cap: f32,
+        output_cap: f32,
+    ) -> Self {
         let ic = sanitize_non_neg(input_cap);
         let oc = sanitize_non_neg(output_cap);
         Self {
             capacity: ic + oc,
             items: HashMap::new(),
             allowed: None,
-            input_cap: Some((input_kind, ic)),
+            input_kinds: input_kinds.to_vec(),
+            input_cap: Some(ic),
             output_cap: Some(oc),
         }
+    }
+
+    pub fn is_input_kind(&self, kind: ResourceKind) -> bool {
+        self.input_kinds.contains(&kind)
     }
 
     pub fn total(&self) -> f32 {
@@ -491,30 +526,35 @@ impl Inventory {
     }
 
     pub fn input_used(&self) -> f32 {
-        match self.input_cap {
-            Some((ik, _)) => self.amount(ik),
-            None => self.total(),
+        if self.input_cap.is_some() {
+            let sum = self
+                .input_kinds
+                .iter()
+                .map(|k| self.amount(*k))
+                .fold(0.0_f32, |acc, v| acc + v);
+            sanitize_non_neg(sum)
+        } else {
+            self.total()
         }
     }
 
     pub fn output_used(&self) -> f32 {
-        match self.input_cap {
-            Some((ik, _)) => {
-                let sum = self
-                    .items
-                    .iter()
-                    .filter(|(k, v)| **k != ik && **v > 0.0)
-                    .fold(0.0_f32, |acc, (_, v)| acc + *v);
-                sanitize_non_neg(sum)
-            }
-            None => 0.0,
+        if self.input_cap.is_some() {
+            let sum = self
+                .items
+                .iter()
+                .filter(|(k, v)| !self.input_kinds.contains(k) && **v > 0.0)
+                .fold(0.0_f32, |acc, (_, v)| acc + *v);
+            sanitize_non_neg(sum)
+        } else {
+            0.0
         }
     }
 
     pub fn free_space_for(&self, kind: ResourceKind) -> f32 {
-        if let Some((ik, icap)) = self.input_cap {
-            if kind == ik {
-                sanitize_non_neg(icap - self.amount(ik))
+        if let Some(icap) = self.input_cap {
+            if self.input_kinds.contains(&kind) {
+                sanitize_non_neg(icap - self.input_used())
             } else {
                 let ocap = self.output_cap.unwrap_or(self.capacity);
                 sanitize_non_neg(ocap - self.output_used())
@@ -598,6 +638,12 @@ pub struct BodyRadius(pub f32);
 pub struct OreDeposit {
     pub remaining: f32,
     pub max_ore: f32,
+}
+
+#[derive(Component, Clone, Debug)]
+pub struct ScrapHeap {
+    pub remaining: f32,
+    pub max_scrap: f32,
 }
 
 #[derive(Component, Clone, Copy, Debug)]
@@ -725,6 +771,13 @@ impl FactoryRecipe {
             _ => 0.0,
         }
     }
+
+    pub fn battery_pack_input_needed(self, cfg: &GameConfig) -> f32 {
+        match self {
+            FactoryRecipe::Drone(dk) => dk.stats(cfg).battery_pack_cost,
+            _ => 0.0,
+        }
+    }
 }
 
 #[derive(Component, Clone, Debug)]
@@ -772,6 +825,11 @@ impl Default for FactoryState {
 
 #[derive(Component, Clone, Debug)]
 pub struct SmelterState {
+    pub progress: f32,
+}
+
+#[derive(Component, Clone, Debug)]
+pub struct RecyclingPlantState {
     pub progress: f32,
 }
 
@@ -876,9 +934,11 @@ pub enum WorkerBehavior {
     },
     BuildingSite(Entity),
     Demolishing(Entity),
-    // Miner
+    // Miner / Harvester
     Mining(Entity),
     DepositingOre(Entity),
+    HarvestingScrap(Entity),
+    DepositingScrap(Entity),
     // Transport
     TransportPickup {
         source: Entity,
@@ -1068,6 +1128,7 @@ pub struct VisualAssets {
     pub red_accent_mat: Handle<ColorMaterial>,
     pub red_dark_mat: Handle<ColorMaterial>,
     pub ore_mat: Handle<ColorMaterial>,
+    pub scrap_mat: Handle<ColorMaterial>,
     pub ghost_blue_mat: Handle<ColorMaterial>,
     pub ghost_red_mat: Handle<ColorMaterial>,
     pub trench_mat: Handle<ColorMaterial>,

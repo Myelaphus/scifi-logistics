@@ -1,3 +1,4 @@
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 use crate::config::GameConfig;
@@ -6,6 +7,12 @@ use crate::map::{clamp_to_map, overlaps_ore_deposit, snap_to_build_grid, spawn_c
 use crate::power::PowerSummary;
 use crate::territory::TerritoryState;
 use crate::types::*;
+
+#[derive(SystemParam)]
+struct EnemyAiNodes<'w, 's> {
+    ore_q: Query<'w, 's, (&'static Transform, &'static OreDeposit)>,
+    scrap_q: Query<'w, 's, (&'static Transform, &'static ScrapHeap)>,
+}
 
 #[derive(Resource, Default)]
 pub struct EnemyAiState {
@@ -34,7 +41,7 @@ fn run_enemy_ai(
     territory: Res<TerritoryState>,
     mut ai: ResMut<EnemyAiState>,
     mut queue_counter: ResMut<BuildQueueCounter>,
-    ore_q: Query<(&Transform, &OreDeposit)>,
+    nodes: EnemyAiNodes,
     mut hub_q: Query<(&Faction, &Transform, &mut HubState, &Inventory), With<Drone>>,
     drones_q: Query<(&Faction, &Drone, &Health, Option<&CombatUnit>)>,
     sites_q: Query<(&Faction, &Transform, &ConstructionSite)>,
@@ -63,15 +70,19 @@ fn run_enemy_ai(
     ai.timer = 0.0;
 
     // -------------------------------------------------------------------------
-    // 1. Move Red Hub near starting ore deposit & deploy into Building mode
+    // 1. Move Red Hub near starting scrap heap / ore deposit & deploy into Building mode
     // -------------------------------------------------------------------------
     let mut red_hub_pos: Option<Vec2> = None;
     let mut red_hub_deployed = false;
 
-    let all_ore_positions: Vec<Vec2> = ore_q
+    let all_node_positions: Vec<Vec2> = nodes
+        .ore_q
         .iter()
         .map(|(otf, _)| otf.translation.truncate())
+        .chain(nodes.scrap_q.iter().map(|(stf, _)| stf.translation.truncate()))
         .collect();
+
+    let node_radius = cfg.map.ore_deposit_radius.max(cfg.map.scrap_heap_radius);
 
     for (faction, tf, mut hstate, _inv) in hub_q.iter_mut() {
         if *faction != Faction::Red {
@@ -81,31 +92,39 @@ fn run_enemy_ai(
         red_hub_pos = Some(pos);
 
         if hstate.mode == HubMode::Vehicle {
-            let on_ore = overlaps_ore_deposit(
+            let on_node = overlaps_ore_deposit(
                 pos,
                 cfg.drones.hub.body_radius,
-                cfg.map.ore_deposit_radius,
-                all_ore_positions.iter().copied(),
+                node_radius,
+                all_node_positions.iter().copied(),
             );
-            // Find nearest revealed ore deposit
-            let nearest_ore = ore_q
+            // Find nearest revealed scrap heap or ore deposit
+            let nearest_node = nodes
+                .scrap_q
                 .iter()
-                .filter(|(otf, o)| o.remaining > 10.0 && fog.is_revealed(Faction::Red, otf.translation.truncate()))
-                .map(|(otf, _)| otf.translation.truncate())
+                .filter(|(stf, s)| s.remaining > 10.0 && fog.is_revealed(Faction::Red, stf.translation.truncate()))
+                .map(|(stf, _)| stf.translation.truncate())
+                .chain(
+                    nodes
+                        .ore_q
+                        .iter()
+                        .filter(|(otf, o)| o.remaining > 10.0 && fog.is_revealed(Faction::Red, otf.translation.truncate()))
+                        .map(|(otf, _)| otf.translation.truncate()),
+                )
                 .min_by(|a, b| pos.distance(*a).total_cmp(&pos.distance(*b)));
 
-            if let Some(ore_pos) = nearest_ore {
-                let away = (pos - ore_pos).normalize_or_zero();
+            if let Some(node_pos) = nearest_node {
+                let away = (pos - node_pos).normalize_or_zero();
                 let dir = if away.length_squared() < 0.01 { Vec2::X } else { away };
-                let desired = ore_pos + dir * 115.0;
-                if !on_ore && (pos.distance(desired) <= 28.0 || ai.elapsed > 4.5) {
+                let desired = node_pos + dir * 115.0;
+                if !on_node && (pos.distance(desired) <= 28.0 || ai.elapsed > 4.5) {
                     hstate.mode = HubMode::Building;
                     hstate.move_target = None;
                     red_hub_deployed = true;
                 } else {
                     hstate.move_target = Some(desired);
                 }
-            } else if !on_ore && ai.elapsed > 3.0 {
+            } else if !on_node && ai.elapsed > 3.0 {
                 hstate.mode = HubMode::Building;
                 hstate.move_target = None;
                 red_hub_deployed = true;
@@ -138,13 +157,29 @@ fn run_enemy_ai(
 
     let mut bldg_counts = std::collections::HashMap::<BuildingKind, usize>::new();
     let mut occupied_positions: Vec<(Vec2, f32)> = vec![(hub_pos, 66.0)];
-    for &op in &all_ore_positions {
-        occupied_positions.push((op, cfg.map.ore_deposit_radius + 20.0));
+    for &np in &all_node_positions {
+        occupied_positions.push((np, node_radius + 20.0));
     }
-    let nearest_ore_pos: Option<Vec2> = ore_q
+    let has_revealed_scrap = nodes
+        .scrap_q
         .iter()
-        .filter(|(_, o)| o.remaining > 10.0)
-        .map(|(otf, _)| otf.translation.truncate())
+        .any(|(stf, s)| s.remaining > 10.0 && fog.is_revealed(Faction::Red, stf.translation.truncate()));
+    let has_revealed_ore = nodes
+        .ore_q
+        .iter()
+        .any(|(otf, o)| o.remaining > 10.0 && fog.is_revealed(Faction::Red, otf.translation.truncate()));
+    let nearest_resource_pos: Option<Vec2> = nodes
+        .scrap_q
+        .iter()
+        .filter(|(_, s)| s.remaining > 10.0)
+        .map(|(stf, _)| stf.translation.truncate())
+        .chain(
+            nodes
+                .ore_q
+                .iter()
+                .filter(|(_, o)| o.remaining > 10.0)
+                .map(|(otf, _)| otf.translation.truncate()),
+        )
         .min_by(|a, b| hub_pos.distance(*a).total_cmp(&hub_pos.distance(*b)));
 
     let mut power_plants: Vec<Vec2> = Vec::new();
@@ -155,6 +190,7 @@ fn run_enemy_ai(
     let mut red_armor_plates = 0.0_f32;
     let mut red_queued_sites = 0usize;
     let mut pending_power_plants = 0usize;
+    let mut pending_power_demand = 0.0_f32;
 
     for (f, b, tf, pstatus, inv, _, _) in bldgs_q.iter() {
         let p = tf.translation.truncate();
@@ -185,6 +221,8 @@ fn run_enemy_ai(
             red_queued_sites += 1;
             if site.kind == BuildingKind::PowerPlant {
                 pending_power_plants += 1;
+            } else if site.kind.requires_power() {
+                pending_power_demand += site.kind.stats(&cfg).power_draw;
             }
             *bldg_counts.entry(site.kind).or_insert(0) += 1;
         }
@@ -192,37 +230,45 @@ fn run_enemy_ai(
     let count_b = |k: BuildingKind| bldg_counts.get(&k).copied().unwrap_or(0);
 
     // -------------------------------------------------------------------------
-    // 3. Hub production queue: bootstrap 1 Constructor, 2 Miners, 2 Transports,
+    // 3. Hub production queue: bootstrap 1 Constructor, 2 Harvesters, 2 Transports,
     //    then pause extra worker scaling until an initial LightCombat wave is out
-    //    so the Hub doesn't starve the Drone Factory for Metal.
+    //    so the Hub doesn't starve the Factory for Metal.
     // -------------------------------------------------------------------------
     let lights_now = count_d(DroneKind::LightCombat);
     let heavies_now = count_d(DroneKind::HeavyCombat);
+    let harvesters_now = count_d(DroneKind::Harvester);
     let miners_now = count_d(DroneKind::Miner);
     let transports_now = count_d(DroneKind::Transport);
     let constructors_now = count_d(DroneKind::Constructor);
+    let gatherers_now = harvesters_now + miners_now;
 
     let hub_target = if constructors_now < 1 {
         Some(DroneKind::Constructor)
-    } else if miners_now < 1 {
-        Some(DroneKind::Miner)
+    } else if harvesters_now < 1 {
+        Some(DroneKind::Harvester)
     } else if transports_now < 1 {
         Some(DroneKind::Transport)
-    } else if miners_now < 2.min(cfg.enemy_ai.target_miners) {
-        Some(DroneKind::Miner)
     } else if transports_now < 2.min(cfg.enemy_ai.target_transports) {
         Some(DroneKind::Transport)
+    } else if harvesters_now < 2.min(cfg.enemy_ai.target_harvesters) {
+        Some(DroneKind::Harvester)
     } else if lights_now < 3 {
-        // Hold further worker scaling until the Drone Factory outputs our opening combat screen
+        // Hold further worker scaling until the Factory outputs our opening combat screen
         None
+    } else if transports_now < 3.min(cfg.enemy_ai.target_transports) {
+        Some(DroneKind::Transport)
     } else if constructors_now < cfg.enemy_ai.target_constructors {
         Some(DroneKind::Constructor)
     } else if transports_now < cfg.enemy_ai.target_transports
-        && (transports_now <= miners_now || miners_now >= cfg.enemy_ai.target_miners)
+        && (transports_now <= gatherers_now + 1
+            || (harvesters_now >= cfg.enemy_ai.target_harvesters
+                && (!has_revealed_ore || miners_now >= cfg.enemy_ai.target_miners)))
     {
-        // Interleave Transports with Miners so hauling keeps pace with Ore intake
+        // Interleave Transports with Harvesters/Miners so hauling keeps pace with recycling + smelting
         Some(DroneKind::Transport)
-    } else if miners_now < cfg.enemy_ai.target_miners {
+    } else if has_revealed_scrap && harvesters_now < cfg.enemy_ai.target_harvesters {
+        Some(DroneKind::Harvester)
+    } else if has_revealed_ore && miners_now < cfg.enemy_ai.target_miners {
         Some(DroneKind::Miner)
     } else {
         None
@@ -240,22 +286,23 @@ fn run_enemy_ai(
     //    to BOTH global and local power deficits without queueing duplicate Power
     //    Plants, and let DroneFactory produce opening LightCombat before expanding)
     // -------------------------------------------------------------------------
-    let has_bootstrap_econ = miners_now >= 1 && transports_now >= 1;
+    let has_bootstrap_econ = harvesters_now >= 1 && transports_now >= 1;
     let projected_supply =
         power_sum.red_supply + pending_power_plants as f32 * cfg.buildings.power_plant.power_output;
+    let projected_demand = power_sum.red_demand + pending_power_demand;
     let needs_power = pending_power_plants == 0
-        && (power_sum.red_demand > projected_supply * 0.85 || !underpowered_positions.is_empty())
+        && (projected_demand > projected_supply * 0.78 || !underpowered_positions.is_empty())
         && count_b(BuildingKind::PowerPlant) < 6;
 
     if red_queued_sites < 2 {
         let next_building: Option<BuildingKind> = if count_b(BuildingKind::PowerPlant) == 0 {
             Some(BuildingKind::PowerPlant)
-        } else if count_b(BuildingKind::Warehouse) == 0 {
-            Some(BuildingKind::Warehouse)
+        } else if count_b(BuildingKind::RecyclingPlant) == 0 {
+            Some(BuildingKind::RecyclingPlant)
         } else if count_b(BuildingKind::Smelter) == 0 {
             Some(BuildingKind::Smelter)
         } else if !has_bootstrap_econ {
-            // Hold Hub metal until the first Miner & Transport are spawned
+            // Hold Hub metal until the first Harvester & Transport are spawned
             None
         } else if needs_power {
             Some(BuildingKind::PowerPlant)
@@ -266,6 +313,8 @@ fn run_enemy_ai(
             // Let the first 2 LightCombat drones build before spending metal on support buildings
             // (Hub starts with 160 LightAmmo and an emergency recharge bay).
             None
+        } else if count_b(BuildingKind::Warehouse) == 0 {
+            Some(BuildingKind::Warehouse)
         } else if count_b(BuildingKind::Factory) < 2 {
             // Factory #2: dedicated Ammo production
             Some(BuildingKind::Factory)
@@ -273,9 +322,11 @@ fn run_enemy_ai(
             Some(BuildingKind::RechargeStation)
         } else if count_b(BuildingKind::AmmoDepot) == 0 {
             Some(BuildingKind::AmmoDepot)
-        } else if count_b(BuildingKind::Smelter) < 2 && miners_now >= 2 {
+        } else if count_b(BuildingKind::RecyclingPlant) < 2 && harvesters_now >= 2 {
+            Some(BuildingKind::RecyclingPlant)
+        } else if count_b(BuildingKind::Smelter) < 2 && gatherers_now >= 2 {
             Some(BuildingKind::Smelter)
-        } else if count_b(BuildingKind::Warehouse) < 2 && miners_now >= 2 {
+        } else if count_b(BuildingKind::Warehouse) < 2 && gatherers_now >= 2 {
             Some(BuildingKind::Warehouse)
         } else if count_b(BuildingKind::Factory) < 3 && lights_now >= 6 {
             // Factory #3: dedicated Armor Plate production for Heavy Combat drones
@@ -326,14 +377,32 @@ fn run_enemy_ai(
                             .copied()
                             .fold(Vec2::ZERO, |a, b| a + b);
                         sum / powered_bldg_positions.len() as f32
+                    } else if let Some(res_pos) = nearest_resource_pos {
+                        res_pos.lerp(hub_pos, 0.5)
                     } else {
                         hub_pos + Vec2::new(-70.0, 110.0)
                     }
                 }
-                BuildingKind::Smelter | BuildingKind::Warehouse => {
-                    // Keep Smelters & Warehouses close to the Ore-Hub axis for short haul loops
-                    if let Some(ore) = nearest_ore_pos {
-                        ore.lerp(hub_pos, 0.45)
+                BuildingKind::RecyclingPlant | BuildingKind::Smelter => {
+                    // Keep powered processing buildings near both the resource-Hub axis AND a Power Plant
+                    let econ_anchor = if let Some(res_pos) = nearest_resource_pos {
+                        res_pos.lerp(hub_pos, 0.45)
+                    } else {
+                        hub_pos + Vec2::new(-90.0, -90.0)
+                    };
+                    if let Some(near_pp) = power_plants
+                        .iter()
+                        .copied()
+                        .min_by(|a, b| econ_anchor.distance(*a).total_cmp(&econ_anchor.distance(*b)))
+                    {
+                        econ_anchor.lerp(near_pp, 0.45)
+                    } else {
+                        econ_anchor
+                    }
+                }
+                BuildingKind::Warehouse => {
+                    if let Some(res_pos) = nearest_resource_pos {
+                        res_pos.lerp(hub_pos, 0.45)
                     } else {
                         hub_pos + Vec2::new(-90.0, -90.0)
                     }
@@ -383,7 +452,7 @@ fn run_enemy_ai(
                 BuildingKind::Trench => (15.0, 90.0),
                 BuildingKind::PowerPlant => (45.0, 260.0),
                 BuildingKind::AmmoDepot => (40.0, 220.0),
-                _ if kind.requires_power() && !power_plants.is_empty() => (95.0, 290.0),
+                _ if kind.requires_power() && !power_plants.is_empty() => (75.0, 290.0),
                 _ => (110.0, 320.0),
             };
 
@@ -490,12 +559,17 @@ fn run_enemy_ai(
             continue;
         }
         if b.kind == BuildingKind::Warehouse {
-            // When Red has 2+ Warehouses, reserve Warehouse #1 for Metal, Armor Plates & Ammo (exclude Ore)
-            // so Miners can never fill all storage buffers with excess Ore.
-            if built_warehouses >= 2 && wh_index == 1 && inv.accepts(ResourceKind::Ore) {
+            // When Red has 2+ Warehouses, reserve Warehouse #1 for refined/component resources
+            // (exclude raw Ore & Scrap) so Miners/Harvesters can never fill all storage buffers with raw inputs.
+            if built_warehouses >= 2
+                && wh_index == 1
+                && (inv.accepts(ResourceKind::Ore) || inv.accepts(ResourceKind::Scrap))
+            {
                 let mut set = std::collections::HashSet::new();
+                set.insert(ResourceKind::ScrapMetal);
                 set.insert(ResourceKind::Metal);
                 set.insert(ResourceKind::ArmorPlate);
+                set.insert(ResourceKind::BatteryPack);
                 for &ak in &ResourceKind::ACTIVE_AMMO_TYPES {
                     set.insert(ak);
                 }

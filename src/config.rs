@@ -35,10 +35,13 @@ pub struct MapConfig {
     pub height: f32,
     pub ground_color: [f32; 3],
     pub start_x_offset: f32,
-    pub starting_ore_min_dist: f32,
-    pub starting_ore_max_dist: f32,
+    pub starting_scrap_min_dist: f32,
+    pub starting_scrap_max_dist: f32,
+    pub starting_scrap_amount: f32,
+    pub extra_scrap_heaps: usize,
+    pub extra_scrap_amount: f32,
+    pub scrap_heap_radius: f32,
     pub extra_ore_deposits: usize,
-    pub starting_ore_amount: f32,
     pub extra_ore_amount: f32,
     pub ore_deposit_radius: f32,
     pub build_grid_size: f32,
@@ -132,6 +135,12 @@ pub struct BuildingStats {
     #[serde(default)]
     pub ore_per_batch: f32,
     #[serde(default)]
+    pub scrap_per_batch: f32,
+    #[serde(default)]
+    pub scrap_metal_chance: f32,
+    #[serde(default)]
+    pub battery_pack_chance: f32,
+    #[serde(default)]
     pub metal_per_batch: f32,
     #[serde(default)]
     pub ammo_per_batch: f32,
@@ -171,6 +180,7 @@ pub struct BuildingStats {
 pub struct BuildingsConfig {
     pub warehouse: BuildingStats,
     pub smelter: BuildingStats,
+    pub recycling_plant: BuildingStats,
     pub factory: BuildingStats,
     pub power_plant: BuildingStats,
     pub recharge_station: BuildingStats,
@@ -191,6 +201,8 @@ pub struct DroneStats {
     pub metal_cost: f32,
     #[serde(default)]
     pub armor_plate_cost: f32,
+    #[serde(default)]
+    pub battery_pack_cost: f32,
     pub build_time: f32,
     pub storage_capacity: f32,
     pub body_radius: f32,
@@ -202,6 +214,8 @@ pub struct DroneStats {
     pub hub_build_time_mult: f32,
     #[serde(default)]
     pub build_power_drain: f32,
+    #[serde(default)]
+    pub scrap_rate: f32,
     #[serde(default)]
     pub mine_rate: f32,
     #[serde(default)]
@@ -222,6 +236,7 @@ pub struct DroneStats {
 pub struct DronesConfig {
     pub hub: DroneStats,
     pub constructor: DroneStats,
+    pub harvester: DroneStats,
     pub miner: DroneStats,
     pub transport: DroneStats,
     pub recharge: DroneStats,
@@ -258,6 +273,7 @@ pub struct WeaponsConfig {
 pub struct EnemyAiConfig {
     pub decision_interval: f32,
     pub target_constructors: usize,
+    pub target_harvesters: usize,
     pub target_miners: usize,
     pub target_transports: usize,
     pub target_recharge_drones: usize,
@@ -276,8 +292,8 @@ mod tests {
     #[test]
     fn config_toml_loads_and_satisfies_invariants() {
         let cfg = GameConfig::load_from_disk();
-        // Guaranteed starting ore spawns inside Hub's initial vision radius (design.txt L18)
-        assert!(cfg.map.starting_ore_max_dist < cfg.drones.hub.vision_radius);
+        // Guaranteed starting scrap heap spawns inside Hub's initial vision radius
+        assert!(cfg.map.starting_scrap_max_dist < cfg.drones.hub.vision_radius);
         // Damage tier thresholds are strictly ordered
         assert!(cfg.health.minor_threshold > cfg.health.moderate_threshold);
         assert!(cfg.health.moderate_threshold > cfg.health.heavy_threshold);
@@ -287,6 +303,7 @@ mod tests {
         assert!(!BuildingKind::AmmoDepot.requires_power());
         assert!(!BuildingKind::ParkingStation.requires_power());
         assert!(BuildingKind::Smelter.requires_power());
+        assert!(BuildingKind::RecyclingPlant.requires_power());
         assert!(BuildingKind::Factory.requires_power());
         assert!(
             cfg.buildings.factory.section_switch_downtime > cfg.buildings.factory.switch_downtime,
@@ -296,8 +313,22 @@ mod tests {
             cfg.drones.heavy_combat.armor_plate_cost > 0.0,
             "Heavy Combat drones must require Armor Plates"
         );
-        // Constructor, Miner, Transport only at Hub; support + combat drones only at Drone Factory
-        for &hk in &[DroneKind::Constructor, DroneKind::Miner, DroneKind::Transport] {
+        assert!(
+            cfg.drones.light_combat.battery_pack_cost >= 1.0,
+            "Light Combat drones must require Battery Packs"
+        );
+        assert!(
+            cfg.drones.harvester.scrap_rate > cfg.drones.harvester.mine_rate
+                && cfg.drones.harvester.mine_rate < cfg.drones.miner.mine_rate,
+            "Harvester must harvest scrap efficiently and mine ore much slower than Miner"
+        );
+        // Constructor, Harvester, Miner, Transport only at Hub; support + combat drones only at Factory
+        for &hk in &[
+            DroneKind::Constructor,
+            DroneKind::Harvester,
+            DroneKind::Miner,
+            DroneKind::Transport,
+        ] {
             assert!(DroneKind::HUB_BUILDABLE.contains(&hk));
             assert!(!DroneKind::FACTORY_BUILDABLE.contains(&hk));
         }

@@ -126,7 +126,15 @@ mod ecs_integration_tests {
         assert_eq!(hub_count, 2, "Expected Blue and Red Hubs to spawn");
 
         let ore_count = world.query::<&OreDeposit>().iter(world).count();
-        assert!(ore_count >= 2, "Expected starting ore deposits to spawn");
+        assert!(ore_count >= 2, "Expected random ore deposits to spawn");
+        let scrap_count = world
+            .query::<&crate::types::ScrapHeap>()
+            .iter(world)
+            .count();
+        assert!(
+            scrap_count >= 2,
+            "Expected starting scrap heaps to spawn for both players"
+        );
 
         // Deploy Blue Hub into Building mode and accelerate simulation to exercise all systems
         let mut hub_q = world.query::<(&Faction, &mut HubState)>();
@@ -506,6 +514,11 @@ mod ecs_integration_tests {
             red_bldgs
         );
         assert!(
+            red_bldgs.get(&BuildingKind::RecyclingPlant).copied().unwrap_or(0) >= 1,
+            "Red AI should build a RecyclingPlant: {:?}",
+            red_bldgs
+        );
+        assert!(
             red_bldgs.get(&BuildingKind::Smelter).copied().unwrap_or(0) >= 1,
             "Red AI should build a Smelter: {:?}",
             red_bldgs
@@ -523,8 +536,8 @@ mod ecs_integration_tests {
             }
         }
         assert!(
-            red_drones.get(&DroneKind::Miner).copied().unwrap_or(0) >= 1,
-            "Red AI should build Miner(s): {:?}",
+            red_drones.get(&DroneKind::Harvester).copied().unwrap_or(0) >= 1,
+            "Red AI should build Harvester(s): {:?}",
             red_drones
         );
         assert!(
@@ -867,7 +880,7 @@ mod ecs_integration_tests {
             cfg.map.width = 4800.0;
             cfg.map.height = 2400.0;
             cfg.map.start_x_offset = 800.0;
-            cfg.map.starting_ore_amount = 7777.0;
+            cfg.map.starting_scrap_amount = 7777.0;
             cfg.camera.initial_zoom = 2.0;
             cfg.fog_of_war.cell_size = 60.0;
             cfg.territory.cell_size = 80.0;
@@ -966,13 +979,16 @@ mod ecs_integration_tests {
         assert!((blue_hub.x + 800.0).abs() < 1.0, "blue_hub={blue_hub:?}");
         assert!((red_hub.x - 800.0).abs() < 1.0, "red_hub={red_hub:?}");
 
-        let starting_ores = app
+        let starting_scraps = app
             .world_mut()
-            .query::<&OreDeposit>()
+            .query::<&crate::types::ScrapHeap>()
             .iter(app.world())
-            .filter(|o| (o.max_ore - 7777.0).abs() < 0.01)
+            .filter(|s| (s.max_scrap - 7777.0).abs() < 0.01)
             .count();
-        assert_eq!(starting_ores, 2, "Both starting ore deposits should use updated starting_ore_amount");
+        assert_eq!(
+            starting_scraps, 2,
+            "Both starting scrap heaps should use updated starting_scrap_amount"
+        );
     }
 
     #[test]
@@ -1511,6 +1527,497 @@ mod ecs_integration_tests {
         assert_eq!(
             smelters_after, smelters_before,
             "Destroyed construction site should not spawn a completed building"
+        );
+    }
+
+    #[test]
+    fn starting_scrap_heaps_and_random_ore_and_scrap_spawn() {
+        let mut app = build_headless_app();
+        app.update();
+
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let hubs: Vec<(Faction, Vec2)> = app
+            .world_mut()
+            .query::<(&Faction, &Drone, &Transform)>()
+            .iter(app.world())
+            .filter(|(_, d, _)| d.kind == DroneKind::Hub)
+            .map(|(f, _, tf)| (*f, tf.translation.truncate()))
+            .collect();
+        assert_eq!(hubs.len(), 2);
+
+        let scrap_positions: Vec<(Vec2, f32)> = app
+            .world_mut()
+            .query::<(&Transform, &crate::types::ScrapHeap)>()
+            .iter(app.world())
+            .map(|(tf, s)| (tf.translation.truncate(), s.max_scrap))
+            .collect();
+        let ore_positions: Vec<Vec2> = app
+            .world_mut()
+            .query::<(&Transform, &OreDeposit)>()
+            .iter(app.world())
+            .map(|(tf, _)| tf.translation.truncate())
+            .collect();
+
+        // Each Hub has a guaranteed starting Scrap Heap within starting_scrap_min_dist..=max_dist
+        for (faction, hpos) in &hubs {
+            let near_scrap = scrap_positions.iter().any(|&(sp, amt)| {
+                let d = hpos.distance(sp);
+                d >= cfg.map.starting_scrap_min_dist - 1.0
+                    && d <= cfg.map.starting_scrap_max_dist + 1.0
+                    && (amt - cfg.map.starting_scrap_amount).abs() < 0.1
+            });
+            assert!(
+                near_scrap,
+                "{faction:?} Hub should have a starting Scrap Heap nearby"
+            );
+            // Ore deposits do NOT spawn right inside the starting Hub radius (<260)
+            let near_ore = ore_positions.iter().any(|op| hpos.distance(*op) < 250.0);
+            assert!(
+                !near_ore,
+                "{faction:?} Hub should start next to a Scrap Heap rather than an Ore Deposit"
+            );
+        }
+
+        // Random extra scrap heaps and random ore deposits also exist elsewhere on the map
+        assert!(
+            scrap_positions.len() > 2,
+            "Expected extra random scrap heaps beyond the 2 starting heaps (got {})",
+            scrap_positions.len()
+        );
+        assert!(
+            ore_positions.len() >= 4,
+            "Expected random ore deposits scattered across the map (got {})",
+            ore_positions.len()
+        );
+    }
+
+    #[test]
+    fn scrap_economy_harvester_recycling_smelter_and_light_combat_battery_requirement() {
+        use crate::types::{FactoryRecipe, FactoryState, Inventory, ResourceKind, ScrapHeap};
+
+        let mut app = build_headless_app();
+        app.set_error_handler(bevy::ecs::error::panic);
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(100),
+        ));
+        app.update();
+
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let assets = app.world().resource::<VisualAssets>().clone();
+        let base = Vec2::new(-1800.0, 1200.0);
+
+        // 1. Test Harvester harvesting Scrap vs mining Ore (slower than Miner)
+        let (scrap_heap, ore_node, harvester_scrap, harvester_ore, miner_ore, rp, smelter, fac) = {
+            let mut commands = app.world_mut().commands();
+            crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::PowerPlant,
+                base + Vec2::new(0.0, 90.0),
+            );
+            let sh = crate::map::spawn_scrap_heap(
+                &mut commands,
+                &cfg,
+                &assets,
+                base + Vec2::new(-120.0, 0.0),
+                1000.0,
+            );
+            let on = crate::map::spawn_ore_deposit(
+                &mut commands,
+                &cfg,
+                &assets,
+                base + Vec2::new(220.0, 0.0),
+                1000.0,
+            );
+            let hs = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Harvester,
+                base + Vec2::new(-100.0, 0.0),
+            );
+            let ho = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Harvester,
+                base + Vec2::new(200.0, 0.0),
+            );
+            let mo = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Miner,
+                base + Vec2::new(240.0, 0.0),
+            );
+            let rp = crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::RecyclingPlant,
+                base + Vec2::new(-40.0, 0.0),
+            );
+            let sm = crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::Smelter,
+                base + Vec2::new(40.0, 0.0),
+            );
+            let fa = crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::Factory,
+                base + Vec2::new(120.0, 0.0),
+            );
+            (sh, on, hs, ho, mo, rp, sm, fa)
+        };
+        app.world_mut().flush();
+
+        // Pin harvesters/miner to specific nodes and run 10 ticks (1.0s)
+        app.world_mut()
+            .entity_mut(harvester_scrap)
+            .insert(crate::types::MinerAssignment {
+                ore_deposit: scrap_heap,
+            });
+        app.world_mut()
+            .entity_mut(harvester_ore)
+            .insert(crate::types::MinerAssignment {
+                ore_deposit: ore_node,
+            });
+        app.world_mut()
+            .entity_mut(miner_ore)
+            .insert(crate::types::MinerAssignment {
+                ore_deposit: ore_node,
+            });
+
+        // Reveal area for Blue fog
+        app.world_mut().resource_mut::<crate::fog::FogOfWar>().debug_reveal_all = true;
+        for _ in 0..10 {
+            app.update();
+        }
+
+        let h_scrap_collected = app
+            .world()
+            .entity(harvester_scrap)
+            .get::<Inventory>()
+            .unwrap()
+            .amount(ResourceKind::Scrap);
+        let h_ore_collected = app
+            .world()
+            .entity(harvester_ore)
+            .get::<Inventory>()
+            .unwrap()
+            .amount(ResourceKind::Ore);
+        let m_ore_collected = app
+            .world()
+            .entity(miner_ore)
+            .get::<Inventory>()
+            .unwrap()
+            .amount(ResourceKind::Ore);
+        assert!(
+            h_scrap_collected > 8.0,
+            "Harvester should harvest scrap efficiently (got {h_scrap_collected:.2})"
+        );
+        assert!(
+            h_ore_collected > 1.0 && m_ore_collected > h_ore_collected * 2.0,
+            "Harvester should mine ore much less efficiently than Miner (harvester={h_ore_collected:.2}, miner={m_ore_collected:.2})"
+        );
+
+        // Despawn the gatherers before measuring exact RecyclingPlant conversion counts
+        app.world_mut().entity_mut(harvester_scrap).despawn();
+        app.world_mut().entity_mut(harvester_ore).despawn();
+        app.world_mut().entity_mut(miner_ore).despawn();
+
+        // 2. Test RecyclingPlant probabilistic conversion: 100% ScrapMetal, 25% BatteryPack per scrap
+        let mut total_scrap_metal = 0.0_f32;
+        let mut total_battery_packs = 0.0_f32;
+        for _batch in 0..8 {
+            // Feed 40 scrap each batch, drain outputs after processing (320 total scrap => 320 scrap metal, ~80 packs)
+            {
+                let mut inv = app.world_mut().entity_mut(rp);
+                let mut inv = inv.get_mut::<Inventory>().unwrap();
+                inv.take(ResourceKind::Scrap, 999.0);
+                inv.take(ResourceKind::ScrapMetal, 999.0);
+                inv.take(ResourceKind::BatteryPack, 999.0);
+                inv.add_unfiltered(ResourceKind::Scrap, 40.0);
+            }
+            for _ in 0..110 {
+                app.update();
+            }
+            let inv = app.world().entity(rp).get::<Inventory>().unwrap();
+            assert!(
+                inv.amount(ResourceKind::Scrap) < 0.01,
+                "RecyclingPlant should consume all 40 scrap"
+            );
+            total_scrap_metal += inv.amount(ResourceKind::ScrapMetal);
+            total_battery_packs += inv.amount(ResourceKind::BatteryPack);
+        }
+        assert!(
+            (total_scrap_metal - 320.0).abs() < 0.1,
+            "RecyclingPlant should yield 100% ScrapMetal per scrap (expected 320, got {total_scrap_metal:.1})"
+        );
+        assert!(
+            total_battery_packs >= 45.0 && total_battery_packs <= 120.0,
+            "RecyclingPlant should yield ~25% BatteryPacks per scrap over 320 trials (expected ~80, got {total_battery_packs:.1})"
+        );
+
+        // 3. Test Smelter converting ScrapMetal -> Metal
+        {
+            let mut sm_e = app.world_mut().entity_mut(smelter);
+            let mut inv = sm_e.get_mut::<Inventory>().unwrap();
+            inv.take(ResourceKind::Ore, 999.0);
+            inv.take(ResourceKind::ScrapMetal, 999.0);
+            inv.take(ResourceKind::Metal, 999.0);
+            inv.add_unfiltered(ResourceKind::ScrapMetal, 30.0);
+        }
+        for _ in 0..80 {
+            app.update();
+        }
+        let sm_metal = app
+            .world()
+            .entity(smelter)
+            .get::<Inventory>()
+            .unwrap()
+            .amount(ResourceKind::Metal);
+        assert!(
+            sm_metal >= 29.9,
+            "Smelter should smelt 30 ScrapMetal into 30 Metal (got {sm_metal:.1})"
+        );
+
+        // 4. Test LightCombat requires 1 BatteryPack + Metal in Factory
+        {
+            let mut fe = app.world_mut().entity_mut(fac);
+            let mut fs = fe.get_mut::<FactoryState>().unwrap();
+            fs.selected = Some(FactoryRecipe::Drone(DroneKind::LightCombat));
+            fs.active = Some(FactoryRecipe::Drone(DroneKind::LightCombat));
+            fs.switch_timer = 0.0;
+            fs.progress = 0.0;
+            let mut inv = fe.get_mut::<Inventory>().unwrap();
+            inv.take(ResourceKind::Metal, 999.0);
+            inv.take(ResourceKind::BatteryPack, 999.0);
+            inv.add_unfiltered(ResourceKind::Metal, 100.0);
+        }
+        let lights_before = app
+            .world_mut()
+            .query::<(&Faction, &Drone)>()
+            .iter(app.world())
+            .filter(|(f, d)| **f == Faction::Blue && d.kind == DroneKind::LightCombat)
+            .count();
+        for _ in 0..60 {
+            app.update();
+        }
+        let lights_without_battery = app
+            .world_mut()
+            .query::<(&Faction, &Drone)>()
+            .iter(app.world())
+            .filter(|(f, d)| **f == Faction::Blue && d.kind == DroneKind::LightCombat)
+            .count();
+        assert_eq!(
+            lights_without_battery, lights_before,
+            "Factory must NOT build LightCombat without Battery Packs"
+        );
+
+        // Now deliver exactly 1 BatteryPack and verify 1 LightCombat drone spawns
+        app.world_mut()
+            .entity_mut(fac)
+            .get_mut::<Inventory>()
+            .unwrap()
+            .add_unfiltered(ResourceKind::BatteryPack, 1.0);
+        for _ in 0..60 {
+            app.update();
+        }
+        let lights_after_battery = app
+            .world_mut()
+            .query::<(&Faction, &Drone)>()
+            .iter(app.world())
+            .filter(|(f, d)| **f == Faction::Blue && d.kind == DroneKind::LightCombat)
+            .count();
+        assert_eq!(
+            lights_after_battery,
+            lights_before + 1,
+            "Factory should build exactly 1 LightCombat drone when supplied with 1 Battery Pack"
+        );
+        let remaining_packs = app
+            .world()
+            .entity(fac)
+            .get::<Inventory>()
+            .unwrap()
+            .amount(ResourceKind::BatteryPack);
+        assert!(
+            remaining_packs < 0.01,
+            "Building 1 LightCombat drone should consume 1 Battery Pack (remaining={remaining_packs:.2})"
+        );
+
+        // Keep scrap_heap variable referenced to verify it drained
+        assert!(
+            app.world().entity(scrap_heap).get::<ScrapHeap>().unwrap().remaining < 1000.0
+        );
+    }
+
+    #[test]
+    fn fractional_hub_metal_deficit_does_not_freeze_transports_at_warehouse() {
+        use crate::types::{FactoryRecipe, FactoryState, Inventory, ResourceKind};
+
+        let mut app = build_headless_app();
+        app.set_error_handler(bevy::ecs::error::panic);
+        // Use 60fps-like frame time (16ms -> xfer_budget = 0.4) to exercise streamed transfer edges
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(16),
+        ));
+        app.update();
+
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let assets = app.world().resource::<VisualAssets>().clone();
+
+        // Find Blue Hub, deploy it, set Metal to 21.95 (0.05 short of Transport's 22m cost), and queue 1 Transport
+        let (blue_hub, hub_pos) = {
+            let mut q = app
+                .world_mut()
+                .query::<(Entity, &Faction, &Drone, &Transform)>();
+            q.iter(app.world())
+                .find(|(_, f, d, _)| **f == Faction::Blue && d.kind == DroneKind::Hub)
+                .map(|(e, _, _, tf)| (e, tf.translation.truncate()))
+                .expect("Blue Hub should exist")
+        };
+        {
+            let mut e = app.world_mut().entity_mut(blue_hub);
+            let mut hs = e.get_mut::<HubState>().unwrap();
+            hs.mode = HubMode::Building;
+            hs.build_queue.push_back(DroneKind::Transport);
+            let mut inv = e.get_mut::<Inventory>().unwrap();
+            inv.take(ResourceKind::Metal, 9999.0);
+            inv.add_unfiltered(ResourceKind::Metal, 21.95);
+        }
+
+        // Spawn Warehouse stocked with Metal & Battery Packs, two powered Factories, and 2 empty Transports at Warehouse
+        let wh_pos = hub_pos + Vec2::new(-160.0, 20.0);
+        let (wh, ammo_fac, drone_fac) = {
+            let mut commands = app.world_mut().commands();
+            crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::PowerPlant,
+                hub_pos + Vec2::new(-80.0, -80.0),
+            );
+            let wh = crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::Warehouse,
+                wh_pos,
+            );
+            let af = crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::Factory,
+                hub_pos + Vec2::new(-120.0, -140.0),
+            );
+            let df = crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::Factory,
+                hub_pos + Vec2::new(-40.0, -200.0),
+            );
+            crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Transport,
+                wh_pos + Vec2::new(34.0, 0.0),
+            );
+            crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Transport,
+                wh_pos + Vec2::new(34.0, -18.0),
+            );
+            (wh, af, df)
+        };
+        app.world_mut().flush();
+
+        {
+            let mut inv = app.world_mut().entity_mut(wh);
+            let mut inv = inv.get_mut::<Inventory>().unwrap();
+            inv.add_unfiltered(ResourceKind::Metal, 120.0);
+            inv.add_unfiltered(ResourceKind::BatteryPack, 10.0);
+        }
+        {
+            let mut fe = app.world_mut().entity_mut(ammo_fac);
+            let mut fs = fe.get_mut::<FactoryState>().unwrap();
+            fs.selected = Some(FactoryRecipe::Ammo(ResourceKind::LightAmmo));
+            fs.active = Some(FactoryRecipe::Ammo(ResourceKind::LightAmmo));
+        }
+        {
+            let mut fe = app.world_mut().entity_mut(drone_fac);
+            let mut fs = fe.get_mut::<FactoryState>().unwrap();
+            fs.selected = Some(FactoryRecipe::Drone(DroneKind::LightCombat));
+            fs.active = Some(FactoryRecipe::Drone(DroneKind::LightCombat));
+        }
+
+        // Run ~12 seconds of 60fps ticks
+        for _ in 0..750 {
+            app.update();
+        }
+
+        // Hub should have received the remaining metal and started/completed the queued Transport
+        let hub_started_or_done = {
+            let e = app.world().entity(blue_hub);
+            let hs = e.get::<HubState>().unwrap();
+            let met = e.get::<Inventory>().unwrap().amount(ResourceKind::Metal);
+            hs.build_queue.is_empty() || hs.production_progress > 0.0 || met >= 22.0
+        };
+        assert!(
+            hub_started_or_done,
+            "Hub should have received the fractional metal deficit and begun building its queued Transport"
+        );
+
+        // Both Factories should have been supplied from the Warehouse (not starved by an infinite Hub abort loop)
+        let ammo_fac_inv = app.world().entity(ammo_fac).get::<Inventory>().unwrap();
+        let ammo_supplied = ammo_fac_inv.amount(ResourceKind::Metal) > 0.0
+            || ammo_fac_inv.amount(ResourceKind::LightAmmo) > 0.0;
+        assert!(
+            ammo_supplied,
+            "Ammo Factory should receive Metal from Warehouse"
+        );
+
+        let (drone_fac_metal, drone_fac_bat) = {
+            let inv = app.world().entity(drone_fac).get::<Inventory>().unwrap();
+            (
+                inv.amount(ResourceKind::Metal),
+                inv.amount(ResourceKind::BatteryPack),
+            )
+        };
+        let lights_built = app
+            .world_mut()
+            .query::<(&Faction, &Drone)>()
+            .iter(app.world())
+            .filter(|(f, d)| **f == Faction::Blue && d.kind == DroneKind::LightCombat)
+            .count();
+        let drone_supplied =
+            lights_built > 0 || (drone_fac_metal > 0.0 && drone_fac_bat >= 1.0);
+        assert!(
+            drone_supplied,
+            "Drone Factory should receive Metal and Battery Packs from Warehouse (metal={drone_fac_metal:.1}, bat={drone_fac_bat:.1}, lights={lights_built})",
         );
     }
 }

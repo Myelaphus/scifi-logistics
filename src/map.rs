@@ -52,6 +52,7 @@ fn init_visual_assets(
         red_accent_mat: materials.add(Faction::Red.accent_color()),
         red_dark_mat: materials.add(Faction::Red.dark_color()),
         ore_mat: materials.add(Color::srgb(0.45, 0.36, 0.20)),
+        scrap_mat: materials.add(Color::srgb(0.38, 0.32, 0.30)),
         ghost_blue_mat: materials.add(Color::srgba(0.25, 0.58, 0.96, 0.45)),
         ghost_red_mat: materials.add(Color::srgba(0.92, 0.30, 0.28, 0.45)),
         trench_mat: materials.add(Color::srgb(0.36, 0.28, 0.19)),
@@ -114,22 +115,22 @@ pub fn spawn_initial_match_entities(
     spawn_drone(commands, cfg, assets, Faction::Blue, DroneKind::Hub, blue_start);
     spawn_drone(commands, cfg, assets, Faction::Red, DroneKind::Hub, red_start);
 
-    // Guaranteed ore deposit within each Hub's initial vision radius
-    let mut ore_positions: Vec<Vec2> = Vec::new();
+    // Guaranteed starting scrap heap within each Hub's initial vision radius
+    let mut node_positions: Vec<Vec2> = Vec::new();
     for (center, angle_bias) in [(blue_start, 0.6_f32), (red_start, std::f32::consts::PI - 0.6)] {
-        let dist = rng.random_range(cfg.map.starting_ore_min_dist..=cfg.map.starting_ore_max_dist);
+        let dist = rng.random_range(cfg.map.starting_scrap_min_dist..=cfg.map.starting_scrap_max_dist);
         let angle = angle_bias + rng.random_range(-0.5..=0.5);
         let pos = clamp_to_map(center + Vec2::from_angle(angle) * dist, cfg, 90.0);
-        ore_positions.push(pos);
-        spawn_ore_deposit(commands, cfg, assets, pos, cfg.map.starting_ore_amount);
+        node_positions.push(pos);
+        spawn_scrap_heap(commands, cfg, assets, pos, cfg.map.starting_scrap_amount);
     }
 
-    // Semi-random extra ore deposits (placed in mirror-ish pairs for fair layout)
-    let pairs = cfg.map.extra_ore_deposits / 2;
+    // Semi-random ore deposits (placed in mirror-ish pairs for fair layout)
+    let ore_pairs = cfg.map.extra_ore_deposits / 2;
     let half_w = cfg.map.width * 0.5 - 140.0;
     let half_h = cfg.map.height * 0.5 - 140.0;
 
-    for _ in 0..pairs {
+    for _ in 0..ore_pairs {
         for _attempt in 0..24 {
             let x = rng.random_range(-half_w * 0.85..=-60.0);
             let y = rng.random_range(-half_h..=half_h);
@@ -137,18 +138,65 @@ pub fn spawn_initial_match_entities(
             let p2 = Vec2::new(-x + rng.random_range(-80.0..=80.0), -y + rng.random_range(-80.0..=80.0));
             let p2 = clamp_to_map(p2, cfg, 110.0);
 
-            let too_close = ore_positions.iter().any(|p| p.distance(p1) < 220.0 || p.distance(p2) < 220.0)
+            let too_close = node_positions.iter().any(|p| p.distance(p1) < 220.0 || p.distance(p2) < 220.0)
                 || p1.distance(blue_start) < 260.0
                 || p2.distance(red_start) < 260.0;
             if !too_close {
-                ore_positions.push(p1);
-                ore_positions.push(p2);
+                node_positions.push(p1);
+                node_positions.push(p2);
                 spawn_ore_deposit(commands, cfg, assets, p1, cfg.map.extra_ore_amount);
                 spawn_ore_deposit(commands, cfg, assets, p2, cfg.map.extra_ore_amount);
                 break;
             }
         }
     }
+
+    // Semi-random extra scrap heaps scattered across the map (mirror-ish pairs)
+    let scrap_pairs = cfg.map.extra_scrap_heaps / 2;
+    for _ in 0..scrap_pairs {
+        for _attempt in 0..24 {
+            let x = rng.random_range(-half_w * 0.85..=-60.0);
+            let y = rng.random_range(-half_h..=half_h);
+            let p1 = Vec2::new(x, y);
+            let p2 = Vec2::new(-x + rng.random_range(-80.0..=80.0), -y + rng.random_range(-80.0..=80.0));
+            let p2 = clamp_to_map(p2, cfg, 110.0);
+
+            let too_close = node_positions.iter().any(|p| p.distance(p1) < 220.0 || p.distance(p2) < 220.0)
+                || p1.distance(blue_start) < 260.0
+                || p2.distance(red_start) < 260.0;
+            if !too_close {
+                node_positions.push(p1);
+                node_positions.push(p2);
+                spawn_scrap_heap(commands, cfg, assets, p1, cfg.map.extra_scrap_amount);
+                spawn_scrap_heap(commands, cfg, assets, p2, cfg.map.extra_scrap_amount);
+                break;
+            }
+        }
+    }
+}
+
+pub fn spawn_scrap_heap(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    assets: &VisualAssets,
+    pos: Vec2,
+    amount: f32,
+) -> Entity {
+    let r = cfg.map.scrap_heap_radius;
+    commands
+        .spawn((
+            MatchEntity,
+            ScrapHeap {
+                remaining: amount,
+                max_scrap: amount,
+            },
+            BodyRadius(r),
+            Mesh2d(assets.diamond.clone()),
+            MeshMaterial2d(assets.scrap_mat.clone()),
+            Transform::from_xyz(pos.x, pos.y, 0.5).with_scale(Vec3::splat(r)),
+            Visibility::Visible,
+        ))
+        .id()
 }
 
 pub fn spawn_ore_deposit(
@@ -194,6 +242,7 @@ pub fn drone_mesh_and_mat(
     match kind {
         DroneKind::Hub => (assets.hex.clone(), faction_material(assets, faction, 0)),
         DroneKind::Constructor => (assets.rect.clone(), faction_material(assets, faction, 1)),
+        DroneKind::Harvester => (assets.hex.clone(), faction_material(assets, faction, 1)),
         DroneKind::Miner => (assets.diamond.clone(), faction_material(assets, faction, 1)),
         DroneKind::Transport => (assets.circle.clone(), faction_material(assets, faction, 1)),
         DroneKind::Recharge => (assets.hex.clone(), faction_material(assets, faction, 1)),
@@ -219,6 +268,7 @@ pub fn building_mesh_and_mat(
         BuildingKind::AmmoDepot => (assets.hex.clone(), faction_material(assets, faction, 2)),
         BuildingKind::Warehouse => (assets.rect.clone(), faction_material(assets, faction, 2)),
         BuildingKind::ParkingStation => (assets.rect.clone(), faction_material(assets, faction, 1)),
+        BuildingKind::RecyclingPlant => (assets.hex.clone(), faction_material(assets, faction, 0)),
         _ => (assets.rect.clone(), faction_material(assets, faction, 0)),
     }
 }
@@ -359,9 +409,16 @@ pub fn spawn_completed_building_with_rotation(
     let z = if kind == BuildingKind::Trench { 1.0 } else { 2.0 };
 
     let mut inv = match kind {
-        BuildingKind::Smelter => {
-            Inventory::new_producer(ResourceKind::Ore, stats.input_capacity, stats.output_capacity)
-        }
+        BuildingKind::Smelter => Inventory::new_multi_input_producer(
+            &[ResourceKind::Ore, ResourceKind::ScrapMetal],
+            stats.input_capacity,
+            stats.output_capacity,
+        ),
+        BuildingKind::RecyclingPlant => Inventory::new_producer(
+            ResourceKind::Scrap,
+            stats.input_capacity,
+            stats.output_capacity,
+        ),
         BuildingKind::Factory => Inventory::new_producer(
             ResourceKind::Metal,
             stats.input_capacity,
@@ -393,6 +450,12 @@ pub fn spawn_completed_building_with_rotation(
     match kind {
         BuildingKind::Smelter => {
             cmd.insert((SmelterState { progress: 0.0 }, ProductionPaused::default()));
+        }
+        BuildingKind::RecyclingPlant => {
+            cmd.insert((
+                RecyclingPlantState { progress: 0.0 },
+                ProductionPaused::default(),
+            ));
         }
         BuildingKind::Factory => {
             cmd.insert((FactoryState::default(), ProductionPaused::default()));

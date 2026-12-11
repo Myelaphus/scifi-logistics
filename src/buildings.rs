@@ -15,6 +15,7 @@ impl Plugin for BuildingsPlugin {
             (
                 update_hub_vehicle_and_production,
                 update_smelters,
+                update_recycling_plants,
                 update_factories,
                 update_ammo_depots_and_hub_ammo,
                 update_repair_stations,
@@ -168,16 +169,91 @@ fn update_smelters(
         if mult <= 0.0 {
             continue;
         }
-        let has_ore = inv.amount(ResourceKind::Ore) >= stats.ore_per_batch;
+        let scrap_avail = inv.amount(ResourceKind::ScrapMetal);
+        let ore_avail = inv.amount(ResourceKind::Ore);
+        let has_input = scrap_avail + ore_avail >= stats.ore_per_batch;
         let has_output_space = inv.free_space_for(ResourceKind::Metal) >= stats.metal_per_batch;
-        if !has_ore || !has_output_space {
+        if !has_input || !has_output_space {
             continue;
         }
         state.progress += dt * mult;
         if state.progress >= stats.production_time {
             state.progress -= stats.production_time;
-            inv.take(ResourceKind::Ore, stats.ore_per_batch);
+            let from_scrap = inv.take(ResourceKind::ScrapMetal, stats.ore_per_batch);
+            let rem = (stats.ore_per_batch - from_scrap).max(0.0);
+            if rem > 0.001 {
+                inv.take(ResourceKind::Ore, rem);
+            }
             inv.add_unfiltered(ResourceKind::Metal, stats.metal_per_batch);
+        }
+    }
+}
+
+fn update_recycling_plants(
+    time: Res<Time>,
+    sim: Res<SimSpeed>,
+    outcome: Res<MatchOutcome>,
+    cfg: Res<GameConfig>,
+    mut q: Query<(
+        &Building,
+        &Health,
+        &PowerStatus,
+        &ProductionPaused,
+        &mut Inventory,
+        &mut RecyclingPlantState,
+    )>,
+) {
+    if sim.paused || *outcome != MatchOutcome::Playing {
+        return;
+    }
+    let dt = time.delta_secs() * sim.multiplier;
+    let stats = &cfg.buildings.recycling_plant;
+    let batch = stats.scrap_per_batch.max(1.0);
+    let prod_time = stats.production_time.max(0.05);
+    let max_out_per_scrap =
+        (if stats.scrap_metal_chance > 0.0 { 1.0 } else { 0.0 })
+            + (if stats.battery_pack_chance > 0.0 { 1.0 } else { 0.0 });
+    let max_out_needed = batch * max_out_per_scrap;
+    let mut rng = rand::rng();
+
+    for (bldg, health, power, paused, mut inv, mut state) in q.iter_mut() {
+        if bldg.kind != BuildingKind::RecyclingPlant || paused.0 {
+            continue;
+        }
+        let mult = building_prod_mult(health, power, &cfg);
+        if mult <= 0.0 {
+            continue;
+        }
+        if inv.amount(ResourceKind::Scrap) < batch
+            || inv.free_space_for(ResourceKind::ScrapMetal) < max_out_needed
+        {
+            continue;
+        }
+        state.progress += dt * mult;
+        while state.progress >= prod_time {
+            if inv.amount(ResourceKind::Scrap) < batch
+                || inv.free_space_for(ResourceKind::ScrapMetal) < max_out_needed
+            {
+                state.progress = state.progress.min(prod_time);
+                break;
+            }
+            state.progress -= prod_time;
+            inv.take(ResourceKind::Scrap, batch);
+            let units = batch.round().max(1.0) as u32;
+            for _ in 0..units {
+                if stats.scrap_metal_chance >= 1.0
+                    || (stats.scrap_metal_chance > 0.0
+                        && rng.random::<f32>() < stats.scrap_metal_chance)
+                {
+                    inv.add_unfiltered(ResourceKind::ScrapMetal, 1.0);
+                }
+                if stats.battery_pack_chance >= 1.0
+                    || (stats.battery_pack_chance > 0.0
+                        && rng.random::<f32>() < stats.battery_pack_chance)
+                {
+                    inv.add_unfiltered(ResourceKind::BatteryPack, 1.0);
+                }
+            }
         }
     }
 }
@@ -253,6 +329,7 @@ fn update_factories(
                 let dstats = kind.stats(&cfg);
                 if inv.amount(ResourceKind::Metal) < dstats.metal_cost
                     || inv.amount(ResourceKind::ArmorPlate) < dstats.armor_plate_cost
+                    || inv.amount(ResourceKind::BatteryPack) < dstats.battery_pack_cost
                 {
                     continue;
                 }
@@ -262,6 +339,9 @@ fn update_factories(
                     inv.take(ResourceKind::Metal, dstats.metal_cost);
                     if dstats.armor_plate_cost > 0.0 {
                         inv.take(ResourceKind::ArmorPlate, dstats.armor_plate_cost);
+                    }
+                    if dstats.battery_pack_cost > 0.0 {
+                        inv.take(ResourceKind::BatteryPack, dstats.battery_pack_cost);
                     }
                     state.progress = 0.0;
                     let angle = rng.random_range(0.0..std::f32::consts::TAU);

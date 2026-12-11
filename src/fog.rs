@@ -264,10 +264,11 @@ fn update_fog_of_war(
 fn apply_fog_visibility(
     mut fog: ResMut<FogOfWar>,
     assets: Res<VisualAssets>,
-    mut ore_q: Query<(&Transform, &mut Visibility), (With<OreDeposit>, Without<Faction>)>,
+    mut ore_q: Query<(&Transform, &mut Visibility), (With<OreDeposit>, Without<ScrapHeap>, Without<Faction>)>,
+    mut scrap_q: Query<(&Transform, &mut Visibility), (With<ScrapHeap>, Without<OreDeposit>, Without<Faction>)>,
     mut drone_q: Query<
         (Entity, &Faction, &Transform, &Drone, Option<&HubState>, &mut Visibility),
-        (Without<OreDeposit>, Without<Building>, Without<ConstructionSite>),
+        (Without<OreDeposit>, Without<ScrapHeap>, Without<Building>, Without<ConstructionSite>),
     >,
     mut bldg_q: Query<
         (
@@ -278,15 +279,29 @@ fn apply_fog_visibility(
             &mut Visibility,
             &mut MeshMaterial2d<ColorMaterial>,
         ),
-        (Without<OreDeposit>, Without<Drone>, Without<ConstructionSite>),
+        (Without<OreDeposit>, Without<ScrapHeap>, Without<Drone>, Without<ConstructionSite>),
     >,
     mut site_q: Query<
         (&Faction, &Transform, &mut Visibility),
-        (With<ConstructionSite>, Without<OreDeposit>, Without<Drone>, Without<Building>),
+        (
+            With<ConstructionSite>,
+            Without<OreDeposit>,
+            Without<ScrapHeap>,
+            Without<Drone>,
+            Without<Building>,
+        ),
     >,
 ) {
-    // Ore deposits: hidden until revealed by Blue
+    // Ore deposits & Scrap heaps: hidden until revealed by Blue
     for (tf, mut vis) in ore_q.iter_mut() {
+        let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
+        *vis = if revealed {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+    for (tf, mut vis) in scrap_q.iter_mut() {
         let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
         *vis = if revealed {
             Visibility::Visible

@@ -24,6 +24,7 @@ fn draw_world_overlays(
     territory: Res<TerritoryState>,
     control: Res<PlayerControl>,
     ores_q: Query<(Entity, &Transform, &OreDeposit)>,
+    scraps_q: Query<(Entity, &Transform, &ScrapHeap)>,
     sites_q: Query<(Entity, &Faction, &Transform, &BodyRadius, &ConstructionSite)>,
     bldgs_q: Query<(
         Entity,
@@ -91,6 +92,30 @@ fn draw_world_overlays(
             gizmos.circle_2d(
                 Isometry2d::from_translation(pos),
                 cfg.map.ore_deposit_radius + 6.0,
+                Color::srgb(1.0, 0.95, 0.3),
+            );
+        }
+    }
+
+    // 3b. Scrap heap remaining ratio indicator + selection ring
+    for (entity, tf, scrap) in scraps_q.iter() {
+        let pos = tf.translation.truncate();
+        if !fog.is_revealed(Faction::Blue, pos) {
+            continue;
+        }
+        let frac = (scrap.remaining / scrap.max_scrap.max(1.0)).clamp(0.0, 1.0);
+        if frac > 0.01 {
+            let r = cfg.map.scrap_heap_radius * (0.35 + 0.55 * frac);
+            let col = Color::srgb(0.82, 0.46, 0.24);
+            gizmos.circle_2d(Isometry2d::from_translation(pos), r, col);
+            let s = r * 0.45;
+            gizmos.line_2d(pos + Vec2::new(-s, -s), pos + Vec2::new(s, s), col);
+            gizmos.line_2d(pos + Vec2::new(-s, s), pos + Vec2::new(s, -s), col);
+        }
+        if control.selected == Some(entity) {
+            gizmos.circle_2d(
+                Isometry2d::from_translation(pos),
+                cfg.map.scrap_heap_radius + 6.0,
                 Color::srgb(1.0, 0.95, 0.3),
             );
         }
@@ -206,6 +231,15 @@ fn draw_world_overlays(
                     Isometry2d::from_translation(pos),
                     r * 0.42,
                     Color::srgb(1.0, 0.42, 0.15),
+                );
+            }
+            BuildingKind::RecyclingPlant => {
+                let col = Color::srgb(0.32, 0.88, 0.62);
+                gizmos.circle_2d(Isometry2d::from_translation(pos), r * 0.52, col);
+                gizmos.rect_2d(
+                    Isometry2d::new(pos, Rot2::radians(std::f32::consts::FRAC_PI_4)),
+                    Vec2::splat(r * 0.48),
+                    col,
                 );
             }
             BuildingKind::Factory => {
@@ -476,6 +510,15 @@ fn draw_world_overlays(
                         cfg.map.ore_deposit_radius + 8.0,
                         link_col,
                     );
+                } else if let Ok((_, stf, _)) = scraps_q.get(ma.ore_deposit) {
+                    let spos = stf.translation.truncate();
+                    let link_col = Color::srgba(0.88, 0.52, 0.25, 0.9);
+                    gizmos.line_2d(pos, spos, link_col);
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(spos),
+                        cfg.map.scrap_heap_radius + 8.0,
+                        link_col,
+                    );
                 }
             }
         }
@@ -545,6 +588,11 @@ fn draw_world_overlays(
             let solid_obstacles: Vec<(Vec2, f32)> = ores_q
                 .iter()
                 .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+                .chain(
+                    scraps_q
+                        .iter()
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+                )
                 .chain(bldgs_q.iter().filter_map(|(_, _, b, tf, br, ..)| {
                     if b.kind != BuildingKind::Trench {
                         Some((tf.translation.truncate(), br.0))
@@ -626,6 +674,11 @@ fn draw_world_overlays(
             let obstacles = ores_q
                 .iter()
                 .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+                .chain(
+                    scraps_q
+                        .iter()
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+                )
                 .chain(
                     bldgs_q
                         .iter()

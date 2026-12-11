@@ -422,7 +422,8 @@ fn handle_hotkeys(
         (KeyCode::Digit6, BuildingKind::RepairStation),
         (KeyCode::Digit7, BuildingKind::AmmoDepot),
         (KeyCode::Digit8, BuildingKind::ParkingStation),
-        (KeyCode::Digit9, BuildingKind::Trench),
+        (KeyCode::Digit9, BuildingKind::RecyclingPlant),
+        (KeyCode::Digit0, BuildingKind::Trench),
     ];
     for (kc, kind) in build_keys {
         if keys.just_pressed(kc) {
@@ -447,10 +448,11 @@ fn handle_world_mouse_input(
     bldgs_q: Query<(Entity, &Faction, &Building, &Transform, &BodyRadius)>,
     sites_q: Query<(Entity, &Faction, &ConstructionSite, &Transform, &BodyRadius)>,
     mut drones_q: Query<
-        (Entity, &Faction, &Transform, &BodyRadius, Option<&mut WorkerTask>),
+        (Entity, &Faction, &Drone, &Transform, &BodyRadius, Option<&mut WorkerTask>),
         (With<Drone>, Without<HubState>),
     >,
     ores_q: Query<(Entity, &Transform, &BodyRadius), With<OreDeposit>>,
+    scraps_q: Query<(Entity, &Transform, &BodyRadius), With<ScrapHeap>>,
 ) {
     if control.pointer_over_ui {
         return;
@@ -479,6 +481,11 @@ fn handle_world_mouse_input(
                 let solid_obstacles: Vec<(Vec2, f32)> = ores_q
                     .iter()
                     .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+                    .chain(
+                        scraps_q
+                            .iter()
+                            .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+                    )
                     .chain(bldgs_q.iter().filter_map(|(_, _, b, tf, br)| {
                         if b.kind != BuildingKind::Trench {
                             Some((tf.translation.truncate(), br.0))
@@ -611,22 +618,39 @@ fn handle_world_mouse_input(
         }
 
         if let Some(miner_e) = control.assigning_miner {
-            let mut best_ore: Option<(Entity, f32)> = None;
+            let is_harvester = drones_q
+                .get(miner_e)
+                .is_ok_and(|(_, _, d, ..)| d.kind == DroneKind::Harvester);
+            let mut best_node: Option<(Entity, f32)> = None;
             for (e, tf, br) in ores_q.iter() {
                 let opos = tf.translation.truncate();
                 if fog.is_revealed(Faction::Blue, opos) {
                     let d = opos.distance(wpos);
-                    if d <= br.0 + 14.0 && best_ore.is_none_or(|b| d < b.1) {
-                        best_ore = Some((e, d));
+                    if d <= br.0 + 14.0 && best_node.is_none_or(|b| d < b.1) {
+                        best_node = Some((e, d));
                     }
                 }
             }
-            if let Some((target_ore, _)) = best_ore {
-                if let Ok((_, _, _, _, Some(mut wt))) = drones_q.get_mut(miner_e) {
+            if is_harvester {
+                for (e, tf, br) in scraps_q.iter() {
+                    let spos = tf.translation.truncate();
+                    if fog.is_revealed(Faction::Blue, spos) {
+                        let d = spos.distance(wpos);
+                        if d <= br.0 + 14.0 && best_node.is_none_or(|b| d < b.1) {
+                            best_node = Some((e, d));
+                        }
+                    }
+                }
+            }
+            if let Some((target_node, _)) = best_node {
+                if let Ok((_, _, _, _, _, Some(mut wt))) = drones_q.get_mut(miner_e) {
                     commands.entity(miner_e).try_insert(MinerAssignment {
-                        ore_deposit: target_ore,
+                        ore_deposit: target_node,
                     });
-                    if matches!(wt.state, WorkerBehavior::Mining(_)) {
+                    if matches!(
+                        wt.state,
+                        WorkerBehavior::Mining(_) | WorkerBehavior::HarvestingScrap(_)
+                    ) {
                         wt.state = WorkerBehavior::Idle;
                     }
                     control.selected = Some(miner_e);
@@ -641,6 +665,11 @@ fn handle_world_mouse_input(
             let obstacles = ores_q
                 .iter()
                 .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+                .chain(
+                    scraps_q
+                        .iter()
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+                )
                 .chain(
                     bldgs_q
                         .iter()
@@ -702,12 +731,18 @@ fn handle_world_mouse_input(
                 consider(e, tf.translation.truncate(), br.0);
             }
         }
-        for (e, f, tf, br, _) in drones_q.iter() {
+        for (e, f, _, tf, br, _) in drones_q.iter() {
             if *f == Faction::Blue {
                 consider(e, tf.translation.truncate(), br.0);
             }
         }
         for (e, tf, br) in ores_q.iter() {
+            let pos = tf.translation.truncate();
+            if fog.is_revealed(Faction::Blue, pos) {
+                consider(e, pos, br.0);
+            }
+        }
+        for (e, tf, br) in scraps_q.iter() {
             let pos = tf.translation.truncate();
             if fog.is_revealed(Faction::Blue, pos) {
                 consider(e, pos, br.0);
@@ -733,6 +768,7 @@ struct UiWorldState<'w> {
 struct UiEntityQueries<'w, 's> {
     hubs_q: Query<'w, 's, (Entity, &'static Transform, &'static BodyRadius, &'static mut HubState)>,
     ores_q: Query<'w, 's, &'static Transform, With<OreDeposit>>,
+    scraps_q: Query<'w, 's, &'static Transform, With<ScrapHeap>>,
     factory_q: Query<'w, 's, &'static mut FactoryState>,
     inv_q: Query<'w, 's, &'static mut Inventory>,
     park_q: Query<'w, 's, &'static mut ParkingStationState>,
@@ -803,6 +839,12 @@ fn process_pending_ui_actions(
                             .ores_q
                             .iter()
                             .map(|tf| (tf.translation.truncate(), state.cfg.map.ore_deposit_radius))
+                            .chain(
+                                queries
+                                    .scraps_q
+                                    .iter()
+                                    .map(|tf| (tf.translation.truncate(), state.cfg.map.scrap_heap_radius)),
+                            )
                             .chain(
                                 queries
                                     .bldgs_q
@@ -1104,16 +1146,20 @@ fn update_top_hud_text(
     };
 
     let mut ore = 0.0;
+    let mut scrap = 0.0;
     let mut metal = 0.0;
     let mut plates = 0.0;
+    let mut batteries = 0.0;
     let mut l_ammo = 0.0;
     let mut l_shell = 0.0;
     let mut e_shell = 0.0;
     for (f, inv) in inv_q.iter() {
         if *f == Faction::Blue {
             ore += inv.amount(ResourceKind::Ore);
+            scrap += inv.amount(ResourceKind::Scrap);
             metal += inv.amount(ResourceKind::Metal);
             plates += inv.amount(ResourceKind::ArmorPlate);
+            batteries += inv.amount(ResourceKind::BatteryPack);
             l_ammo += inv.amount(ResourceKind::LightAmmo);
             l_shell += inv.amount(ResourceKind::LightShell);
             e_shell += inv.amount(ResourceKind::ExplodingShell);
@@ -1145,7 +1191,7 @@ fn update_top_hud_text(
     let place_tag = if control.assigning_transport.is_some() {
         " | ASSIGN TRANSPORT: Click a friendly building (Esc/RMB cancel)".to_string()
     } else if control.assigning_miner.is_some() {
-        " | ASSIGN MINER: Click a revealed Ore Deposit (Esc/RMB cancel)".to_string()
+        " | ASSIGN GATHERER: Click a revealed Resource Node (Esc/RMB cancel)".to_string()
     } else if control.placing == Some(BuildingKind::Trench) {
         if control.trench_start.is_some() {
             " | TRENCH: Move to extend, LMB finalize, RMB cancel".to_string()
@@ -1168,9 +1214,11 @@ fn update_top_hud_text(
     let time_tag = clock.formatted();
 
     text.0 = format!(
-        "BLUE | Metal: {:.0}  Plates: {:.0}  Ore: {:.0}  Ammo(L/LS/ES): {:.0}/{:.0}/{:.0} | Power: {:.0}/{:.0} | Drones W:{} L:{} H:{} A:{} | {} | FoW: {} | FPS: {:.0} | Time: {}{}",
+        "BLUE | Metal: {:.0}  Bat: {:.0}  Plates: {:.0}  Scrap: {:.0}  Ore: {:.0}  Ammo(L/LS/ES): {:.0}/{:.0}/{:.0} | Power: {:.0}/{:.0} | Drones W:{} L:{} H:{} A:{} | {} | FoW: {} | FPS: {:.0} | Time: {}{}",
         metal,
+        batteries,
         plates,
+        scrap,
         ore,
         l_ammo,
         l_shell,
@@ -1213,6 +1261,7 @@ fn sync_selection_panel(
         With<Drone>,
     >,
     ores_q: Query<(&Transform, &OreDeposit)>,
+    scraps_q: Query<(&Transform, &ScrapHeap)>,
     bldg_q: Query<(
         &Transform,
         &BodyRadius,
@@ -1258,6 +1307,11 @@ fn sync_selection_panel(
         let obstacles = ores_q
             .iter()
             .map(|(tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+            .chain(
+                scraps_q
+                    .iter()
+                    .map(|(tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+            )
             .chain(
                 bldg_q
                     .iter()
@@ -1519,12 +1573,18 @@ fn sync_selection_panel(
             health.tier(&cfg.health).label(),
             pstatus.efficiency * 100.0,
         );
-        if let (Some((in_kind, in_cap)), Some(out_cap)) = (inv.input_cap, inv.output_cap) {
+        if let (Some(in_cap), Some(out_cap)) = (inv.input_cap, inv.output_cap) {
             let in_used = inv.input_used();
             let out_used = inv.output_used();
+            let in_label = inv
+                .input_kinds
+                .iter()
+                .map(|k| k.label())
+                .collect::<Vec<_>>()
+                .join("/");
             lines.push_str(&format!(
                 "\nInput ({}): {:.0}/{:.0} | Output/Sec: {:.0}/{:.0}",
-                in_kind.label(),
+                in_label,
                 in_used,
                 in_cap,
                 out_used,
@@ -1532,6 +1592,18 @@ fn sync_selection_panel(
             ));
             let batch_out = match bldg.kind {
                 BuildingKind::Smelter => Some(cfg.buildings.smelter.metal_per_batch),
+                BuildingKind::RecyclingPlant => Some(
+                    cfg.buildings.recycling_plant.scrap_per_batch.max(1.0)
+                        * ((if cfg.buildings.recycling_plant.scrap_metal_chance > 0.0 {
+                            1.0
+                        } else {
+                            0.0
+                        }) + (if cfg.buildings.recycling_plant.battery_pack_chance > 0.0 {
+                            1.0
+                        } else {
+                            0.0
+                        })),
+                ),
                 BuildingKind::Factory => match fac.and_then(|f| f.active) {
                     Some(FactoryRecipe::Ammo(_)) => Some(cfg.buildings.factory.ammo_per_batch),
                     Some(FactoryRecipe::ArmorPlate) => {
@@ -1547,7 +1619,7 @@ fn sync_selection_panel(
                 }
             }
             for &rk in &ResourceKind::ALL {
-                if rk == in_kind {
+                if inv.input_kinds.len() == 1 && inv.is_input_kind(rk) {
                     continue;
                 }
                 let amt = inv.amount(rk);
@@ -1584,16 +1656,36 @@ fn sync_selection_panel(
                     (f.progress / total_t * 100.0).min(100.0)
                 ));
                 let plate_req = act.armor_plate_input_needed(&cfg);
-                if plate_req > 0.0 {
-                    lines.push_str(&format!(
-                        "\nRequires: {:.0}m + {:.0} Armor Plates (have {:.0})",
-                        match act {
-                            FactoryRecipe::Drone(dk) => dk.stats(&cfg).metal_cost,
-                            _ => 0.0,
-                        },
-                        plate_req,
-                        inv.amount(ResourceKind::ArmorPlate)
-                    ));
+                let bat_req = act.battery_pack_input_needed(&cfg);
+                if plate_req > 0.0 || bat_req > 0.0 {
+                    let m_cost = match act {
+                        FactoryRecipe::Drone(dk) => dk.stats(&cfg).metal_cost,
+                        _ => 0.0,
+                    };
+                    if plate_req > 0.0 && bat_req > 0.0 {
+                        lines.push_str(&format!(
+                            "\nRequires: {:.0}m + {:.0}p (have {:.0}) + {:.0}b (have {:.0})",
+                            m_cost,
+                            plate_req,
+                            inv.amount(ResourceKind::ArmorPlate),
+                            bat_req,
+                            inv.amount(ResourceKind::BatteryPack)
+                        ));
+                    } else if plate_req > 0.0 {
+                        lines.push_str(&format!(
+                            "\nRequires: {:.0}m + {:.0} Armor Plates (have {:.0})",
+                            m_cost,
+                            plate_req,
+                            inv.amount(ResourceKind::ArmorPlate)
+                        ));
+                    } else {
+                        lines.push_str(&format!(
+                            "\nRequires: {:.0}m + {:.0} Battery Pack (have {:.0})",
+                            m_cost,
+                            bat_req,
+                            inv.amount(ResourceKind::BatteryPack)
+                        ));
+                    }
                 }
             } else {
                 lines.push_str("\nIdle (select a recipe below)");
@@ -1644,12 +1736,27 @@ fn sync_selection_panel(
                     spawn_section_hdr(a, "Drones:", Color::srgb(0.62, 0.84, 1.0));
                     for &dk in &DroneKind::FACTORY_BUILDABLE {
                         let dstats = dk.stats(&cfg);
-                        let lbl = if dstats.armor_plate_cost > 0.0 {
+                        let lbl = if dstats.armor_plate_cost > 0.0 && dstats.battery_pack_cost > 0.0 {
+                            format!(
+                                "{} ({}m+{}p+{}b)",
+                                dk.label(),
+                                dstats.metal_cost as i32,
+                                dstats.armor_plate_cost as i32,
+                                dstats.battery_pack_cost as i32
+                            )
+                        } else if dstats.armor_plate_cost > 0.0 {
                             format!(
                                 "{} ({}m+{}p)",
                                 dk.label(),
                                 dstats.metal_cost as i32,
                                 dstats.armor_plate_cost as i32
+                            )
+                        } else if dstats.battery_pack_cost > 0.0 {
+                            format!(
+                                "{} ({}m+{}b)",
+                                dk.label(),
+                                dstats.metal_cost as i32,
+                                dstats.battery_pack_cost as i32
                             )
                         } else {
                             format!("{} ({}m)", dk.label(), dstats.metal_cost as i32)
@@ -1701,8 +1808,11 @@ fn sync_selection_panel(
                 if bldg.kind == BuildingKind::Warehouse {
                     for &rk in &[
                         ResourceKind::Ore,
+                        ResourceKind::Scrap,
+                        ResourceKind::ScrapMetal,
                         ResourceKind::Metal,
                         ResourceKind::ArmorPlate,
+                        ResourceKind::BatteryPack,
                         ResourceKind::LightAmmo,
                         ResourceKind::LightShell,
                         ResourceKind::ExplodingShell,
@@ -1773,6 +1883,18 @@ fn sync_selection_panel(
         return;
     }
 
+    // Scrap Heap
+    if let Ok((_, scrap)) = scraps_q.get(entity) {
+        let rem = sanitize_non_neg(scrap.remaining);
+        let pct = (rem / scrap.max_scrap.max(1.0) * 100.0).clamp(0.0, 100.0);
+        header.0 = "Scrap Heap".into();
+        body.0 = format!(
+            "Scrap Remaining: {:.0}/{:.0} ({:.0}%)",
+            rem, scrap.max_scrap, pct
+        );
+        return;
+    }
+
     // Other Drone (Ammo Drone, Artillery, Combat, Workers)
     if let Ok((drone, health, power, inv, combat, worker, assign, miner_assign)) = drone_q.get(entity) {
         header.0 = drone.kind.label().to_string();
@@ -1821,16 +1943,23 @@ fn sync_selection_panel(
                 lines.push_str("\nAssigned: Auto (All Jobs)");
             }
         }
-        if drone.kind == DroneKind::Miner {
+        if drone.kind == DroneKind::Miner || drone.kind == DroneKind::Harvester {
             if let Some(ma) = miner_assign {
                 if let Ok((_, ore)) = ores_q.get(ma.ore_deposit) {
                     lines.push_str(&format!(
                         "\nAssigned: Ore Deposit ({:.0} rem)",
                         ore.remaining
                     ));
+                } else if let Ok((_, scrap)) = scraps_q.get(ma.ore_deposit) {
+                    lines.push_str(&format!(
+                        "\nAssigned: Scrap Heap ({:.0} rem)",
+                        scrap.remaining
+                    ));
                 } else {
-                    lines.push_str("\nAssigned: Ore Deposit (Depleted)");
+                    lines.push_str("\nAssigned: Node (Depleted)");
                 }
+            } else if drone.kind == DroneKind::Harvester {
+                lines.push_str("\nAssigned: Auto (Nearest Scrap / Ore)");
             } else {
                 lines.push_str("\nAssigned: Auto (Nearest Ore)");
             }
@@ -1871,9 +2000,15 @@ fn sync_selection_panel(
                         );
                     }
                 }
-                if drone.kind == DroneKind::Miner {
+                if drone.kind == DroneKind::Miner || drone.kind == DroneKind::Harvester {
                     let picking = control.assigning_miner == Some(entity);
-                    let lbl = if picking {
+                    let lbl = if drone.kind == DroneKind::Harvester {
+                        if picking {
+                            "Click Scrap/Ore..."
+                        } else {
+                            "Assign Scrap/Ore"
+                        }
+                    } else if picking {
                         "Click Ore Deposit..."
                     } else {
                         "Assign Ore Deposit"

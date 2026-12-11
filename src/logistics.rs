@@ -63,15 +63,24 @@ struct BuildingSnap {
     max_health: f32,
     power_eff: f32,
     ore: f32,
+    scrap: f32,
+    scrap_metal: f32,
     metal: f32,
     armor_plate: f32,
+    battery_pack: f32,
     free_space: f32,
     ore_free_space: f32,
+    scrap_free_space: f32,
+    scrap_metal_free_space: f32,
     metal_free_space: f32,
     armor_plate_free_space: f32,
+    battery_pack_free_space: f32,
     accepts_ore: bool,
+    accepts_scrap: bool,
+    accepts_scrap_metal: bool,
     accepts_metal: bool,
     accepts_armor_plate: bool,
+    accepts_battery_pack: bool,
     ammo_amounts: HashMap<ResourceKind, f32>,
     accepts_ammo: HashSet<ResourceKind>,
     /// Resources currently stored in a Warehouse that are excluded by its filter.
@@ -80,8 +89,24 @@ struct BuildingSnap {
     is_paused: bool,
     factory_recipe: Option<FactoryRecipe>,
     needs_armor_plates: f32,
+    needs_battery_packs: f32,
     parking_free: bool,
     parking_allowed: Option<HashSet<DroneKind>>,
+}
+
+impl BuildingSnap {
+    fn accepts_warehouse_resource(&self, res: ResourceKind) -> bool {
+        match res {
+            ResourceKind::Ore => self.accepts_ore,
+            ResourceKind::Scrap => self.accepts_scrap,
+            ResourceKind::ScrapMetal => self.accepts_scrap_metal,
+            ResourceKind::Metal => self.accepts_metal,
+            ResourceKind::ArmorPlate => self.accepts_armor_plate,
+            ResourceKind::BatteryPack => self.accepts_battery_pack,
+            ammo if ammo.is_ammo() => self.accepts_ammo.contains(&ammo),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -91,6 +116,7 @@ struct HubSnap {
     pos: Vec2,
     radius: f32,
     metal: f32,
+    metal_incoming: f32,
     free_space: f32,
     queued_metal_needed: f32,
     is_paused: bool,
@@ -107,6 +133,13 @@ struct SiteSnap {
 
 #[derive(Clone)]
 struct OreSnap {
+    entity: Entity,
+    pos: Vec2,
+    remaining: f32,
+}
+
+#[derive(Clone)]
+struct ScrapSnap {
     entity: Entity,
     pos: Vec2,
     remaining: f32,
@@ -134,7 +167,8 @@ fn run_worker_logistics(
     cfg: Res<GameConfig>,
     fog: Res<FogOfWar>,
     nav: Res<NavGrid>,
-    mut ore_q: Query<(Entity, &Transform, &mut OreDeposit), Without<Drone>>,
+    mut ore_q: Query<(Entity, &Transform, &mut OreDeposit), (Without<Drone>, Without<ScrapHeap>)>,
+    mut scrap_q: Query<(Entity, &Transform, &mut ScrapHeap), (Without<Drone>, Without<OreDeposit>)>,
     mut sites_q: Query<
         (Entity, &Faction, &Transform, &BodyRadius, &mut ConstructionSite),
         Without<Drone>,
@@ -241,6 +275,9 @@ fn run_worker_logistics(
         let needs_armor_plates = factory_recipe
             .map(|r| r.armor_plate_input_needed(&cfg))
             .unwrap_or(0.0);
+        let needs_battery_packs = factory_recipe
+            .map(|r| r.battery_pack_input_needed(&cfg))
+            .unwrap_or(0.0);
         bldgs.push(BuildingSnap {
             entity: e,
             faction: *f,
@@ -252,15 +289,24 @@ fn run_worker_logistics(
             max_health: h.max,
             power_eff: ps.efficiency,
             ore: inv.amount(ResourceKind::Ore),
+            scrap: inv.amount(ResourceKind::Scrap),
+            scrap_metal: inv.amount(ResourceKind::ScrapMetal),
             metal: inv.amount(ResourceKind::Metal),
             armor_plate: inv.amount(ResourceKind::ArmorPlate),
+            battery_pack: inv.amount(ResourceKind::BatteryPack),
             free_space: inv.free_space(),
             ore_free_space: inv.free_space_for(ResourceKind::Ore),
+            scrap_free_space: inv.free_space_for(ResourceKind::Scrap),
+            scrap_metal_free_space: inv.free_space_for(ResourceKind::ScrapMetal),
             metal_free_space: inv.free_space_for(ResourceKind::Metal),
             armor_plate_free_space: inv.free_space_for(ResourceKind::ArmorPlate),
+            battery_pack_free_space: inv.free_space_for(ResourceKind::BatteryPack),
             accepts_ore: inv.accepts(ResourceKind::Ore),
+            accepts_scrap: inv.accepts(ResourceKind::Scrap),
+            accepts_scrap_metal: inv.accepts(ResourceKind::ScrapMetal),
             accepts_metal: inv.accepts(ResourceKind::Metal),
             accepts_armor_plate: inv.accepts(ResourceKind::ArmorPlate),
+            accepts_battery_pack: inv.accepts(ResourceKind::BatteryPack),
             ammo_amounts,
             accepts_ammo,
             rejected_resources,
@@ -268,6 +314,7 @@ fn run_worker_logistics(
             is_paused: paused.is_some_and(|p| p.0),
             factory_recipe,
             needs_armor_plates,
+            needs_battery_packs,
             parking_free,
             parking_allowed,
         });
@@ -294,6 +341,7 @@ fn run_worker_logistics(
                 pos: tf.translation.truncate(),
                 radius: cfg.drones.hub.body_radius,
                 metal: inv.amount(ResourceKind::Metal),
+                metal_incoming: 0.0,
                 free_space: inv.free_space(),
                 queued_metal_needed,
                 is_paused: hpaused.0,
@@ -320,6 +368,16 @@ fn run_worker_logistics(
             entity: e,
             pos: tf.translation.truncate(),
             remaining: o.remaining,
+        })
+        .collect();
+
+    let scraps: Vec<ScrapSnap> = scrap_q
+        .iter()
+        .filter(|(_, _, s)| s.remaining > 0.05)
+        .map(|(e, tf, s)| ScrapSnap {
+            entity: e,
+            pos: tf.translation.truncate(),
+            remaining: s.remaining,
         })
         .collect();
 
@@ -404,6 +462,16 @@ fn run_worker_logistics(
                 b.free_space = (b.free_space - amt).max(0.0);
                 if res == ResourceKind::Ore {
                     b.ore_free_space = (b.ore_free_space - amt).max(0.0);
+                    if b.kind == BuildingKind::Smelter {
+                        b.scrap_metal_free_space = (b.scrap_metal_free_space - amt).max(0.0);
+                    }
+                } else if res == ResourceKind::Scrap {
+                    b.scrap_free_space = (b.scrap_free_space - amt).max(0.0);
+                } else if res == ResourceKind::ScrapMetal {
+                    b.scrap_metal_free_space = (b.scrap_metal_free_space - amt).max(0.0);
+                    if b.kind == BuildingKind::Smelter {
+                        b.ore_free_space = (b.ore_free_space - amt).max(0.0);
+                    }
                 } else if res == ResourceKind::Metal {
                     b.metal_free_space = (b.metal_free_space - amt).max(0.0);
                 } else if res == ResourceKind::ArmorPlate {
@@ -411,14 +479,26 @@ fn run_worker_logistics(
                     if b.kind == BuildingKind::Factory && b.needs_armor_plates > 0.0 {
                         b.armor_plate += amt;
                     }
+                } else if res == ResourceKind::BatteryPack {
+                    b.battery_pack_free_space = (b.battery_pack_free_space - amt).max(0.0);
+                    if b.kind == BuildingKind::Factory && b.needs_battery_packs > 0.0 {
+                        b.battery_pack += amt;
+                    }
                 }
             }
         }
-        // Only deduct in-flight pickups from producer outputs (Smelter metal, Factory ammo/armor plates)
-        // so multiple transports don't swarm the same small batch.
+        // Only deduct in-flight pickups from producer outputs (Smelter metal, RecyclingPlant outputs,
+        // Factory ammo/armor plates) so multiple transports don't swarm the same small batch.
         if b.kind == BuildingKind::Smelter {
             if let Some(&amt) = in_flight_from_src.get(&(b.entity, ResourceKind::Metal)) {
                 b.metal = (b.metal - amt).max(0.0);
+            }
+        } else if b.kind == BuildingKind::RecyclingPlant {
+            if let Some(&amt) = in_flight_from_src.get(&(b.entity, ResourceKind::ScrapMetal)) {
+                b.scrap_metal = (b.scrap_metal - amt).max(0.0);
+            }
+            if let Some(&amt) = in_flight_from_src.get(&(b.entity, ResourceKind::BatteryPack)) {
+                b.battery_pack = (b.battery_pack - amt).max(0.0);
             }
         } else if b.kind == BuildingKind::Factory {
             for (&ak, val) in b.ammo_amounts.iter_mut() {
@@ -429,6 +509,17 @@ fn run_worker_logistics(
             if b.needs_armor_plates <= 0.0 {
                 if let Some(&amt) = in_flight_from_src.get(&(b.entity, ResourceKind::ArmorPlate)) {
                     b.armor_plate = (b.armor_plate - amt).max(0.0);
+                }
+            }
+        }
+    }
+
+    for h in &mut hubs {
+        for (&(dest, res), &amt) in &in_flight_to_dest {
+            if dest == h.entity {
+                h.free_space = (h.free_space - amt).max(0.0);
+                if res == ResourceKind::Metal {
+                    h.metal_incoming += amt;
                 }
             }
         }
@@ -613,6 +704,29 @@ fn run_worker_logistics(
                     &sites,
                     &mut claimed_repair,
                 ),
+                DroneKind::Harvester => {
+                    if let Some(&assign) = miner_assign {
+                        let exists = scraps.iter().any(|s| s.entity == assign.ore_deposit)
+                            || ores.iter().any(|o| o.entity == assign.ore_deposit);
+                        if !exists {
+                            commands.entity(w_entity).try_remove::<MinerAssignment>();
+                            pick_harvester_job(faction, pos, &inv, &bldgs, &scraps, &ores, &fog, None)
+                        } else {
+                            pick_harvester_job(
+                                faction,
+                                pos,
+                                &inv,
+                                &bldgs,
+                                &scraps,
+                                &ores,
+                                &fog,
+                                Some(assign.ore_deposit),
+                            )
+                        }
+                    } else {
+                        pick_harvester_job(faction, pos, &inv, &bldgs, &scraps, &ores, &fog, None)
+                    }
+                }
                 DroneKind::Miner => {
                     if let Some(&assign) = miner_assign {
                         let exists = ores.iter().any(|o| o.entity == assign.ore_deposit);
@@ -884,6 +998,57 @@ fn run_worker_logistics(
                     task.state = WorkerBehavior::Idle;
                 }
             }
+            WorkerBehavior::HarvestingScrap(scrap_e) => {
+                if inv.free_space() <= 0.5 {
+                    task.state = WorkerBehavior::Idle;
+                } else if let Ok((_, stf, mut scrap)) = scrap_q.get_mut(scrap_e) {
+                    let spos = stf.translation.truncate();
+                    if scrap.remaining <= 0.05 {
+                        task.state = WorkerBehavior::Idle;
+                    } else if pos.distance(spos) > cfg.map.scrap_heap_radius + stats.body_radius + 12.0 {
+                        pos = move_toward(&nav, &mut nav_path, pos, spos, speed, dt, &cfg, stats.body_radius);
+                        moved.moved = true;
+                    } else {
+                        let harvested = (stats.scrap_rate * dt)
+                            .min(scrap.remaining)
+                            .min(inv.free_space());
+                        scrap.remaining -= harvested;
+                        inv.add_unfiltered(ResourceKind::Scrap, harvested);
+                        if inv.free_space() <= 0.5 || scrap.remaining <= 0.05 {
+                            task.state = WorkerBehavior::Idle;
+                        }
+                    }
+                } else {
+                    task.state = WorkerBehavior::Idle;
+                }
+            }
+            WorkerBehavior::DepositingScrap(dest_e) => {
+                if inv.amount(ResourceKind::Scrap) <= 0.05 {
+                    task.state = WorkerBehavior::Idle;
+                } else if let Ok((_, _, dest_bldg, dtf, dbr, _, _, mut dinv, _, _, _, _)) =
+                    bldgs_q.get_mut(dest_e)
+                {
+                    let dpos = dtf.translation.truncate();
+                    if pos.distance(dpos) > dbr.0 + stats.body_radius + 16.0 {
+                        pos = move_toward(&nav, &mut nav_path, pos, dpos, speed, dt, &cfg, stats.body_radius);
+                        moved.moved = true;
+                    } else {
+                        let carry = inv.amount(ResourceKind::Scrap);
+                        let step = carry.min(xfer_budget);
+                        let deposited = if dest_bldg.kind == BuildingKind::RecyclingPlant {
+                            dinv.add_unfiltered(ResourceKind::Scrap, step)
+                        } else {
+                            dinv.add(ResourceKind::Scrap, step)
+                        };
+                        inv.take(ResourceKind::Scrap, deposited);
+                        if inv.amount(ResourceKind::Scrap) <= 0.05 || deposited <= 0.001 {
+                            task.state = WorkerBehavior::Idle;
+                        }
+                    }
+                } else {
+                    task.state = WorkerBehavior::Idle;
+                }
+            }
             WorkerBehavior::TransportPickup {
                 source,
                 dest,
@@ -913,8 +1078,8 @@ fn run_worker_logistics(
                             0.0
                         };
                         let remaining = amount.min(inv.free_space()).min(dest_live_space);
-                        if remaining <= 0.1 {
-                            if inv.amount(resource) > 0.1 {
+                        if remaining <= 0.001 {
+                            if inv.amount(resource) > 0.001 {
                                 task.state = WorkerBehavior::TransportDeliver { dest, resource };
                             } else {
                                 task.state = WorkerBehavior::Idle;
@@ -930,12 +1095,12 @@ fn run_worker_logistics(
                             );
                             inv.add_unfiltered(resource, taken);
                             let new_amount = (amount - taken).max(0.0);
-                            let done = new_amount <= 0.1
-                                || inv.free_space() <= 0.1
-                                || (dest_live_space - taken) <= 0.1
+                            let done = new_amount <= 0.001
+                                || inv.free_space() <= 0.001
+                                || (dest_live_space - taken) <= 0.001
                                 || taken <= 0.001;
                             if done {
-                                if inv.amount(resource) > 0.1 {
+                                if inv.amount(resource) > 0.001 {
                                     task.state = WorkerBehavior::TransportDeliver { dest, resource };
                                 } else {
                                     task.state = WorkerBehavior::Idle;
@@ -956,7 +1121,7 @@ fn run_worker_logistics(
             }
             WorkerBehavior::TransportDeliver { dest, resource } => {
                 let carry = inv.amount(resource);
-                if carry <= 0.05 {
+                if carry <= 0.001 {
                     task.state = WorkerBehavior::Idle;
                 } else if let Ok((_, _, bldg, dtf, dbr, _, _, mut dinv, _, _, _, _)) =
                     bldgs_q.get_mut(dest)
@@ -975,7 +1140,7 @@ fn run_worker_logistics(
                             dinv.add_unfiltered(resource, step)
                         };
                         inv.take(resource, delivered);
-                        if inv.amount(resource) <= 0.05 || delivered <= 0.001 {
+                        if inv.amount(resource) <= 0.001 || delivered <= 0.001 {
                             task.state = WorkerBehavior::Idle;
                         }
                     }
@@ -989,7 +1154,7 @@ fn run_worker_logistics(
                         let step = carry.min(xfer_budget);
                         let delivered = hinv.add_unfiltered(resource, step);
                         inv.take(resource, delivered);
-                        if inv.amount(resource) <= 0.05 || delivered <= 0.001 {
+                        if inv.amount(resource) <= 0.001 || delivered <= 0.001 {
                             task.state = WorkerBehavior::Idle;
                         }
                     }
@@ -1703,6 +1868,132 @@ fn pick_miner_job(
     None
 }
 
+fn pick_harvester_job(
+    faction: Faction,
+    pos: Vec2,
+    inv: &Inventory,
+    bldgs: &[BuildingSnap],
+    scraps: &[ScrapSnap],
+    ores: &[OreSnap],
+    fog: &FogOfWar,
+    assigned_node: Option<Entity>,
+) -> Option<WorkerBehavior> {
+    let carrying_scrap = inv.amount(ResourceKind::Scrap);
+    let carrying_ore = inv.amount(ResourceKind::Ore);
+
+    // Prefer depositing Scrap at nearest RecyclingPlant with input space; fallback to Warehouse accepting Scrap
+    let scrap_dropoff = bldgs
+        .iter()
+        .filter(|b| {
+            b.faction == faction
+                && b.kind == BuildingKind::RecyclingPlant
+                && b.scrap_free_space >= 1.0
+        })
+        .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+        .or_else(|| {
+            bldgs
+                .iter()
+                .filter(|b| {
+                    b.faction == faction
+                        && b.kind == BuildingKind::Warehouse
+                        && b.accepts_scrap
+                        && b.scrap_free_space >= 1.0
+                })
+                .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+        });
+
+    // Prefer depositing Ore at nearest Smelter with input space; fallback to Warehouse accepting Ore
+    let ore_dropoff = bldgs
+        .iter()
+        .filter(|b| {
+            b.faction == faction && b.kind == BuildingKind::Smelter && b.ore_free_space >= 1.0
+        })
+        .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+        .or_else(|| {
+            bldgs
+                .iter()
+                .filter(|b| {
+                    b.faction == faction
+                        && b.kind == BuildingKind::Warehouse
+                        && b.accepts_ore
+                        && b.ore_free_space >= 1.0
+                })
+                .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+        });
+
+    // If cargo is full, deposit what we have
+    if inv.free_space() <= 0.5 {
+        if carrying_scrap > 0.1 {
+            return scrap_dropoff.map(|d| WorkerBehavior::DepositingScrap(d.entity));
+        }
+        if carrying_ore > 0.1 {
+            return ore_dropoff.map(|d| WorkerBehavior::DepositingOre(d.entity));
+        }
+    }
+
+    // If assigned to a specific ScrapHeap or OreDeposit, strictly gather from that node
+    if let Some(target) = assigned_node {
+        if let Some(s) = scraps.iter().find(|s| s.entity == target && s.remaining > 0.05) {
+            if carrying_ore > 0.1 {
+                if let Some(d) = ore_dropoff {
+                    return Some(WorkerBehavior::DepositingOre(d.entity));
+                }
+            }
+            if scrap_dropoff.is_some() || inv.free_space() > 0.5 {
+                return Some(WorkerBehavior::HarvestingScrap(s.entity));
+            }
+        } else if let Some(o) = ores.iter().find(|o| o.entity == target && o.remaining > 0.05) {
+            if carrying_scrap > 0.1 {
+                if let Some(d) = scrap_dropoff {
+                    return Some(WorkerBehavior::DepositingScrap(d.entity));
+                }
+            }
+            if ore_dropoff.is_some() || inv.free_space() > 0.5 {
+                return Some(WorkerBehavior::Mining(o.entity));
+            }
+        }
+    } else {
+        // Auto mode: prefer revealed ScrapHeaps, fall back to revealed OreDeposits
+        let nearest_scrap = scraps
+            .iter()
+            .filter(|s| s.remaining > 0.05 && fog.is_revealed(faction, s.pos))
+            .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
+        let nearest_ore = ores
+            .iter()
+            .filter(|o| o.remaining > 0.05 && fog.is_revealed(faction, o.pos))
+            .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
+
+        if let Some(s) = nearest_scrap {
+            if carrying_ore > 0.1 {
+                if let Some(d) = ore_dropoff {
+                    return Some(WorkerBehavior::DepositingOre(d.entity));
+                }
+            }
+            if scrap_dropoff.is_some() || inv.free_space() > 0.5 {
+                return Some(WorkerBehavior::HarvestingScrap(s.entity));
+            }
+        }
+        if let Some(o) = nearest_ore {
+            if carrying_scrap > 0.1 {
+                if let Some(d) = scrap_dropoff {
+                    return Some(WorkerBehavior::DepositingScrap(d.entity));
+                }
+            }
+            if ore_dropoff.is_some() || inv.free_space() > 0.5 {
+                return Some(WorkerBehavior::Mining(o.entity));
+            }
+        }
+    }
+
+    if carrying_scrap > 0.1 {
+        return scrap_dropoff.map(|d| WorkerBehavior::DepositingScrap(d.entity));
+    }
+    if carrying_ore > 0.1 {
+        return ore_dropoff.map(|d| WorkerBehavior::DepositingOre(d.entity));
+    }
+    None
+}
+
 /// Dedicated job selector for a Transport Drone manually assigned to a single building.
 /// Strictly ignores all jobs unrelated to `assign.building` and `assign.focus`.
 fn pick_assigned_transport_job(
@@ -1729,12 +2020,21 @@ fn pick_assigned_transport_job(
         if assign.focus.includes_input() {
             if let Some(tb) = target_bldg {
                 let wants_input = match tb.kind {
-                    BuildingKind::Smelter => res == ResourceKind::Ore && tb.ore_free_space >= 1.0,
+                    BuildingKind::Smelter => {
+                        (res == ResourceKind::Ore && tb.ore_free_space >= 1.0)
+                            || (res == ResourceKind::ScrapMetal && tb.scrap_metal_free_space >= 1.0)
+                    }
+                    BuildingKind::RecyclingPlant => {
+                        res == ResourceKind::Scrap && tb.scrap_free_space >= 1.0
+                    }
                     BuildingKind::Factory => {
                         (res == ResourceKind::Metal && tb.metal_free_space >= 1.0)
                             || (res == ResourceKind::ArmorPlate
                                 && tb.needs_armor_plates > 0.0
                                 && tb.armor_plate_free_space >= 1.0)
+                            || (res == ResourceKind::BatteryPack
+                                && tb.needs_battery_packs > 0.0
+                                && tb.battery_pack_free_space >= 1.0)
                     }
                     BuildingKind::RepairStation => {
                         res == ResourceKind::Metal && tb.metal_free_space >= 1.0
@@ -1743,11 +2043,7 @@ fn pick_assigned_transport_job(
                         res.is_ammo() && tb.accepts_ammo.contains(&res) && tb.free_space >= 1.0
                     }
                     BuildingKind::Warehouse => {
-                        tb.free_space >= 1.0
-                            && ((res == ResourceKind::Ore && tb.accepts_ore)
-                                || (res == ResourceKind::Metal && tb.accepts_metal)
-                                || (res == ResourceKind::ArmorPlate && tb.accepts_armor_plate)
-                                || (res.is_ammo() && tb.accepts_ammo.contains(&res)))
+                        tb.free_space >= 1.0 && tb.accepts_warehouse_resource(res)
                     }
                     _ => false,
                 };
@@ -1809,6 +2105,70 @@ fn pick_assigned_transport_job(
                     });
                 }
             }
+            if res == ResourceKind::BatteryPack {
+                if let Some(f) = bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && b.entity != assign.building
+                            && b.kind == BuildingKind::Factory
+                            && b.needs_battery_packs > 0.0
+                            && b.battery_pack_free_space >= 1.0
+                    })
+                    .min_by(|a, b| {
+                        (a.is_paused as u8)
+                            .cmp(&(b.is_paused as u8))
+                            .then_with(|| a.battery_pack.total_cmp(&b.battery_pack))
+                    })
+                {
+                    return Some(WorkerBehavior::TransportDeliver {
+                        dest: f.entity,
+                        resource: res,
+                    });
+                }
+            }
+            if res == ResourceKind::ScrapMetal {
+                if let Some(s) = bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && b.entity != assign.building
+                            && b.kind == BuildingKind::Smelter
+                            && b.scrap_metal_free_space >= 1.0
+                    })
+                    .min_by(|a, b| {
+                        (a.is_paused as u8)
+                            .cmp(&(b.is_paused as u8))
+                            .then_with(|| (a.ore + a.scrap_metal).total_cmp(&(b.ore + b.scrap_metal)))
+                    })
+                {
+                    return Some(WorkerBehavior::TransportDeliver {
+                        dest: s.entity,
+                        resource: res,
+                    });
+                }
+            }
+            if res == ResourceKind::Scrap {
+                if let Some(rp) = bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && b.entity != assign.building
+                            && b.kind == BuildingKind::RecyclingPlant
+                            && b.scrap_free_space >= 1.0
+                    })
+                    .min_by(|a, b| {
+                        (a.is_paused as u8)
+                            .cmp(&(b.is_paused as u8))
+                            .then_with(|| a.scrap.total_cmp(&b.scrap))
+                    })
+                {
+                    return Some(WorkerBehavior::TransportDeliver {
+                        dest: rp.entity,
+                        resource: res,
+                    });
+                }
+            }
             if let Some(w) = bldgs
                 .iter()
                 .filter(|b| {
@@ -1816,10 +2176,7 @@ fn pick_assigned_transport_job(
                         && b.entity != assign.building
                         && b.kind == BuildingKind::Warehouse
                         && b.free_space >= 1.0
-                        && ((res == ResourceKind::Ore && b.accepts_ore)
-                            || (res == ResourceKind::Metal && b.accepts_metal)
-                            || (res == ResourceKind::ArmorPlate && b.accepts_armor_plate)
-                            || (res.is_ammo() && b.accepts_ammo.contains(&res)))
+                        && b.accepts_warehouse_resource(res)
                 })
                 .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
             {
@@ -1881,6 +2238,24 @@ fn pick_assigned_transport_job(
         if let Some(tb) = target_bldg {
             match tb.kind {
                 BuildingKind::Smelter if tb.ore_free_space >= 5.0 => {
+                    // Prefer ScrapMetal (from Warehouse or RecyclingPlant), then Ore from Warehouse
+                    let scrap_src = bldgs
+                        .iter()
+                        .filter(|b| {
+                            b.faction == faction
+                                && (b.kind == BuildingKind::Warehouse
+                                    || b.kind == BuildingKind::RecyclingPlant)
+                                && b.scrap_metal >= 1.0
+                        })
+                        .min_by(|a, b| tb.pos.distance(a.pos).total_cmp(&tb.pos.distance(b.pos)));
+                    if let Some(src) = scrap_src {
+                        return Some(WorkerBehavior::TransportPickup {
+                            source: src.entity,
+                            dest: tb.entity,
+                            resource: ResourceKind::ScrapMetal,
+                            amount: tb.scrap_metal_free_space.min(src.scrap_metal).min(45.0),
+                        });
+                    }
                     if let Some(wh) = bldgs
                         .iter()
                         .filter(|b| {
@@ -1894,11 +2269,71 @@ fn pick_assigned_transport_job(
                             source: wh.entity,
                             dest: tb.entity,
                             resource: ResourceKind::Ore,
-                            amount: tb.ore_free_space.min(45.0),
+                            amount: tb.ore_free_space.min(wh.ore).min(45.0),
+                        });
+                    }
+                }
+                BuildingKind::RecyclingPlant if tb.scrap_free_space >= 5.0 => {
+                    if let Some(wh) = bldgs
+                        .iter()
+                        .filter(|b| {
+                            b.faction == faction
+                                && b.kind == BuildingKind::Warehouse
+                                && b.scrap >= 1.0
+                        })
+                        .min_by(|a, b| tb.pos.distance(a.pos).total_cmp(&tb.pos.distance(b.pos)))
+                    {
+                        return Some(WorkerBehavior::TransportPickup {
+                            source: wh.entity,
+                            dest: tb.entity,
+                            resource: ResourceKind::Scrap,
+                            amount: tb.scrap_free_space.min(wh.scrap).min(45.0),
                         });
                     }
                 }
                 BuildingKind::Factory | BuildingKind::RepairStation => {
+                    // If this Factory needs Battery Packs (e.g. Light Combat), fetch packs when short
+                    if tb.kind == BuildingKind::Factory
+                        && tb.needs_battery_packs > 0.0
+                        && tb.battery_pack < (tb.needs_battery_packs * 4.0).max(6.0)
+                        && tb.battery_pack_free_space >= 1.0
+                    {
+                        let pack_src = bldgs
+                            .iter()
+                            .filter(|b| {
+                                b.faction == faction
+                                    && b.kind == BuildingKind::Warehouse
+                                    && b.battery_pack >= 1.0
+                            })
+                            .min_by(|a, b| tb.pos.distance(a.pos).total_cmp(&tb.pos.distance(b.pos)))
+                            .map(|b| (b.entity, b.battery_pack))
+                            .or_else(|| {
+                                bldgs
+                                    .iter()
+                                    .filter(|b| {
+                                        b.faction == faction
+                                            && b.kind == BuildingKind::RecyclingPlant
+                                            && b.battery_pack >= 1.0
+                                    })
+                                    .min_by(|a, b| {
+                                        tb.pos.distance(a.pos).total_cmp(&tb.pos.distance(b.pos))
+                                    })
+                                    .map(|b| (b.entity, b.battery_pack))
+                            });
+                        if let Some((src_e, avail)) = pack_src {
+                            let want = ((tb.needs_battery_packs * 4.0).max(6.0) - tb.battery_pack)
+                                .max(1.0)
+                                .min(tb.battery_pack_free_space)
+                                .min(avail)
+                                .min(45.0);
+                            return Some(WorkerBehavior::TransportPickup {
+                                source: src_e,
+                                dest: tb.entity,
+                                resource: ResourceKind::BatteryPack,
+                                amount: want,
+                            });
+                        }
+                    }
                     // If this Factory needs Armor Plates (e.g. Heavy Combat), fetch plates when short
                     if tb.kind == BuildingKind::Factory
                         && tb.needs_armor_plates > 0.0
@@ -2041,6 +2476,42 @@ fn pick_assigned_transport_job(
                             });
                         }
                     }
+                    if tb.accepts_scrap_metal {
+                        if let Some(rp) = bldgs
+                            .iter()
+                            .filter(|b| {
+                                b.faction == faction
+                                    && b.kind == BuildingKind::RecyclingPlant
+                                    && b.scrap_metal >= 5.0
+                            })
+                            .max_by(|a, b| a.scrap_metal.total_cmp(&b.scrap_metal))
+                        {
+                            return Some(WorkerBehavior::TransportPickup {
+                                source: rp.entity,
+                                dest: tb.entity,
+                                resource: ResourceKind::ScrapMetal,
+                                amount: rp.scrap_metal.min(tb.free_space).min(45.0),
+                            });
+                        }
+                    }
+                    if tb.accepts_battery_pack {
+                        if let Some(rp) = bldgs
+                            .iter()
+                            .filter(|b| {
+                                b.faction == faction
+                                    && b.kind == BuildingKind::RecyclingPlant
+                                    && b.battery_pack >= 1.0
+                            })
+                            .max_by(|a, b| a.battery_pack.total_cmp(&b.battery_pack))
+                        {
+                            return Some(WorkerBehavior::TransportPickup {
+                                source: rp.entity,
+                                dest: tb.entity,
+                                resource: ResourceKind::BatteryPack,
+                                amount: rp.battery_pack.min(tb.free_space).min(45.0),
+                            });
+                        }
+                    }
                     if tb.accepts_armor_plate {
                         if let Some(fac) = bldgs
                             .iter()
@@ -2081,8 +2552,8 @@ fn pick_assigned_transport_job(
                 _ => {}
             }
         } else if let Some(th) = target_hub {
-            if th.queued_metal_needed > th.metal + 0.01 && th.free_space >= 1.0 {
-                let deficit = (th.queued_metal_needed - th.metal).max(0.0);
+            if th.queued_metal_needed > th.metal + th.metal_incoming + 0.01 && th.free_space >= 1.0 {
+                let deficit = (th.queued_metal_needed - (th.metal + th.metal_incoming)).max(0.0);
                 if let Some(src) = bldgs
                     .iter()
                     .filter(|b| {
@@ -2096,7 +2567,7 @@ fn pick_assigned_transport_job(
                         source: src.entity,
                         dest: th.entity,
                         resource: ResourceKind::Metal,
-                        amount: deficit.min(th.free_space).min(45.0),
+                        amount: deficit.max(1.0).min(src.metal).min(th.free_space).min(45.0),
                     });
                 }
             }
@@ -2143,6 +2614,84 @@ fn pick_assigned_transport_job(
                             resource: ResourceKind::Metal,
                             amount: tb.metal.min(space).min(45.0),
                         });
+                    }
+                }
+                BuildingKind::RecyclingPlant => {
+                    if tb.battery_pack >= 1.0 {
+                        let dest = bldgs
+                            .iter()
+                            .filter(|b| {
+                                b.faction == faction
+                                    && b.kind == BuildingKind::Factory
+                                    && b.needs_battery_packs > 0.0
+                                    && b.battery_pack < (b.needs_battery_packs * 4.0).max(6.0)
+                                    && b.battery_pack_free_space >= 1.0
+                            })
+                            .min_by(|a, b| {
+                                (a.is_paused as u8)
+                                    .cmp(&(b.is_paused as u8))
+                                    .then_with(|| a.battery_pack.total_cmp(&b.battery_pack))
+                            })
+                            .map(|b| (b.entity, b.battery_pack_free_space))
+                            .or_else(|| {
+                                bldgs
+                                    .iter()
+                                    .filter(|b| {
+                                        b.faction == faction
+                                            && b.kind == BuildingKind::Warehouse
+                                            && b.accepts_battery_pack
+                                            && b.free_space >= 1.0
+                                    })
+                                    .min_by(|a, b| {
+                                        tb.pos.distance(a.pos).total_cmp(&tb.pos.distance(b.pos))
+                                    })
+                                    .map(|b| (b.entity, b.free_space))
+                            });
+                        if let Some((dest_e, space)) = dest {
+                            return Some(WorkerBehavior::TransportPickup {
+                                source: tb.entity,
+                                dest: dest_e,
+                                resource: ResourceKind::BatteryPack,
+                                amount: tb.battery_pack.min(space).min(45.0),
+                            });
+                        }
+                    }
+                    if tb.scrap_metal >= 5.0 {
+                        let dest = bldgs
+                            .iter()
+                            .filter(|b| {
+                                b.faction == faction
+                                    && b.kind == BuildingKind::Smelter
+                                    && b.scrap_metal_free_space >= 5.0
+                            })
+                            .min_by(|a, b| {
+                                (a.is_paused as u8)
+                                    .cmp(&(b.is_paused as u8))
+                                    .then_with(|| (a.ore + a.scrap_metal).total_cmp(&(b.ore + b.scrap_metal)))
+                            })
+                            .map(|b| (b.entity, b.scrap_metal_free_space))
+                            .or_else(|| {
+                                bldgs
+                                    .iter()
+                                    .filter(|b| {
+                                        b.faction == faction
+                                            && b.kind == BuildingKind::Warehouse
+                                            && b.accepts_scrap_metal
+                                            && b.free_space >= 5.0
+                                    })
+                                    .min_by(|a, b| {
+                                        tb.pos.distance(a.pos).total_cmp(&tb.pos.distance(b.pos))
+                                    })
+                                    .map(|b| (b.entity, b.free_space))
+                            });
+                        if let Some((dest_e, space)) = dest {
+                            return Some(WorkerBehavior::TransportPickup {
+                                source: tb.entity,
+                                dest: dest_e,
+                                resource: ResourceKind::ScrapMetal,
+                                amount: tb.scrap_metal.min(space).min(45.0),
+                            });
+                        }
                     }
                 }
                 BuildingKind::Factory => {
@@ -2237,12 +2786,7 @@ fn pick_assigned_transport_job(
                                         && b.free_space >= 1.0)
                                         || (b.kind == BuildingKind::Warehouse
                                             && b.free_space >= 1.0
-                                            && ((res == ResourceKind::Ore && b.accepts_ore)
-                                                || (res == ResourceKind::Metal && b.accepts_metal)
-                                                || (res == ResourceKind::ArmorPlate
-                                                    && b.accepts_armor_plate)
-                                                || (res.is_ammo()
-                                                    && b.accepts_ammo.contains(&res)))))
+                                            && b.accepts_warehouse_resource(res)))
                             })
                             .min_by(|a, b| tb.pos.distance(a.pos).total_cmp(&tb.pos.distance(b.pos)));
                         if let Some(d) = dest {
@@ -2251,6 +2795,30 @@ fn pick_assigned_transport_job(
                                 dest: d.entity,
                                 resource: res,
                                 amount: amt.min(d.free_space).min(45.0),
+                            });
+                        }
+                    }
+                    if tb.battery_pack >= 1.0 {
+                        if let Some(fac) = bldgs
+                            .iter()
+                            .filter(|b| {
+                                b.faction == faction
+                                    && b.kind == BuildingKind::Factory
+                                    && b.needs_battery_packs > 0.0
+                                    && b.battery_pack < (b.needs_battery_packs * 4.0).max(6.0)
+                                    && b.battery_pack_free_space >= 1.0
+                            })
+                            .min_by(|a, b| {
+                                (a.is_paused as u8)
+                                    .cmp(&(b.is_paused as u8))
+                                    .then_with(|| a.battery_pack.total_cmp(&b.battery_pack))
+                            })
+                        {
+                            return Some(WorkerBehavior::TransportPickup {
+                                source: tb.entity,
+                                dest: fac.entity,
+                                resource: ResourceKind::BatteryPack,
+                                amount: tb.battery_pack.min(fac.battery_pack_free_space).min(45.0),
                             });
                         }
                     }
@@ -2282,15 +2850,16 @@ fn pick_assigned_transport_job(
                         if let Some(hub) = hubs.iter().find(|h| {
                             h.faction == faction
                                 && !h.is_paused
-                                && h.queued_metal_needed > h.metal + 0.01
+                                && h.queued_metal_needed > h.metal + h.metal_incoming + 0.01
                                 && h.free_space >= 1.0
                         }) {
-                            let def = (hub.queued_metal_needed - hub.metal).max(0.0);
+                            let def =
+                                (hub.queued_metal_needed - (hub.metal + hub.metal_incoming)).max(0.0);
                             return Some(WorkerBehavior::TransportPickup {
                                 source: tb.entity,
                                 dest: hub.entity,
                                 resource: ResourceKind::Metal,
-                                amount: def.min(hub.free_space).min(45.0),
+                                amount: def.max(1.0).min(tb.metal).min(hub.free_space).min(45.0),
                             });
                         }
                         if let Some(c) = bldgs
@@ -2314,6 +2883,50 @@ fn pick_assigned_transport_job(
                                 dest: c.entity,
                                 resource: ResourceKind::Metal,
                                 amount: tb.metal.min(c.metal_free_space).min(45.0),
+                            });
+                        }
+                    }
+                    if tb.scrap >= 5.0 {
+                        if let Some(rp) = bldgs
+                            .iter()
+                            .filter(|b| {
+                                b.faction == faction
+                                    && b.kind == BuildingKind::RecyclingPlant
+                                    && b.scrap_free_space >= 5.0
+                            })
+                            .min_by(|a, b| {
+                                (a.is_paused as u8)
+                                    .cmp(&(b.is_paused as u8))
+                                    .then_with(|| a.scrap.total_cmp(&b.scrap))
+                            })
+                        {
+                            return Some(WorkerBehavior::TransportPickup {
+                                source: tb.entity,
+                                dest: rp.entity,
+                                resource: ResourceKind::Scrap,
+                                amount: tb.scrap.min(rp.scrap_free_space).min(45.0),
+                            });
+                        }
+                    }
+                    if tb.scrap_metal >= 5.0 {
+                        if let Some(sm) = bldgs
+                            .iter()
+                            .filter(|b| {
+                                b.faction == faction
+                                    && b.kind == BuildingKind::Smelter
+                                    && b.scrap_metal_free_space >= 5.0
+                            })
+                            .min_by(|a, b| {
+                                (a.is_paused as u8)
+                                    .cmp(&(b.is_paused as u8))
+                                    .then_with(|| (a.ore + a.scrap_metal).total_cmp(&(b.ore + b.scrap_metal)))
+                            })
+                        {
+                            return Some(WorkerBehavior::TransportPickup {
+                                source: tb.entity,
+                                dest: sm.entity,
+                                resource: ResourceKind::ScrapMetal,
+                                amount: tb.scrap_metal.min(sm.scrap_metal_free_space).min(45.0),
                             });
                         }
                     }
@@ -2485,16 +3098,74 @@ fn pick_transport_job(
                     });
                 }
             }
+            if res == ResourceKind::BatteryPack {
+                if let Some(fac) = bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && b.kind == BuildingKind::Factory
+                            && b.needs_battery_packs > 0.0
+                            && b.battery_pack_free_space >= 1.0
+                    })
+                    .min_by(|a, b| {
+                        (a.is_paused as u8)
+                            .cmp(&(b.is_paused as u8))
+                            .then_with(|| a.battery_pack.total_cmp(&b.battery_pack))
+                    })
+                {
+                    return Some(WorkerBehavior::TransportDeliver {
+                        dest: fac.entity,
+                        resource: res,
+                    });
+                }
+            }
+            if res == ResourceKind::ScrapMetal {
+                if let Some(s) = bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && b.kind == BuildingKind::Smelter
+                            && b.scrap_metal_free_space >= 1.0
+                    })
+                    .min_by(|a, b| {
+                        (a.is_paused as u8)
+                            .cmp(&(b.is_paused as u8))
+                            .then_with(|| (a.ore + a.scrap_metal).total_cmp(&(b.ore + b.scrap_metal)))
+                    })
+                {
+                    return Some(WorkerBehavior::TransportDeliver {
+                        dest: s.entity,
+                        resource: res,
+                    });
+                }
+            }
+            if res == ResourceKind::Scrap {
+                if let Some(rp) = bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && b.kind == BuildingKind::RecyclingPlant
+                            && b.scrap_free_space >= 1.0
+                    })
+                    .min_by(|a, b| {
+                        (a.is_paused as u8)
+                            .cmp(&(b.is_paused as u8))
+                            .then_with(|| a.scrap.total_cmp(&b.scrap))
+                    })
+                {
+                    return Some(WorkerBehavior::TransportDeliver {
+                        dest: rp.entity,
+                        resource: res,
+                    });
+                }
+            }
             if let Some(w) = bldgs
                 .iter()
                 .filter(|b| {
                     b.faction == faction
                         && b.kind == BuildingKind::Warehouse
                         && b.free_space >= 1.0
-                        && ((res == ResourceKind::Ore && b.accepts_ore)
-                            || (res == ResourceKind::Metal && b.accepts_metal)
-                            || (res == ResourceKind::ArmorPlate && b.accepts_armor_plate)
-                            || (res.is_ammo() && b.accepts_ammo.contains(&res)))
+                        && b.accepts_warehouse_resource(res)
                 })
                 .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
             {
@@ -2569,10 +3240,10 @@ fn pick_transport_job(
         let hub = hubs.iter().find(|h| {
             h.faction == faction
                 && h.is_paused == want_paused
-                && h.queued_metal_needed > h.metal + 0.01
+                && h.queued_metal_needed > h.metal + h.metal_incoming + 0.01
                 && h.free_space >= 1.0
         })?;
-        let deficit = (hub.queued_metal_needed - hub.metal).max(0.0);
+        let deficit = (hub.queued_metal_needed - (hub.metal + hub.metal_incoming)).max(0.0);
         // Prefer Warehouse; fall back to Smelter output if Warehouse is empty
         let src = bldgs
             .iter()
@@ -2590,7 +3261,56 @@ fn pick_transport_job(
             source: src.entity,
             dest: hub.entity,
             resource: ResourceKind::Metal,
-            amount: deficit.min(hub.free_space).min(45.0),
+            amount: deficit.max(1.0).min(src.metal).min(hub.free_space).min(45.0),
+        })
+    };
+
+    // Helper: feed Battery Packs to Factories building recipes that require them (e.g. Light Combat)
+    let try_feed_battery_packs = |want_paused: bool| -> Option<WorkerBehavior> {
+        let dest = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && b.kind == BuildingKind::Factory
+                    && b.is_paused == want_paused
+                    && b.needs_battery_packs > 0.0
+                    && b.battery_pack < (b.needs_battery_packs * 4.0).max(6.0)
+                    && b.battery_pack_free_space >= 1.0
+            })
+            .min_by(|a, b| a.battery_pack.total_cmp(&b.battery_pack))?;
+
+        let src = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction && b.kind == BuildingKind::Warehouse && b.battery_pack >= 1.0
+            })
+            .min_by(|a, b| dest.pos.distance(a.pos).total_cmp(&dest.pos.distance(b.pos)))
+            .map(|b| (b.entity, b.battery_pack))
+            .or_else(|| {
+                bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && b.kind == BuildingKind::RecyclingPlant
+                            && b.battery_pack >= 1.0
+                    })
+                    .min_by(|a, b| dest.pos.distance(a.pos).total_cmp(&dest.pos.distance(b.pos)))
+                    .map(|b| (b.entity, b.battery_pack))
+            })?;
+
+        let want = ((dest.needs_battery_packs * 4.0).max(6.0) - dest.battery_pack)
+            .max(1.0)
+            .min(dest.battery_pack_free_space)
+            .min(src.1)
+            .min(45.0);
+        if want < 1.0 {
+            return None;
+        }
+        Some(WorkerBehavior::TransportPickup {
+            source: src.0,
+            dest: dest.entity,
+            resource: ResourceKind::BatteryPack,
+            amount: want,
         })
     };
 
@@ -2721,7 +3441,7 @@ fn pick_transport_job(
         })
     };
 
-    // Helper: feed Ore to Smelter from Warehouse (filtering by paused state)
+    // Helper: feed Scrap Metal or Ore to Smelter (filtering by paused state)
     let try_feed_smelter = |want_paused: bool| -> Option<WorkerBehavior> {
         let smelter = bldgs
             .iter()
@@ -2731,7 +3451,25 @@ fn pick_transport_job(
                     && b.is_paused == want_paused
                     && b.ore_free_space >= 10.0
             })
-            .min_by(|a, b| a.ore.total_cmp(&b.ore))?;
+            .min_by(|a, b| (a.ore + a.scrap_metal).total_cmp(&(b.ore + b.scrap_metal)))?;
+        // Prefer ScrapMetal (from Warehouse or directly from RecyclingPlant), then Ore from Warehouse
+        if let Some(src) = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && (b.kind == BuildingKind::Warehouse
+                        || b.kind == BuildingKind::RecyclingPlant)
+                    && b.scrap_metal >= 5.0
+            })
+            .min_by(|a, b| smelter.pos.distance(a.pos).total_cmp(&smelter.pos.distance(b.pos)))
+        {
+            return Some(WorkerBehavior::TransportPickup {
+                source: src.entity,
+                dest: smelter.entity,
+                resource: ResourceKind::ScrapMetal,
+                amount: smelter.scrap_metal_free_space.min(src.scrap_metal).min(45.0),
+            });
+        }
         let wh = bldgs
             .iter()
             .filter(|b| b.faction == faction && b.kind == BuildingKind::Warehouse && b.ore >= 5.0)
@@ -2740,7 +3478,30 @@ fn pick_transport_job(
             source: wh.entity,
             dest: smelter.entity,
             resource: ResourceKind::Ore,
-            amount: smelter.ore_free_space.min(45.0),
+            amount: smelter.ore_free_space.min(wh.ore).min(45.0),
+        })
+    };
+
+    // Helper: feed Scrap to RecyclingPlant from Warehouse (filtering by paused state)
+    let try_feed_recycling_plant = |want_paused: bool| -> Option<WorkerBehavior> {
+        let rp = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && b.kind == BuildingKind::RecyclingPlant
+                    && b.is_paused == want_paused
+                    && b.scrap_free_space >= 10.0
+            })
+            .min_by(|a, b| a.scrap.total_cmp(&b.scrap))?;
+        let wh = bldgs
+            .iter()
+            .filter(|b| b.faction == faction && b.kind == BuildingKind::Warehouse && b.scrap >= 5.0)
+            .min_by(|a, b| rp.pos.distance(a.pos).total_cmp(&rp.pos.distance(b.pos)))?;
+        Some(WorkerBehavior::TransportPickup {
+            source: wh.entity,
+            dest: rp.entity,
+            resource: ResourceKind::Scrap,
+            amount: rp.scrap_free_space.min(wh.scrap).min(45.0),
         })
     };
 
@@ -2759,6 +3520,85 @@ fn pick_transport_job(
                 continue;
             }
             let dest_opt: Option<(Entity, f32)> = match res {
+                ResourceKind::Scrap => bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && b.kind == BuildingKind::RecyclingPlant
+                            && b.scrap_free_space >= 1.0
+                    })
+                    .min_by(|a, b| {
+                        (a.is_paused as u8)
+                            .cmp(&(b.is_paused as u8))
+                            .then_with(|| wh.pos.distance(a.pos).total_cmp(&wh.pos.distance(b.pos)))
+                    })
+                    .map(|b| (b.entity, b.scrap_free_space))
+                    .or_else(|| {
+                        bldgs
+                            .iter()
+                            .filter(|b| {
+                                b.faction == faction
+                                    && b.entity != wh.entity
+                                    && b.kind == BuildingKind::Warehouse
+                                    && b.accepts_scrap
+                                    && b.free_space >= 1.0
+                            })
+                            .min_by(|a, b| wh.pos.distance(a.pos).total_cmp(&wh.pos.distance(b.pos)))
+                            .map(|b| (b.entity, b.free_space))
+                    }),
+                ResourceKind::ScrapMetal => bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && b.kind == BuildingKind::Smelter
+                            && b.scrap_metal_free_space >= 1.0
+                    })
+                    .min_by(|a, b| {
+                        (a.is_paused as u8)
+                            .cmp(&(b.is_paused as u8))
+                            .then_with(|| wh.pos.distance(a.pos).total_cmp(&wh.pos.distance(b.pos)))
+                    })
+                    .map(|b| (b.entity, b.scrap_metal_free_space))
+                    .or_else(|| {
+                        bldgs
+                            .iter()
+                            .filter(|b| {
+                                b.faction == faction
+                                    && b.entity != wh.entity
+                                    && b.kind == BuildingKind::Warehouse
+                                    && b.accepts_scrap_metal
+                                    && b.free_space >= 1.0
+                            })
+                            .min_by(|a, b| wh.pos.distance(a.pos).total_cmp(&wh.pos.distance(b.pos)))
+                            .map(|b| (b.entity, b.free_space))
+                    }),
+                ResourceKind::BatteryPack => bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && b.kind == BuildingKind::Factory
+                            && b.needs_battery_packs > 0.0
+                            && b.battery_pack_free_space >= 1.0
+                    })
+                    .min_by(|a, b| {
+                        (a.is_paused as u8)
+                            .cmp(&(b.is_paused as u8))
+                            .then_with(|| a.battery_pack.total_cmp(&b.battery_pack))
+                    })
+                    .map(|b| (b.entity, b.battery_pack_free_space))
+                    .or_else(|| {
+                        bldgs
+                            .iter()
+                            .filter(|b| {
+                                b.faction == faction
+                                    && b.entity != wh.entity
+                                    && b.kind == BuildingKind::Warehouse
+                                    && b.accepts_battery_pack
+                                    && b.free_space >= 1.0
+                            })
+                            .min_by(|a, b| wh.pos.distance(a.pos).total_cmp(&wh.pos.distance(b.pos)))
+                            .map(|b| (b.entity, b.free_space))
+                    }),
                 ResourceKind::Ore => bldgs
                     .iter()
                     .filter(|b| {
@@ -2909,12 +3749,106 @@ fn pick_transport_job(
         })
     };
 
-    // 2. Urgent Smelter unload ONLY when output is nearly full (avoids starving factories on tiny 10m trickles)
+    // Helper: unload RecyclingPlant outputs (ScrapMetal -> Smelter/Warehouse, BatteryPack -> Factory/Warehouse)
+    let try_unload_recycling_plant = |min_output: f32| -> Option<WorkerBehavior> {
+        let rp = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && b.kind == BuildingKind::RecyclingPlant
+                    && (b.scrap_metal + b.battery_pack) >= min_output
+            })
+            .max_by(|a, b| {
+                (a.scrap_metal + a.battery_pack).total_cmp(&(b.scrap_metal + b.battery_pack))
+            })?;
+        // Unload ScrapMetal first when it makes up the bulk of output: prefer Smelter directly, then Warehouse
+        if rp.scrap_metal >= 5.0 && rp.scrap_metal >= rp.battery_pack {
+            let dest = bldgs
+                .iter()
+                .filter(|b| {
+                    b.faction == faction
+                        && b.kind == BuildingKind::Smelter
+                        && b.scrap_metal_free_space >= 5.0
+                })
+                .min_by(|a, b| {
+                    (a.is_paused as u8)
+                        .cmp(&(b.is_paused as u8))
+                        .then_with(|| (a.ore + a.scrap_metal).total_cmp(&(b.ore + b.scrap_metal)))
+                })
+                .map(|b| (b.entity, b.scrap_metal_free_space))
+                .or_else(|| {
+                    bldgs
+                        .iter()
+                        .filter(|b| {
+                            b.faction == faction
+                                && b.kind == BuildingKind::Warehouse
+                                && b.accepts_scrap_metal
+                                && b.free_space >= 5.0
+                        })
+                        .min_by(|a, b| rp.pos.distance(a.pos).total_cmp(&rp.pos.distance(b.pos)))
+                        .map(|b| (b.entity, b.free_space))
+                });
+            if let Some((dest_e, space)) = dest {
+                return Some(WorkerBehavior::TransportPickup {
+                    source: rp.entity,
+                    dest: dest_e,
+                    resource: ResourceKind::ScrapMetal,
+                    amount: rp.scrap_metal.min(space).min(45.0),
+                });
+            }
+        }
+        if rp.battery_pack >= 1.0 {
+            let dest = bldgs
+                .iter()
+                .filter(|b| {
+                    b.faction == faction
+                        && b.kind == BuildingKind::Factory
+                        && b.needs_battery_packs > 0.0
+                        && b.battery_pack < (b.needs_battery_packs * 4.0).max(6.0)
+                        && b.battery_pack_free_space >= 1.0
+                })
+                .min_by(|a, b| {
+                    (a.is_paused as u8)
+                        .cmp(&(b.is_paused as u8))
+                        .then_with(|| a.battery_pack.total_cmp(&b.battery_pack))
+                })
+                .map(|b| (b.entity, b.battery_pack_free_space))
+                .or_else(|| {
+                    bldgs
+                        .iter()
+                        .filter(|b| {
+                            b.faction == faction
+                                && b.kind == BuildingKind::Warehouse
+                                && b.accepts_battery_pack
+                                && b.free_space >= 1.0
+                        })
+                        .min_by(|a, b| rp.pos.distance(a.pos).total_cmp(&rp.pos.distance(b.pos)))
+                        .map(|b| (b.entity, b.free_space))
+                });
+            if let Some((dest_e, space)) = dest {
+                return Some(WorkerBehavior::TransportPickup {
+                    source: rp.entity,
+                    dest: dest_e,
+                    resource: ResourceKind::BatteryPack,
+                    amount: rp.battery_pack.min(space).min(45.0),
+                });
+            }
+        }
+        None
+    };
+
+    // 2. Urgent Smelter / RecyclingPlant unload when output is nearly full
     if let Some(job) = try_unload_smelter(40.0) {
         return Some(job);
     }
+    if let Some(job) = try_unload_recycling_plant(50.0) {
+        return Some(job);
+    }
 
-    // 3. Feed ACTIVE (unpaused) Armor Plate & Metal consumers (Factory, RepairStation)
+    // 3. Feed ACTIVE (unpaused) Battery Pack, Armor Plate & Metal consumers (Factory, RepairStation)
+    if let Some(job) = try_feed_battery_packs(false) {
+        return Some(job);
+    }
     if let Some(job) = try_feed_armor_plates(false) {
         return Some(job);
     }
@@ -2922,13 +3856,19 @@ fn pick_transport_job(
         return Some(job);
     }
 
-    // 4. Feed ACTIVE (unpaused) Smelters with Ore
+    // 4. Feed ACTIVE (unpaused) Smelters (ScrapMetal / Ore) and RecyclingPlants (Scrap)
     if let Some(job) = try_feed_smelter(false) {
         return Some(job);
     }
+    if let Some(job) = try_feed_recycling_plant(false) {
+        return Some(job);
+    }
 
-    // 4b. Routine Smelter unload -> Warehouse (once active consumers are fed)
+    // 4b. Routine Smelter & RecyclingPlant unload -> Warehouse (once active consumers are fed)
     if let Some(job) = try_unload_smelter(10.0) {
+        return Some(job);
+    }
+    if let Some(job) = try_unload_recycling_plant(10.0) {
         return Some(job);
     }
 
@@ -3031,6 +3971,9 @@ fn pick_transport_job(
     if let Some(job) = try_feed_hub(true) {
         return Some(job);
     }
+    if let Some(job) = try_feed_battery_packs(true) {
+        return Some(job);
+    }
     if let Some(job) = try_feed_armor_plates(true) {
         return Some(job);
     }
@@ -3038,6 +3981,9 @@ fn pick_transport_job(
         return Some(job);
     }
     if let Some(job) = try_feed_smelter(true) {
+        return Some(job);
+    }
+    if let Some(job) = try_feed_recycling_plant(true) {
         return Some(job);
     }
 
@@ -3271,15 +4217,24 @@ mod tests {
             max_health: 300.0,
             power_eff: 1.0,
             ore: 0.0,
+            scrap: 0.0,
+            scrap_metal: 0.0,
             metal,
             armor_plate: 0.0,
+            battery_pack: 0.0,
             free_space: metal_free,
             ore_free_space: metal_free,
+            scrap_free_space: metal_free,
+            scrap_metal_free_space: metal_free,
             metal_free_space: metal_free,
             armor_plate_free_space: 100.0,
+            battery_pack_free_space: 100.0,
             accepts_ore: true,
+            accepts_scrap: true,
+            accepts_scrap_metal: true,
             accepts_metal: true,
             accepts_armor_plate: true,
+            accepts_battery_pack: true,
             ammo_amounts: HashMap::new(),
             accepts_ammo: HashSet::new(),
             rejected_resources: Vec::new(),
@@ -3291,6 +4246,7 @@ mod tests {
                 None
             },
             needs_armor_plates: 0.0,
+            needs_battery_packs: 0.0,
             parking_free: false,
             parking_allowed: None,
         }
@@ -3303,6 +4259,7 @@ mod tests {
             pos: Vec2::ZERO,
             radius: 36.0,
             metal,
+            metal_incoming: 0.0,
             free_space: 300.0,
             queued_metal_needed,
             is_paused,
@@ -3562,6 +4519,7 @@ mod tests {
             pos: Vec2::new(40.0, 0.0), // very close to drone at (0, 0)
             radius: 36.0,
             metal: 100.0,
+            metal_incoming: 0.0,
             free_space: 500.0,
             queued_metal_needed: 0.0,
             is_paused: false,
@@ -3673,6 +4631,7 @@ mod tests {
             pos: Vec2::new(120.0, 0.0),
             radius: 36.0,
             metal: 100.0,
+            metal_incoming: 0.0,
             free_space: 500.0,
             queued_metal_needed: 0.0,
             is_paused: false,
