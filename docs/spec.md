@@ -1,0 +1,28 @@
+# Living Game Specification — `scifi-logistics`
+
+> Authoritative summary of currently implemented mechanics (superseding the original brainstorm in `design.txt`).
+
+## Core Loop
+- 2D top-down RTS prototype: **Blue (player)** vs. **Red (AI)**.
+- Both sides start with a **Hub Drone** in `Vehicle` mode carrying starting `Metal` and `LightAmmo`, plus a guaranteed nearby **Scrap Heap** inside initial vision, and mirrored random **Ore Deposits** and extra **Scrap Heaps** across the map.
+- Converting the Hub into `Building` mode is permanent, claims initial territory, provides emergency power/recharging/ammo, and unlocks FIFO worker production (`Constructor`, `Harvester`, `Miner`, `Transport`).
+- **Victory:** Opponent's Hub reaches `DamageTier::Heavy` (disabled) or is destroyed.
+
+## Resources
+- Raw: `Ore`, `Scrap`
+- Intermediate / Component: `ScrapMetal`, `Metal`, `ArmorPlate`, `BatteryPack`
+- Ammunition: `LightAmmo`, `HeavyAmmo`, `LightShell`, `HeavyShell`, `ExplodingShell` (active weapons currently use `LightAmmo`, `LightShell`, `ExplodingShell`).
+
+## Buildings
+- **Passive (no power required):** `Warehouse` (filterable), `SupplyCache` (small footprint, ammo + battery packs), `AmmoDepot` (hardened ammo storage/emitter), `ParkingStation` (filterable worker parking/power-down), `PowerPlant` (power producer with radius + load balancing across overlapping plants), `Trench` (direct/indirect cover for Light Combat drones; grid line-drawable).
+- **Powered:** `Smelter` (`Ore`/`ScrapMetal` -> `Metal`), `RecyclingPlant` (`Scrap` -> probabilistic `ScrapMetal` + `BatteryPack`), `Factory` (unified 3-section producer: `Drones`, `Ammo`, `Metals`/`ArmorPlate`, with smaller same-section and larger cross-section retooling downtime), `RechargeStation` (multi-target electric recharge), `RepairStation` (repairs disabled/damaged drones using `Metal`).
+- All buildings snap to the build grid with per-building `(grid_w, grid_h)` footprints; flush adjacent placement is allowed, overlapping resource nodes/buildings/deployed Hubs is blocked.
+
+## Drones
+- **Hub:** Vehicle -> Building mode, FIFO worker build queue.
+- **Workers:** `Constructor` (builds FIFO queued sites + demolishes with partial metal refund), `Harvester` (fast scrap harvesting, slow fallback ore mining), `Miner` (fast ore mining; optional manual ore assignment), `Transport` (streams resources between buildings/hubs/sites; optional manual building + Input/Output/Both assignment), `Recharge` (docks at Power Plant, charges multiple targets in radius while preserving return power), `Repair` (field repair of Minor/Moderate damage using Metal + Power, also repairs buildings), `Supply` (carries filterable ammo + Battery Packs to frontline combat units), `Hauler` (recovers disabled Small/Medium units to Repair Stations).
+- **Combat:** `LightCombat` (fast, uses `LightAmmo`, recharges power via `BatteryPack`s, occupies trenches, exerts territory), `HeavyCombat` (requires `ArmorPlate` to build, uses `LightShell`, can target structures), `Artillery` (long-range `ExplodingShell` with friendly-fire blast, sector fire + manual continuous fire toggle).
+
+## Frontline & Territory
+- Supports three formations (`Circle`, `Arc`, `Envelop`).
+- Light Combat drones hold perimeter slots, expand when surplus exists, auto-occupy nearby trenches, and perform coordinated sector retreats under overwhelming enemy pressure. Heavy and Artillery drones form echelons behind the frontline.

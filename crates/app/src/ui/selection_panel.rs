@@ -1,0 +1,880 @@
+use bevy::prelude::*;
+
+use sim::config::GameConfig;
+use sim::map::{compute_trench_line, overlaps_any_obstacle};
+use sim::territory::TerritoryState;
+use sim::types::*;
+
+use crate::PlayerControl;
+use crate::ui::hud::spawn_styled_button;
+use crate::ui::{
+    SelectionActionsRoot, SelectionBodyText, SelectionHeaderText, SelectionUiTracker, UiAction,
+};
+
+type PanelHubQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Transform,
+        &'static BodyRadius,
+        &'static Health,
+        &'static Power,
+        &'static Inventory,
+        &'static HubState,
+        &'static ProductionPaused,
+    ),
+    With<Drone>,
+>;
+
+type PanelBuildingQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Transform,
+        &'static BodyRadius,
+        &'static Building,
+        &'static Health,
+        &'static PowerStatus,
+        &'static Inventory,
+        Option<&'static FactoryState>,
+        Option<&'static ParkingStationState>,
+        Option<&'static DemolitionOrder>,
+        Option<&'static TrenchState>,
+        Option<&'static ProductionPaused>,
+    ),
+>;
+
+type PanelDroneQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Drone,
+        &'static Health,
+        &'static Power,
+        &'static Inventory,
+        Option<&'static CombatUnit>,
+        Option<&'static WorkerTask>,
+        Option<&'static TransportAssignment>,
+        Option<&'static MinerAssignment>,
+    ),
+    Without<HubState>,
+>;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_selection_panel(
+    mut commands: Commands,
+    time: Res<Time>,
+    cfg: Res<GameConfig>,
+    control: Res<PlayerControl>,
+    territory: Res<TerritoryState>,
+    mut tracker: ResMut<SelectionUiTracker>,
+    mut header_q: Query<&mut Text, (With<SelectionHeaderText>, Without<SelectionBodyText>)>,
+    mut body_q: Query<&mut Text, (With<SelectionBodyText>, Without<SelectionHeaderText>)>,
+    actions_root_q: Query<(Entity, Option<&Children>), With<SelectionActionsRoot>>,
+    hub_q: PanelHubQuery,
+    ores_q: Query<(&Transform, &OreDeposit)>,
+    scraps_q: Query<(&Transform, &ScrapHeap)>,
+    bldg_q: PanelBuildingQuery,
+    site_q: Query<(&Transform, &BodyRadius, &ConstructionSite)>,
+    drone_q: PanelDroneQuery,
+) {
+    let Ok(mut header) = header_q.single_mut() else {
+        return;
+    };
+    let Ok(mut body) = body_q.single_mut() else {
+        return;
+    };
+    let Ok((actions_root, children)) = actions_root_q.single() else {
+        return;
+    };
+
+    tracker.refresh_timer += time.delta_secs();
+    let sel = control.selected;
+
+    let hub_deploy_blocked = |sel_e: Entity, hpos: Vec2| -> bool {
+        let obstacles = ores_q
+            .iter()
+            .map(|(tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+            .chain(
+                scraps_q
+                    .iter()
+                    .map(|(tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+            )
+            .chain(
+                bldg_q
+                    .iter()
+                    .map(|(tf, br, _, _, _, _, _, _, _, _, _)| (tf.translation.truncate(), br.0)),
+            )
+            .chain(
+                site_q
+                    .iter()
+                    .map(|(tf, br, _)| (tf.translation.truncate(), br.0)),
+            )
+            .chain(hub_q.iter().filter_map(|(he, tf, br, _, _, _, hs, _)| {
+                if he != sel_e && hs.mode == HubMode::Building {
+                    Some((tf.translation.truncate(), br.0))
+                } else {
+                    None
+                }
+            }));
+        overlaps_any_obstacle(hpos, cfg.drones.hub.body_radius, obstacles)
+    };
+
+    let sig: u64 = match sel {
+        None => 0,
+        Some(e) => {
+            if let Ok((_, htf, _, _, _, _, hs, hp)) = hub_q.get(e) {
+                let blocked = hs.mode == HubMode::Vehicle
+                    && hub_deploy_blocked(e, htf.translation.truncate());
+                100 + (hs.mode as u64) * 10
+                    + (hs.build_queue.len() as u64) * 3
+                    + (blocked as u64) * 997
+                    + (hp.0 as u64) * 4099
+                    + (territory.blue_front.formation as u64) * 8191
+            } else if let Ok((_, _, b, _, _, inv, fac, park, demo, _, bp)) = bldg_q.get(e) {
+                let mut s = 1000 + b.kind as u64;
+                if let Some(f) = fac {
+                    let recipe_code: u64 = match f.selected {
+                        None => 0,
+                        Some(FactoryRecipe::Drone(dk)) => 100 + dk as u64,
+                        Some(FactoryRecipe::Ammo(rk)) => 200 + rk as u64,
+                        Some(FactoryRecipe::ArmorPlate) => 300,
+                    };
+                    s = s.wrapping_mul(31) ^ recipe_code;
+                }
+                if let Some(p) = park {
+                    let mask = DroneKind::WORKER_TYPES
+                        .iter()
+                        .enumerate()
+                        .fold(0u64, |acc, (i, k)| acc | ((p.accepts(*k) as u64) << i));
+                    s = s.wrapping_mul(31) ^ mask;
+                }
+                if matches!(
+                    b.kind,
+                    BuildingKind::Warehouse | BuildingKind::AmmoDepot | BuildingKind::SupplyCache
+                ) {
+                    let mask = ResourceKind::ALL
+                        .iter()
+                        .enumerate()
+                        .fold(0u64, |acc, (i, r)| acc | ((inv.accepts(*r) as u64) << i));
+                    s = s.wrapping_mul(31) ^ mask;
+                }
+                if demo.is_some() {
+                    s ^= 0xDEAD;
+                }
+                if bp.is_some_and(|p| p.0) {
+                    s ^= 0xBEEF;
+                }
+                s
+            } else if site_q.get(e).is_ok() {
+                2000
+            } else if let Ok((d, _, _, inv, c, _, assign, miner_assign)) = drone_q.get(e) {
+                let mut s = 3000 + d.kind as u64;
+                if d.kind == DroneKind::Supply {
+                    let mask = ResourceKind::ACTIVE_SUPPLY_TYPES
+                        .iter()
+                        .enumerate()
+                        .fold(0u64, |acc, (i, r)| acc | ((inv.accepts(*r) as u64) << i));
+                    s = s.wrapping_mul(31) ^ mask;
+                }
+                if let Some(cu) = c {
+                    s = s.wrapping_mul(31) ^ (cu.continuous_fire as u64);
+                }
+                if let Some(a) = assign {
+                    s = s.wrapping_mul(31) ^ (a.building.to_bits() ^ ((a.focus as u64) << 40));
+                }
+                if let Some(ma) = miner_assign {
+                    s = s.wrapping_mul(31) ^ ma.ore_deposit.to_bits();
+                }
+                if control.assigning_transport == Some(e) {
+                    s ^= 0xCAFE;
+                }
+                if control.assigning_miner == Some(e) {
+                    s ^= 0xF00D;
+                }
+                s
+            } else if ores_q.get(e).is_ok() {
+                4000
+            } else {
+                0
+            }
+        }
+    };
+
+    let needs_button_rebuild = tracker.last_selected != sel || tracker.last_signature != sig;
+    if !needs_button_rebuild && tracker.refresh_timer < 0.15 {
+        return;
+    }
+    tracker.refresh_timer = 0.0;
+
+    if needs_button_rebuild {
+        tracker.last_selected = sel;
+        tracker.last_signature = sig;
+        if let Some(kids) = children {
+            for kid in kids.iter() {
+                commands.entity(kid).try_despawn();
+            }
+        }
+    }
+
+    let Some(entity) = sel else {
+        if let Some(kind) = control.placing {
+            header.0 = format!("Placing: {}", kind.label());
+            if kind == BuildingKind::Trench {
+                if let (Some(start), Some(cur)) = (control.trench_start, control.cursor_world) {
+                    let cells = compute_trench_line(start, cur, &cfg);
+                    let cost = cells.len() as f32 * cfg.buildings.trench.metal_cost;
+                    body.0 = format!(
+                        "Extending trench: {} segments ({:.0}m total)\nMove cursor to extend.\nLeft-click to finalize | Right-click to cancel.",
+                        cells.len(),
+                        cost
+                    );
+                } else {
+                    body.0 = "Left-click to start trench on grid.\nMove cursor to extend, then left-click to finalize.\nRight-click or Esc to cancel.".into();
+                }
+            } else {
+                body.0 = format!(
+                    "Cost: {:.0} Metal (grid-snapped)\nLeft-click to place (Shift: multi).\nRight-click or Esc to cancel.",
+                    kind.stats(&cfg).metal_cost
+                );
+            }
+        } else {
+            header.0 = "No Selection".into();
+            body.0 = "Click Blue Hub, building, Supply Drone, or Artillery.\nRight-click to move Hub (Vehicle mode).\nKeys 1-9, -: Structures | Key 0: Trench (Left-click draw).".into();
+        }
+        return;
+    };
+
+    // Hub Drone
+    if let Ok((_, htf, _, health, power, inv, hub, hub_paused)) = hub_q.get(entity) {
+        let deploy_blocked =
+            hub.mode == HubMode::Vehicle && hub_deploy_blocked(entity, htf.translation.truncate());
+        let mode_str = match hub.mode {
+            HubMode::Vehicle => "Vehicle Mode",
+            HubMode::Building => {
+                if hub_paused.0 {
+                    "Building Mode - PAUSED"
+                } else {
+                    "Building Mode"
+                }
+            }
+        };
+        header.0 = format!("Hub Drone ({})", mode_str);
+        let mut lines = format!(
+            "HP: {:.0}/{:.0} ({})\nPower: {:.0}/{:.0}\nMetal: {:.0} | Light Ammo: {:.0}\nStorage: {:.0}/{:.0}",
+            health.current,
+            health.max,
+            health.tier(&cfg.health).label(),
+            power.current,
+            power.max,
+            inv.amount(ResourceKind::Metal),
+            inv.amount(ResourceKind::LightAmmo),
+            inv.total(),
+            inv.capacity,
+        );
+        if deploy_blocked {
+            lines.push_str("\nCannot deploy: Area obstructed");
+        }
+        if hub.mode == HubMode::Building {
+            lines.push_str(&format!(
+                "\nFormation: {}",
+                territory.blue_front.formation.label()
+            ));
+            if let Some(&front) = hub.build_queue.front() {
+                let total_t =
+                    (front.stats(&cfg).build_time * cfg.drones.hub.hub_build_time_mult).max(0.1);
+                let pct = (hub.production_progress / total_t * 100.0).min(100.0);
+                lines.push_str(&format!(
+                    "\nBuilding: {} ({:.0}%) | Queued: {}",
+                    front.label(),
+                    pct,
+                    hub.build_queue.len(),
+                ));
+            } else {
+                lines.push_str("\nQueue: Idle (click below to queue)");
+            }
+        }
+        body.0 = lines;
+        if needs_button_rebuild {
+            commands
+                .entity(actions_root)
+                .with_children(|a| match hub.mode {
+                    HubMode::Vehicle => {
+                        if deploy_blocked {
+                            spawn_styled_button(a, "Deploy Blocked", UiAction::DeployHub, false);
+                        } else {
+                            spawn_styled_button(
+                                a,
+                                "Deploy to Building Mode",
+                                UiAction::DeployHub,
+                                true,
+                            );
+                        }
+                    }
+                    HubMode::Building => {
+                        for &dk in &DroneKind::HUB_BUILDABLE {
+                            let cost = dk.stats(&cfg).metal_cost as i32;
+                            let lbl = format!("+ {} ({}m)", dk.label(), cost);
+                            spawn_styled_button(a, &lbl, UiAction::QueueHubDrone(dk), false);
+                        }
+                        if !hub.build_queue.is_empty() {
+                            spawn_styled_button(a, "Cancel Last", UiAction::CancelHubLast, false);
+                            spawn_styled_button(a, "Clear Queue", UiAction::ClearHubQueue, false);
+                        }
+                        let pause_lbl = if hub_paused.0 {
+                            "Resume Production"
+                        } else {
+                            "Pause Production"
+                        };
+                        spawn_styled_button(
+                            a,
+                            pause_lbl,
+                            UiAction::ToggleBuildingPause,
+                            hub_paused.0,
+                        );
+                        // Perimeter Formation section
+                        a.spawn((
+                            Node {
+                                width: Val::Percent(100.0),
+                                margin: UiRect::top(Val::Px(4.0)),
+                                ..default()
+                            },
+                            Text::new("Perimeter Formation:"),
+                            TextFont {
+                                font_size: FontSize::Px(11.5),
+                                ..default()
+                            },
+                            TextColor(Color::srgb(0.68, 0.82, 0.96)),
+                        ));
+                        for &fmt in &PerimeterFormation::ALL {
+                            spawn_styled_button(
+                                a,
+                                fmt.label(),
+                                UiAction::SetPerimeterFormation(fmt),
+                                territory.blue_front.formation == fmt,
+                            );
+                        }
+                    }
+                });
+        }
+        return;
+    }
+
+    // Completed Building
+    if let Ok((_, _, bldg, health, pstatus, inv, fac, park, demo, trench, prod_paused)) =
+        bldg_q.get(entity)
+    {
+        header.0 = if prod_paused.is_some_and(|p| p.0) {
+            format!("{} [PAUSED]", bldg.kind.label())
+        } else {
+            bldg.kind.label().to_string()
+        };
+        let mut lines = format!(
+            "HP: {:.0}/{:.0} ({})\nPower Eff: {:.0}%",
+            health.current,
+            health.max,
+            health.tier(&cfg.health).label(),
+            pstatus.efficiency * 100.0,
+        );
+        if let (Some(in_cap), Some(out_cap)) = (inv.input_cap, inv.output_cap) {
+            let in_used = inv.input_used();
+            let out_used = inv.output_used();
+            let in_label = inv
+                .input_kinds_iter()
+                .map(|k| k.label())
+                .collect::<Vec<_>>()
+                .join("/");
+            lines.push_str(&format!(
+                "\nInput ({}): {:.0}/{:.0} | Output/Sec: {:.0}/{:.0}",
+                in_label, in_used, in_cap, out_used, out_cap,
+            ));
+            let batch_out = match bldg.kind {
+                BuildingKind::Smelter => Some(cfg.buildings.smelter.metal_per_batch),
+                BuildingKind::RecyclingPlant => Some(
+                    cfg.buildings.recycling_plant.scrap_per_batch.max(1.0)
+                        * ((if cfg.buildings.recycling_plant.scrap_metal_chance > 0.0 {
+                            1.0
+                        } else {
+                            0.0
+                        }) + (if cfg.buildings.recycling_plant.battery_pack_chance > 0.0 {
+                            1.0
+                        } else {
+                            0.0
+                        })),
+                ),
+                BuildingKind::Factory => match fac.and_then(|f| f.active) {
+                    Some(FactoryRecipe::Ammo(_)) => Some(cfg.buildings.factory.ammo_per_batch),
+                    Some(FactoryRecipe::ArmorPlate) => {
+                        Some(cfg.buildings.factory.armor_plate_per_batch)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(bo) = batch_out
+                && out_cap - out_used < bo
+            {
+                lines.push_str("\nOutput FULL (production paused)");
+            }
+            for &rk in &ResourceKind::ALL {
+                if inv.input_kind_count() == 1 && inv.is_input_kind(rk) {
+                    continue;
+                }
+                let amt = inv.amount(rk);
+                if amt > 0.1 {
+                    lines.push_str(&format!(" | {}: {:.0}", rk.label(), amt));
+                }
+            }
+        } else if inv.capacity > 0.0 {
+            lines.push_str(&format!(
+                "\nStorage: {:.0}/{:.0}",
+                inv.total(),
+                inv.capacity
+            ));
+            for &rk in &ResourceKind::ALL {
+                let amt = inv.amount(rk);
+                if amt > 0.1 {
+                    lines.push_str(&format!(" | {}: {:.0}", rk.label(), amt));
+                }
+            }
+        }
+        if let Some(f) = fac {
+            if f.switch_timer > 0.0 {
+                let target_lbl = f
+                    .selected
+                    .map(|r| format!("{} ({})", r.label(), r.section().label()))
+                    .unwrap_or_else(|| "Idle".to_string());
+                lines.push_str(&format!(
+                    "\nRetooling -> {}: {:.1}s",
+                    target_lbl, f.switch_timer
+                ));
+            } else if let Some(act) = f.active {
+                let total_t = match act {
+                    FactoryRecipe::Drone(dk) => dk.stats(&cfg).build_time.max(0.1),
+                    FactoryRecipe::Ammo(_) => cfg.buildings.factory.production_time.max(0.1),
+                    FactoryRecipe::ArmorPlate => cfg.buildings.factory.armor_plate_time.max(0.1),
+                };
+                lines.push_str(&format!(
+                    "\n[{}] {}: {:.0}%",
+                    act.section().label(),
+                    act.label(),
+                    (f.progress / total_t * 100.0).min(100.0)
+                ));
+                let plate_req = act.armor_plate_input_needed(&cfg);
+                let bat_req = act.battery_pack_input_needed(&cfg);
+                if plate_req > 0.0 || bat_req > 0.0 {
+                    let m_cost = match act {
+                        FactoryRecipe::Drone(dk) => dk.stats(&cfg).metal_cost,
+                        _ => 0.0,
+                    };
+                    if plate_req > 0.0 && bat_req > 0.0 {
+                        lines.push_str(&format!(
+                            "\nRequires: {:.0}m + {:.0}p (have {:.0}) + {:.0}b (have {:.0})",
+                            m_cost,
+                            plate_req,
+                            inv.amount(ResourceKind::ArmorPlate),
+                            bat_req,
+                            inv.amount(ResourceKind::BatteryPack)
+                        ));
+                    } else if plate_req > 0.0 {
+                        lines.push_str(&format!(
+                            "\nRequires: {:.0}m + {:.0} Armor Plates (have {:.0})",
+                            m_cost,
+                            plate_req,
+                            inv.amount(ResourceKind::ArmorPlate)
+                        ));
+                    } else {
+                        lines.push_str(&format!(
+                            "\nRequires: {:.0}m + {:.0} Battery Pack (have {:.0})",
+                            m_cost,
+                            bat_req,
+                            inv.amount(ResourceKind::BatteryPack)
+                        ));
+                    }
+                }
+            } else {
+                lines.push_str("\nIdle (select a recipe below)");
+            }
+        }
+        if let Some(p) = park {
+            lines.push_str(&format!(
+                "\nParked: {}/{}",
+                p.parked.len(),
+                cfg.buildings.parking_station.parking_capacity
+            ));
+        }
+        if let Some(t) = trench {
+            lines.push_str(&format!(
+                "\nOccupants: {}/{}",
+                t.occupants.len(),
+                cfg.buildings.trench.max_occupancy
+            ));
+        }
+        if let Some(dm) = demo {
+            lines.push_str(&format!(
+                "\nDEMOLISHING: {:.0}%",
+                (dm.progress / dm.duration.max(0.1) * 100.0).min(100.0)
+            ));
+        }
+        body.0 = lines;
+
+        if needs_button_rebuild {
+            commands.entity(actions_root).with_children(|a| {
+                if let Some(f) = fac {
+                    let spawn_section_hdr =
+                        |parent: &mut ChildSpawnerCommands, title: &str, color: Color| {
+                            parent.spawn((
+                                Node {
+                                    width: Val::Percent(100.0),
+                                    margin: UiRect::top(Val::Px(4.0)),
+                                    ..default()
+                                },
+                                Text::new(title.to_string()),
+                                TextFont {
+                                    font_size: FontSize::Px(11.5),
+                                    ..default()
+                                },
+                                TextColor(color),
+                            ));
+                        };
+
+                    // Section 1: Drones
+                    spawn_section_hdr(a, "Drones:", Color::srgb(0.62, 0.84, 1.0));
+                    for &dk in &DroneKind::FACTORY_BUILDABLE {
+                        let dstats = dk.stats(&cfg);
+                        let lbl = if dstats.armor_plate_cost > 0.0 && dstats.battery_pack_cost > 0.0
+                        {
+                            format!(
+                                "{} ({}m+{}p+{}b)",
+                                dk.label(),
+                                dstats.metal_cost as i32,
+                                dstats.armor_plate_cost as i32,
+                                dstats.battery_pack_cost as i32
+                            )
+                        } else if dstats.armor_plate_cost > 0.0 {
+                            format!(
+                                "{} ({}m+{}p)",
+                                dk.label(),
+                                dstats.metal_cost as i32,
+                                dstats.armor_plate_cost as i32
+                            )
+                        } else if dstats.battery_pack_cost > 0.0 {
+                            format!(
+                                "{} ({}m+{}b)",
+                                dk.label(),
+                                dstats.metal_cost as i32,
+                                dstats.battery_pack_cost as i32
+                            )
+                        } else {
+                            format!("{} ({}m)", dk.label(), dstats.metal_cost as i32)
+                        };
+                        let recipe = FactoryRecipe::Drone(dk);
+                        spawn_styled_button(
+                            a,
+                            &lbl,
+                            UiAction::SetFactoryRecipe(Some(recipe)),
+                            f.selected == Some(recipe),
+                        );
+                    }
+
+                    // Section 2: Ammo
+                    spawn_section_hdr(a, "Ammo:", Color::srgb(1.0, 0.78, 0.42));
+                    for &ak in &ResourceKind::AMMO_TYPES {
+                        let recipe = FactoryRecipe::Ammo(ak);
+                        spawn_styled_button(
+                            a,
+                            ak.label(),
+                            UiAction::SetFactoryRecipe(Some(recipe)),
+                            f.selected == Some(recipe),
+                        );
+                    }
+
+                    // Section 3: Metals
+                    spawn_section_hdr(a, "Metals:", Color::srgb(0.78, 0.86, 0.92));
+                    spawn_styled_button(
+                        a,
+                        ResourceKind::ArmorPlate.label(),
+                        UiAction::SetFactoryRecipe(Some(FactoryRecipe::ArmorPlate)),
+                        f.selected == Some(FactoryRecipe::ArmorPlate),
+                    );
+                    spawn_styled_button(
+                        a,
+                        "Idle",
+                        UiAction::SetFactoryRecipe(None),
+                        f.selected.is_none(),
+                    );
+                }
+                if let Some(pp) = prod_paused {
+                    let lbl = if pp.0 {
+                        "Resume Production"
+                    } else {
+                        "Pause Production"
+                    };
+                    spawn_styled_button(a, lbl, UiAction::ToggleBuildingPause, pp.0);
+                }
+                if bldg.kind == BuildingKind::Warehouse {
+                    for &rk in &[
+                        ResourceKind::Ore,
+                        ResourceKind::Scrap,
+                        ResourceKind::ScrapMetal,
+                        ResourceKind::Metal,
+                        ResourceKind::ArmorPlate,
+                        ResourceKind::BatteryPack,
+                        ResourceKind::LightAmmo,
+                        ResourceKind::LightShell,
+                        ResourceKind::ExplodingShell,
+                    ] {
+                        spawn_styled_button(
+                            a,
+                            rk.label(),
+                            UiAction::ToggleWarehouseFilter(rk),
+                            inv.accepts(rk),
+                        );
+                    }
+                }
+                if bldg.kind == BuildingKind::AmmoDepot {
+                    for &ak in &ResourceKind::AMMO_TYPES {
+                        spawn_styled_button(
+                            a,
+                            ak.label(),
+                            UiAction::ToggleAmmoDepotFilter(ak),
+                            inv.accepts(ak),
+                        );
+                    }
+                }
+                if bldg.kind == BuildingKind::SupplyCache {
+                    for &rk in &ResourceKind::SUPPLY_CACHE_TYPES {
+                        spawn_styled_button(
+                            a,
+                            rk.label(),
+                            UiAction::ToggleSupplyCacheFilter(rk),
+                            inv.accepts(rk),
+                        );
+                    }
+                }
+                if let Some(p) = park {
+                    for &wk in &DroneKind::WORKER_TYPES {
+                        spawn_styled_button(
+                            a,
+                            wk.label(),
+                            UiAction::ToggleParkingFilter(wk),
+                            p.accepts(wk),
+                        );
+                    }
+                }
+                if demo.is_none() {
+                    spawn_styled_button(a, "Queue Demolition", UiAction::QueueDemolition, false);
+                }
+            });
+        }
+        return;
+    }
+
+    // Queued Construction Site
+    if let Ok((_, _, site)) = site_q.get(entity) {
+        header.0 = format!("Queued: {}", site.kind.label());
+        body.0 = format!(
+            "Queue #: {}\nMetal: {:.0}/{:.0}\nBuild: {:.0}%",
+            site.queue_order + 1,
+            site.metal_delivered,
+            site.metal_required,
+            (site.work_done / site.work_required.max(0.1) * 100.0).min(100.0),
+        );
+        if needs_button_rebuild {
+            commands.entity(actions_root).with_children(|a| {
+                spawn_styled_button(a, "Cancel Construction", UiAction::CancelConstruction, true);
+            });
+        }
+        return;
+    }
+
+    // Ore Deposit
+    if let Ok((_, ore)) = ores_q.get(entity) {
+        let rem = sanitize_non_neg(ore.remaining);
+        let pct = (rem / ore.max_ore.max(1.0) * 100.0).clamp(0.0, 100.0);
+        header.0 = "Ore Deposit".into();
+        body.0 = format!("Ore Remaining: {:.0}/{:.0} ({:.0}%)", rem, ore.max_ore, pct);
+        return;
+    }
+
+    // Scrap Heap
+    if let Ok((_, scrap)) = scraps_q.get(entity) {
+        let rem = sanitize_non_neg(scrap.remaining);
+        let pct = (rem / scrap.max_scrap.max(1.0) * 100.0).clamp(0.0, 100.0);
+        header.0 = "Scrap Heap".into();
+        body.0 = format!(
+            "Scrap Remaining: {:.0}/{:.0} ({:.0}%)",
+            rem, scrap.max_scrap, pct
+        );
+        return;
+    }
+
+    // Other Drone (Ammo Drone, Artillery, Combat, Workers)
+    if let Ok((drone, health, power, inv, combat, worker, assign, miner_assign)) =
+        drone_q.get(entity)
+    {
+        header.0 = drone.kind.label().to_string();
+        let mut lines = format!(
+            "HP: {:.0}/{:.0} ({})\nPower: {:.0}/{:.0}{}",
+            health.current,
+            health.max,
+            health.tier(&cfg.health).label(),
+            power.current,
+            power.max,
+            if power.is_offline() { " [OFFLINE]" } else { "" }
+        );
+        if drone.kind.uses_battery_packs() {
+            lines.push_str("\nPower Source: Battery Pack (1 = 100%)");
+        }
+        if let Some(c) = combat {
+            lines.push_str(&format!(
+                "\n{}: {:.0}/{:.0}{}",
+                c.ammo_kind.label(),
+                c.ammo,
+                c.max_ammo,
+                if c.trench.is_some() {
+                    " [ENTRENCHED]"
+                } else {
+                    ""
+                }
+            ));
+        }
+        if inv.capacity > 0.0 && combat.is_none() {
+            lines.push_str(&format!("\nCargo: {:.0}/{:.0}", inv.total(), inv.capacity));
+            for &rk in &ResourceKind::ALL {
+                let amt = inv.amount(rk);
+                if amt > 0.1 {
+                    lines.push_str(&format!(" | {}: {:.0}", rk.label(), amt));
+                }
+            }
+        }
+        if drone.kind == DroneKind::Transport {
+            if let Some(a) = assign {
+                let target_name = if let Ok((_, _, b, ..)) = bldg_q.get(a.building) {
+                    b.kind.label().to_string()
+                } else if hub_q.get(a.building).is_ok() {
+                    "Hub Drone".to_string()
+                } else if let Ok((_, _, site)) = site_q.get(a.building) {
+                    format!("Queued: {}", site.kind.label())
+                } else {
+                    "Unknown".to_string()
+                };
+                lines.push_str(&format!(
+                    "\nAssigned: {} ({})",
+                    target_name,
+                    a.focus.label()
+                ));
+            } else {
+                lines.push_str("\nAssigned: Auto (All Jobs)");
+            }
+        }
+        if drone.kind == DroneKind::Miner || drone.kind == DroneKind::Harvester {
+            if let Some(ma) = miner_assign {
+                if let Ok((_, ore)) = ores_q.get(ma.ore_deposit) {
+                    lines.push_str(&format!(
+                        "\nAssigned: Ore Deposit ({:.0} rem)",
+                        ore.remaining
+                    ));
+                } else if let Ok((_, scrap)) = scraps_q.get(ma.ore_deposit) {
+                    lines.push_str(&format!(
+                        "\nAssigned: Scrap Heap ({:.0} rem)",
+                        scrap.remaining
+                    ));
+                } else {
+                    lines.push_str("\nAssigned: Node (Depleted)");
+                }
+            } else if drone.kind == DroneKind::Harvester {
+                lines.push_str("\nAssigned: Auto (Nearest Scrap / Ore)");
+            } else {
+                lines.push_str("\nAssigned: Auto (Nearest Ore)");
+            }
+        }
+        if let Some(wt) = worker {
+            lines.push_str(&format!("\nTask: {:?}", wt.state));
+        }
+        body.0 = lines;
+
+        if needs_button_rebuild {
+            commands.entity(actions_root).with_children(|a| {
+                if drone.kind == DroneKind::Transport {
+                    let picking = control.assigning_transport == Some(entity);
+                    let lbl = if picking {
+                        "Click Building..."
+                    } else {
+                        "Assign Building"
+                    };
+                    spawn_styled_button(a, lbl, UiAction::StartAssignTransport, picking);
+                    if let Some(asgn) = assign {
+                        for focus in [
+                            TransportFocus::Input,
+                            TransportFocus::Output,
+                            TransportFocus::Both,
+                        ] {
+                            spawn_styled_button(
+                                a,
+                                focus.label(),
+                                UiAction::SetTransportFocus(focus),
+                                asgn.focus == focus,
+                            );
+                        }
+                        spawn_styled_button(
+                            a,
+                            "Clear Assignment",
+                            UiAction::ClearTransportAssignment,
+                            false,
+                        );
+                    }
+                }
+                if drone.kind == DroneKind::Miner || drone.kind == DroneKind::Harvester {
+                    let picking = control.assigning_miner == Some(entity);
+                    let lbl = if drone.kind == DroneKind::Harvester {
+                        if picking {
+                            "Click Scrap/Ore..."
+                        } else {
+                            "Assign Scrap/Ore"
+                        }
+                    } else if picking {
+                        "Click Ore Deposit..."
+                    } else {
+                        "Assign Ore Deposit"
+                    };
+                    spawn_styled_button(a, lbl, UiAction::StartAssignMiner, picking);
+                    if miner_assign.is_some() {
+                        spawn_styled_button(
+                            a,
+                            "Clear Assignment",
+                            UiAction::ClearMinerAssignment,
+                            false,
+                        );
+                    }
+                }
+                if drone.kind == DroneKind::Supply {
+                    for &rk in &ResourceKind::ACTIVE_SUPPLY_TYPES {
+                        spawn_styled_button(
+                            a,
+                            rk.label(),
+                            UiAction::ToggleSupplyDroneFilter(rk),
+                            inv.accepts(rk),
+                        );
+                    }
+                }
+                if drone.kind == DroneKind::Artillery
+                    && let Some(c) = combat
+                {
+                    let lbl = if c.continuous_fire {
+                        "Continuous Fire: ON"
+                    } else {
+                        "Continuous Fire: OFF"
+                    };
+                    spawn_styled_button(
+                        a,
+                        lbl,
+                        UiAction::ToggleArtilleryContinuous,
+                        c.continuous_fire,
+                    );
+                }
+            });
+        }
+    }
+}

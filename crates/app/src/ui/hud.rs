@@ -1,0 +1,403 @@
+use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
+use bevy::picking::hover::Hovered;
+use bevy::prelude::*;
+
+use sim::config::GameConfig;
+use sim::core::MatchClock;
+use sim::fog::FogOfWar;
+use sim::power::PowerSummary;
+use sim::types::*;
+
+use crate::PlayerControl;
+use crate::ui::{
+    BuildToolbarLabel, ButtonBaseColor, PendingUiActions, SelectionActionsRoot, SelectionBodyText,
+    SelectionHeaderText, SelectionPanelRoot, TopHudText, UiAction, VictoryBannerRoot,
+    VictoryBannerText,
+};
+
+pub(crate) fn poll_ui_button_clicks(
+    mouse: Res<ButtonInput<MouseButton>>,
+    btn_q: Query<(&Hovered, &UiAction)>,
+    mut pending: ResMut<PendingUiActions>,
+) {
+    if !mouse.just_pressed(MouseButton::Left) {
+        return;
+    }
+    for (hovered, action) in btn_q.iter() {
+        if hovered.get() {
+            pending.queue.push(action.clone());
+        }
+    }
+}
+
+pub(crate) fn setup_hud_ui(mut commands: Commands, cfg: Res<GameConfig>) {
+    // 1. Top HUD Bar
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(8.0),
+                left: Val::Px(8.0),
+                right: Val::Px(8.0),
+                padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+                column_gap: Val::Px(10.0),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                ..default()
+            },
+            Hovered::default(),
+            BackgroundColor(Color::srgba(0.08, 0.10, 0.14, 0.88)),
+        ))
+        .with_children(|parent| {
+            parent.spawn((
+                TopHudText,
+                Text::new("Loading..."),
+                TextFont {
+                    font_size: FontSize::Px(13.0),
+                    ..default()
+                },
+                TextColor(Color::srgb(0.92, 0.95, 1.0)),
+            ));
+
+            parent
+                .spawn(Node {
+                    column_gap: Val::Px(6.0),
+                    align_items: AlignItems::Center,
+                    ..default()
+                })
+                .with_children(|btns| {
+                    spawn_small_button(btns, "Pause [Space]", UiAction::TogglePause);
+                    spawn_small_button(btns, "Speed [Tab]", UiAction::CycleSpeed);
+                    spawn_small_button(btns, "FoW [F]", UiAction::ToggleFogDebug);
+                    spawn_small_button(btns, "Restart", UiAction::RestartMatch);
+                });
+        });
+
+    // 2. Bottom-Left Build Toolbar
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                bottom: Val::Px(8.0),
+                left: Val::Px(8.0),
+                max_width: Val::Px(640.0),
+                flex_wrap: FlexWrap::Wrap,
+                row_gap: Val::Px(4.0),
+                column_gap: Val::Px(4.0),
+                padding: UiRect::all(Val::Px(6.0)),
+                ..default()
+            },
+            Hovered::default(),
+            BackgroundColor(Color::srgba(0.08, 0.10, 0.14, 0.88)),
+        ))
+        .with_children(|bar| {
+            let hotkeys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-"];
+            for (idx, &kind) in BuildingKind::ALL.iter().enumerate() {
+                let hotkey = hotkeys.get(idx).copied().unwrap_or("?");
+                let cost = kind.stats(&cfg).metal_cost as i32;
+                let label = format!("[{}] {} ({}m)", hotkey, kind.short_tag(), cost);
+                let bg = Color::srgb(0.18, 0.22, 0.30);
+                bar.spawn((
+                    UiAction::SelectBuild(kind),
+                    ButtonBaseColor(bg),
+                    Hovered::default(),
+                    Node {
+                        padding: UiRect::axes(Val::Px(7.0), Val::Px(4.0)),
+                        ..default()
+                    },
+                    BackgroundColor(bg),
+                ))
+                .with_children(|b| {
+                    b.spawn((
+                        BuildToolbarLabel { hotkey, kind },
+                        Text::new(label),
+                        TextFont {
+                            font_size: FontSize::Px(11.5),
+                            ..default()
+                        },
+                        TextColor(Color::WHITE),
+                    ));
+                });
+            }
+            spawn_small_button(bar, "[Esc] Cancel", UiAction::CancelPlacement);
+        });
+
+    // 3. Bottom-Right Context Selection Panel
+    commands
+        .spawn((
+            SelectionPanelRoot,
+            Node {
+                position_type: PositionType::Absolute,
+                bottom: Val::Px(8.0),
+                right: Val::Px(8.0),
+                width: Val::Px(310.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(6.0),
+                padding: UiRect::all(Val::Px(10.0)),
+                ..default()
+            },
+            Hovered::default(),
+            BackgroundColor(Color::srgba(0.08, 0.10, 0.14, 0.90)),
+        ))
+        .with_children(|panel| {
+            panel.spawn((
+                SelectionHeaderText,
+                Text::new("No Selection"),
+                TextFont {
+                    font_size: FontSize::Px(15.0),
+                    ..default()
+                },
+                TextColor(Color::srgb(0.55, 0.82, 1.0)),
+            ));
+            panel.spawn((
+                SelectionBodyText,
+                Text::new(
+                    "Click your Blue Hub to move or deploy.\nWASD/Arrows: Pan | Scroll: Zoom",
+                ),
+                TextFont {
+                    font_size: FontSize::Px(12.0),
+                    ..default()
+                },
+                TextColor(Color::srgb(0.86, 0.89, 0.94)),
+            ));
+            panel.spawn((
+                SelectionActionsRoot,
+                Node {
+                    flex_wrap: FlexWrap::Wrap,
+                    row_gap: Val::Px(4.0),
+                    column_gap: Val::Px(4.0),
+                    ..default()
+                },
+            ));
+        });
+
+    // 4. Victory / Defeat Overlay (hidden while playing)
+    commands
+        .spawn((
+            VictoryBannerRoot,
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Percent(38.0),
+                left: Val::Percent(35.0),
+                width: Val::Percent(30.0),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                row_gap: Val::Px(12.0),
+                padding: UiRect::all(Val::Px(20.0)),
+                display: Display::None,
+                ..default()
+            },
+            Hovered::default(),
+            BackgroundColor(Color::srgba(0.06, 0.08, 0.12, 0.94)),
+        ))
+        .with_children(|banner| {
+            banner.spawn((
+                VictoryBannerText,
+                Text::new("VICTORY"),
+                TextFont {
+                    font_size: FontSize::Px(28.0),
+                    ..default()
+                },
+                TextColor(Color::srgb(1.0, 0.92, 0.35)),
+            ));
+            spawn_small_button(banner, "Play Again", UiAction::RestartMatch);
+        });
+}
+
+pub(crate) fn spawn_small_button(parent: &mut ChildSpawnerCommands, label: &str, action: UiAction) {
+    spawn_styled_button(parent, label, action, false);
+}
+
+pub(crate) fn spawn_styled_button(
+    parent: &mut ChildSpawnerCommands,
+    label: &str,
+    action: UiAction,
+    active: bool,
+) {
+    let bg = if active {
+        Color::srgb(0.22, 0.52, 0.84)
+    } else {
+        Color::srgb(0.18, 0.22, 0.30)
+    };
+    parent
+        .spawn((
+            action,
+            ButtonBaseColor(bg),
+            Hovered::default(),
+            Node {
+                padding: UiRect::axes(Val::Px(7.0), Val::Px(4.0)),
+                ..default()
+            },
+            BackgroundColor(bg),
+        ))
+        .with_children(|b| {
+            b.spawn((
+                Text::new(label.to_string()),
+                TextFont {
+                    font_size: FontSize::Px(11.5),
+                    ..default()
+                },
+                TextColor(Color::WHITE),
+            ));
+        });
+}
+
+pub(crate) fn update_pointer_over_ui(
+    hovered_q: Query<&Hovered, With<Node>>,
+    mut control: ResMut<PlayerControl>,
+) {
+    control.pointer_over_ui = hovered_q.iter().any(|h| h.get());
+}
+
+pub(crate) fn highlight_hovered_buttons(
+    mut btn_q: Query<(&Hovered, &ButtonBaseColor, &mut BackgroundColor), Changed<Hovered>>,
+) {
+    for (hovered, base, mut bg) in btn_q.iter_mut() {
+        if hovered.get() {
+            let srgba = base.0.to_srgba();
+            bg.0 = Color::srgb(
+                (srgba.red + 0.14).min(1.0),
+                (srgba.green + 0.14).min(1.0),
+                (srgba.blue + 0.14).min(1.0),
+            );
+        } else {
+            bg.0 = base.0;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_top_hud_text(
+    sim: Res<SimSpeed>,
+    clock: Res<MatchClock>,
+    fog: Res<FogOfWar>,
+    power: Res<PowerSummary>,
+    control: Res<PlayerControl>,
+    diagnostics: Option<Res<DiagnosticsStore>>,
+    mut text_q: Query<&mut Text, With<TopHudText>>,
+    inv_q: Query<(&Faction, &Inventory)>,
+    drones_q: Query<(&Faction, &Drone, &Health)>,
+) {
+    let Ok(mut text) = text_q.single_mut() else {
+        return;
+    };
+
+    let mut ore = 0.0;
+    let mut scrap = 0.0;
+    let mut metal = 0.0;
+    let mut plates = 0.0;
+    let mut batteries = 0.0;
+    let mut l_ammo = 0.0;
+    let mut l_shell = 0.0;
+    let mut e_shell = 0.0;
+    for (f, inv) in inv_q.iter() {
+        if *f == Faction::Blue {
+            ore += inv.amount(ResourceKind::Ore);
+            scrap += inv.amount(ResourceKind::Scrap);
+            metal += inv.amount(ResourceKind::Metal);
+            plates += inv.amount(ResourceKind::ArmorPlate);
+            batteries += inv.amount(ResourceKind::BatteryPack);
+            l_ammo += inv.amount(ResourceKind::LightAmmo);
+            l_shell += inv.amount(ResourceKind::LightShell);
+            e_shell += inv.amount(ResourceKind::ExplodingShell);
+        }
+    }
+
+    let mut workers = 0usize;
+    let mut lights = 0usize;
+    let mut heavies = 0usize;
+    let mut artys = 0usize;
+    for (f, d, h) in drones_q.iter() {
+        if *f == Faction::Blue && !h.is_destroyed() {
+            match d.kind {
+                DroneKind::LightCombat => lights += 1,
+                DroneKind::HeavyCombat => heavies += 1,
+                DroneKind::Artillery => artys += 1,
+                DroneKind::Hub => {}
+                _ => workers += 1,
+            }
+        }
+    }
+
+    let mode_tag = if sim.paused {
+        "PAUSED".to_string()
+    } else {
+        format!("{:.0}x", sim.multiplier)
+    };
+    let fog_tag = if fog.debug_reveal_all { "LIFTED" } else { "ON" };
+    let place_tag = if control.assigning_transport.is_some() {
+        " | ASSIGN TRANSPORT: Click a friendly building (Esc/RMB cancel)".to_string()
+    } else if control.assigning_miner.is_some() {
+        " | ASSIGN GATHERER: Click a revealed Resource Node (Esc/RMB cancel)".to_string()
+    } else if control.placing == Some(BuildingKind::Trench) {
+        if control.trench_start.is_some() {
+            " | TRENCH: Move to extend, LMB finalize, RMB cancel".to_string()
+        } else {
+            " | TRENCH: LMB start, RMB/Esc cancel".to_string()
+        }
+    } else {
+        control
+            .placing
+            .map(|k| format!(" | PLACING: {} (Grid)", k.label()))
+            .unwrap_or_default()
+    };
+
+    let fps = diagnostics
+        .as_deref()
+        .and_then(|d| d.get(&FrameTimeDiagnosticsPlugin::FPS))
+        .and_then(|d| d.smoothed())
+        .unwrap_or(0.0);
+
+    let time_tag = clock.formatted();
+
+    text.0 = format!(
+        "BLUE | Metal: {:.0}  Bat: {:.0}  Plates: {:.0}  Scrap: {:.0}  Ore: {:.0}  Ammo(L/LS/ES): {:.0}/{:.0}/{:.0} | Power: {:.0}/{:.0} | Drones W:{} L:{} H:{} A:{} | {} | FoW: {} | FPS: {:.0} | Time: {}{}",
+        metal,
+        batteries,
+        plates,
+        scrap,
+        ore,
+        l_ammo,
+        l_shell,
+        e_shell,
+        power.blue_supply,
+        power.blue_demand,
+        workers,
+        lights,
+        heavies,
+        artys,
+        mode_tag,
+        fog_tag,
+        fps,
+        time_tag,
+        place_tag,
+    );
+}
+
+pub(crate) fn sync_victory_banner(
+    outcome: Res<MatchOutcome>,
+    mut root_q: Query<&mut Node, With<VictoryBannerRoot>>,
+    mut text_q: Query<&mut Text, With<VictoryBannerText>>,
+) {
+    if !outcome.is_changed() {
+        return;
+    }
+    let Ok(mut node) = root_q.single_mut() else {
+        return;
+    };
+    let Ok(mut text) = text_q.single_mut() else {
+        return;
+    };
+    match *outcome {
+        MatchOutcome::Playing => {
+            node.display = Display::None;
+        }
+        MatchOutcome::Victory(winner) => {
+            node.display = Display::Flex;
+            text.0 = match winner {
+                Faction::Blue => "VICTORY - BLUE WINS!".into(),
+                Faction::Red => "DEFEAT - RED WINS!".into(),
+            };
+        }
+    }
+}

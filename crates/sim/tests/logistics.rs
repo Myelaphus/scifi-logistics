@@ -1,0 +1,843 @@
+mod common;
+
+use bevy::prelude::*;
+use sim::config::GameConfig;
+use sim::types::{BuildQueueCounter, BuildingKind, Drone, DroneKind, Faction, HubMode, HubState};
+
+#[test]
+fn streamed_loading_and_unloading_transfers_gradually_over_time() {
+    let mut app = common::build_sim_app();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(200),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let expected_step = cfg.logistics.transfer_rate * 0.2;
+
+    // Spawn Warehouse (with 100 Metal), DroneFactory (0 Metal), and Transport next to Warehouse
+    let (wh, df, tr) = {
+        let mut commands = app.world_mut().commands();
+        let wh = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            Vec2::new(-400.0, 400.0),
+        );
+        let df = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Factory,
+            Vec2::new(-200.0, 400.0),
+        );
+        let tr = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Transport,
+            Vec2::new(-360.0, 400.0),
+        );
+        (wh, df, tr)
+    };
+    app.world_mut().flush();
+
+    app.world_mut()
+        .get_mut::<sim::types::Inventory>(wh)
+        .unwrap()
+        .add_unfiltered(sim::types::ResourceKind::Metal, 100.0);
+    app.world_mut()
+        .get_mut::<sim::types::WorkerTask>(tr)
+        .unwrap()
+        .state = sim::types::WorkerBehavior::TransportPickup {
+        source: wh,
+        dest: df,
+        resource: sim::types::ResourceKind::Metal,
+        amount: 45.0,
+    };
+
+    // Tick 1 (0.2s): Transport should stream ONLY ~expected_step (5.0), NOT all 45 at once!
+    app.update();
+    let loaded_after_1 = app
+        .world()
+        .get::<sim::types::Inventory>(tr)
+        .unwrap()
+        .amount(sim::types::ResourceKind::Metal);
+    assert!(
+        (loaded_after_1 - expected_step).abs() < 0.5,
+        "Expected streamed pickup of ~{:.1} after 0.2s, got {:.1}",
+        expected_step,
+        loaded_after_1
+    );
+    assert!(
+        matches!(
+            app.world().get::<sim::types::WorkerTask>(tr).unwrap().state,
+            sim::types::WorkerBehavior::TransportPickup { .. }
+        ),
+        "Transport should remain in TransportPickup while loading gradually"
+    );
+
+    // Finish loading over the remaining ~1.8s
+    for _ in 0..10 {
+        app.update();
+    }
+    let loaded_full = app
+        .world()
+        .get::<sim::types::Inventory>(tr)
+        .unwrap()
+        .amount(sim::types::ResourceKind::Metal);
+    assert!(
+        (loaded_full - 45.0).abs() < 0.5,
+        "Transport should finish streaming full 45 Metal, got {:.1}",
+        loaded_full
+    );
+    assert!(
+        matches!(
+            app.world().get::<sim::types::WorkerTask>(tr).unwrap().state,
+            sim::types::WorkerBehavior::TransportDeliver { .. }
+        ),
+        "Transport should switch to TransportDeliver once fully loaded"
+    );
+
+    // Place Transport beside DroneFactory and verify unloading ALSO streams gradually
+    app.world_mut()
+        .get_mut::<Transform>(tr)
+        .unwrap()
+        .translation = Vec3::new(-240.0, 400.0, 3.0);
+    app.update();
+    let df_after_1 = app
+        .world()
+        .get::<sim::types::Inventory>(df)
+        .unwrap()
+        .amount(sim::types::ResourceKind::Metal);
+    assert!(
+        (df_after_1 - expected_step).abs() < 0.5,
+        "Expected streamed unload of ~{:.1} after 0.2s, got {:.1}",
+        expected_step,
+        df_after_1
+    );
+    assert!(
+        matches!(
+            app.world().get::<sim::types::WorkerTask>(tr).unwrap().state,
+            sim::types::WorkerBehavior::TransportDeliver { .. }
+        ),
+        "Transport should stay in TransportDeliver while streaming unload"
+    );
+
+    for _ in 0..10 {
+        app.update();
+    }
+    let df_final = app
+        .world()
+        .get::<sim::types::Inventory>(df)
+        .unwrap()
+        .amount(sim::types::ResourceKind::Metal);
+    assert!(
+        (df_final - 45.0).abs() < 0.5,
+        "DroneFactory should receive all 45 streamed Metal, got {:.1}",
+        df_final
+    );
+}
+
+#[test]
+fn recharge_drone_and_station_simultaneous_charging_limits() {
+    use sim::types::{Power, WorkerBehavior, WorkerTask};
+
+    let mut app = common::build_sim_app();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    assert_eq!(cfg.drones.recharge.max_simultaneous_targets, 2);
+    assert_eq!(cfg.buildings.recharge_station.max_simultaneous_drones, 3);
+
+    // 1. Recharge Drone with 3 low-power friendly drones in service_radius -> charges 2 at once
+    let (rc_drone, u1, u2, u3) = {
+        let mut commands = app.world_mut().commands();
+        let base = Vec2::new(-1800.0, 1200.0);
+        let rc = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Recharge,
+            base,
+        );
+        let d1 = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Transport,
+            base + Vec2::new(25.0, 0.0),
+        );
+        let d2 = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Transport,
+            base + Vec2::new(-25.0, 0.0),
+        );
+        let d3 = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Transport,
+            base + Vec2::new(0.0, 25.0),
+        );
+        (rc, d1, d2, d3)
+    };
+    app.world_mut().flush();
+
+    // Set staggered low power levels: u1 (20%) < u2 (35%) < u3 (60%)
+    app.world_mut()
+        .entity_mut(u1)
+        .get_mut::<Power>()
+        .unwrap()
+        .current = 26.0;
+    app.world_mut()
+        .entity_mut(u2)
+        .get_mut::<Power>()
+        .unwrap()
+        .current = 45.0;
+    app.world_mut()
+        .entity_mut(u3)
+        .get_mut::<Power>()
+        .unwrap()
+        .current = 78.0;
+    app.world_mut()
+        .entity_mut(rc_drone)
+        .get_mut::<WorkerTask>()
+        .unwrap()
+        .state = WorkerBehavior::RechargingUnit(u1);
+
+    app.update();
+
+    let p1 = app.world().entity(u1).get::<Power>().unwrap().current;
+    let p2 = app.world().entity(u2).get::<Power>().unwrap().current;
+    let p3 = app.world().entity(u3).get::<Power>().unwrap().current;
+    assert!(p1 > 27.0, "Primary target u1 should recharge (got {p1:.2})");
+    assert!(
+        p2 > 46.0,
+        "Second-lowest target u2 should also recharge simultaneously (got {p2:.2})"
+    );
+    assert!(
+        p3 <= 78.0,
+        "Third target u3 should NOT be charged when max_simultaneous_targets=2 (got {p3:.2})"
+    );
+
+    // 2. Recharge Station with 4 low-power drones in service_radius -> charges 3 at once
+    let (s1, s2, s3, s4) = {
+        let mut commands = app.world_mut().commands();
+        let base = Vec2::new(-1800.0, -1200.0);
+        sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::PowerPlant,
+            base + Vec2::new(100.0, 0.0),
+        );
+        sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::RechargeStation,
+            base,
+        );
+        let a = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Miner,
+            base + Vec2::new(45.0, 0.0),
+        );
+        let b = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Miner,
+            base + Vec2::new(-45.0, 0.0),
+        );
+        let c = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Miner,
+            base + Vec2::new(0.0, 45.0),
+        );
+        let d = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Miner,
+            base + Vec2::new(0.0, -45.0),
+        );
+        (a, b, c, d)
+    };
+    app.world_mut().flush();
+
+    app.world_mut()
+        .entity_mut(s1)
+        .get_mut::<Power>()
+        .unwrap()
+        .current = 20.0;
+    app.world_mut()
+        .entity_mut(s2)
+        .get_mut::<Power>()
+        .unwrap()
+        .current = 35.0;
+    app.world_mut()
+        .entity_mut(s3)
+        .get_mut::<Power>()
+        .unwrap()
+        .current = 50.0;
+    app.world_mut()
+        .entity_mut(s4)
+        .get_mut::<Power>()
+        .unwrap()
+        .current = 80.0;
+
+    app.update();
+
+    let sp1 = app.world().entity(s1).get::<Power>().unwrap().current;
+    let sp2 = app.world().entity(s2).get::<Power>().unwrap().current;
+    let sp3 = app.world().entity(s3).get::<Power>().unwrap().current;
+    let sp4 = app.world().entity(s4).get::<Power>().unwrap().current;
+    assert!(sp1 > 22.0, "Station should recharge s1 (got {sp1:.2})");
+    assert!(sp2 > 37.0, "Station should recharge s2 (got {sp2:.2})");
+    assert!(sp3 > 52.0, "Station should recharge s3 (got {sp3:.2})");
+    assert!(
+        sp4 <= 80.0,
+        "Station should NOT recharge 4th drone s4 when max_simultaneous_drones=3 (got {sp4:.2})"
+    );
+}
+
+#[test]
+fn hauler_aborts_cleanly_when_carried_unit_dies_in_transit() {
+    let mut app = common::build_sim_app();
+    app.set_error_handler(bevy::ecs::error::panic);
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let base = Vec2::new(-500.0, 200.0);
+    let (station, hauler, carried) = {
+        let mut commands = app.world_mut().commands();
+        let st = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::RepairStation,
+            base,
+        );
+        let h = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Hauler,
+            base + Vec2::new(35.0, 0.0),
+        );
+        let u = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::LightCombat,
+            base + Vec2::new(35.0, 0.0),
+        );
+        (st, h, u)
+    };
+    app.world_mut().flush();
+
+    // Put hauler right at the drop-off radius carrying the unit
+    {
+        let mut w = app.world_mut().entity_mut(hauler);
+        let mut task = w.get_mut::<sim::types::WorkerTask>().unwrap();
+        task.carrying_unit = Some(carried);
+        task.state = sim::types::WorkerBehavior::DeliveringDisabledUnit {
+            unit: carried,
+            station,
+        };
+    }
+    app.world_mut()
+        .entity_mut(carried)
+        .insert(sim::types::CarriedBy(hauler));
+
+    // Kill the carried unit before the hauler drops it off
+    app.world_mut().entity_mut(carried).despawn();
+
+    // Tick several frames; panic error handler will fail if any command targets despawned `carried`
+    for _ in 0..3 {
+        app.update();
+    }
+
+    let task = app
+        .world()
+        .entity(hauler)
+        .get::<sim::types::WorkerTask>()
+        .unwrap();
+    assert_eq!(
+        task.carrying_unit, None,
+        "Hauler should clear stale carrying_unit when cargo is destroyed"
+    );
+    assert!(
+        !matches!(
+            task.state,
+            sim::types::WorkerBehavior::DeliveringDisabledUnit { .. }
+        ),
+        "Hauler should abort DeliveringDisabledUnit when cargo is destroyed"
+    );
+}
+
+#[test]
+fn two_constructors_finishing_demolition_despawn_and_refund_once() {
+    let mut app = common::build_sim_app();
+    app.set_error_handler(bevy::ecs::error::panic);
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(200),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let base = Vec2::new(-500.0, -250.0);
+
+    // Drain any existing Blue warehouses/hubs or place a fresh Warehouse to measure exact refund
+    let (warehouse, smelter, c1, c2) = {
+        let mut commands = app.world_mut().commands();
+        let wh = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            base + Vec2::new(-120.0, 0.0),
+        );
+        let sm = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Smelter,
+            base,
+        );
+        let con1 = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Constructor,
+            base + Vec2::new(35.0, 0.0),
+        );
+        let con2 = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Constructor,
+            base + Vec2::new(-35.0, 0.0),
+        );
+        (wh, sm, con1, con2)
+    };
+    app.world_mut().flush();
+
+    // Mark smelter almost done demolishing and assign both constructors directly to it
+    let demo_dur = cfg.health.demolition_time;
+    app.world_mut()
+        .entity_mut(smelter)
+        .insert(sim::types::DemolitionOrder {
+            progress: demo_dur - 0.05,
+            duration: demo_dur,
+        });
+    for con in [c1, c2] {
+        app.world_mut()
+            .entity_mut(con)
+            .get_mut::<sim::types::WorkerTask>()
+            .unwrap()
+            .state = sim::types::WorkerBehavior::Demolishing(smelter);
+    }
+
+    // Measure total Blue warehouse metal before demolition
+    let metal_before: f32 = {
+        let mut q = app
+            .world_mut()
+            .query::<(&Faction, &sim::types::Building, &sim::types::Inventory)>();
+        q.iter(app.world())
+            .filter(|(f, b, _)| **f == Faction::Blue && b.kind == BuildingKind::Warehouse)
+            .map(|(_, _, inv)| inv.amount(sim::types::ResourceKind::Metal))
+            .sum()
+    };
+
+    // Single tick where both constructors push DemolishTick on `smelter`
+    app.update();
+
+    assert!(
+        app.world().get_entity(smelter).is_err(),
+        "Demolished smelter should be despawned"
+    );
+    let metal_after: f32 = {
+        let mut q = app
+            .world_mut()
+            .query::<(&Faction, &sim::types::Building, &sim::types::Inventory)>();
+        q.iter(app.world())
+            .filter(|(f, b, _)| **f == Faction::Blue && b.kind == BuildingKind::Warehouse)
+            .map(|(_, _, inv)| inv.amount(sim::types::ResourceKind::Metal))
+            .sum()
+    };
+    let expected_refund =
+        BuildingKind::Smelter.stats(&cfg).metal_cost * cfg.health.demolition_refund_fraction;
+    let gained = metal_after - metal_before;
+    assert!(
+        (gained - expected_refund).abs() < 0.1,
+        "Demolition should refund exactly once ({expected_refund:.1}), got {gained:.1} (warehouse={warehouse:?})"
+    );
+}
+
+#[test]
+fn fractional_hub_metal_deficit_does_not_freeze_transports_at_warehouse() {
+    use sim::types::{FactoryRecipe, FactoryState, Inventory, ResourceKind};
+
+    let mut app = common::build_sim_app();
+    app.set_error_handler(bevy::ecs::error::panic);
+    // Use 60fps-like frame time (16ms -> xfer_budget = 0.4) to exercise streamed transfer edges
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(16),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+
+    // Find Blue Hub, deploy it, set Metal to 21.95 (0.05 short of Transport's 22m cost), and queue 1 Transport
+    let (blue_hub, hub_pos) = {
+        let mut q = app
+            .world_mut()
+            .query::<(Entity, &Faction, &Drone, &Transform)>();
+        q.iter(app.world())
+            .find(|(_, f, d, _)| **f == Faction::Blue && d.kind == DroneKind::Hub)
+            .map(|(e, _, _, tf)| (e, tf.translation.truncate()))
+            .expect("Blue Hub should exist")
+    };
+    {
+        let mut e = app.world_mut().entity_mut(blue_hub);
+        let mut hs = e.get_mut::<HubState>().unwrap();
+        hs.mode = HubMode::Building;
+        hs.build_queue.push_back(DroneKind::Transport);
+        let mut inv = e.get_mut::<Inventory>().unwrap();
+        inv.take(ResourceKind::Metal, 9999.0);
+        inv.add_unfiltered(ResourceKind::Metal, 21.95);
+    }
+
+    // Spawn Warehouse stocked with Metal & Battery Packs, two powered Factories, and 2 empty Transports at Warehouse
+    // (spaced cleanly for the 2x2 Warehouse/PowerPlant and 3x2 Factory grid footprints)
+    let wh_pos = hub_pos + Vec2::new(-200.0, 40.0);
+    let (wh, ammo_fac, drone_fac) = {
+        let mut commands = app.world_mut().commands();
+        sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::PowerPlant,
+            hub_pos + Vec2::new(-80.0, -120.0),
+        );
+        let wh = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            wh_pos,
+        );
+        let af = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Factory,
+            hub_pos + Vec2::new(-220.0, -160.0),
+        );
+        let df = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Factory,
+            hub_pos + Vec2::new(60.0, -240.0),
+        );
+        sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Transport,
+            wh_pos + Vec2::new(56.0, 0.0),
+        );
+        sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Transport,
+            wh_pos + Vec2::new(56.0, -24.0),
+        );
+        (wh, af, df)
+    };
+    app.world_mut().flush();
+
+    {
+        let mut inv = app.world_mut().entity_mut(wh);
+        let mut inv = inv.get_mut::<Inventory>().unwrap();
+        inv.add_unfiltered(ResourceKind::Metal, 120.0);
+        inv.add_unfiltered(ResourceKind::BatteryPack, 10.0);
+    }
+    {
+        let mut fe = app.world_mut().entity_mut(ammo_fac);
+        let mut fs = fe.get_mut::<FactoryState>().unwrap();
+        fs.selected = Some(FactoryRecipe::Ammo(ResourceKind::LightAmmo));
+        fs.active = Some(FactoryRecipe::Ammo(ResourceKind::LightAmmo));
+    }
+    {
+        let mut fe = app.world_mut().entity_mut(drone_fac);
+        let mut fs = fe.get_mut::<FactoryState>().unwrap();
+        fs.selected = Some(FactoryRecipe::Drone(DroneKind::LightCombat));
+        fs.active = Some(FactoryRecipe::Drone(DroneKind::LightCombat));
+    }
+
+    // Run ~12 seconds of 60fps ticks
+    for _ in 0..750 {
+        app.update();
+    }
+
+    // Hub should have received the remaining metal and started/completed the queued Transport
+    let hub_started_or_done = {
+        let e = app.world().entity(blue_hub);
+        let hs = e.get::<HubState>().unwrap();
+        let met = e.get::<Inventory>().unwrap().amount(ResourceKind::Metal);
+        hs.build_queue.is_empty() || hs.production_progress > 0.0 || met >= 22.0
+    };
+    assert!(
+        hub_started_or_done,
+        "Hub should have received the fractional metal deficit and begun building its queued Transport"
+    );
+
+    // Both Factories should have been supplied from the Warehouse (not starved by an infinite Hub abort loop)
+    let ammo_fac_inv = app.world().entity(ammo_fac).get::<Inventory>().unwrap();
+    let ammo_supplied = ammo_fac_inv.amount(ResourceKind::Metal) > 0.0
+        || ammo_fac_inv.amount(ResourceKind::LightAmmo) > 0.0;
+    assert!(
+        ammo_supplied,
+        "Ammo Factory should receive Metal from Warehouse"
+    );
+
+    let (drone_fac_metal, drone_fac_bat) = {
+        let inv = app.world().entity(drone_fac).get::<Inventory>().unwrap();
+        (
+            inv.amount(ResourceKind::Metal),
+            inv.amount(ResourceKind::BatteryPack),
+        )
+    };
+    let lights_built = app
+        .world_mut()
+        .query::<(&Faction, &Drone)>()
+        .iter(app.world())
+        .filter(|(f, d)| **f == Faction::Blue && d.kind == DroneKind::LightCombat)
+        .count();
+    let drone_supplied = lights_built > 0 || (drone_fac_metal > 0.0 && drone_fac_bat >= 1.0);
+    assert!(
+        drone_supplied,
+        "Drone Factory should receive Metal and Battery Packs from Warehouse (metal={drone_fac_metal:.1}, bat={drone_fac_bat:.1}, lights={lights_built})",
+    );
+}
+
+#[test]
+fn supply_drone_carries_and_delivers_battery_packs_from_supply_cache() {
+    use sim::types::{CombatUnit, Inventory, Power, ResourceKind};
+
+    let mut app = common::build_sim_app();
+    app.set_error_handler(bevy::ecs::error::panic);
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let base = Vec2::new(-1800.0, 1400.0);
+
+    let (cache, supply, light) = {
+        let mut commands = app.world_mut().commands();
+        let sc = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::SupplyCache,
+            base,
+        );
+        let sd = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Supply,
+            base + Vec2::new(40.0, 0.0),
+        );
+        let lc = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::LightCombat,
+            base + Vec2::new(260.0, 0.0),
+        );
+        (sc, sd, lc)
+    };
+    app.world_mut().flush();
+
+    // Stock SupplyCache with BatteryPacks & LightAmmo
+    {
+        let mut e = app.world_mut().entity_mut(cache);
+        let mut inv = e.get_mut::<Inventory>().unwrap();
+        inv.add(ResourceKind::BatteryPack, 5.0);
+        inv.add(ResourceKind::LightAmmo, 80.0);
+    }
+    // Set LightCombat to low power (offline!) and low ammo, far outside SupplyCache's service_radius
+    let max_p = cfg.drones.light_combat.max_power;
+    {
+        let mut e = app.world_mut().entity_mut(light);
+        e.get_mut::<Power>().unwrap().current = 0.0;
+        let mut c = e.get_mut::<CombatUnit>().unwrap();
+        c.ready_to_deploy = true;
+        c.ammo = 4.0;
+    }
+
+    // Run up to 12 seconds so Supply Drone refills at SupplyCache and delivers to LightCombat
+    for _ in 0..120 {
+        app.update();
+    }
+
+    let light_power = app.world().entity(light).get::<Power>().unwrap().current;
+    let light_ammo = app.world().entity(light).get::<CombatUnit>().unwrap().ammo;
+    let supply_has_packs_or_delivered = app
+        .world()
+        .entity(supply)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::BatteryPack)
+        > 0.0
+        || light_power > max_p * 0.7;
+    assert!(
+        supply_has_packs_or_delivered,
+        "Supply Drone should pick up Battery Packs from SupplyCache"
+    );
+    assert!(
+        light_power >= max_p * 0.75,
+        "Supply Drone should deliver 1 Battery Pack restoring offline LightCombat to full power (got {light_power:.1}/{max_p:.1})"
+    );
+    assert!(
+        light_ammo > 15.0,
+        "Supply Drone should also resupply LightAmmo (got {light_ammo:.1})"
+    );
+}
+
+#[test]
+fn transport_delivers_metal_to_queued_construction_site_and_constructor_builds_it() {
+    use sim::types::{Building, ConstructionSite, Inventory, ResourceKind};
+
+    let mut app = common::build_sim_app();
+    app.set_error_handler(bevy::ecs::error::panic);
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(50),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let mut queue_counter = BuildQueueCounter::default();
+
+    // Despawn Blue's starting non-hub drones so only our Transport and later Constructor act
+    let old_blue_workers: Vec<Entity> = app
+        .world_mut()
+        .query_filtered::<(Entity, &Faction), (With<Drone>, Without<HubState>)>()
+        .iter(app.world())
+        .filter(|(_, f)| **f == Faction::Blue)
+        .map(|(e, _)| e)
+        .collect();
+    for e in old_blue_workers {
+        app.world_mut().despawn(e);
+    }
+
+    let base = Vec2::new(-1600.0, -900.0);
+    let wh_pos = base + Vec2::new(-120.0, 0.0);
+    let site_pos = base + Vec2::new(120.0, 0.0);
+    let (wh, site, _transport) = {
+        let mut commands = app.world_mut().commands();
+        let wh = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            wh_pos,
+        );
+        let site = sim::map::spawn_construction_site(
+            &mut commands,
+            &cfg,
+            &mut queue_counter,
+            Faction::Blue,
+            BuildingKind::SupplyCache,
+            site_pos,
+        );
+        let transport = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Transport,
+            wh_pos + Vec2::new(60.0, 0.0),
+        );
+        (wh, site, transport)
+    };
+    app.world_mut().flush();
+    app.insert_resource(queue_counter);
+
+    app.world_mut()
+        .entity_mut(wh)
+        .get_mut::<Inventory>()
+        .unwrap()
+        .add_unfiltered(ResourceKind::Metal, 100.0);
+
+    let site_cost = cfg.buildings.supply_cache.metal_cost;
+
+    // Tick without any Constructor: Transport must fetch Metal from Warehouse and deliver it all to the site
+    for _ in 0..160 {
+        app.update();
+    }
+
+    let delivered = app
+        .world()
+        .entity(site)
+        .get::<ConstructionSite>()
+        .expect("Site should remain a ConstructionSite until a Constructor builds it")
+        .metal_delivered;
+    assert!(
+        delivered >= site_cost - 0.01,
+        "Transport should deliver all {site_cost:.0} Metal to queued site (got {delivered:.1})"
+    );
+
+    // Now spawn a Constructor with 0 Metal right near the site (and empty the Warehouse so it cannot fetch!)
+    app.world_mut()
+        .entity_mut(wh)
+        .get_mut::<Inventory>()
+        .unwrap()
+        .take(ResourceKind::Metal, 1000.0);
+    {
+        let mut commands = app.world_mut().commands();
+        sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Constructor,
+            site_pos + Vec2::new(50.0, 0.0),
+        );
+    }
+    app.world_mut().flush();
+
+    for _ in 0..160 {
+        app.update();
+    }
+
+    let completed_sc = app
+        .world_mut()
+        .query::<(&Faction, &Building)>()
+        .iter(app.world())
+        .any(|(f, b)| *f == Faction::Blue && b.kind == BuildingKind::SupplyCache);
+    assert!(
+        completed_sc,
+        "Constructor should complete the pre-supplied SupplyCache site without fetching any Metal"
+    );
+}

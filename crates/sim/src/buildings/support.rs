@@ -1,0 +1,221 @@
+use bevy::prelude::*;
+
+use crate::buildings::building_prod_mult;
+use crate::config::GameConfig;
+use crate::map::spawn_completed_building_with_rotation;
+use crate::types::*;
+
+type DepotQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Building,
+        &'static Transform,
+        &'static mut Inventory,
+    ),
+    Without<CombatUnit>,
+>;
+
+type HubAmmoQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static HubState,
+        &'static Transform,
+        &'static mut Inventory,
+    ),
+    (Without<Building>, Without<CombatUnit>),
+>;
+
+type CombatAmmoQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Drone,
+        &'static Transform,
+        &'static Health,
+        &'static mut Power,
+        &'static mut CombatUnit,
+    ),
+>;
+
+type RepairStationQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Building,
+        &'static Transform,
+        &'static Health,
+        &'static PowerStatus,
+        &'static mut Inventory,
+    ),
+    Without<Drone>,
+>;
+
+type RepairDroneQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static Faction, &'static Transform, &'static mut Health),
+    (With<Drone>, Without<CarriedBy>),
+>;
+
+pub fn update_ammo_depots_and_hub_ammo(
+    time: Res<Time>,
+    cfg: Res<GameConfig>,
+    mut depots_q: DepotQuery,
+    mut hubs_q: HubAmmoQuery,
+    mut combat_q: CombatAmmoQuery,
+) {
+    let dt = time.delta_secs();
+    let depot_stats = &cfg.buildings.ammo_depot;
+
+    // Ammo Depots & Supply Caches supply ammo (and Battery Packs for Light Combat power) in radius
+    for (dfaction, bldg, dtf, mut dinv) in depots_q.iter_mut() {
+        if !matches!(
+            bldg.kind,
+            BuildingKind::AmmoDepot | BuildingKind::SupplyCache
+        ) {
+            continue;
+        }
+        let bstats = bldg.kind.stats(&cfg);
+        let dpos = dtf.translation.truncate();
+        for (cfaction, drone, ctf, health, mut power, mut combat) in combat_q.iter_mut() {
+            if cfaction != dfaction || health.is_disabled(&cfg.health) || health.is_destroyed() {
+                continue;
+            }
+            if ctf.translation.truncate().distance(dpos) > bstats.service_radius {
+                continue;
+            }
+            // Light Combat Drones consume 1 Battery Pack to restore full power
+            if drone.kind.uses_battery_packs()
+                && power.fraction() <= 0.55
+                && dinv.amount(ResourceKind::BatteryPack) >= 1.0
+            {
+                dinv.take(ResourceKind::BatteryPack, 1.0);
+                power.current = power.max;
+            }
+            let need = (combat.max_ammo - combat.ammo).max(0.0);
+            if need <= 0.1 {
+                continue;
+            }
+            let want = (bstats.transfer_rate * dt).min(need);
+            let taken = dinv.take(combat.ammo_kind, want);
+            combat.ammo += taken;
+            if combat.ammo >= combat.max_ammo * 0.95 {
+                combat.ready_to_deploy = true;
+            }
+        }
+    }
+
+    // Deployed Hubs also supply their stored ammo in hub_service_radius
+    for (hfaction, hub, htf, mut hinv) in hubs_q.iter_mut() {
+        if hub.mode != HubMode::Building {
+            continue;
+        }
+        let hpos = htf.translation.truncate();
+        for (cfaction, _, ctf, health, _, mut combat) in combat_q.iter_mut() {
+            if cfaction != hfaction || health.is_disabled(&cfg.health) || health.is_destroyed() {
+                continue;
+            }
+            let need = (combat.max_ammo - combat.ammo).max(0.0);
+            if need <= 0.1 {
+                continue;
+            }
+            if ctf.translation.truncate().distance(hpos) <= cfg.power.hub_service_radius {
+                let want = (depot_stats.transfer_rate * dt).min(need);
+                let taken = hinv.take(combat.ammo_kind, want);
+                combat.ammo += taken;
+                if combat.ammo >= combat.max_ammo * 0.85 {
+                    combat.ready_to_deploy = true;
+                }
+            }
+        }
+    }
+}
+
+pub fn update_repair_stations(
+    time: Res<Time>,
+    cfg: Res<GameConfig>,
+    mut stations_q: RepairStationQuery,
+    mut drones_q: RepairDroneQuery,
+) {
+    let dt = time.delta_secs();
+    let rstats = &cfg.buildings.repair_station;
+
+    for (sfaction, bldg, stf, shealth, power, mut sinv) in stations_q.iter_mut() {
+        if bldg.kind != BuildingKind::RepairStation {
+            continue;
+        }
+        let mult = building_prod_mult(shealth, power, &cfg);
+        if mult <= 0.0 || sinv.amount(ResourceKind::Metal) <= 0.01 {
+            continue;
+        }
+        let spos = stf.translation.truncate();
+        let mut repaired = 0usize;
+
+        for (dfaction, dtf, mut dhealth) in drones_q.iter_mut() {
+            if repaired >= rstats.max_simultaneous_drones.max(1) {
+                break;
+            }
+            if dfaction != sfaction || dhealth.is_destroyed() {
+                continue;
+            }
+            // Repairs disabled units (or any unit docked there below max HP)
+            if dhealth.current >= dhealth.max - 0.1 {
+                continue;
+            }
+            if dtf.translation.truncate().distance(spos) <= rstats.service_radius {
+                let max_hp = (rstats.repair_rate * mult * dt).min(dhealth.max - dhealth.current);
+                let metal_needed = max_hp * rstats.metal_per_hp;
+                let metal_used = sinv.take(ResourceKind::Metal, metal_needed);
+                if metal_used > 0.0 {
+                    let hp_restored = metal_used / rstats.metal_per_hp.max(0.001);
+                    dhealth.current = (dhealth.current + hp_restored).min(dhealth.max);
+                    repaired += 1;
+                }
+            }
+        }
+    }
+}
+
+pub fn complete_finished_constructions(
+    mut commands: Commands,
+    cfg: Res<GameConfig>,
+    sites_q: Query<(Entity, &Faction, &Transform, &Health, &ConstructionSite)>,
+) {
+    for (entity, faction, tf, health, site) in sites_q.iter() {
+        if health.is_destroyed() {
+            continue;
+        }
+        if site.work_done >= site.work_required
+            && site.metal_delivered >= site.metal_required - 0.01
+        {
+            let pos = tf.translation.truncate();
+            let kind = site.kind;
+            let rot = site.rotation;
+            commands.entity(entity).try_despawn();
+            spawn_completed_building_with_rotation(&mut commands, &cfg, *faction, kind, pos, rot);
+        }
+    }
+}
+
+pub fn cleanup_destroyed_buildings(
+    mut commands: Commands,
+    bldgs_q: Query<(Entity, &Health), With<Building>>,
+    sites_q: Query<(Entity, &Health), With<ConstructionSite>>,
+) {
+    for (entity, health) in bldgs_q.iter() {
+        if health.is_destroyed() {
+            commands.entity(entity).try_despawn();
+        }
+    }
+    for (entity, health) in sites_q.iter() {
+        if health.is_destroyed() {
+            commands.entity(entity).try_despawn();
+        }
+    }
+}

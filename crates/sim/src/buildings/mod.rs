@@ -1,0 +1,44 @@
+pub mod hub;
+pub mod production;
+pub mod recipes;
+pub mod support;
+
+use bevy::prelude::*;
+
+use crate::config::GameConfig;
+use crate::core::SimSet;
+use crate::types::{DamageTier, Health, PowerStatus};
+
+pub struct BuildingsPlugin;
+
+impl Plugin for BuildingsPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(
+            FixedUpdate,
+            (
+                hub::update_hub_vehicle_and_production,
+                production::update_smelters,
+                production::update_recycling_plants,
+                production::update_factories,
+                support::update_ammo_depots_and_hub_ammo,
+                support::update_repair_stations,
+                support::complete_finished_constructions,
+            )
+                .chain()
+                .in_set(SimSet::Production),
+        )
+        .add_systems(
+            FixedUpdate,
+            support::cleanup_destroyed_buildings.in_set(SimSet::Cleanup),
+        );
+    }
+}
+
+pub(crate) fn building_prod_mult(health: &Health, power: &PowerStatus, cfg: &GameConfig) -> f32 {
+    let dmg = if health.tier(&cfg.health) == DamageTier::Heavy {
+        cfg.health.building_heavy_damage_prod_mult
+    } else {
+        1.0
+    };
+    power.efficiency * dmg
+}

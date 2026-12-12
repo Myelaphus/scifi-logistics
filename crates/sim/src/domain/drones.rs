@@ -1,0 +1,410 @@
+use bevy::prelude::*;
+use std::collections::VecDeque;
+
+use crate::config::{DroneStats, GameConfig, WeaponStats};
+use crate::domain::faction::{Faction, SizeClass};
+use crate::domain::resources::ResourceKind;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum DroneKind {
+    Hub,
+    Constructor,
+    Harvester,
+    Miner,
+    Transport,
+    Recharge,
+    Repair,
+    Supply,
+    Hauler,
+    LightCombat,
+    HeavyCombat,
+    Artillery,
+}
+
+impl DroneKind {
+    pub const HUB_BUILDABLE: [DroneKind; 4] = [
+        DroneKind::Constructor,
+        DroneKind::Harvester,
+        DroneKind::Miner,
+        DroneKind::Transport,
+    ];
+
+    pub const FACTORY_BUILDABLE: [DroneKind; 7] = [
+        DroneKind::Recharge,
+        DroneKind::Repair,
+        DroneKind::Supply,
+        DroneKind::Hauler,
+        DroneKind::LightCombat,
+        DroneKind::HeavyCombat,
+        DroneKind::Artillery,
+    ];
+
+    pub const WORKER_TYPES: [DroneKind; 8] = [
+        DroneKind::Constructor,
+        DroneKind::Harvester,
+        DroneKind::Miner,
+        DroneKind::Transport,
+        DroneKind::Recharge,
+        DroneKind::Repair,
+        DroneKind::Supply,
+        DroneKind::Hauler,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DroneKind::Hub => "Hub Drone",
+            DroneKind::Constructor => "Constructor",
+            DroneKind::Harvester => "Harvester",
+            DroneKind::Miner => "Miner",
+            DroneKind::Transport => "Transport",
+            DroneKind::Recharge => "Recharge Drone",
+            DroneKind::Repair => "Repair Drone",
+            DroneKind::Supply => "Supply Drone",
+            DroneKind::Hauler => "Hauler",
+            DroneKind::LightCombat => "Light Combat",
+            DroneKind::HeavyCombat => "Heavy Combat",
+            DroneKind::Artillery => "Artillery",
+        }
+    }
+
+    pub fn size_class(self) -> SizeClass {
+        match self {
+            DroneKind::Constructor
+            | DroneKind::Harvester
+            | DroneKind::Miner
+            | DroneKind::Transport
+            | DroneKind::LightCombat => SizeClass::Small,
+            DroneKind::HeavyCombat | DroneKind::Artillery => SizeClass::Medium,
+            DroneKind::Recharge | DroneKind::Repair | DroneKind::Supply | DroneKind::Hauler => {
+                SizeClass::Large
+            }
+            DroneKind::Hub => SizeClass::VeryLarge,
+        }
+    }
+
+    /// True if this drone regains power by consuming Battery Packs instead of electric recharging.
+    pub fn uses_battery_packs(self) -> bool {
+        self == DroneKind::LightCombat
+    }
+
+    pub fn is_combat(self) -> bool {
+        matches!(
+            self,
+            DroneKind::LightCombat | DroneKind::HeavyCombat | DroneKind::Artillery
+        )
+    }
+
+    pub fn is_worker(self) -> bool {
+        !self.is_combat() && self != DroneKind::Hub
+    }
+
+    pub fn ammo_kind(self) -> Option<ResourceKind> {
+        match self {
+            DroneKind::LightCombat => Some(ResourceKind::LightAmmo),
+            DroneKind::HeavyCombat => Some(ResourceKind::LightShell),
+            DroneKind::Artillery => Some(ResourceKind::ExplodingShell),
+            _ => None,
+        }
+    }
+
+    pub fn weapon_stats(self, cfg: &GameConfig) -> Option<&WeaponStats> {
+        match self {
+            DroneKind::LightCombat => Some(&cfg.weapons.light_gun),
+            DroneKind::HeavyCombat => Some(&cfg.weapons.light_cannon),
+            DroneKind::Artillery => Some(&cfg.weapons.heavy_cannon),
+            _ => None,
+        }
+    }
+
+    pub fn stats(self, cfg: &GameConfig) -> &DroneStats {
+        match self {
+            DroneKind::Hub => &cfg.drones.hub,
+            DroneKind::Constructor => &cfg.drones.constructor,
+            DroneKind::Harvester => &cfg.drones.harvester,
+            DroneKind::Miner => &cfg.drones.miner,
+            DroneKind::Transport => &cfg.drones.transport,
+            DroneKind::Recharge => &cfg.drones.recharge,
+            DroneKind::Repair => &cfg.drones.repair,
+            DroneKind::Supply => &cfg.drones.supply,
+            DroneKind::Hauler => &cfg.drones.hauler,
+            DroneKind::LightCombat => &cfg.drones.light_combat,
+            DroneKind::HeavyCombat => &cfg.drones.heavy_combat,
+            DroneKind::Artillery => &cfg.drones.artillery,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TransportFocus {
+    Input,
+    Output,
+    Both,
+}
+
+impl TransportFocus {
+    pub fn label(self) -> &'static str {
+        match self {
+            TransportFocus::Input => "Input",
+            TransportFocus::Output => "Output",
+            TransportFocus::Both => "Both",
+        }
+    }
+
+    pub fn includes_input(self) -> bool {
+        matches!(self, TransportFocus::Input | TransportFocus::Both)
+    }
+
+    pub fn includes_output(self) -> bool {
+        matches!(self, TransportFocus::Output | TransportFocus::Both)
+    }
+}
+
+/// Optional manual assignment pinning a Transport Drone exclusively to one building.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct TransportAssignment {
+    pub building: Entity,
+    pub focus: TransportFocus,
+}
+
+/// Optional manual assignment pinning a Miner Drone to a specific OreDeposit.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct MinerAssignment {
+    pub ore_deposit: Entity,
+}
+
+#[derive(Component, Clone, Copy, Debug)]
+pub struct Drone {
+    pub kind: DroneKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HubMode {
+    Vehicle,
+    Building,
+}
+
+#[derive(Component, Clone, Debug)]
+pub struct HubState {
+    pub mode: HubMode,
+    pub move_target: Option<Vec2>,
+    /// Explicit FIFO build queue; Hub produces nothing unless items are queued from its menu.
+    pub build_queue: VecDeque<DroneKind>,
+    pub production_progress: f32,
+}
+
+impl Default for HubState {
+    fn default() -> Self {
+        Self {
+            mode: HubMode::Vehicle,
+            move_target: None,
+            build_queue: VecDeque::new(),
+            production_progress: 0.0,
+        }
+    }
+}
+
+#[derive(Component, Clone, Debug)]
+pub struct WorkerTask {
+    pub state: WorkerBehavior,
+    pub parked_at: Option<Entity>,
+    pub carrying_unit: Option<Entity>,
+}
+
+impl Default for WorkerTask {
+    fn default() -> Self {
+        Self {
+            state: WorkerBehavior::Idle,
+            parked_at: None,
+            carrying_unit: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum WorkerBehavior {
+    Idle,
+    MovingToPark(Entity),
+    Parked(Entity),
+    SeekingRecharge(Entity),
+    // Constructor
+    FetchingMetalForBuild {
+        source: Entity,
+        site: Entity,
+    },
+    BuildingSite(Entity),
+    Demolishing(Entity),
+    // Miner / Harvester
+    Mining(Entity),
+    DepositingOre(Entity),
+    HarvestingScrap(Entity),
+    DepositingScrap(Entity),
+    // Transport
+    TransportPickup {
+        source: Entity,
+        dest: Entity,
+        resource: ResourceKind,
+        amount: f32,
+    },
+    TransportDeliver {
+        dest: Entity,
+        resource: ResourceKind,
+    },
+    // Recharge drone
+    RechargingUnit(Entity),
+    // Repair drone
+    RefillingRepairMetal(Entity),
+    RepairingTarget(Entity),
+    // Supply drone
+    RefillingSupply(Entity),
+    ResupplyingUnit(Entity),
+    // Hauler drone
+    FetchingDisabledUnit(Entity),
+    DeliveringDisabledUnit {
+        unit: Entity,
+        station: Entity,
+    },
+}
+
+#[derive(Component, Clone, Debug)]
+pub struct CombatUnit {
+    pub ammo_kind: ResourceKind,
+    pub ammo: f32,
+    pub max_ammo: f32,
+    pub fire_cooldown: f32,
+    pub ready_to_deploy: bool,
+    pub move_target: Option<Vec2>,
+    pub trench: Option<Entity>,
+    pub continuous_fire: bool,
+    pub artillery_sector_target: Option<Vec2>,
+}
+
+impl CombatUnit {
+    pub fn new(kind: DroneKind, max_ammo: f32) -> Self {
+        Self {
+            ammo_kind: kind.ammo_kind().unwrap_or(ResourceKind::LightAmmo),
+            ammo: 0.0, // Spawns with 0 ammo per design.txt L95
+            max_ammo,
+            fire_cooldown: 0.0,
+            ready_to_deploy: false,
+            move_target: None,
+            trench: None,
+            continuous_fire: false,
+            artillery_sector_target: None,
+        }
+    }
+
+    pub fn ammo_fraction(&self) -> f32 {
+        if self.max_ammo <= 0.0 {
+            1.0
+        } else {
+            (self.ammo / self.max_ammo).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Bevy 0.20 Relationship placed on a disabled unit while a Hauler is carrying it.
+/// Automatically maintains the inverse `Carrying` component on the Hauler entity.
+#[derive(Component, Clone, Copy, Debug)]
+#[relationship(relationship_target = Carrying)]
+pub struct CarriedBy(pub Entity);
+
+/// Automatically maintained relationship target on a Hauler carrying disabled unit(s).
+#[derive(Component, Debug, Default)]
+#[relationship_target(relationship = CarriedBy)]
+pub struct Carrying(Vec<Entity>);
+
+impl Carrying {
+    pub fn entities(&self) -> &[Entity] {
+        &self.0
+    }
+}
+
+/// Marker for units/entities that are moving this tick (used for power drain & passing slide).
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct MovementFlag {
+    pub moved: bool,
+    pub last_moved: bool,
+}
+
+#[derive(Component, Clone, Debug)]
+pub struct Projectile {
+    pub faction: Faction,
+    pub velocity: Vec2,
+    pub damage: f32,
+    pub explosion_radius: f32,
+    pub target_pos: Vec2,
+    pub remaining_life: f32,
+    pub can_hit_structures: bool,
+    pub is_indirect: bool,
+    pub size: f32,
+}
+
+#[derive(Component, Clone, Debug)]
+pub struct ExplosionFx {
+    pub radius: f32,
+    pub timer: f32,
+    pub max_time: f32,
+}
+
+#[derive(Resource, Default)]
+pub struct BuildQueueCounter {
+    pub next_order: u64,
+}
+
+impl BuildQueueCounter {
+    pub fn next_id(&mut self) -> u64 {
+        let id = self.next_order;
+        self.next_order += 1;
+        id
+    }
+}
+
+#[derive(Resource, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum MatchOutcome {
+    #[default]
+    Playing,
+    Victory(Faction),
+}
+
+#[derive(Resource)]
+pub struct SimSpeed {
+    pub paused: bool,
+    pub multiplier: f32,
+}
+
+impl Default for SimSpeed {
+    fn default() -> Self {
+        Self {
+            paused: false,
+            multiplier: 1.0,
+        }
+    }
+}
+
+/// Perimeter shape used by a faction's combat drones around its Hub.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum PerimeterFormation {
+    #[default]
+    Circle,
+    /// Half-circle (180 degrees) facing the enemy base.
+    Arc,
+    /// Shallow deformable front whose unobstructed wings continue advancing and curling
+    /// inward around a stalled enemy center (emergent envelopment).
+    Envelop,
+}
+
+impl PerimeterFormation {
+    pub const ALL: [PerimeterFormation; 3] = [
+        PerimeterFormation::Circle,
+        PerimeterFormation::Arc,
+        PerimeterFormation::Envelop,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Circle => "Circle",
+            Self::Arc => "Arc (Front)",
+            Self::Envelop => "Envelop",
+        }
+    }
+}

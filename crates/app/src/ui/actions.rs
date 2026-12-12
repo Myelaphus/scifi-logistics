@@ -1,0 +1,300 @@
+use bevy::ecs::system::SystemParam;
+use bevy::prelude::*;
+
+use sim::config::GameConfig;
+use sim::core::MatchRestartRequest;
+use sim::fog::FogOfWar;
+use sim::map::overlaps_any_obstacle;
+use sim::territory::TerritoryState;
+use sim::types::*;
+
+use crate::PlayerControl;
+use crate::ui::{PendingUiActions, SelectionUiTracker, UiAction};
+
+#[derive(SystemParam)]
+pub(crate) struct UiWorldState<'w> {
+    cfg: Res<'w, GameConfig>,
+    control: ResMut<'w, PlayerControl>,
+    sim: ResMut<'w, SimSpeed>,
+    fog: ResMut<'w, FogOfWar>,
+    territory: ResMut<'w, TerritoryState>,
+    restart: ResMut<'w, MatchRestartRequest>,
+    tracker: ResMut<'w, SelectionUiTracker>,
+}
+
+#[derive(SystemParam)]
+pub(crate) struct UiEntityQueries<'w, 's> {
+    hubs_q: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static Transform,
+            &'static BodyRadius,
+            &'static mut HubState,
+        ),
+    >,
+    ores_q: Query<'w, 's, &'static Transform, With<OreDeposit>>,
+    scraps_q: Query<'w, 's, &'static Transform, With<ScrapHeap>>,
+    factory_q: Query<'w, 's, &'static mut FactoryState>,
+    inv_q: Query<'w, 's, &'static mut Inventory>,
+    park_q: Query<'w, 's, &'static mut ParkingStationState>,
+    combat_q: Query<'w, 's, &'static mut CombatUnit>,
+    paused_q: Query<'w, 's, &'static mut ProductionPaused>,
+    assign_q: Query<'w, 's, &'static mut TransportAssignment>,
+    worker_q: Query<'w, 's, &'static mut WorkerTask>,
+    sites_q: Query<
+        'w,
+        's,
+        (
+            &'static Transform,
+            &'static BodyRadius,
+            &'static ConstructionSite,
+        ),
+    >,
+    bldgs_q: Query<'w, 's, (&'static Transform, &'static BodyRadius, &'static Building)>,
+}
+
+pub(crate) fn process_pending_ui_actions(
+    mut commands: Commands,
+    mut pending: ResMut<PendingUiActions>,
+    mut state: UiWorldState,
+    mut queries: UiEntityQueries,
+) {
+    if pending.queue.is_empty() {
+        return;
+    }
+    let actions: Vec<UiAction> = std::mem::take(&mut pending.queue);
+
+    for action in actions {
+        state.tracker.last_signature = u64::MAX; // force selection panel refresh
+        match action {
+            UiAction::SelectBuild(kind) => {
+                state.control.assigning_transport = None;
+                state.control.assigning_miner = None;
+                state.control.trench_start = None;
+                state.control.placing = Some(kind);
+            }
+            UiAction::CancelPlacement => {
+                state.control.placing = None;
+                state.control.trench_start = None;
+                state.control.assigning_transport = None;
+                state.control.assigning_miner = None;
+            }
+            UiAction::TogglePause => {
+                state.sim.paused = !state.sim.paused;
+            }
+            UiAction::CycleSpeed => {
+                state.sim.multiplier = if state.sim.multiplier < 1.5 {
+                    2.0
+                } else if state.sim.multiplier < 3.0 {
+                    4.0
+                } else {
+                    1.0
+                };
+            }
+            UiAction::ToggleFogDebug => {
+                state.fog.debug_reveal_all = !state.fog.debug_reveal_all;
+                state.fog.timer = 999.0;
+            }
+            UiAction::RestartMatch => {
+                state.restart.requested = true;
+                state.restart.reload_config_from_disk = true;
+            }
+            UiAction::DeployHub => {
+                if let Some(sel) = state.control.selected {
+                    let other_hubs: Vec<(Vec2, f32)> = queries
+                        .hubs_q
+                        .iter()
+                        .filter(|(e, _, _, hs)| *e != sel && hs.mode == HubMode::Building)
+                        .map(|(_, tf, br, _)| (tf.translation.truncate(), br.0))
+                        .collect();
+                    if let Ok((_, htf, _, mut hub)) = queries.hubs_q.get_mut(sel) {
+                        let obstacles = queries
+                            .ores_q
+                            .iter()
+                            .map(|tf| (tf.translation.truncate(), state.cfg.map.ore_deposit_radius))
+                            .chain(queries.scraps_q.iter().map(|tf| {
+                                (tf.translation.truncate(), state.cfg.map.scrap_heap_radius)
+                            }))
+                            .chain(
+                                queries
+                                    .bldgs_q
+                                    .iter()
+                                    .map(|(tf, br, _)| (tf.translation.truncate(), br.0)),
+                            )
+                            .chain(
+                                queries
+                                    .sites_q
+                                    .iter()
+                                    .map(|(tf, br, _)| (tf.translation.truncate(), br.0)),
+                            )
+                            .chain(other_hubs);
+                        let blocked = overlaps_any_obstacle(
+                            htf.translation.truncate(),
+                            state.cfg.drones.hub.body_radius,
+                            obstacles,
+                        );
+                        if !blocked {
+                            hub.mode = HubMode::Building;
+                            hub.move_target = None;
+                        }
+                    }
+                }
+            }
+            UiAction::QueueHubDrone(kind) => {
+                if let Some(sel) = state.control.selected
+                    && let Ok((_, _, _, mut hub)) = queries.hubs_q.get_mut(sel)
+                {
+                    hub.build_queue.push_back(kind);
+                }
+            }
+            UiAction::CancelHubLast => {
+                if let Some(sel) = state.control.selected
+                    && let Ok((_, _, _, mut hub)) = queries.hubs_q.get_mut(sel)
+                {
+                    hub.build_queue.pop_back();
+                    if hub.build_queue.is_empty() {
+                        hub.production_progress = 0.0;
+                    }
+                }
+            }
+            UiAction::ClearHubQueue => {
+                if let Some(sel) = state.control.selected
+                    && let Ok((_, _, _, mut hub)) = queries.hubs_q.get_mut(sel)
+                {
+                    hub.build_queue.clear();
+                    hub.production_progress = 0.0;
+                }
+            }
+            UiAction::SetPerimeterFormation(formation) => {
+                state.territory.blue_front.formation = formation;
+                if formation == PerimeterFormation::Envelop {
+                    // Clear so `update_territory_and_frontline` initializes the shallow curve
+                    // sized to Blue's actual armed Light Combat count on the next tick.
+                    state.territory.blue_front.envelop_nodes.clear();
+                }
+            }
+            UiAction::SetFactoryRecipe(opt) => {
+                if let Some(sel) = state.control.selected
+                    && let Ok(mut fac) = queries.factory_q.get_mut(sel)
+                {
+                    fac.selected = opt;
+                }
+            }
+            UiAction::ToggleBuildingPause => {
+                if let Some(sel) = state.control.selected
+                    && let Ok(mut p) = queries.paused_q.get_mut(sel)
+                {
+                    p.0 = !p.0;
+                }
+            }
+            UiAction::ToggleWarehouseFilter(res) => {
+                if let Some(sel) = state.control.selected
+                    && let Ok(mut inv) = queries.inv_q.get_mut(sel)
+                {
+                    inv.toggle_filter(res, &ResourceKind::ALL);
+                }
+            }
+            UiAction::ToggleAmmoDepotFilter(ak) => {
+                if let Some(sel) = state.control.selected
+                    && let Ok(mut inv) = queries.inv_q.get_mut(sel)
+                {
+                    inv.toggle_filter(ak, &ResourceKind::AMMO_TYPES);
+                }
+            }
+            UiAction::ToggleSupplyCacheFilter(rk) => {
+                if let Some(sel) = state.control.selected
+                    && let Ok(mut inv) = queries.inv_q.get_mut(sel)
+                {
+                    inv.toggle_filter(rk, &ResourceKind::SUPPLY_CACHE_TYPES);
+                }
+            }
+            UiAction::ToggleParkingFilter(dk) => {
+                if let Some(sel) = state.control.selected
+                    && let Ok(mut park) = queries.park_q.get_mut(sel)
+                {
+                    park.toggle_allowed(dk);
+                }
+            }
+            UiAction::ToggleSupplyDroneFilter(rk) => {
+                if let Some(sel) = state.control.selected
+                    && let Ok(mut inv) = queries.inv_q.get_mut(sel)
+                {
+                    inv.toggle_filter(rk, &ResourceKind::ACTIVE_SUPPLY_TYPES);
+                }
+            }
+            UiAction::ToggleArtilleryContinuous => {
+                if let Some(sel) = state.control.selected
+                    && let Ok(mut c) = queries.combat_q.get_mut(sel)
+                {
+                    c.continuous_fire = !c.continuous_fire;
+                }
+            }
+            UiAction::StartAssignTransport => {
+                if let Some(sel) = state.control.selected {
+                    state.control.placing = None;
+                    state.control.assigning_miner = None;
+                    state.control.assigning_transport = Some(sel);
+                }
+            }
+            UiAction::SetTransportFocus(focus) => {
+                if let Some(sel) = state.control.selected {
+                    if let Ok(mut a) = queries.assign_q.get_mut(sel) {
+                        a.focus = focus;
+                    }
+                    if let Ok(mut wt) = queries.worker_q.get_mut(sel)
+                        && matches!(
+                            wt.state,
+                            WorkerBehavior::TransportPickup { .. }
+                                | WorkerBehavior::TransportDeliver { .. }
+                        )
+                    {
+                        wt.state = WorkerBehavior::Idle;
+                    }
+                }
+            }
+            UiAction::ClearTransportAssignment => {
+                if let Some(sel) = state.control.selected {
+                    if queries.worker_q.get(sel).is_ok() {
+                        commands.entity(sel).try_remove::<TransportAssignment>();
+                    }
+                    state.control.assigning_transport = None;
+                }
+            }
+            UiAction::StartAssignMiner => {
+                if let Some(sel) = state.control.selected {
+                    state.control.placing = None;
+                    state.control.assigning_transport = None;
+                    state.control.assigning_miner = Some(sel);
+                }
+            }
+            UiAction::ClearMinerAssignment => {
+                if let Some(sel) = state.control.selected {
+                    if queries.worker_q.get(sel).is_ok() {
+                        commands.entity(sel).try_remove::<MinerAssignment>();
+                    }
+                    state.control.assigning_miner = None;
+                }
+            }
+            UiAction::QueueDemolition => {
+                if let Some(sel) = state.control.selected
+                    && queries.bldgs_q.get(sel).is_ok()
+                {
+                    commands.entity(sel).try_insert(DemolitionOrder {
+                        progress: 0.0,
+                        duration: state.cfg.health.demolition_time,
+                    });
+                }
+            }
+            UiAction::CancelConstruction => {
+                if let Some(sel) = state.control.selected
+                    && queries.sites_q.get(sel).is_ok()
+                {
+                    commands.entity(sel).try_despawn();
+                    state.control.selected = None;
+                }
+            }
+        }
+    }
+}

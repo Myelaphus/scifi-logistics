@@ -1,0 +1,287 @@
+use bevy::prelude::*;
+use std::collections::HashSet;
+
+use crate::config::{BuildingStats, GameConfig};
+use crate::domain::drones::DroneKind;
+use crate::domain::resources::ResourceKind;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum BuildingKind {
+    Warehouse,
+    Smelter,
+    Factory,
+    PowerPlant,
+    RechargeStation,
+    RepairStation,
+    AmmoDepot,
+    ParkingStation,
+    RecyclingPlant,
+    Trench,
+    SupplyCache,
+}
+
+impl BuildingKind {
+    pub const ALL: [BuildingKind; 11] = [
+        BuildingKind::Warehouse,
+        BuildingKind::Smelter,
+        BuildingKind::Factory,
+        BuildingKind::PowerPlant,
+        BuildingKind::RechargeStation,
+        BuildingKind::RepairStation,
+        BuildingKind::AmmoDepot,
+        BuildingKind::ParkingStation,
+        BuildingKind::RecyclingPlant,
+        BuildingKind::Trench,
+        BuildingKind::SupplyCache,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BuildingKind::Warehouse => "Warehouse",
+            BuildingKind::SupplyCache => "Supply Cache",
+            BuildingKind::Smelter => "Smelter",
+            BuildingKind::Factory => "Factory",
+            BuildingKind::PowerPlant => "Power Plant",
+            BuildingKind::RechargeStation => "Recharge Stn",
+            BuildingKind::RepairStation => "Repair Stn",
+            BuildingKind::AmmoDepot => "Ammo Depot",
+            BuildingKind::ParkingStation => "Parking Stn",
+            BuildingKind::RecyclingPlant => "Recycling Plant",
+            BuildingKind::Trench => "Trench",
+        }
+    }
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            BuildingKind::Warehouse => "WH",
+            BuildingKind::SupplyCache => "SC",
+            BuildingKind::Smelter => "SM",
+            BuildingKind::Factory => "FA",
+            BuildingKind::PowerPlant => "PP",
+            BuildingKind::RechargeStation => "RC",
+            BuildingKind::RepairStation => "RP",
+            BuildingKind::AmmoDepot => "AD",
+            BuildingKind::ParkingStation => "PK",
+            BuildingKind::RecyclingPlant => "RY",
+            BuildingKind::Trench => "TR",
+        }
+    }
+
+    pub fn requires_power(self) -> bool {
+        !matches!(
+            self,
+            BuildingKind::Warehouse
+                | BuildingKind::SupplyCache
+                | BuildingKind::AmmoDepot
+                | BuildingKind::ParkingStation
+                | BuildingKind::PowerPlant
+                | BuildingKind::Trench
+        )
+    }
+
+    pub fn stats(self, cfg: &GameConfig) -> &BuildingStats {
+        match self {
+            BuildingKind::Warehouse => &cfg.buildings.warehouse,
+            BuildingKind::SupplyCache => &cfg.buildings.supply_cache,
+            BuildingKind::Smelter => &cfg.buildings.smelter,
+            BuildingKind::RecyclingPlant => &cfg.buildings.recycling_plant,
+            BuildingKind::Factory => &cfg.buildings.factory,
+            BuildingKind::PowerPlant => &cfg.buildings.power_plant,
+            BuildingKind::RechargeStation => &cfg.buildings.recharge_station,
+            BuildingKind::RepairStation => &cfg.buildings.repair_station,
+            BuildingKind::AmmoDepot => &cfg.buildings.ammo_depot,
+            BuildingKind::ParkingStation => &cfg.buildings.parking_station,
+            BuildingKind::Trench => &cfg.buildings.trench,
+        }
+    }
+
+    /// World-space half-extents `(half_w, half_h)` matching this building's `(grid_w, grid_h)` grid cells.
+    pub fn half_extents(self, cfg: &GameConfig) -> Vec2 {
+        let stats = self.stats(cfg);
+        let g = cfg.map.build_grid_size.max(8.0);
+        Vec2::new(
+            stats.grid_w.max(1) as f32 * g * 0.5,
+            stats.grid_h.max(1) as f32 * g * 0.5,
+        )
+    }
+}
+
+#[derive(Component, Clone, Copy, Debug)]
+pub struct Building {
+    pub kind: BuildingKind,
+}
+
+#[derive(Component, Clone, Debug)]
+pub struct PowerStatus {
+    /// 0.0 (no power) .. 1.0 (fully powered). Passive buildings stay 1.0.
+    pub efficiency: f32,
+}
+
+impl Default for PowerStatus {
+    fn default() -> Self {
+        Self { efficiency: 1.0 }
+    }
+}
+
+#[derive(Component, Clone, Debug)]
+pub struct ConstructionSite {
+    pub kind: BuildingKind,
+    pub queue_order: u64,
+    pub metal_required: f32,
+    pub metal_delivered: f32,
+    pub work_done: f32,
+    pub work_required: f32,
+    pub rotation: f32,
+}
+
+#[derive(Component, Clone, Debug)]
+pub struct DemolitionOrder {
+    pub progress: f32,
+    pub duration: f32,
+}
+
+/// Manual pause toggle for production structures (Hub, Smelter, Factory).
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct ProductionPaused(pub bool);
+
+/// Logical production sections inside the unified Factory building.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FactorySection {
+    Drones,
+    Ammo,
+    Metals,
+}
+
+impl FactorySection {
+    pub fn label(self) -> &'static str {
+        match self {
+            FactorySection::Drones => "Drones",
+            FactorySection::Ammo => "Ammo",
+            FactorySection::Metals => "Metals",
+        }
+    }
+}
+
+/// Recipe selectable inside a unified Factory (divided across Drones, Ammo, and Metals sections).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FactoryRecipe {
+    Drone(DroneKind),
+    Ammo(ResourceKind),
+    ArmorPlate,
+}
+
+impl FactoryRecipe {
+    pub fn section(self) -> FactorySection {
+        match self {
+            FactoryRecipe::Drone(_) => FactorySection::Drones,
+            FactoryRecipe::Ammo(_) => FactorySection::Ammo,
+            FactoryRecipe::ArmorPlate => FactorySection::Metals,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FactoryRecipe::Drone(dk) => dk.label(),
+            FactoryRecipe::Ammo(rk) => rk.label(),
+            FactoryRecipe::ArmorPlate => ResourceKind::ArmorPlate.label(),
+        }
+    }
+
+    pub fn armor_plate_input_needed(self, cfg: &GameConfig) -> f32 {
+        match self {
+            FactoryRecipe::Drone(dk) => dk.stats(cfg).armor_plate_cost,
+            _ => 0.0,
+        }
+    }
+
+    pub fn battery_pack_input_needed(self, cfg: &GameConfig) -> f32 {
+        match self {
+            FactoryRecipe::Drone(dk) => dk.stats(cfg).battery_pack_cost,
+            _ => 0.0,
+        }
+    }
+}
+
+#[derive(Component, Clone, Debug)]
+pub struct FactoryState {
+    pub selected: Option<FactoryRecipe>,
+    pub active: Option<FactoryRecipe>,
+    /// Target recipe currently being retooled toward (used to recalc timer if selection changes mid-retool).
+    pub switching_to: Option<FactoryRecipe>,
+    pub switch_timer: f32,
+    pub progress: f32,
+}
+
+impl FactoryState {
+    pub fn switch_downtime_for(
+        from: Option<FactoryRecipe>,
+        to: Option<FactoryRecipe>,
+        stats: &BuildingStats,
+    ) -> f32 {
+        if from == to || to.is_none() {
+            return 0.0;
+        }
+        match (from, to) {
+            (Some(a), Some(b)) if a.section() != b.section() => stats.section_switch_downtime,
+            _ => stats.switch_downtime,
+        }
+    }
+
+    /// The recipe this Factory is effectively working toward (selected if any, else active).
+    pub fn effective_recipe(&self) -> Option<FactoryRecipe> {
+        self.selected.or(self.active)
+    }
+}
+
+impl Default for FactoryState {
+    fn default() -> Self {
+        Self {
+            selected: Some(FactoryRecipe::Drone(DroneKind::LightCombat)),
+            active: Some(FactoryRecipe::Drone(DroneKind::LightCombat)),
+            switching_to: None,
+            switch_timer: 0.0,
+            progress: 0.0,
+        }
+    }
+}
+
+#[derive(Component, Clone, Debug)]
+pub struct SmelterState {
+    pub progress: f32,
+}
+
+#[derive(Component, Clone, Debug)]
+pub struct RecyclingPlantState {
+    pub progress: f32,
+}
+
+#[derive(Component, Clone, Debug, Default)]
+pub struct ParkingStationState {
+    pub allowed: Option<HashSet<DroneKind>>,
+    pub parked: Vec<Entity>,
+}
+
+impl ParkingStationState {
+    pub fn accepts(&self, kind: DroneKind) -> bool {
+        match &self.allowed {
+            None => true,
+            Some(set) => set.contains(&kind),
+        }
+    }
+
+    pub fn toggle_allowed(&mut self, kind: DroneKind) {
+        let set = self
+            .allowed
+            .get_or_insert_with(|| DroneKind::WORKER_TYPES.iter().copied().collect());
+        if set.contains(&kind) {
+            set.remove(&kind);
+        } else {
+            set.insert(kind);
+        }
+    }
+}
+
+#[derive(Component, Clone, Debug, Default)]
+pub struct TrenchState {
+    pub occupants: Vec<Entity>,
+}

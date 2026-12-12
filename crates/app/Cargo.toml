@@ -1,0 +1,11 @@
+[package]
+name = "scifi-logistics"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bevy.workspace = true
+sim.workspace = true
+
+[lints]
+workspace = true

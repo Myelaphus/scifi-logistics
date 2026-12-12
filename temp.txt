@@ -1,3 +1,0 @@
-- kamikaze aerial drone: a small, fast, cheap flying unit that flies into enemy units and explodes
-- anti-air drone: a medium-size, moderate speed ground vehicle that shoots at enemy aerial units
-- surveillance drone: a small, unarmed medium speed flying unit that reveals line of sight in a radius around it

@@ -1,0 +1,285 @@
+use bevy::gizmos::config::{DefaultGizmoConfigGroup, GizmoConfig, GizmoConfigStore};
+use bevy::gizmos::gizmos::GizmoStorage;
+use bevy::input::mouse::{MouseMotion, MouseWheel};
+use bevy::prelude::*;
+use scifi_logistics::AppPlugins;
+use scifi_logistics::PlayerControl;
+use scifi_logistics::camera::CameraZoomTarget;
+use scifi_logistics::ui::{MatchClock, MatchRestartRequest};
+use scifi_logistics::visuals::FogOverlay;
+use sim::SimPlugins;
+use sim::config::GameConfig;
+use sim::types::{
+    BuildQueueCounter, BuildingKind, Drone, DroneKind, Faction, MatchOutcome, SimSpeed,
+};
+
+fn build_app_headless() -> App {
+    let cfg = GameConfig::load_from_disk();
+    let mut gizmo_store = GizmoConfigStore::default();
+    gizmo_store.insert(GizmoConfig::default(), DefaultGizmoConfigGroup);
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<ColorMaterial>>()
+        .init_resource::<Assets<Image>>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .add_message::<MouseWheel>()
+        .add_message::<MouseMotion>()
+        .insert_resource(gizmo_store)
+        .init_resource::<GizmoStorage<DefaultGizmoConfigGroup, ()>>()
+        .insert_resource(cfg)
+        .add_plugins((SimPlugins, AppPlugins));
+    app
+}
+
+#[test]
+fn grid_based_building_and_interactive_trench_drawing_work() {
+    let mut app = build_app_headless();
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let g = cfg.map.build_grid_size;
+
+    // 1. Verify grid snapping aligns arbitrary coordinates to build-grid cell centers
+    let snapped = sim::map::snap_to_build_grid(Vec2::new(13.7, -91.2), &cfg);
+    assert_eq!(snapped, Vec2::new(0.5 * g, -2.5 * g));
+
+    // 2. Verify compute_trench_line creates continuous grid-aligned oriented segments
+    let diag = sim::map::compute_trench_line(Vec2::new(0.0, 0.0), Vec2::new(160.0, 160.0), &cfg);
+    assert_eq!(diag.len(), 5);
+    for i in 1..diag.len() {
+        let step = diag[i].0 - diag[i - 1].0;
+        assert!(
+            step.x.abs() <= g + 0.01 && step.y.abs() <= g + 0.01,
+            "Trench cells must be 8-connected on the build grid"
+        );
+    }
+    assert!((diag[0].1 - std::f32::consts::FRAC_PI_4).abs() < 0.01);
+
+    // 3. Verify interactive Trench mouse controls in UiPlugin:
+    //    Left-click start -> Move -> Right-click cancels; then Left-click start -> Move -> Left-click finalizes!
+    app.world_mut().resource_mut::<PlayerControl>().placing = Some(BuildingKind::Trench);
+    app.world_mut()
+        .resource_mut::<PlayerControl>()
+        .pointer_over_ui = false;
+    app.world_mut().resource_mut::<PlayerControl>().cursor_world = Some(Vec2::new(-800.0, 600.0));
+
+    // Left-click #1: start trench
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Left);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear_just_pressed(MouseButton::Left);
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .release(MouseButton::Left);
+    assert!(
+        app.world()
+            .resource::<PlayerControl>()
+            .trench_start
+            .is_some(),
+        "First left-click should start drawing a trench"
+    );
+
+    // Right-click in between: cancels active trench draw without placing sites
+    app.world_mut().resource_mut::<PlayerControl>().cursor_world = Some(Vec2::new(-640.0, 600.0));
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Right);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear_just_pressed(MouseButton::Right);
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .release(MouseButton::Right);
+    assert!(
+        app.world()
+            .resource::<PlayerControl>()
+            .trench_start
+            .is_none(),
+        "Right-click in between should cancel the active trench"
+    );
+    let sites_after_cancel = app
+        .world_mut()
+        .query::<&sim::types::ConstructionSite>()
+        .iter(app.world())
+        .filter(|s| s.kind == BuildingKind::Trench)
+        .count();
+    assert_eq!(sites_after_cancel, 0);
+
+    // Now Left-click #1 at (-800, 600), move to (-640, 600), Left-click #2 to finalize!
+    app.world_mut().resource_mut::<PlayerControl>().cursor_world = Some(Vec2::new(-800.0, 600.0));
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Left);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear_just_pressed(MouseButton::Left);
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .release(MouseButton::Left);
+
+    app.world_mut().resource_mut::<PlayerControl>().cursor_world = Some(Vec2::new(-640.0, 600.0));
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Left);
+    app.update();
+
+    let sites_after_finalize = app
+        .world_mut()
+        .query::<&sim::types::ConstructionSite>()
+        .iter(app.world())
+        .filter(|s| s.kind == BuildingKind::Trench)
+        .count();
+    assert_eq!(
+        sites_after_finalize, 5,
+        "Left-click finalize should queue all 5 grid-aligned trench segments"
+    );
+    assert!(
+        app.world()
+            .resource::<PlayerControl>()
+            .trench_start
+            .is_none()
+    );
+}
+
+#[test]
+fn play_again_restart_rebuilds_world_size_and_config_settings() {
+    assert!(
+        GameConfig::try_load_from_disk().is_ok(),
+        "try_load_from_disk must succeed on config.toml"
+    );
+
+    let mut app = build_app_headless();
+    app.update();
+
+    // Simulate post-victory state + modified world size / config settings
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.map.width = 4800.0;
+        cfg.map.height = 2400.0;
+        cfg.map.start_x_offset = 800.0;
+        cfg.map.starting_scrap_amount = 7777.0;
+        cfg.camera.initial_zoom = 2.0;
+        cfg.fog_of_war.cell_size = 60.0;
+        cfg.territory.cell_size = 80.0;
+        cfg.buildings.warehouse.metal_cost = 99.0;
+    }
+    *app.world_mut().resource_mut::<MatchOutcome>() = MatchOutcome::Victory(Faction::Blue);
+    app.world_mut().resource_mut::<SimSpeed>().paused = true;
+    app.world_mut()
+        .resource_mut::<sim::enemy_ai::EnemyAiState>()
+        .elapsed = 123.0;
+    app.world_mut().resource_mut::<MatchClock>().elapsed_secs = 245.0;
+    app.world_mut()
+        .resource_mut::<BuildQueueCounter>()
+        .next_order = 42;
+    {
+        let mut cam_q = app
+            .world_mut()
+            .query_filtered::<(&mut Transform, &mut CameraZoomTarget), With<Camera2d>>();
+        for (mut tf, mut z) in cam_q.iter_mut(app.world_mut()) {
+            tf.translation = Vec3::new(3500.0, 1200.0, 999.0);
+            z.target_scale = 4.5;
+        }
+    }
+
+    // Trigger restart (using the modified in-memory GameConfig)
+    {
+        let mut req = app.world_mut().resource_mut::<MatchRestartRequest>();
+        req.requested = true;
+        req.reload_config_from_disk = false;
+    }
+    app.update();
+    app.update();
+
+    assert_eq!(
+        *app.world().resource::<MatchOutcome>(),
+        MatchOutcome::Playing
+    );
+    assert!(!app.world().resource::<SimSpeed>().paused);
+    assert_eq!(app.world().resource::<BuildQueueCounter>().next_order, 0);
+    assert!(
+        app.world().resource::<MatchClock>().elapsed_secs < 1.0,
+        "MatchClock should reset to 0 on restart"
+    );
+
+    // Fog of War & overlay sprite rebuilt to 4800x2400 @ cell_size 60
+    let fog = app.world().resource::<sim::fog::FogOfWar>();
+    assert!((fog.map_width - 4800.0).abs() < 0.01);
+    assert!((fog.map_height - 2400.0).abs() < 0.01);
+    assert_eq!(fog.cols, 80);
+    assert_eq!(fog.rows, 40);
+    let fog_size = app
+        .world_mut()
+        .query_filtered::<&Sprite, With<FogOverlay>>()
+        .iter(app.world())
+        .next()
+        .and_then(|s| s.custom_size)
+        .expect("FogOverlay sprite should exist");
+    assert_eq!(fog_size, Vec2::new(4800.0, 2400.0));
+
+    // Territory & NavGrid rebuilt to 4800x2400
+    let terr = app.world().resource::<sim::territory::TerritoryState>();
+    assert!((terr.map_width - 4800.0).abs() < 0.01);
+    assert!((terr.map_height - 2400.0).abs() < 0.01);
+    assert_eq!(terr.cols, 60);
+    assert_eq!(terr.rows, 30);
+
+    let nav = app.world().resource::<sim::nav::NavGrid>();
+    assert!((nav.map_width - 4800.0).abs() < 0.01);
+    assert!((nav.map_height - 2400.0).abs() < 0.01);
+
+    // Camera re-centered on Blue Hub with initial_zoom = 2.0
+    let (cam_pos, cam_target_zoom, cam_ortho_scale) = {
+        let mut cam_q = app
+            .world_mut()
+            .query_filtered::<(&Transform, &CameraZoomTarget, &Projection), With<Camera2d>>();
+        let (tf, z, p) = cam_q
+            .iter(app.world())
+            .next()
+            .expect("Camera2d should exist");
+        let s = match p {
+            Projection::Orthographic(o) => o.scale,
+            _ => 0.0,
+        };
+        (tf.translation.truncate(), z.target_scale, s)
+    };
+    assert!(
+        (cam_pos.x - (-800.0 + 120.0)).abs() < 1.0,
+        "cam_pos={cam_pos:?}"
+    );
+    assert!(cam_pos.y.abs() < 1.0);
+    assert!((cam_target_zoom - 2.0).abs() < 0.01);
+    assert!((cam_ortho_scale - 2.0).abs() < 0.01);
+
+    // Hubs respawned at +/-800 and starting ores have 7777 ore
+    let hubs: Vec<(Faction, Vec2)> = app
+        .world_mut()
+        .query::<(&Faction, &Drone, &Transform)>()
+        .iter(app.world())
+        .filter(|(_, d, _)| d.kind == DroneKind::Hub)
+        .map(|(f, _, tf)| (*f, tf.translation.truncate()))
+        .collect();
+    assert_eq!(hubs.len(), 2);
+    let blue_hub = hubs.iter().find(|(f, _)| *f == Faction::Blue).unwrap().1;
+    let red_hub = hubs.iter().find(|(f, _)| *f == Faction::Red).unwrap().1;
+    assert!((blue_hub.x + 800.0).abs() < 1.0, "blue_hub={blue_hub:?}");
+    assert!((red_hub.x - 800.0).abs() < 1.0, "red_hub={red_hub:?}");
+
+    let starting_scraps = app
+        .world_mut()
+        .query::<&sim::types::ScrapHeap>()
+        .iter(app.world())
+        .filter(|s| (s.max_scrap - 7777.0).abs() < 0.01)
+        .count();
+    assert_eq!(
+        starting_scraps, 2,
+        "Both starting scrap heaps should use updated starting_scrap_amount"
+    );
+}

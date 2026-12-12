@@ -1,0 +1,800 @@
+use bevy::prelude::*;
+use std::collections::HashSet;
+
+use crate::config::GameConfig;
+use crate::fog::{FogCellState, FogOfWar};
+use crate::logistics::dispatch::{
+    pick_constructor_job, pick_hauler_job, pick_miner_job, pick_preferred_charger,
+    pick_recharge_job, pick_repair_job,
+};
+use crate::logistics::snapshot::{BuildingSnap, HubSnap, OreSnap, SiteSnap, UnitSnap};
+use crate::logistics::transport::pick_transport_job;
+use crate::types::*;
+
+fn mk_bldg(
+    id: u32,
+    kind: BuildingKind,
+    metal: f32,
+    metal_free: f32,
+    is_paused: bool,
+) -> BuildingSnap {
+    let mut amounts = [0.0; ResourceKind::COUNT];
+    amounts[ResourceKind::Metal.index()] = metal;
+    let mut free_space_by = [metal_free; ResourceKind::COUNT];
+    free_space_by[ResourceKind::ArmorPlate.index()] = 100.0;
+    free_space_by[ResourceKind::BatteryPack.index()] = 100.0;
+
+    // Default mask: accepts non-ammo resources unless ammo explicitly inserted
+    let mut accepts_mask = ResourceMask::ALL;
+    for &ak in &ResourceKind::AMMO_TYPES {
+        accepts_mask.remove(ak);
+    }
+
+    BuildingSnap {
+        entity: Entity::from_raw_u32(id).unwrap(),
+        faction: Faction::Blue,
+        kind,
+        pos: Vec2::ZERO,
+        radius: 28.0,
+        half_extents: Vec2::splat(28.0),
+        service_radius: 65.0,
+        health: 300.0,
+        max_health: 300.0,
+        power_eff: 1.0,
+        amounts,
+        free_space: metal_free,
+        free_space_by,
+        accepts_mask,
+        rejected_resources: Vec::new(),
+        has_demo: false,
+        is_paused,
+        factory_recipe: if kind == BuildingKind::Factory {
+            Some(FactoryRecipe::Drone(DroneKind::LightCombat))
+        } else {
+            None
+        },
+        needs_armor_plates: 0.0,
+        needs_battery_packs: 0.0,
+        parking_free: false,
+        parking_allowed: None,
+    }
+}
+
+fn mk_hub(id: u32, metal: f32, queued_metal_needed: f32, is_paused: bool) -> HubSnap {
+    let mut amounts = [0.0; ResourceKind::COUNT];
+    amounts[ResourceKind::Metal.index()] = metal;
+    HubSnap {
+        entity: Entity::from_raw_u32(id).unwrap(),
+        faction: Faction::Blue,
+        pos: Vec2::ZERO,
+        radius: 36.0,
+        metal,
+        metal_incoming: 0.0,
+        metal_outgoing: 0.0,
+        free_space: 300.0,
+        queued_metal_needed,
+        is_paused,
+        amounts,
+    }
+}
+
+#[test]
+fn transport_prioritizes_hub_with_queued_deficit_and_deprioritizes_paused_buildings() {
+    let empty_inv = Inventory::new(45.0);
+    let wh = mk_bldg(1, BuildingKind::Warehouse, 200.0, 100.0, false);
+    let paused_df = mk_bldg(2, BuildingKind::Factory, 0.0, 160.0, true);
+    let active_df = mk_bldg(3, BuildingKind::Factory, 20.0, 140.0, false);
+
+    // 1. Active Hub with queued drones & insufficient metal takes highest priority
+    let hub_needing = mk_hub(4, 10.0, 50.0, false);
+    let job = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        &[wh.clone(), paused_df.clone(), active_df.clone()],
+        std::slice::from_ref(&hub_needing),
+        &[],
+        None,
+    );
+    assert!(matches!(
+        job,
+        Some(WorkerBehavior::TransportPickup { dest, resource: ResourceKind::Metal, .. })
+            if dest == Entity::from_raw_u32(4).unwrap()
+    ));
+
+    // 2. Hub with NO queued drones yields to active Factory, which beats paused Factory
+    let hub_idle = mk_hub(4, 10.0, 0.0, false);
+    let job2 = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        &[wh.clone(), paused_df.clone(), active_df.clone()],
+        std::slice::from_ref(&hub_idle),
+        &[],
+        None,
+    );
+    assert!(matches!(
+        job2,
+        Some(WorkerBehavior::TransportPickup { dest, resource: ResourceKind::Metal, .. })
+            if dest == Entity::from_raw_u32(3).unwrap()
+    ));
+
+    // 3. When only paused Factory needs metal, transport serves it at lowest priority
+    let job3 = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        &[wh, paused_df],
+        std::slice::from_ref(&hub_idle),
+        &[],
+        None,
+    );
+    assert!(matches!(
+        job3,
+        Some(WorkerBehavior::TransportPickup { dest, resource: ResourceKind::Metal, .. })
+            if dest == Entity::from_raw_u32(2).unwrap()
+    ));
+}
+
+#[test]
+fn warehouse_evicts_excluded_resources_and_constructor_falls_back_to_smelter() {
+    let empty_inv = Inventory::new(45.0);
+    let mut wh1 = mk_bldg(10, BuildingKind::Warehouse, 0.0, 200.0, false);
+    wh1.rejected_resources.push((ResourceKind::LightAmmo, 40.0));
+    let mut depot = mk_bldg(11, BuildingKind::AmmoDepot, 0.0, 300.0, false);
+    depot.accepts_mask.insert(ResourceKind::LightAmmo);
+
+    let job = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        &[wh1.clone(), depot],
+        &[],
+        &[],
+        None,
+    );
+    assert!(matches!(
+        job,
+        Some(WorkerBehavior::TransportPickup {
+            source,
+            dest,
+            resource: ResourceKind::LightAmmo,
+            ..
+        }) if source == Entity::from_raw_u32(10).unwrap()
+            && dest == Entity::from_raw_u32(11).unwrap()
+    ));
+
+    let smelter = mk_bldg(12, BuildingKind::Smelter, 30.0, 30.0, false);
+    let empty_hub = mk_hub(13, 0.0, 0.0, false);
+    let site = SiteSnap {
+        entity: Entity::from_raw_u32(14).unwrap(),
+        faction: Faction::Blue,
+        pos: Vec2::ZERO,
+        queue_order: 0,
+        metal_needed: 25.0,
+        metal_incoming: 0.0,
+    };
+    let mut claimed = HashSet::new();
+    let cjob = pick_constructor_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        &[wh1, smelter],
+        std::slice::from_ref(&empty_hub),
+        std::slice::from_ref(&site),
+        &mut claimed,
+    );
+    assert!(matches!(
+        cjob,
+        Some(WorkerBehavior::FetchingMetalForBuild { source, .. })
+            if source == Entity::from_raw_u32(12).unwrap()
+    ));
+}
+
+#[test]
+fn transport_with_leftover_undeliverable_ammo_still_hauls_metal_to_drone_factory() {
+    let mut t_inv = Inventory::new(45.0);
+    t_inv.add_unfiltered(ResourceKind::LightAmmo, 9.0);
+
+    let wh = mk_bldg(20, BuildingKind::Warehouse, 285.0, 15.0, false);
+    let mut full_depot = mk_bldg(21, BuildingKind::AmmoDepot, 0.0, 0.0, false);
+    full_depot.accepts_mask.insert(ResourceKind::LightAmmo);
+    let df = mk_bldg(22, BuildingKind::Factory, 15.0, 145.0, false);
+
+    let job = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &t_inv,
+        &[wh, full_depot, df],
+        &[],
+        &[],
+        None,
+    );
+    assert!(matches!(
+        job,
+        Some(WorkerBehavior::TransportPickup {
+            source,
+            dest,
+            resource: ResourceKind::Metal,
+            ..
+        }) if source == Entity::from_raw_u32(20).unwrap()
+            && dest == Entity::from_raw_u32(22).unwrap()
+    ));
+}
+
+#[test]
+fn assigned_transport_respects_building_and_input_output_focus_strictly() {
+    let empty_inv = Inventory::new(45.0);
+    let mut wh = mk_bldg(30, BuildingKind::Warehouse, 100.0, 150.0, false);
+    *wh.amount_mut(ResourceKind::Ore) = 80.0;
+    let mut smelter = mk_bldg(31, BuildingKind::Smelter, 30.0, 30.0, false);
+    *smelter.amount_mut(ResourceKind::Ore) = 10.0;
+    smelter.free_space_by[ResourceKind::Ore.index()] = 50.0;
+    let df = mk_bldg(32, BuildingKind::Factory, 0.0, 160.0, false);
+
+    // 1. Input only
+    let job_in = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        &[wh.clone(), smelter.clone(), df.clone()],
+        &[],
+        &[],
+        Some(TransportAssignment {
+            building: smelter.entity,
+            focus: TransportFocus::Input,
+        }),
+    );
+    assert!(matches!(
+        job_in,
+        Some(WorkerBehavior::TransportPickup {
+            source,
+            dest,
+            resource: ResourceKind::Ore,
+            ..
+        }) if source == wh.entity && dest == smelter.entity
+    ));
+
+    // 2. Output only
+    let job_out = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        &[wh.clone(), smelter.clone(), df.clone()],
+        &[],
+        &[],
+        Some(TransportAssignment {
+            building: smelter.entity,
+            focus: TransportFocus::Output,
+        }),
+    );
+    assert!(matches!(
+        job_out,
+        Some(WorkerBehavior::TransportPickup {
+            source,
+            dest,
+            resource: ResourceKind::Metal,
+            ..
+        }) if source == smelter.entity && dest == wh.entity
+    ));
+
+    // 3. Output only with 0 Metal -> None
+    let mut empty_smelter = smelter.clone();
+    *empty_smelter.amount_mut(ResourceKind::Metal) = 0.0;
+    let job_none = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        &[wh, empty_smelter, df],
+        &[],
+        &[],
+        Some(TransportAssignment {
+            building: smelter.entity,
+            focus: TransportFocus::Output,
+        }),
+    );
+    assert!(job_none.is_none());
+}
+
+#[test]
+fn transport_pulls_metal_directly_from_smelter_when_warehouses_full_of_ore() {
+    let empty_inv = Inventory::new(45.0);
+    let mut wh = mk_bldg(40, BuildingKind::Warehouse, 0.0, 0.0, false);
+    *wh.amount_mut(ResourceKind::Ore) = 300.0;
+    wh.free_space_by[ResourceKind::Ore.index()] = 0.0;
+    wh.free_space_by[ResourceKind::Metal.index()] = 0.0;
+
+    let mut smelter = mk_bldg(41, BuildingKind::Smelter, 60.0, 0.0, false);
+    *smelter.amount_mut(ResourceKind::Ore) = 60.0;
+    smelter.free_space_by[ResourceKind::Ore.index()] = 0.0;
+    smelter.free_space_by[ResourceKind::Metal.index()] = 0.0;
+
+    let df = mk_bldg(42, BuildingKind::Factory, 0.0, 160.0, false);
+
+    let job = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        &[wh, smelter.clone(), df.clone()],
+        &[],
+        &[],
+        None,
+    );
+    assert!(
+        matches!(
+            job,
+            Some(WorkerBehavior::TransportPickup {
+                source,
+                dest,
+                resource: ResourceKind::Metal,
+                ..
+            }) if source == smelter.entity && dest == df.entity
+        ),
+        "Expected direct Smelter -> Factory Metal job, got {:?}",
+        job
+    );
+}
+
+#[test]
+fn units_prefer_recharge_station_over_closer_hub_when_available() {
+    let cfg = GameConfig::load_from_disk();
+    let mut hub = mk_hub(50, 100.0, 0.0, false);
+    hub.pos = Vec2::new(40.0, 0.0);
+    let mut rc = mk_bldg(51, BuildingKind::RechargeStation, 0.0, 0.0, false);
+    rc.pos = Vec2::new(280.0, 0.0);
+    rc.power_eff = 1.0;
+
+    let speed = cfg.drones.transport.speed;
+    let drain = cfg.drones.transport.move_power_drain;
+
+    let pick = pick_preferred_charger(
+        Faction::Blue,
+        Vec2::ZERO,
+        40.0,
+        speed,
+        drain,
+        std::slice::from_ref(&rc),
+        std::slice::from_ref(&hub),
+        &cfg,
+    );
+    assert_eq!(pick.map(|x| x.0), Some(rc.entity));
+
+    let mut unpowered_rc = rc;
+    unpowered_rc.power_eff = 0.0;
+    let fallback = pick_preferred_charger(
+        Faction::Blue,
+        Vec2::ZERO,
+        40.0,
+        speed,
+        drain,
+        std::slice::from_ref(&unpowered_rc),
+        std::slice::from_ref(&hub),
+        &cfg,
+    );
+    assert_eq!(fallback.map(|x| x.0), Some(hub.entity));
+}
+
+#[test]
+fn assigned_miner_only_mines_its_assigned_ore_deposit() {
+    let fog = FogOfWar {
+        cols: 4,
+        rows: 4,
+        cell_size: 200.0,
+        map_width: 800.0,
+        map_height: 800.0,
+        blue: vec![FogCellState::Visible; 16],
+        red: vec![FogCellState::Visible; 16],
+        debug_reveal_all: true,
+        timer: 0.0,
+        version: 1,
+        blue_seen_buildings: HashSet::new(),
+    };
+
+    let empty_inv = Inventory::new(30.0);
+    let mut smelter = mk_bldg(60, BuildingKind::Smelter, 0.0, 60.0, false);
+    smelter.free_space_by[ResourceKind::Ore.index()] = 60.0;
+
+    let near_ore = OreSnap {
+        entity: Entity::from_raw_u32(61).unwrap(),
+        pos: Vec2::new(50.0, 0.0),
+        remaining: 2000.0,
+    };
+    let far_ore = OreSnap {
+        entity: Entity::from_raw_u32(62).unwrap(),
+        pos: Vec2::new(400.0, 0.0),
+        remaining: 2000.0,
+    };
+
+    let auto_job = pick_miner_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        std::slice::from_ref(&smelter),
+        &[near_ore.clone(), far_ore.clone()],
+        &fog,
+        None,
+    );
+    assert!(matches!(auto_job, Some(WorkerBehavior::Mining(e)) if e == near_ore.entity));
+
+    let assigned_job = pick_miner_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        std::slice::from_ref(&smelter),
+        &[near_ore, far_ore.clone()],
+        &fog,
+        Some(far_ore.entity),
+    );
+    assert!(matches!(assigned_job, Some(WorkerBehavior::Mining(e)) if e == far_ore.entity));
+}
+
+#[test]
+fn recharge_drone_recharges_at_recharge_station_or_hub_never_power_plant() {
+    let cfg = GameConfig::load_from_disk();
+    let mut pp = mk_bldg(70, BuildingKind::PowerPlant, 0.0, 0.0, false);
+    pp.pos = Vec2::new(20.0, 0.0);
+    let mut rc = mk_bldg(71, BuildingKind::RechargeStation, 0.0, 0.0, false);
+    rc.pos = Vec2::new(220.0, 0.0);
+    rc.power_eff = 1.0;
+    let mut hub = mk_hub(72, 100.0, 0.0, false);
+    hub.pos = Vec2::new(120.0, 0.0);
+
+    let mut low_power = Power::new(cfg.drones.recharge.max_power);
+    low_power.current = low_power.max * 0.45;
+    let speed = cfg.drones.recharge.speed;
+    let drain = cfg.drones.recharge.move_power_drain;
+    let mut claimed = HashSet::new();
+
+    let rc_e = rc.entity;
+    let hub_e = hub.entity;
+
+    let job_rc = pick_recharge_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &low_power,
+        speed,
+        drain,
+        &cfg,
+        &[pp.clone(), rc],
+        std::slice::from_ref(&hub),
+        &[],
+        &mut claimed,
+    );
+    assert!(matches!(job_rc, Some(WorkerBehavior::SeekingRecharge(e)) if e == rc_e));
+
+    let job_hub = pick_recharge_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &low_power,
+        speed,
+        drain,
+        &cfg,
+        std::slice::from_ref(&pp),
+        std::slice::from_ref(&hub),
+        &[],
+        &mut claimed,
+    );
+    assert!(matches!(job_hub, Some(WorkerBehavior::SeekingRecharge(e)) if e == hub_e));
+
+    let job_none = pick_recharge_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &low_power,
+        speed,
+        drain,
+        &cfg,
+        std::slice::from_ref(&pp),
+        &[],
+        &[],
+        &mut claimed,
+    );
+    assert!(job_none.is_none());
+}
+
+#[test]
+fn only_constructors_repair_and_demolish_buildings() {
+    let mut loaded_inv = Inventory::new(35.0);
+    loaded_inv.add_unfiltered(ResourceKind::Metal, 20.0);
+
+    let mut damaged_bldg = mk_bldg(80, BuildingKind::Smelter, 0.0, 60.0, false);
+    damaged_bldg.health = 150.0;
+    damaged_bldg.max_health = 320.0;
+
+    let mut demo_bldg = mk_bldg(81, BuildingKind::Warehouse, 0.0, 300.0, false);
+    demo_bldg.has_demo = true;
+
+    let mut claimed = HashSet::new();
+
+    let repair_drone_job = pick_repair_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &loaded_inv,
+        std::slice::from_ref(&damaged_bldg),
+        &[],
+        &[],
+        &mut claimed,
+    );
+    assert!(repair_drone_job.is_none());
+
+    let ctor_repair = pick_constructor_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &loaded_inv,
+        std::slice::from_ref(&damaged_bldg),
+        &[],
+        &[],
+        &mut claimed,
+    );
+    assert!(
+        matches!(ctor_repair, Some(WorkerBehavior::RepairingTarget(e)) if e == damaged_bldg.entity)
+    );
+
+    let ctor_demo = pick_constructor_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &loaded_inv,
+        std::slice::from_ref(&demo_bldg),
+        &[],
+        &[],
+        &mut claimed,
+    );
+    assert!(matches!(ctor_demo, Some(WorkerBehavior::Demolishing(e)) if e == demo_bldg.entity));
+}
+
+#[test]
+fn hauler_ignores_disabled_unit_already_inside_repair_station_radius() {
+    let mut repair_st = mk_bldg(90, BuildingKind::RepairStation, 50.0, 70.0, false);
+    repair_st.pos = Vec2::new(100.0, 0.0);
+    repair_st.service_radius = 85.0;
+
+    let unit_at_station = UnitSnap {
+        entity: Entity::from_raw_u32(91).unwrap(),
+        faction: Faction::Blue,
+        kind: DroneKind::LightCombat,
+        pos: Vec2::new(148.0, 0.0),
+        health_frac: 0.10,
+        health_tier: DamageTier::Heavy,
+        power_frac: 0.5,
+        is_carried: false,
+        ammo_kind: Some(ResourceKind::LightAmmo),
+        ammo_frac: 0.5,
+    };
+    let unit_in_field = UnitSnap {
+        entity: Entity::from_raw_u32(92).unwrap(),
+        faction: Faction::Blue,
+        kind: DroneKind::LightCombat,
+        pos: Vec2::new(500.0, 0.0),
+        health_frac: 0.10,
+        health_tier: DamageTier::Heavy,
+        power_frac: 0.5,
+        is_carried: false,
+        ammo_kind: Some(ResourceKind::LightAmmo),
+        ammo_frac: 0.5,
+    };
+
+    let mut claimed = HashSet::new();
+    let job_none = pick_hauler_job(
+        Faction::Blue,
+        Vec2::new(150.0, 0.0),
+        std::slice::from_ref(&repair_st),
+        std::slice::from_ref(&unit_at_station),
+        &mut claimed,
+    );
+    assert!(job_none.is_none());
+
+    let job_field = pick_hauler_job(
+        Faction::Blue,
+        Vec2::new(150.0, 0.0),
+        std::slice::from_ref(&repair_st),
+        &[unit_at_station, unit_in_field.clone()],
+        &mut claimed,
+    );
+    assert!(
+        matches!(job_field, Some(WorkerBehavior::FetchingDisabledUnit(e)) if e == unit_in_field.entity)
+    );
+}
+
+#[test]
+fn transport_delivers_armor_plates_to_heavy_factory_without_stealing_back() {
+    let empty_inv = Inventory::new(45.0);
+    let mut plate_maker = mk_bldg(101, BuildingKind::Factory, 45.0, 95.0, false);
+    plate_maker.factory_recipe = Some(FactoryRecipe::ArmorPlate);
+    plate_maker.needs_armor_plates = 0.0;
+    *plate_maker.amount_mut(ResourceKind::ArmorPlate) = 10.0;
+
+    let mut heavy_maker = mk_bldg(102, BuildingKind::Factory, 100.0, 40.0, false);
+    heavy_maker.factory_recipe = Some(FactoryRecipe::Drone(DroneKind::HeavyCombat));
+    heavy_maker.needs_armor_plates = 6.0;
+    *heavy_maker.amount_mut(ResourceKind::ArmorPlate) = 0.0;
+
+    let wh = mk_bldg(103, BuildingKind::Warehouse, 100.0, 200.0, false);
+
+    let job = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        &[plate_maker.clone(), heavy_maker.clone(), wh.clone()],
+        &[],
+        &[],
+        None,
+    );
+    assert!(
+        matches!(
+            job,
+            Some(WorkerBehavior::TransportPickup {
+                source,
+                dest,
+                resource: ResourceKind::ArmorPlate,
+                ..
+            }) if source == plate_maker.entity && dest == heavy_maker.entity
+        ),
+        "Expected Transport to deliver ArmorPlate from plate_maker -> heavy_maker, got {:?}",
+        job
+    );
+
+    *heavy_maker.amount_mut(ResourceKind::ArmorPlate) = 12.0;
+    *plate_maker.amount_mut(ResourceKind::ArmorPlate) = 0.0;
+    let job_after = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        &[plate_maker, heavy_maker.clone(), wh],
+        &[],
+        &[],
+        None,
+    );
+    assert!(
+        !matches!(
+            job_after,
+            Some(WorkerBehavior::TransportPickup {
+                source,
+                resource: ResourceKind::ArmorPlate,
+                ..
+            }) if source == heavy_maker.entity
+        ),
+        "Transport must NOT steal ArmorPlate inputs from a HeavyCombat Factory, got {:?}",
+        job_after
+    );
+}
+
+#[test]
+fn transport_delivers_metal_to_queued_construction_sites_in_fifo_order() {
+    let empty_inv = Inventory::new(45.0);
+    let wh = mk_bldg(201, BuildingKind::Warehouse, 100.0, 200.0, false);
+    let starved_fac = mk_bldg(202, BuildingKind::Factory, 10.0, 150.0, false);
+    let buffered_fac = mk_bldg(206, BuildingKind::Factory, 50.0, 110.0, false);
+    let site1 = SiteSnap {
+        entity: Entity::from_raw_u32(203).unwrap(),
+        faction: Faction::Blue,
+        pos: Vec2::new(120.0, 0.0),
+        queue_order: 0,
+        metal_needed: 35.0,
+        metal_incoming: 0.0,
+    };
+    let site2 = SiteSnap {
+        entity: Entity::from_raw_u32(204).unwrap(),
+        faction: Faction::Blue,
+        pos: Vec2::new(220.0, 0.0),
+        queue_order: 1,
+        metal_needed: 25.0,
+        metal_incoming: 0.0,
+    };
+
+    // 0. Critically starved active Factory (<35m) is fed first
+    let job_crit = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        &[wh.clone(), starved_fac],
+        &[],
+        &[site1.clone(), site2.clone()],
+        None,
+    );
+    assert!(matches!(
+        job_crit,
+        Some(WorkerBehavior::TransportPickup {
+            dest,
+            resource: ResourceKind::Metal,
+            ..
+        }) if dest == Entity::from_raw_u32(202).unwrap()
+    ));
+
+    // 1. Once Factory has working buffer (>=35m), Transport supplies earliest queued site (site1)
+    let job1 = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        &[wh.clone(), buffered_fac.clone()],
+        &[],
+        &[site1.clone(), site2.clone()],
+        None,
+    );
+    assert!(matches!(
+        job1,
+        Some(WorkerBehavior::TransportPickup {
+            source,
+            dest,
+            resource: ResourceKind::Metal,
+            amount,
+        }) if source == wh.entity && dest == site1.entity && (amount - 35.0).abs() < 0.01
+    ));
+
+    // 2. Once site1's metal is incoming, second Transport supplies site2 in FIFO order
+    let mut site1_covered = site1.clone();
+    site1_covered.metal_incoming = 35.0;
+    let job2 = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        &[wh.clone(), buffered_fac],
+        &[],
+        &[site1_covered.clone(), site2.clone()],
+        None,
+    );
+    assert!(matches!(
+        job2,
+        Some(WorkerBehavior::TransportPickup {
+            source,
+            dest,
+            resource: ResourceKind::Metal,
+            amount,
+        }) if source == wh.entity && dest == site2.entity && (amount - 25.0).abs() < 0.01
+    ));
+
+    // 3. Constructor heads straight to site1 without fetching metal when Transport covers it
+    let mut claimed = HashSet::new();
+    let cjob = pick_constructor_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        std::slice::from_ref(&wh),
+        &[],
+        std::slice::from_ref(&site1_covered),
+        &mut claimed,
+    );
+    assert!(matches!(cjob, Some(WorkerBehavior::BuildingSite(e)) if e == site1.entity));
+
+    // 4. With no Warehouse/Smelter, Transport pulls Hub surplus without touching Hub's reserve
+    let hub = mk_hub(205, 80.0, 50.0, false);
+    let job_hub = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        &[],
+        std::slice::from_ref(&hub),
+        std::slice::from_ref(&site1),
+        None,
+    );
+    assert!(matches!(
+        job_hub,
+        Some(WorkerBehavior::TransportPickup {
+            source,
+            dest,
+            resource: ResourceKind::Metal,
+            amount,
+        }) if source == hub.entity && dest == site1.entity && (amount - 30.0).abs() < 0.01
+    ));
+
+    // 5. Transport assigned directly to site2 pulls Metal specifically for site2
+    let job_asgn = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        std::slice::from_ref(&wh),
+        &[],
+        &[site1, site2.clone()],
+        Some(TransportAssignment {
+            building: site2.entity,
+            focus: TransportFocus::Both,
+        }),
+    );
+    assert!(matches!(
+        job_asgn,
+        Some(WorkerBehavior::TransportPickup {
+            dest,
+            resource: ResourceKind::Metal,
+            amount,
+            ..
+        }) if dest == site2.entity && (amount - 25.0).abs() < 0.01
+    ));
+}

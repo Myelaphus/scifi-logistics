@@ -1,0 +1,569 @@
+use bevy::asset::RenderAssetUsages;
+use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+
+use sim::config::GameConfig;
+use sim::core::MatchResetWorld;
+use sim::fog::{FogCellState, FogOfWar};
+use sim::map::MatchEntity;
+use sim::types::*;
+
+use crate::PlayerControl;
+
+/// Presentation color helpers for `Faction`.
+pub trait FactionColors {
+    fn base_color(self) -> Color;
+    fn accent_color(self) -> Color;
+    fn dark_color(self) -> Color;
+}
+
+impl FactionColors for Faction {
+    fn base_color(self) -> Color {
+        match self {
+            Faction::Blue => Color::srgb(0.18, 0.48, 0.92),
+            Faction::Red => Color::srgb(0.88, 0.22, 0.22),
+        }
+    }
+
+    fn accent_color(self) -> Color {
+        match self {
+            Faction::Blue => Color::srgb(0.45, 0.72, 1.0),
+            Faction::Red => Color::srgb(1.0, 0.48, 0.44),
+        }
+    }
+
+    fn dark_color(self) -> Color {
+        match self {
+            Faction::Blue => Color::srgb(0.10, 0.28, 0.56),
+            Faction::Red => Color::srgb(0.54, 0.12, 0.12),
+        }
+    }
+}
+
+/// Resource storing reusable mesh/material handles for simple 2D geometry.
+#[derive(Resource, Clone)]
+pub struct VisualAssets {
+    pub circle: Handle<Mesh>,
+    pub rect: Handle<Mesh>,
+    pub triangle: Handle<Mesh>,
+    pub diamond: Handle<Mesh>,
+    pub hex: Handle<Mesh>,
+    pub trench_rect: Handle<Mesh>,
+    pub blue_mat: Handle<ColorMaterial>,
+    pub blue_accent_mat: Handle<ColorMaterial>,
+    pub blue_dark_mat: Handle<ColorMaterial>,
+    pub red_mat: Handle<ColorMaterial>,
+    pub red_accent_mat: Handle<ColorMaterial>,
+    pub red_dark_mat: Handle<ColorMaterial>,
+    pub ore_mat: Handle<ColorMaterial>,
+    pub scrap_mat: Handle<ColorMaterial>,
+    pub ghost_blue_mat: Handle<ColorMaterial>,
+    pub ghost_red_mat: Handle<ColorMaterial>,
+    pub trench_mat: Handle<ColorMaterial>,
+    pub shrouded_red_mat: Handle<ColorMaterial>,
+}
+
+/// Marker for the world-space Fog of War overlay sprite.
+#[derive(Component)]
+pub struct FogOverlay;
+
+#[derive(Resource)]
+pub struct FogOverlayVisual {
+    pub image: Handle<Image>,
+    pub cols: usize,
+    pub rows: usize,
+    pub last_version: u64,
+}
+
+pub struct VisualsPlugin;
+
+impl Plugin for VisualsPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(PreStartup, init_visual_assets)
+            .add_systems(PostStartup, setup_fog_overlay)
+            .add_observer(on_drone_added)
+            .add_observer(on_building_added)
+            .add_observer(on_construction_site_added)
+            .add_observer(on_ore_deposit_added)
+            .add_observer(on_scrap_heap_added)
+            .add_observer(on_match_entity_removed)
+            .add_observer(on_match_reset_visuals)
+            .add_systems(
+                Update,
+                (
+                    toggle_fog_hotkey,
+                    sync_fog_overlay_image,
+                    apply_fog_visibility,
+                )
+                    .chain(),
+            );
+    }
+}
+
+fn init_visual_assets(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+) {
+    let assets = VisualAssets {
+        circle: meshes.add(Circle::new(1.0)),
+        rect: meshes.add(Rectangle::new(2.0, 2.0)),
+        triangle: meshes.add(Triangle2d::new(
+            Vec2::new(1.2, 0.0),
+            Vec2::new(-0.9, 0.85),
+            Vec2::new(-0.9, -0.85),
+        )),
+        diamond: meshes.add(RegularPolygon::new(1.15, 4)),
+        hex: meshes.add(RegularPolygon::new(1.1, 6)),
+        trench_rect: meshes.add(Rectangle::new(2.2, 1.0)),
+        blue_mat: materials.add(Faction::Blue.base_color()),
+        blue_accent_mat: materials.add(Faction::Blue.accent_color()),
+        blue_dark_mat: materials.add(Faction::Blue.dark_color()),
+        red_mat: materials.add(Faction::Red.base_color()),
+        red_accent_mat: materials.add(Faction::Red.accent_color()),
+        red_dark_mat: materials.add(Faction::Red.dark_color()),
+        ore_mat: materials.add(Color::srgb(0.45, 0.36, 0.20)),
+        scrap_mat: materials.add(Color::srgb(0.38, 0.32, 0.30)),
+        ghost_blue_mat: materials.add(Color::srgba(0.25, 0.58, 0.96, 0.45)),
+        ghost_red_mat: materials.add(Color::srgba(0.92, 0.30, 0.28, 0.45)),
+        trench_mat: materials.add(Color::srgb(0.36, 0.28, 0.19)),
+        shrouded_red_mat: materials.add(Color::srgba(0.55, 0.28, 0.28, 0.65)),
+    };
+    commands.insert_resource(assets);
+}
+
+pub fn faction_material(
+    assets: &VisualAssets,
+    faction: Faction,
+    variant: u8,
+) -> Handle<ColorMaterial> {
+    match (faction, variant) {
+        (Faction::Blue, 0) => assets.blue_mat.clone(),
+        (Faction::Blue, 1) => assets.blue_accent_mat.clone(),
+        (Faction::Blue, _) => assets.blue_dark_mat.clone(),
+        (Faction::Red, 0) => assets.red_mat.clone(),
+        (Faction::Red, 1) => assets.red_accent_mat.clone(),
+        (Faction::Red, _) => assets.red_dark_mat.clone(),
+    }
+}
+
+pub fn drone_mesh_and_mat(
+    assets: &VisualAssets,
+    faction: Faction,
+    kind: DroneKind,
+) -> (Handle<Mesh>, Handle<ColorMaterial>) {
+    match kind {
+        DroneKind::Hub => (assets.hex.clone(), faction_material(assets, faction, 0)),
+        DroneKind::Constructor => (assets.rect.clone(), faction_material(assets, faction, 1)),
+        DroneKind::Harvester => (assets.hex.clone(), faction_material(assets, faction, 1)),
+        DroneKind::Miner => (assets.diamond.clone(), faction_material(assets, faction, 1)),
+        DroneKind::Transport => (assets.circle.clone(), faction_material(assets, faction, 1)),
+        DroneKind::Recharge => (assets.hex.clone(), faction_material(assets, faction, 1)),
+        DroneKind::Repair => (assets.rect.clone(), faction_material(assets, faction, 2)),
+        DroneKind::Supply => (assets.diamond.clone(), faction_material(assets, faction, 2)),
+        DroneKind::Hauler => (assets.rect.clone(), faction_material(assets, faction, 0)),
+        DroneKind::LightCombat => (
+            assets.triangle.clone(),
+            faction_material(assets, faction, 0),
+        ),
+        DroneKind::HeavyCombat => (assets.rect.clone(), faction_material(assets, faction, 0)),
+        DroneKind::Artillery => (assets.hex.clone(), faction_material(assets, faction, 2)),
+    }
+}
+
+pub fn building_mesh_and_mat(
+    assets: &VisualAssets,
+    faction: Faction,
+    kind: BuildingKind,
+) -> (Handle<Mesh>, Handle<ColorMaterial>) {
+    match kind {
+        BuildingKind::Trench => (assets.trench_rect.clone(), assets.trench_mat.clone()),
+        BuildingKind::PowerPlant | BuildingKind::RechargeStation | BuildingKind::ParkingStation => {
+            (assets.rect.clone(), faction_material(assets, faction, 1))
+        }
+        BuildingKind::RepairStation
+        | BuildingKind::AmmoDepot
+        | BuildingKind::SupplyCache
+        | BuildingKind::Warehouse => (assets.rect.clone(), faction_material(assets, faction, 2)),
+        BuildingKind::Smelter | BuildingKind::Factory | BuildingKind::RecyclingPlant => {
+            (assets.rect.clone(), faction_material(assets, faction, 0))
+        }
+    }
+}
+
+fn on_drone_added(
+    trigger: On<Add<Drone>>,
+    mut commands: Commands,
+    assets: Res<VisualAssets>,
+    q: Query<(&Faction, &Drone)>,
+) {
+    let entity = trigger.entity;
+    if let Ok((faction, drone)) = q.get(entity) {
+        let (mesh, mat) = drone_mesh_and_mat(&assets, *faction, drone.kind);
+        commands.entity(entity).try_insert((
+            Mesh2d(mesh),
+            MeshMaterial2d(mat),
+            Visibility::Visible,
+        ));
+    }
+}
+
+fn on_building_added(
+    trigger: On<Add<Building>>,
+    mut commands: Commands,
+    assets: Res<VisualAssets>,
+    q: Query<(&Faction, &Building)>,
+) {
+    let entity = trigger.entity;
+    if let Ok((faction, bldg)) = q.get(entity) {
+        let (mesh, mat) = building_mesh_and_mat(&assets, *faction, bldg.kind);
+        commands.entity(entity).try_insert((
+            Mesh2d(mesh),
+            MeshMaterial2d(mat),
+            Visibility::Visible,
+        ));
+    }
+}
+
+fn on_construction_site_added(
+    trigger: On<Add<ConstructionSite>>,
+    mut commands: Commands,
+    assets: Res<VisualAssets>,
+    q: Query<(&Faction, &ConstructionSite)>,
+) {
+    let entity = trigger.entity;
+    if let Ok((faction, site)) = q.get(entity) {
+        let (mesh, _) = building_mesh_and_mat(&assets, *faction, site.kind);
+        let ghost_mat = match faction {
+            Faction::Blue => assets.ghost_blue_mat.clone(),
+            Faction::Red => assets.ghost_red_mat.clone(),
+        };
+        commands.entity(entity).try_insert((
+            Mesh2d(mesh),
+            MeshMaterial2d(ghost_mat),
+            Visibility::Visible,
+        ));
+    }
+}
+
+fn on_ore_deposit_added(
+    trigger: On<Add<OreDeposit>>,
+    mut commands: Commands,
+    assets: Res<VisualAssets>,
+) {
+    commands.entity(trigger.entity).try_insert((
+        Mesh2d(assets.hex.clone()),
+        MeshMaterial2d(assets.ore_mat.clone()),
+        Visibility::Visible,
+    ));
+}
+
+fn on_scrap_heap_added(
+    trigger: On<Add<ScrapHeap>>,
+    mut commands: Commands,
+    assets: Res<VisualAssets>,
+) {
+    commands.entity(trigger.entity).try_insert((
+        Mesh2d(assets.diamond.clone()),
+        MeshMaterial2d(assets.scrap_mat.clone()),
+        Visibility::Visible,
+    ));
+}
+
+fn on_match_entity_removed(trigger: On<Remove<MatchEntity>>, mut control: ResMut<PlayerControl>) {
+    let entity = trigger.entity;
+    if control.selected == Some(entity) {
+        control.selected = None;
+    }
+    if control.assigning_transport == Some(entity) {
+        control.assigning_transport = None;
+    }
+    if control.assigning_miner == Some(entity) {
+        control.assigning_miner = None;
+    }
+}
+
+fn on_match_reset_visuals(
+    _trigger: On<MatchResetWorld>,
+    cfg: Res<GameConfig>,
+    mut control: ResMut<PlayerControl>,
+    mut overlay: ResMut<FogOverlayVisual>,
+    mut images: ResMut<Assets<Image>>,
+    mut fog_overlay_q: Query<&mut Sprite, With<FogOverlay>>,
+) {
+    control.selected = None;
+    control.placing = None;
+    control.trench_start = None;
+    control.assigning_transport = None;
+    control.assigning_miner = None;
+
+    let cell = cfg.fog_of_war.cell_size;
+    let cols = (cfg.map.width / cell).ceil() as usize;
+    let rows = (cfg.map.height / cell).ceil() as usize;
+    let new_img = create_fog_image(cols, rows, &mut images);
+    overlay.image = new_img.clone();
+    overlay.cols = cols;
+    overlay.rows = rows;
+    overlay.last_version = 0;
+    for mut sprite in fog_overlay_q.iter_mut() {
+        sprite.image = new_img.clone();
+        sprite.custom_size = Some(Vec2::new(cfg.map.width, cfg.map.height));
+    }
+}
+
+pub fn create_fog_image(cols: usize, rows: usize, images: &mut Assets<Image>) -> Handle<Image> {
+    let total = cols * rows;
+    let mut data = vec![0u8; total * 4];
+    for px in data.as_chunks_mut::<4>().0 {
+        px[0] = 16;
+        px[1] = 14;
+        px[2] = 12;
+        px[3] = 215;
+    }
+
+    let image = Image::new(
+        Extent3d {
+            width: cols as u32,
+            height: rows as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+    );
+    images.add(image)
+}
+
+fn setup_fog_overlay(
+    mut commands: Commands,
+    cfg: Res<GameConfig>,
+    fog: Res<FogOfWar>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let handle = create_fog_image(fog.cols, fog.rows, &mut images);
+
+    commands.spawn((
+        FogOverlay,
+        Sprite {
+            image: handle.clone(),
+            custom_size: Some(Vec2::new(cfg.map.width, cfg.map.height)),
+            ..default()
+        },
+        Transform::from_xyz(0.0, 0.0, 20.0),
+    ));
+
+    commands.insert_resource(FogOverlayVisual {
+        image: handle,
+        cols: fog.cols,
+        rows: fog.rows,
+        last_version: 0,
+    });
+}
+
+fn toggle_fog_hotkey(keys: Res<ButtonInput<KeyCode>>, mut fog: ResMut<FogOfWar>) {
+    if keys.just_pressed(KeyCode::KeyF) {
+        fog.debug_reveal_all = !fog.debug_reveal_all;
+        fog.timer = 999.0;
+        fog.version = fog.version.wrapping_add(1);
+    }
+}
+
+fn sync_fog_overlay_image(
+    fog: Res<FogOfWar>,
+    mut overlay: ResMut<FogOverlayVisual>,
+    mut images: ResMut<Assets<Image>>,
+    mut sprite_q: Query<&mut Sprite, With<FogOverlay>>,
+) {
+    if overlay.cols != fog.cols || overlay.rows != fog.rows {
+        let new_img = create_fog_image(fog.cols, fog.rows, &mut images);
+        overlay.image = new_img.clone();
+        overlay.cols = fog.cols;
+        overlay.rows = fog.rows;
+        overlay.last_version = 0;
+        for mut sprite in sprite_q.iter_mut() {
+            sprite.image = new_img.clone();
+            sprite.custom_size = Some(Vec2::new(fog.map_width, fog.map_height));
+        }
+    }
+
+    if overlay.last_version == fog.version {
+        return;
+    }
+    overlay.last_version = fog.version;
+
+    let cols = fog.cols;
+    let rows = fog.rows;
+    if let Some(mut img) = images.get_mut(&overlay.image)
+        && let Some(data) = img.data.as_mut()
+    {
+        for cy in 0..rows {
+            let img_y = rows - 1 - cy;
+            for cx in 0..cols {
+                let state = fog.blue[cy * cols + cx];
+                let alpha = if fog.debug_reveal_all {
+                    0u8
+                } else {
+                    match state {
+                        FogCellState::Visible => 0u8,
+                        FogCellState::Shrouded => 115u8,
+                        FogCellState::Unexplored => 210u8,
+                    }
+                };
+                let offset = (img_y * cols + cx) * 4;
+                if offset + 3 < data.len() {
+                    data[offset] = 18;
+                    data[offset + 1] = 15;
+                    data[offset + 2] = 12;
+                    data[offset + 3] = alpha;
+                }
+            }
+        }
+    }
+}
+
+type FogOreQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static Transform, &'static mut Visibility),
+    (With<OreDeposit>, Without<ScrapHeap>, Without<Faction>),
+>;
+type FogScrapQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static Transform, &'static mut Visibility),
+    (With<ScrapHeap>, Without<OreDeposit>, Without<Faction>),
+>;
+type FogDroneQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Faction,
+        &'static Transform,
+        &'static Drone,
+        Option<&'static HubState>,
+        &'static mut Visibility,
+    ),
+    (
+        Without<OreDeposit>,
+        Without<ScrapHeap>,
+        Without<Building>,
+        Without<ConstructionSite>,
+    ),
+>;
+type FogBuildingQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Faction,
+        &'static Transform,
+        &'static Building,
+        &'static mut Visibility,
+        &'static mut MeshMaterial2d<ColorMaterial>,
+    ),
+    (
+        Without<OreDeposit>,
+        Without<ScrapHeap>,
+        Without<Drone>,
+        Without<ConstructionSite>,
+    ),
+>;
+type FogSiteQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Transform,
+        &'static mut Visibility,
+    ),
+    (
+        With<ConstructionSite>,
+        Without<OreDeposit>,
+        Without<ScrapHeap>,
+        Without<Drone>,
+        Without<Building>,
+    ),
+>;
+
+fn apply_fog_visibility(
+    mut fog: ResMut<FogOfWar>,
+    assets: Res<VisualAssets>,
+    mut ore_q: FogOreQuery,
+    mut scrap_q: FogScrapQuery,
+    mut drone_q: FogDroneQuery,
+    mut bldg_q: FogBuildingQuery,
+    mut site_q: FogSiteQuery,
+) {
+    // Ore deposits & Scrap heaps: hidden until revealed by Blue
+    for (tf, mut vis) in ore_q.iter_mut() {
+        let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
+        *vis = if revealed {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+    for (tf, mut vis) in scrap_q.iter_mut() {
+        let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
+        *vis = if revealed {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+
+    // Enemy drones (including Hub in vehicle mode; deployed Hub acts as structure)
+    for (entity, faction, tf, _drone, hub_state, mut vis) in drone_q.iter_mut() {
+        if *faction == Faction::Blue {
+            *vis = Visibility::Visible;
+            continue;
+        }
+        let pos = tf.translation.truncate();
+        let is_building_hub = hub_state.is_some_and(|h| h.mode == HubMode::Building);
+        if fog.is_visible(Faction::Blue, pos) {
+            *vis = Visibility::Visible;
+            if is_building_hub {
+                fog.blue_seen_buildings.insert(entity);
+            }
+        } else if is_building_hub && fog.blue_seen_buildings.contains(&entity) {
+            *vis = Visibility::Visible;
+        } else {
+            *vis = Visibility::Hidden;
+        }
+    }
+
+    // Enemy buildings: stay on map shrouded once ever seen
+    for (entity, faction, tf, building, mut vis, mut mat) in bldg_q.iter_mut() {
+        if *faction == Faction::Blue {
+            *vis = Visibility::Visible;
+            continue;
+        }
+        let pos = tf.translation.truncate();
+        if fog.is_visible(Faction::Blue, pos) {
+            fog.blue_seen_buildings.insert(entity);
+            *vis = Visibility::Visible;
+            let (_, normal_mat) = building_mesh_and_mat(&assets, *faction, building.kind);
+            mat.0 = normal_mat;
+        } else if fog.blue_seen_buildings.contains(&entity) {
+            *vis = Visibility::Visible;
+            mat.0 = assets.shrouded_red_mat.clone();
+        } else {
+            *vis = Visibility::Hidden;
+        }
+    }
+
+    // Enemy construction sites: hidden unless visible
+    for (faction, tf, mut vis) in site_q.iter_mut() {
+        if *faction == Faction::Blue {
+            *vis = Visibility::Visible;
+            continue;
+        }
+        *vis = if fog.is_visible(Faction::Blue, tf.translation.truncate()) {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+}
