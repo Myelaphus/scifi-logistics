@@ -272,15 +272,31 @@ fn play_again_restart_rebuilds_world_size_and_config_settings() {
     assert!((blue_hub.x + 800.0).abs() < 1.0, "blue_hub={blue_hub:?}");
     assert!((red_hub.x - 800.0).abs() < 1.0, "red_hub={red_hub:?}");
 
-    let starting_scraps = app
-        .world_mut()
-        .query::<&sim::types::ScrapHeap>()
-        .iter(app.world())
-        .filter(|s| (s.max_scrap - 7777.0).abs() < 0.01)
-        .count();
+    let (starting_scrap_tiles, starting_patch_ids) = {
+        let mut tiles = 0usize;
+        let mut pids = std::collections::HashSet::new();
+        for s in app
+            .world_mut()
+            .query::<&sim::types::ScrapHeap>()
+            .iter(app.world())
+        {
+            if (s.max_scrap - 7777.0).abs() < 0.01 {
+                tiles += 1;
+                pids.insert(s.patch_id);
+            }
+        }
+        (tiles, pids)
+    };
+    let cfg_now = app.world().resource::<GameConfig>();
     assert_eq!(
-        starting_scraps, 2,
-        "Both starting scrap heaps should use updated starting_scrap_amount"
+        starting_patch_ids.len(),
+        2,
+        "Both starting scrap patches should use updated starting_scrap_amount"
+    );
+    assert!(
+        starting_scrap_tiles >= 2 * cfg_now.map.starting_scrap_tiles_min
+            && starting_scrap_tiles <= 2 * cfg_now.map.starting_scrap_tiles_max,
+        "Expected 2 starting scrap patches within configured tile range, got {starting_scrap_tiles} tiles"
     );
 }
 
@@ -352,5 +368,66 @@ fn camera_pan_and_zoom_continue_working_while_paused() {
     assert!(
         end_scale < start_scale - 0.05,
         "Camera should zoom smoothly while paused (start={start_scale:.3}, end={end_scale:.3})"
+    );
+}
+
+#[test]
+fn restart_with_next_seed_generates_new_map_and_updates_hud_seed() {
+    use scifi_logistics::fresh_random_seed;
+    use sim::core::SimRng;
+
+    let mut app = build_app_headless();
+    app.update();
+
+    let seed1 = app.world().resource::<SimRng>().seed;
+    let scrap_before: Vec<(i32, i32)> = {
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let mut cells: Vec<(i32, i32)> = app
+            .world_mut()
+            .query_filtered::<&Transform, With<sim::types::ScrapHeap>>()
+            .iter(app.world())
+            .map(|tf| sim::map::world_to_build_grid(tf.translation.truncate(), &cfg))
+            .collect();
+        cells.sort();
+        cells
+    };
+
+    let seed2 = fresh_random_seed();
+    assert_ne!(seed1, seed2);
+    {
+        let mut req = app.world_mut().resource_mut::<MatchRestartRequest>();
+        req.requested = true;
+        req.reload_config_from_disk = false;
+        req.next_seed = Some(seed2);
+    }
+    app.update();
+    app.update();
+
+    assert_eq!(app.world().resource::<SimRng>().seed, seed2);
+    let scrap_after: Vec<(i32, i32)> = {
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let mut cells: Vec<(i32, i32)> = app
+            .world_mut()
+            .query_filtered::<&Transform, With<sim::types::ScrapHeap>>()
+            .iter(app.world())
+            .map(|tf| sim::map::world_to_build_grid(tf.translation.truncate(), &cfg))
+            .collect();
+        cells.sort();
+        cells
+    };
+    assert_ne!(
+        scrap_before, scrap_after,
+        "Restarting with a new seed should generate a different scrap patch layout"
+    );
+
+    // Top HUD text should display the current seed
+    let has_seed_in_hud = app
+        .world_mut()
+        .query::<&Text>()
+        .iter(app.world())
+        .any(|t| t.0.contains(&format!("Seed: {seed2}")));
+    assert!(
+        has_seed_in_hud,
+        "Top HUD should display the active match seed ({seed2})"
     );
 }

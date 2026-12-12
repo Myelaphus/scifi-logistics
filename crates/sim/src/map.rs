@@ -1,5 +1,6 @@
 use bevy::prelude::*;
 use rand::RngExt;
+use std::collections::HashSet;
 
 use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimRng};
@@ -53,78 +54,280 @@ pub fn spawn_initial_match_entities(
     spawn_drone(commands, cfg, Faction::Blue, DroneKind::Hub, blue_start);
     spawn_drone(commands, cfg, Faction::Red, DroneKind::Hub, red_start);
 
-    // Guaranteed starting scrap heap within each Hub's initial vision radius
-    let mut node_positions: Vec<Vec2> = Vec::new();
+    // Guaranteed starting scrap patch within each Hub's initial vision radius
+    let mut patch_centers: Vec<Vec2> = Vec::new();
+    let mut occupied_cells: HashSet<(i32, i32)> = HashSet::new();
+    let mut next_patch_id: u32 = 1;
+
+    let hub_clear = cfg.drones.hub.body_radius
+        + cfg.map.scrap_heap_radius.max(cfg.map.ore_deposit_radius)
+        + 46.0;
+    let hub_keep_clear = [(blue_start, hub_clear), (red_start, hub_clear)];
+
+    let start_min_t = cfg.map.starting_scrap_tiles_min.max(1);
+    let start_max_t = cfg.map.starting_scrap_tiles_max.max(start_min_t);
+    let starting_tiles = rng.random_range(start_min_t..=start_max_t);
+
     for (center, angle_bias) in [
         (blue_start, 0.6_f32),
         (red_start, std::f32::consts::PI - 0.6),
     ] {
-        let dist =
-            rng.random_range(cfg.map.starting_scrap_min_dist..=cfg.map.starting_scrap_max_dist);
-        let angle = angle_bias + rng.random_range(-0.5..=0.5);
-        let pos = clamp_to_map(center + Vec2::from_angle(angle) * dist, cfg, 90.0);
-        node_positions.push(pos);
-        spawn_scrap_heap(commands, cfg, pos, cfg.map.starting_scrap_amount);
+        let mut anchor_cell = world_to_build_grid(
+            clamp_to_map(
+                center
+                    + Vec2::from_angle(angle_bias)
+                        * ((cfg.map.starting_scrap_min_dist + cfg.map.starting_scrap_max_dist)
+                            * 0.5),
+                cfg,
+                90.0,
+            ),
+            cfg,
+        );
+        for _ in 0..24 {
+            let dist =
+                rng.random_range(cfg.map.starting_scrap_min_dist..=cfg.map.starting_scrap_max_dist);
+            let angle = angle_bias + rng.random_range(-0.5..=0.5);
+            let raw = clamp_to_map(center + Vec2::from_angle(angle) * dist, cfg, 90.0);
+            let cell = world_to_build_grid(raw, cfg);
+            let snapped = build_grid_to_world(cell.0, cell.1, cfg);
+            let sd = snapped.distance(center);
+            if sd >= cfg.map.starting_scrap_min_dist && sd <= cfg.map.starting_scrap_max_dist {
+                anchor_cell = cell;
+                break;
+            }
+        }
+        let cells = generate_patch_cells(
+            anchor_cell,
+            starting_tiles,
+            &occupied_cells,
+            &hub_keep_clear,
+            cfg,
+            rng,
+        );
+        let pid = next_patch_id;
+        next_patch_id += 1;
+        let anchor_pos = build_grid_to_world(anchor_cell.0, anchor_cell.1, cfg);
+        patch_centers.push(anchor_pos);
+        reserve_patch_cells(&cells, &mut occupied_cells);
+        for (gx, gy) in cells {
+            let pos = build_grid_to_world(gx, gy, cfg);
+            spawn_scrap_heap_in_patch(commands, cfg, pos, cfg.map.starting_scrap_amount, pid);
+        }
     }
 
-    // Semi-random ore deposits (placed in mirror-ish pairs for fair layout)
+    // Semi-random ore deposit patches (placed in mirror-ish pairs for fair layout)
     let ore_pairs = cfg.map.extra_ore_deposits / 2;
-    let half_w = cfg.map.width * 0.5 - 140.0;
-    let half_h = cfg.map.height * 0.5 - 140.0;
+    let ore_min_t = cfg.map.extra_ore_tiles_min.max(1);
+    let ore_max_t = cfg.map.extra_ore_tiles_max.max(ore_min_t);
+    let half_w = cfg.map.width * 0.5 - 160.0;
+    let half_h = cfg.map.height * 0.5 - 160.0;
+    let extra_hub_keep_clear = [(blue_start, 260.0), (red_start, 260.0)];
 
     for _ in 0..ore_pairs {
+        let tile_count = rng.random_range(ore_min_t..=ore_max_t);
         for _attempt in 0..24 {
-            let x = rng.random_range(-half_w * 0.85..=-60.0);
+            let x = rng.random_range(-half_w * 0.85..=-120.0);
             let y = rng.random_range(-half_h..=half_h);
-            let p1 = Vec2::new(x, y);
-            let p2 = Vec2::new(
-                -x + rng.random_range(-80.0..=80.0),
-                -y + rng.random_range(-80.0..=80.0),
+            let c1 = world_to_build_grid(Vec2::new(x, y), cfg);
+            let p1 = build_grid_to_world(c1.0, c1.1, cfg);
+            let raw2 = clamp_to_map(
+                Vec2::new(
+                    -x + rng.random_range(-80.0..=80.0),
+                    -y + rng.random_range(-80.0..=80.0),
+                ),
+                cfg,
+                130.0,
             );
-            let p2 = clamp_to_map(p2, cfg, 110.0);
+            let c2 = world_to_build_grid(raw2, cfg);
+            let p2 = build_grid_to_world(c2.0, c2.1, cfg);
 
-            let too_close = node_positions
+            let too_close = patch_centers
                 .iter()
-                .any(|p| p.distance(p1) < 220.0 || p.distance(p2) < 220.0)
-                || p1.distance(blue_start) < 260.0
-                || p2.distance(red_start) < 260.0;
+                .any(|p| p.distance(p1) < 280.0 || p.distance(p2) < 280.0)
+                || p1.distance(p2) < 280.0
+                || p1.distance(blue_start) < 300.0
+                || p2.distance(red_start) < 300.0
+                || occupied_cells.contains(&c1)
+                || occupied_cells.contains(&c2);
             if !too_close {
-                node_positions.push(p1);
-                node_positions.push(p2);
-                spawn_ore_deposit(commands, cfg, p1, cfg.map.extra_ore_amount);
-                spawn_ore_deposit(commands, cfg, p2, cfg.map.extra_ore_amount);
+                patch_centers.push(p1);
+                patch_centers.push(p2);
+                let cells1 = generate_patch_cells(
+                    c1,
+                    tile_count,
+                    &occupied_cells,
+                    &extra_hub_keep_clear,
+                    cfg,
+                    rng,
+                );
+                let pid1 = next_patch_id;
+                next_patch_id += 1;
+                reserve_patch_cells(&cells1, &mut occupied_cells);
+                for (gx, gy) in cells1 {
+                    let pos = build_grid_to_world(gx, gy, cfg);
+                    spawn_ore_deposit_in_patch(commands, cfg, pos, cfg.map.extra_ore_amount, pid1);
+                }
+
+                let cells2 = generate_patch_cells(
+                    c2,
+                    tile_count,
+                    &occupied_cells,
+                    &extra_hub_keep_clear,
+                    cfg,
+                    rng,
+                );
+                let pid2 = next_patch_id;
+                next_patch_id += 1;
+                reserve_patch_cells(&cells2, &mut occupied_cells);
+                for (gx, gy) in cells2 {
+                    let pos = build_grid_to_world(gx, gy, cfg);
+                    spawn_ore_deposit_in_patch(commands, cfg, pos, cfg.map.extra_ore_amount, pid2);
+                }
                 break;
             }
         }
     }
 
-    // Semi-random extra scrap heaps scattered across the map (mirror-ish pairs)
+    // Semi-random extra scrap patches scattered across the map (mirror-ish pairs)
     let scrap_pairs = cfg.map.extra_scrap_heaps / 2;
+    let scrap_min_t = cfg.map.extra_scrap_tiles_min.max(1);
+    let scrap_max_t = cfg.map.extra_scrap_tiles_max.max(scrap_min_t);
     for _ in 0..scrap_pairs {
+        let tile_count = rng.random_range(scrap_min_t..=scrap_max_t);
         for _attempt in 0..24 {
-            let x = rng.random_range(-half_w * 0.85..=-60.0);
+            let x = rng.random_range(-half_w * 0.85..=-120.0);
             let y = rng.random_range(-half_h..=half_h);
-            let p1 = Vec2::new(x, y);
-            let p2 = Vec2::new(
-                -x + rng.random_range(-80.0..=80.0),
-                -y + rng.random_range(-80.0..=80.0),
+            let c1 = world_to_build_grid(Vec2::new(x, y), cfg);
+            let p1 = build_grid_to_world(c1.0, c1.1, cfg);
+            let raw2 = clamp_to_map(
+                Vec2::new(
+                    -x + rng.random_range(-80.0..=80.0),
+                    -y + rng.random_range(-80.0..=80.0),
+                ),
+                cfg,
+                130.0,
             );
-            let p2 = clamp_to_map(p2, cfg, 110.0);
+            let c2 = world_to_build_grid(raw2, cfg);
+            let p2 = build_grid_to_world(c2.0, c2.1, cfg);
 
-            let too_close = node_positions
+            let too_close = patch_centers
                 .iter()
-                .any(|p| p.distance(p1) < 220.0 || p.distance(p2) < 220.0)
-                || p1.distance(blue_start) < 260.0
-                || p2.distance(red_start) < 260.0;
+                .any(|p| p.distance(p1) < 280.0 || p.distance(p2) < 280.0)
+                || p1.distance(p2) < 280.0
+                || p1.distance(blue_start) < 300.0
+                || p2.distance(red_start) < 300.0
+                || occupied_cells.contains(&c1)
+                || occupied_cells.contains(&c2);
             if !too_close {
-                node_positions.push(p1);
-                node_positions.push(p2);
-                spawn_scrap_heap(commands, cfg, p1, cfg.map.extra_scrap_amount);
-                spawn_scrap_heap(commands, cfg, p2, cfg.map.extra_scrap_amount);
+                patch_centers.push(p1);
+                patch_centers.push(p2);
+                let cells1 = generate_patch_cells(
+                    c1,
+                    tile_count,
+                    &occupied_cells,
+                    &extra_hub_keep_clear,
+                    cfg,
+                    rng,
+                );
+                let pid1 = next_patch_id;
+                next_patch_id += 1;
+                reserve_patch_cells(&cells1, &mut occupied_cells);
+                for (gx, gy) in cells1 {
+                    let pos = build_grid_to_world(gx, gy, cfg);
+                    spawn_scrap_heap_in_patch(commands, cfg, pos, cfg.map.extra_scrap_amount, pid1);
+                }
+
+                let cells2 = generate_patch_cells(
+                    c2,
+                    tile_count,
+                    &occupied_cells,
+                    &extra_hub_keep_clear,
+                    cfg,
+                    rng,
+                );
+                let pid2 = next_patch_id;
+                next_patch_id += 1;
+                reserve_patch_cells(&cells2, &mut occupied_cells);
+                for (gx, gy) in cells2 {
+                    let pos = build_grid_to_world(gx, gy, cfg);
+                    spawn_scrap_heap_in_patch(commands, cfg, pos, cfg.map.extra_scrap_amount, pid2);
+                }
                 break;
             }
         }
     }
+}
+
+fn reserve_patch_cells(cells: &[(i32, i32)], occupied: &mut HashSet<(i32, i32)>) {
+    for &(cx, cy) in cells {
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                occupied.insert((cx + dx, cy + dy));
+            }
+        }
+    }
+}
+
+/// Generates a deterministic, randomized, 4-connected cluster of `target_tiles` build-grid cells
+/// anchored at `anchor_cell`, avoiding `occupied_cells`, map edges, and `keep_clear` circles.
+pub fn generate_patch_cells(
+    anchor_cell: (i32, i32),
+    target_tiles: usize,
+    occupied_cells: &HashSet<(i32, i32)>,
+    keep_clear: &[(Vec2, f32)],
+    cfg: &GameConfig,
+    rng: &mut impl rand::Rng,
+) -> Vec<(i32, i32)> {
+    let target = target_tiles.max(1);
+    let margin = 90.0_f32;
+    let hw = (cfg.map.width * 0.5 - margin).max(cfg.map.build_grid_size);
+    let hh = (cfg.map.height * 0.5 - margin).max(cfg.map.build_grid_size);
+
+    let is_valid = |cell: (i32, i32), selected: &[(i32, i32)]| -> bool {
+        if occupied_cells.contains(&cell) || selected.contains(&cell) {
+            return false;
+        }
+        let wpos = build_grid_to_world(cell.0, cell.1, cfg);
+        if wpos.x.abs() > hw || wpos.y.abs() > hh {
+            return false;
+        }
+        keep_clear.iter().all(|&(cp, cr)| wpos.distance(cp) >= cr)
+    };
+
+    let mut cells = Vec::with_capacity(target);
+    if !is_valid(anchor_cell, &cells) {
+        return cells;
+    }
+    cells.push(anchor_cell);
+
+    const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+    while cells.len() < target {
+        let mut candidates: Vec<(i32, i32)> = Vec::new();
+        let mut seen_frontier: HashSet<(i32, i32)> = HashSet::new();
+        for &(cx, cy) in &cells {
+            for (dx, dy) in DIRS {
+                let nb = (cx + dx, cy + dy);
+                if !seen_frontier.insert(nb) || !is_valid(nb, &cells) {
+                    continue;
+                }
+                let adj_count = DIRS
+                    .iter()
+                    .filter(|&&(ox, oy)| cells.contains(&(nb.0 + ox, nb.1 + oy)))
+                    .count();
+                let weight = if adj_count >= 2 { 3 } else { 1 };
+                for _ in 0..weight {
+                    candidates.push(nb);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            break;
+        }
+        let pick = candidates[rng.random_range(0..candidates.len())];
+        cells.push(pick);
+    }
+
+    cells
 }
 
 pub fn spawn_scrap_heap(
@@ -133,6 +336,16 @@ pub fn spawn_scrap_heap(
     pos: Vec2,
     amount: f32,
 ) -> Entity {
+    spawn_scrap_heap_in_patch(commands, cfg, pos, amount, 0)
+}
+
+pub fn spawn_scrap_heap_in_patch(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    pos: Vec2,
+    amount: f32,
+    patch_id: u32,
+) -> Entity {
     let r = cfg.map.scrap_heap_radius;
     commands
         .spawn((
@@ -140,6 +353,7 @@ pub fn spawn_scrap_heap(
             ScrapHeap {
                 remaining: amount,
                 max_scrap: amount,
+                patch_id,
             },
             BodyRadius(r),
             Transform::from_xyz(pos.x, pos.y, 0.5).with_scale(Vec3::splat(r)),
@@ -153,6 +367,16 @@ pub fn spawn_ore_deposit(
     pos: Vec2,
     amount: f32,
 ) -> Entity {
+    spawn_ore_deposit_in_patch(commands, cfg, pos, amount, 0)
+}
+
+pub fn spawn_ore_deposit_in_patch(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    pos: Vec2,
+    amount: f32,
+    patch_id: u32,
+) -> Entity {
     let r = cfg.map.ore_deposit_radius;
     commands
         .spawn((
@@ -160,6 +384,7 @@ pub fn spawn_ore_deposit(
             OreDeposit {
                 remaining: amount,
                 max_ore: amount,
+                patch_id,
             },
             BodyRadius(r),
             Transform::from_xyz(pos.x, pos.y, 0.5).with_scale(Vec3::splat(r)),

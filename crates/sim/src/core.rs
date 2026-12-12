@@ -69,6 +69,8 @@ pub struct MatchRestartRequest {
     pub requested: bool,
     /// When true, reloads `config.toml` from disk before rebuilding the match world.
     pub reload_config_from_disk: bool,
+    /// Optional new RNG seed to apply on restart (`None` reuses the existing seed).
+    pub next_seed: Option<u64>,
 }
 
 /// Event triggered after `GameConfig` is refreshed and old `MatchEntity` entities are despawned.
@@ -202,6 +204,7 @@ fn process_match_restart_request(
         return;
     }
     let reload_disk = req.reload_config_from_disk;
+    let next_seed = req.next_seed.take();
     req.requested = false;
     req.reload_config_from_disk = false;
 
@@ -225,6 +228,9 @@ fn process_match_restart_request(
     next_state.set(MatchState::Playing);
     sim.paused = false;
     clock.elapsed_secs = 0.0;
+    if let Some(seed) = next_seed {
+        rng.seed = seed;
+    }
     rng.reset();
 
     commands.trigger(MatchResetWorld);

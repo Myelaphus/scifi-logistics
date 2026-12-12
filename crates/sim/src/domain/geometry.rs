@@ -22,10 +22,12 @@ pub fn box_signed_distance(point: Vec2, center: Vec2, half: Vec2) -> f32 {
 pub struct OreDeposit {
     pub remaining: f32,
     pub max_ore: f32,
+    pub patch_id: u32,
 }
 
 #[derive(Component, Clone, Debug)]
 pub struct ScrapHeap {
     pub remaining: f32,
     pub max_scrap: f32,
+    pub patch_id: u32,
 }

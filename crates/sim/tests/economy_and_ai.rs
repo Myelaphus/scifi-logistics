@@ -500,6 +500,8 @@ fn destroyed_and_finished_construction_site_does_not_double_despawn() {
 
 #[test]
 fn starting_scrap_heaps_and_random_ore_and_scrap_spawn() {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
     let mut app = common::build_sim_app();
     app.update();
 
@@ -513,50 +515,135 @@ fn starting_scrap_heaps_and_random_ore_and_scrap_spawn() {
         .collect();
     assert_eq!(hubs.len(), 2);
 
-    let scrap_positions: Vec<(Vec2, f32)> = app
+    let mut scrap_patches: HashMap<u32, Vec<(Vec2, f32)>> = HashMap::new();
+    let mut all_cells: HashSet<(i32, i32)> = HashSet::new();
+    for (tf, s) in app
         .world_mut()
         .query::<(&Transform, &sim::types::ScrapHeap)>()
         .iter(app.world())
-        .map(|(tf, s)| (tf.translation.truncate(), s.max_scrap))
-        .collect();
-    let ore_positions: Vec<Vec2> = app
+    {
+        let p = tf.translation.truncate();
+        let cell = sim::map::world_to_build_grid(p, &cfg);
+        assert!(
+            all_cells.insert(cell),
+            "Scrap tile cell {cell:?} must not overlap any other resource tile"
+        );
+        scrap_patches
+            .entry(s.patch_id)
+            .or_default()
+            .push((p, s.max_scrap));
+    }
+
+    let mut ore_patches: HashMap<u32, Vec<(Vec2, f32)>> = HashMap::new();
+    let mut ore_positions: Vec<Vec2> = Vec::new();
+    for (tf, o) in app
         .world_mut()
         .query::<(&Transform, &OreDeposit)>()
         .iter(app.world())
-        .map(|(tf, _)| tf.translation.truncate())
-        .collect();
+    {
+        let p = tf.translation.truncate();
+        let cell = sim::map::world_to_build_grid(p, &cfg);
+        assert!(
+            all_cells.insert(cell),
+            "Ore tile cell {cell:?} must not overlap any other resource tile"
+        );
+        ore_positions.push(p);
+        ore_patches
+            .entry(o.patch_id)
+            .or_default()
+            .push((p, o.max_ore));
+    }
 
-    // Each Hub has a guaranteed starting Scrap Heap within starting_scrap_min_dist..=max_dist
+    // Helper: verify all tiles in a patch form a single 4-connected cluster on the build grid
+    let assert_contiguous = |tiles: &[(Vec2, f32)], label: &str| {
+        let cells: HashSet<(i32, i32)> = tiles
+            .iter()
+            .map(|&(p, _)| sim::map::world_to_build_grid(p, &cfg))
+            .collect();
+        let start = *cells.iter().next().unwrap();
+        let mut visited = HashSet::from([start]);
+        let mut q = VecDeque::from([start]);
+        while let Some((cx, cy)) = q.pop_front() {
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nb = (cx + dx, cy + dy);
+                if cells.contains(&nb) && visited.insert(nb) {
+                    q.push_back(nb);
+                }
+            }
+        }
+        assert_eq!(
+            visited.len(),
+            cells.len(),
+            "{label} patch tiles must be 4-connected on the build grid (visited {}/{})",
+            visited.len(),
+            cells.len()
+        );
+    };
+
+    // Each Hub has a guaranteed multi-tile starting Scrap patch nearby
     for (faction, hpos) in &hubs {
-        let near_scrap = scrap_positions.iter().any(|&(sp, amt)| {
-            let d = hpos.distance(sp);
-            d >= cfg.map.starting_scrap_min_dist - 1.0
-                && d <= cfg.map.starting_scrap_max_dist + 1.0
-                && (amt - cfg.map.starting_scrap_amount).abs() < 0.1
+        let near_patch = scrap_patches.values().find(|tiles| {
+            tiles.iter().any(|&(sp, amt)| {
+                let d = hpos.distance(sp);
+                d >= cfg.map.starting_scrap_min_dist - 1.0
+                    && d <= cfg.map.starting_scrap_max_dist + 1.0
+                    && (amt - cfg.map.starting_scrap_amount).abs() < 0.1
+            })
+        });
+        let tiles = near_patch.unwrap_or_else(|| {
+            panic!("{faction:?} Hub should have a starting multi-tile Scrap patch nearby")
         });
         assert!(
-            near_scrap,
-            "{faction:?} Hub should have a starting Scrap Heap nearby"
+            tiles.len() >= cfg.map.starting_scrap_tiles_min
+                && tiles.len() <= cfg.map.starting_scrap_tiles_max,
+            "{faction:?} starting scrap patch tile count {} outside {}..={}",
+            tiles.len(),
+            cfg.map.starting_scrap_tiles_min,
+            cfg.map.starting_scrap_tiles_max
         );
-        // Ore deposits do NOT spawn right inside the starting Hub radius (<260)
+        assert!(
+            tiles
+                .iter()
+                .all(|&(_, amt)| (amt - cfg.map.starting_scrap_amount).abs() < 0.1),
+            "Every tile in starting scrap patch should have its own starting_scrap_amount pool"
+        );
+        assert_contiguous(tiles, "Starting scrap");
+
+        // Ore deposits do NOT spawn right inside the starting Hub radius (<250)
         let near_ore = ore_positions.iter().any(|op| hpos.distance(*op) < 250.0);
         assert!(
             !near_ore,
-            "{faction:?} Hub should start next to a Scrap Heap rather than an Ore Deposit"
+            "{faction:?} Hub should start next to a Scrap patch rather than an Ore patch"
         );
     }
 
-    // Random extra scrap heaps and random ore deposits also exist elsewhere on the map
+    // Extra scrap patches and ore deposit patches are also contiguous multi-tile clusters
     assert!(
-        scrap_positions.len() > 2,
-        "Expected extra random scrap heaps beyond the 2 starting heaps (got {})",
-        scrap_positions.len()
+        scrap_patches.len() > 2,
+        "Expected extra random scrap patches beyond the 2 starting patches (got {})",
+        scrap_patches.len()
     );
     assert!(
-        ore_positions.len() >= 4,
-        "Expected random ore deposits scattered across the map (got {})",
-        ore_positions.len()
+        ore_patches.len() >= 4,
+        "Expected random ore deposit patches scattered across the map (got {})",
+        ore_patches.len()
     );
+    for tiles in ore_patches.values() {
+        assert!(
+            tiles.len() >= cfg.map.extra_ore_tiles_min
+                && tiles.len() <= cfg.map.extra_ore_tiles_max,
+            "Ore patch tile count {} outside {}..={}",
+            tiles.len(),
+            cfg.map.extra_ore_tiles_min,
+            cfg.map.extra_ore_tiles_max
+        );
+        assert!(
+            tiles
+                .iter()
+                .all(|&(_, amt)| (amt - cfg.map.extra_ore_amount).abs() < 0.1)
+        );
+        assert_contiguous(tiles, "Ore deposit");
+    }
 }
 
 #[test]

@@ -187,6 +187,7 @@ pub struct OreSnap {
     pub entity: Entity,
     pub pos: Vec2,
     pub remaining: f32,
+    pub patch_id: u32,
 }
 
 #[derive(Clone)]
@@ -194,6 +195,7 @@ pub struct ScrapSnap {
     pub entity: Entity,
     pub pos: Vec2,
     pub remaining: f32,
+    pub patch_id: u32,
 }
 
 #[derive(Clone)]
@@ -225,6 +227,8 @@ pub struct WorldSnapshot {
     pub sites: Vec<SiteSnap>,
     pub ores: Vec<OreSnap>,
     pub scraps: Vec<ScrapSnap>,
+    /// Maps every OreDeposit/ScrapHeap entity (including depleted tiles) to `(is_scrap, patch_id)`.
+    pub node_patches: HashMap<Entity, (bool, u32)>,
     pub units: Vec<UnitSnap>,
     pub claims: ClaimSets,
 }

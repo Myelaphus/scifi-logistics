@@ -100,6 +100,7 @@ pub(crate) fn process_pending_ui_actions(
             UiAction::RestartMatch => {
                 state.restart.requested = true;
                 state.restart.reload_config_from_disk = true;
+                state.restart.next_seed = Some(crate::fresh_random_seed());
             }
             UiAction::DeployHub => {
                 if let Some(sel) = state.control.selected {

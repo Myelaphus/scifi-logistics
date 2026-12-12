@@ -715,7 +715,24 @@ pub(crate) fn sync_selection_panel(
         let rem = sanitize_non_neg(ore.remaining);
         let pct = (rem / ore.max_ore.max(1.0) * 100.0).clamp(0.0, 100.0);
         header.0 = "Ore Deposit".into();
-        body.0 = format!("Ore Remaining: {:.0}/{:.0} ({:.0}%)", rem, ore.max_ore, pct);
+        let mut lines = format!("Tile Ore: {:.0}/{:.0} ({:.0}%)", rem, ore.max_ore, pct);
+        if ore.patch_id != 0 {
+            let (mut patch_rem, mut patch_max, mut tile_cnt) = (0.0_f32, 0.0_f32, 0usize);
+            for (_, o) in ores_q.iter() {
+                if o.patch_id == ore.patch_id {
+                    patch_rem += sanitize_non_neg(o.remaining);
+                    patch_max += o.max_ore;
+                    tile_cnt += 1;
+                }
+            }
+            if tile_cnt > 1 {
+                lines.push_str(&format!(
+                    "\nPatch Total ({} tiles): {:.0}/{:.0}",
+                    tile_cnt, patch_rem, patch_max
+                ));
+            }
+        }
+        body.0 = lines;
         return;
     }
 
@@ -724,10 +741,27 @@ pub(crate) fn sync_selection_panel(
         let rem = sanitize_non_neg(scrap.remaining);
         let pct = (rem / scrap.max_scrap.max(1.0) * 100.0).clamp(0.0, 100.0);
         header.0 = "Scrap Heap".into();
-        body.0 = format!(
-            "Scrap Remaining: {:.0}/{:.0} ({:.0}%)",
+        let mut lines = format!(
+            "Tile Scrap: {:.0}/{:.0} ({:.0}%)",
             rem, scrap.max_scrap, pct
         );
+        if scrap.patch_id != 0 {
+            let (mut patch_rem, mut patch_max, mut tile_cnt) = (0.0_f32, 0.0_f32, 0usize);
+            for (_, s) in scraps_q.iter() {
+                if s.patch_id == scrap.patch_id {
+                    patch_rem += sanitize_non_neg(s.remaining);
+                    patch_max += s.max_scrap;
+                    tile_cnt += 1;
+                }
+            }
+            if tile_cnt > 1 {
+                lines.push_str(&format!(
+                    "\nPatch Total ({} tiles): {:.0}/{:.0}",
+                    tile_cnt, patch_rem, patch_max
+                ));
+            }
+        }
+        body.0 = lines;
         return;
     }
 

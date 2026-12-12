@@ -3,7 +3,7 @@ use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 
 use sim::config::GameConfig;
-use sim::core::MatchClock;
+use sim::core::{MatchClock, SimRng};
 use sim::fog::FogOfWar;
 use sim::power::PowerSummary;
 use sim::types::*;
@@ -270,6 +270,7 @@ pub(crate) fn highlight_hovered_buttons(
 pub(crate) fn update_top_hud_text(
     sim: Res<SimSpeed>,
     clock: Res<MatchClock>,
+    rng: Res<SimRng>,
     fog: Res<FogOfWar>,
     power: Res<PowerSummary>,
     control: Res<PlayerControl>,
@@ -351,7 +352,7 @@ pub(crate) fn update_top_hud_text(
     let time_tag = clock.formatted();
 
     text.0 = format!(
-        "BLUE | Metal: {:.0}  Bat: {:.0}  Plates: {:.0}  Scrap: {:.0}  Ore: {:.0}  Ammo(L/LS/ES): {:.0}/{:.0}/{:.0} | Power: {:.0}/{:.0} | Drones W:{} L:{} H:{} A:{} | {} | FoW: {} | FPS: {:.0} | Time: {}{}",
+        "BLUE | Metal: {:.0}  Bat: {:.0}  Plates: {:.0}  Scrap: {:.0}  Ore: {:.0}  Ammo(L/LS/ES): {:.0}/{:.0}/{:.0} | Power: {:.0}/{:.0} | Drones W:{} L:{} H:{} A:{} | {} | FoW: {} | FPS: {:.0} | Time: {} | Seed: {}{}",
         metal,
         batteries,
         plates,
@@ -370,6 +371,7 @@ pub(crate) fn update_top_hud_text(
         fog_tag,
         fps,
         time_tag,
+        rng.seed,
         place_tag,
     );
 }

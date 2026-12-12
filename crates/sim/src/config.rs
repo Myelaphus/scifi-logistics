@@ -44,11 +44,17 @@ pub struct MapConfig {
     pub start_x_offset: f32,
     pub starting_scrap_min_dist: f32,
     pub starting_scrap_max_dist: f32,
+    pub starting_scrap_tiles_min: usize,
+    pub starting_scrap_tiles_max: usize,
     pub starting_scrap_amount: f32,
     pub extra_scrap_heaps: usize,
+    pub extra_scrap_tiles_min: usize,
+    pub extra_scrap_tiles_max: usize,
     pub extra_scrap_amount: f32,
     pub scrap_heap_radius: f32,
     pub extra_ore_deposits: usize,
+    pub extra_ore_tiles_min: usize,
+    pub extra_ore_tiles_max: usize,
     pub extra_ore_amount: f32,
     pub ore_deposit_radius: f32,
     pub build_grid_size: f32,
@@ -310,8 +316,22 @@ mod tests {
     #[test]
     fn config_toml_loads_and_satisfies_invariants() {
         let cfg = GameConfig::load_from_disk();
-        // Guaranteed starting scrap heap spawns inside Hub's initial vision radius
+        // Guaranteed starting scrap patch spawns inside Hub's initial vision radius
         assert!(cfg.map.starting_scrap_max_dist < cfg.drones.hub.vision_radius);
+        assert!(
+            cfg.map.starting_scrap_tiles_min >= 1
+                && cfg.map.starting_scrap_tiles_min <= cfg.map.starting_scrap_tiles_max
+        );
+        assert!(
+            cfg.map.extra_scrap_tiles_min >= 1
+                && cfg.map.extra_scrap_tiles_min <= cfg.map.extra_scrap_tiles_max
+        );
+        assert!(
+            cfg.map.extra_ore_tiles_min >= 1
+                && cfg.map.extra_ore_tiles_min <= cfg.map.extra_ore_tiles_max
+        );
+        assert!(cfg.map.scrap_heap_radius <= cfg.map.build_grid_size * 0.5);
+        assert!(cfg.map.ore_deposit_radius <= cfg.map.build_grid_size * 0.5);
         // Damage tier thresholds are strictly ordered
         assert!(cfg.health.minor_threshold > cfg.health.moderate_threshold);
         assert!(cfg.health.moderate_threshold > cfg.health.heavy_threshold);

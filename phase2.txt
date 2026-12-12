@@ -40,4 +40,3 @@ haulers can bring enemy disabled drones to recycle plant
     harvesters or soemthing else turns them into scrap
 
 combat front advancement controls
-scrap heaps and ore deposits take up muliple tiles each with their own resource pools

@@ -291,23 +291,49 @@ fn evaluate_red_world(
         }
     }
 
-    let mut revealed_scrap_nodes: Vec<Vec2> = nodes
-        .scrap_q
-        .iter()
-        .filter(|(stf, s)| {
-            s.remaining > 10.0 && fog.is_revealed(Faction::Red, stf.translation.truncate())
-        })
-        .map(|(stf, _)| stf.translation.truncate())
+    // Group revealed non-depleted resource tiles by patch_id so multi-tile patches
+    // count as one patch each (rather than inflating Harvester/Miner quotas per tile).
+    let mut scrap_patch_sums: HashMap<u32, (Vec2, usize)> = HashMap::new();
+    let mut scrap_solo: Vec<Vec2> = Vec::new();
+    for (stf, s) in nodes.scrap_q.iter() {
+        let p = stf.translation.truncate();
+        if s.remaining > 10.0 && fog.is_revealed(Faction::Red, p) {
+            if s.patch_id != 0 {
+                let entry = scrap_patch_sums
+                    .entry(s.patch_id)
+                    .or_insert((Vec2::ZERO, 0));
+                entry.0 += p;
+                entry.1 += 1;
+            } else {
+                scrap_solo.push(p);
+            }
+        }
+    }
+    let mut revealed_scrap_nodes: Vec<Vec2> = scrap_patch_sums
+        .into_values()
+        .map(|(sum, cnt)| sum / cnt as f32)
+        .chain(scrap_solo)
         .collect();
     revealed_scrap_nodes.sort_by(|a, b| hub_pos.distance(*a).total_cmp(&hub_pos.distance(*b)));
 
-    let mut revealed_ore_nodes: Vec<Vec2> = nodes
-        .ore_q
-        .iter()
-        .filter(|(otf, o)| {
-            o.remaining > 10.0 && fog.is_revealed(Faction::Red, otf.translation.truncate())
-        })
-        .map(|(otf, _)| otf.translation.truncate())
+    let mut ore_patch_sums: HashMap<u32, (Vec2, usize)> = HashMap::new();
+    let mut ore_solo: Vec<Vec2> = Vec::new();
+    for (otf, o) in nodes.ore_q.iter() {
+        let p = otf.translation.truncate();
+        if o.remaining > 10.0 && fog.is_revealed(Faction::Red, p) {
+            if o.patch_id != 0 {
+                let entry = ore_patch_sums.entry(o.patch_id).or_insert((Vec2::ZERO, 0));
+                entry.0 += p;
+                entry.1 += 1;
+            } else {
+                ore_solo.push(p);
+            }
+        }
+    }
+    let mut revealed_ore_nodes: Vec<Vec2> = ore_patch_sums
+        .into_values()
+        .map(|(sum, cnt)| sum / cnt as f32)
+        .chain(ore_solo)
         .collect();
     revealed_ore_nodes.sort_by(|a, b| hub_pos.distance(*a).total_cmp(&hub_pos.distance(*b)));
 

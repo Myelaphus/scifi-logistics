@@ -442,25 +442,32 @@ fn capture_world_snapshot(
         .collect();
     sites.sort_by_key(|s| s.queue_order);
 
-    let ores: Vec<OreSnap> = ore_q
-        .iter()
-        .filter(|(_, _, o)| o.remaining > 0.05)
-        .map(|(e, tf, o)| OreSnap {
-            entity: e,
-            pos: tf.translation.truncate(),
-            remaining: o.remaining,
-        })
-        .collect();
+    let mut node_patches: HashMap<Entity, (bool, u32)> = HashMap::new();
+    let mut ores: Vec<OreSnap> = Vec::new();
+    for (e, tf, o) in ore_q.iter() {
+        node_patches.insert(e, (false, o.patch_id));
+        if o.remaining > 0.05 {
+            ores.push(OreSnap {
+                entity: e,
+                pos: tf.translation.truncate(),
+                remaining: o.remaining,
+                patch_id: o.patch_id,
+            });
+        }
+    }
 
-    let scraps: Vec<ScrapSnap> = scrap_q
-        .iter()
-        .filter(|(_, _, s)| s.remaining > 0.05)
-        .map(|(e, tf, s)| ScrapSnap {
-            entity: e,
-            pos: tf.translation.truncate(),
-            remaining: s.remaining,
-        })
-        .collect();
+    let mut scraps: Vec<ScrapSnap> = Vec::new();
+    for (e, tf, s) in scrap_q.iter() {
+        node_patches.insert(e, (true, s.patch_id));
+        if s.remaining > 0.05 {
+            scraps.push(ScrapSnap {
+                entity: e,
+                pos: tf.translation.truncate(),
+                remaining: s.remaining,
+                patch_id: s.patch_id,
+            });
+        }
+    }
 
     let mut units: Vec<UnitSnap> = Vec::new();
     for (e, f, d, tf, h, p, c, carried) in combat_q.iter() {
@@ -563,6 +570,7 @@ fn capture_world_snapshot(
         sites,
         ores,
         scraps,
+        node_patches,
         units,
         claims,
     }
@@ -602,8 +610,41 @@ fn dispatch_job_for_worker(
                 if exists {
                     Some(a.ore_deposit)
                 } else {
-                    commands.entity(w_entity).try_remove::<MinerAssignment>();
-                    None
+                    // Auto-advance assignment to the nearest remaining tile in the same patch
+                    let next_in_patch =
+                        snap.node_patches
+                            .get(&a.ore_deposit)
+                            .and_then(|&(is_scrap, pid)| {
+                                if pid == 0 {
+                                    return None;
+                                }
+                                if is_scrap {
+                                    snap.scraps
+                                        .iter()
+                                        .filter(|s| s.patch_id == pid)
+                                        .min_by(|x, y| {
+                                            pos.distance(x.pos).total_cmp(&pos.distance(y.pos))
+                                        })
+                                        .map(|s| s.entity)
+                                } else {
+                                    snap.ores
+                                        .iter()
+                                        .filter(|o| o.patch_id == pid)
+                                        .min_by(|x, y| {
+                                            pos.distance(x.pos).total_cmp(&pos.distance(y.pos))
+                                        })
+                                        .map(|o| o.entity)
+                                }
+                            });
+                    if let Some(next_e) = next_in_patch {
+                        commands.entity(w_entity).try_insert(MinerAssignment {
+                            ore_deposit: next_e,
+                        });
+                        Some(next_e)
+                    } else {
+                        commands.entity(w_entity).try_remove::<MinerAssignment>();
+                        None
+                    }
                 }
             });
             pick_harvester_job(
@@ -622,8 +663,30 @@ fn dispatch_job_for_worker(
                 if snap.ores.iter().any(|o| o.entity == a.ore_deposit) {
                     Some(a.ore_deposit)
                 } else {
-                    commands.entity(w_entity).try_remove::<MinerAssignment>();
-                    None
+                    let next_in_patch =
+                        snap.node_patches
+                            .get(&a.ore_deposit)
+                            .and_then(|&(is_scrap, pid)| {
+                                if is_scrap || pid == 0 {
+                                    return None;
+                                }
+                                snap.ores
+                                    .iter()
+                                    .filter(|o| o.patch_id == pid)
+                                    .min_by(|x, y| {
+                                        pos.distance(x.pos).total_cmp(&pos.distance(y.pos))
+                                    })
+                                    .map(|o| o.entity)
+                            });
+                    if let Some(next_e) = next_in_patch {
+                        commands.entity(w_entity).try_insert(MinerAssignment {
+                            ore_deposit: next_e,
+                        });
+                        Some(next_e)
+                    } else {
+                        commands.entity(w_entity).try_remove::<MinerAssignment>();
+                        None
+                    }
                 }
             });
             pick_miner_job(

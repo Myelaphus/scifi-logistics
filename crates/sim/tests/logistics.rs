@@ -1096,3 +1096,84 @@ fn factory_evacuates_unused_resources_and_only_requests_current_recipe_inputs() 
         "Aborted BatteryPacks should reroute to Warehouse (got {wh_packs_after:.1})"
     );
 }
+
+#[test]
+fn assigned_miner_advances_to_next_tile_in_same_patch_when_first_tile_depletes() {
+    use sim::types::{MinerAssignment, OreDeposit};
+
+    let mut app = common::build_sim_app();
+    app.set_error_handler(bevy::ecs::error::panic);
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let base = Vec2::new(-1400.0, -1400.0);
+    let patch_id = 999u32;
+
+    let (tile1, tile2, miner) = {
+        let mut commands = app.world_mut().commands();
+        let t1 = sim::map::spawn_ore_deposit_in_patch(&mut commands, &cfg, base, 10.0, patch_id);
+        let t2 = sim::map::spawn_ore_deposit_in_patch(
+            &mut commands,
+            &cfg,
+            base + Vec2::new(cfg.map.build_grid_size, 0.0),
+            500.0,
+            patch_id,
+        );
+        let _smelter = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Smelter,
+            base + Vec2::new(0.0, 120.0),
+        );
+        let m = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Miner,
+            base + Vec2::new(-20.0, 0.0),
+        );
+        commands
+            .entity(m)
+            .insert(MinerAssignment { ore_deposit: t1 });
+        (t1, t2, m)
+    };
+    app.world_mut().flush();
+
+    // Run ~6 seconds: tile1 (10 ore) depletes and Miner automatically advances to tile2 in same patch
+    for _ in 0..60 {
+        app.update();
+    }
+
+    let rem1 = app
+        .world()
+        .entity(tile1)
+        .get::<OreDeposit>()
+        .unwrap()
+        .remaining;
+    let rem2 = app
+        .world()
+        .entity(tile2)
+        .get::<OreDeposit>()
+        .unwrap()
+        .remaining;
+    let assigned_now = app
+        .world()
+        .entity(miner)
+        .get::<MinerAssignment>()
+        .map(|a| a.ore_deposit);
+
+    assert!(rem1 <= 0.05, "Tile 1 should be depleted (got {rem1:.1})");
+    assert!(
+        rem2 < 495.0,
+        "Tile 2 in the same patch should now be mined independently (got {rem2:.1})"
+    );
+    assert_eq!(
+        assigned_now,
+        Some(tile2),
+        "MinerAssignment should auto-advance to tile 2 in the same patch"
+    );
+}

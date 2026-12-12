@@ -11,21 +11,32 @@ height = 5000.0
 ground_color = [0.68, 0.56, 0.42]
 # Starting X offset from center for Blue (-X) and Red (+X) hubs
 start_x_offset = 4000.0
-# Guaranteed starting scrap heap distance range from each player's Hub
-starting_scrap_min_dist = 130.0
-starting_scrap_max_dist = 220.0
-# Amount of harvestable scrap in each starting scrap heap and extra random scrap heap
-starting_scrap_amount = 12000.0
+# Guaranteed starting scrap patch distance range from each player's Hub
+starting_scrap_min_dist = 150.0
+starting_scrap_max_dist = 230.0
+# Number of grid tiles in each starting scrap patch (randomized min..=max)
+starting_scrap_tiles_min = 5
+starting_scrap_tiles_max = 7
+# Amount of harvestable scrap per tile in each starting scrap patch
+starting_scrap_amount = 1500.0
+# Number of extra random scrap patches scattered across the map (mirrored pairs)
 extra_scrap_heaps = 10
-extra_scrap_amount = 8000.0
-# Visual & harvesting interaction radius of a scrap heap
-scrap_heap_radius = 26.0
-# Number of semi-random ore deposits scattered across the map
-extra_ore_deposits = 16
-# Amount of mineable ore in each random ore deposit
-extra_ore_amount = 10000.0
-# Visual & mining interaction radius of an ore deposit
-ore_deposit_radius = 26.0
+# Number of grid tiles in each extra scrap patch (randomized min..=max)
+extra_scrap_tiles_min = 4
+extra_scrap_tiles_max = 8
+# Amount of harvestable scrap per tile in each extra scrap patch
+extra_scrap_amount = 1500.0
+# Visual & harvesting interaction radius of each scrap tile (fits inside build_grid_size)
+scrap_heap_radius = 18.0
+# Number of semi-random ore deposit patches scattered across the map (mirrored pairs)
+extra_ore_deposits = 5
+# Number of grid tiles in each ore deposit patch (randomized min..=max)
+extra_ore_tiles_min = 4
+extra_ore_tiles_max = 9
+# Amount of mineable ore per tile in each ore deposit patch
+extra_ore_amount = 1500.0
+# Visual & mining interaction radius of each ore tile (fits inside build_grid_size)
+ore_deposit_radius = 18.0
 # Grid cell size in world units for grid-based building & trench placement
 build_grid_size = 40.0
 

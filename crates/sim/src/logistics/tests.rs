@@ -403,11 +403,13 @@ fn assigned_miner_only_mines_its_assigned_ore_deposit() {
         entity: Entity::from_raw_u32(61).unwrap(),
         pos: Vec2::new(50.0, 0.0),
         remaining: 2000.0,
+        patch_id: 1,
     };
     let far_ore = OreSnap {
         entity: Entity::from_raw_u32(62).unwrap(),
         pos: Vec2::new(400.0, 0.0),
         remaining: 2000.0,
+        patch_id: 2,
     };
 
     let auto_job = pick_miner_job(

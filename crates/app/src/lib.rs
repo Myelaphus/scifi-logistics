@@ -3,6 +3,11 @@ pub mod render;
 pub mod ui;
 pub mod visuals;
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use bevy::prelude::*;
 use sim::types::BuildingKind;
 
@@ -10,6 +15,21 @@ use crate::camera::CameraPlugin;
 use crate::render::RenderOverlayPlugin;
 use crate::ui::UiPlugin;
 use crate::visuals::VisualsPlugin;
+
+/// Generates a fresh, readable non-zero match seed (`1..=u32::MAX`) using OS randomness.
+pub fn fresh_random_seed() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(nanos);
+    hasher.write_u64(seq);
+    let raw = hasher.finish() as u32;
+    (raw as u64).max(1)
+}
 
 /// Resource tracking what the player has selected and whether they are placing a building.
 #[derive(Resource, Default)]
