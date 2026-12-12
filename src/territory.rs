@@ -1029,10 +1029,13 @@ fn assign_combat_positions(
             continue;
         };
 
-        // Gather ammo depots & hub for initial pre-deployment ammo loading (design.txt L95)
+        // Gather ammo depots, supply caches & hub for initial pre-deployment ammo loading (design.txt L95)
         let ammo_sources: Vec<(Vec2, ResourceKind)> = depots_q
             .iter()
-            .filter(|(f, b, _, _)| **f == faction && b.kind == BuildingKind::AmmoDepot)
+            .filter(|(f, b, _, _)| {
+                **f == faction
+                    && matches!(b.kind, BuildingKind::AmmoDepot | BuildingKind::SupplyCache)
+            })
             .flat_map(|(_, _, tf, inv)| {
                 let p = tf.translation.truncate();
                 ResourceKind::ACTIVE_AMMO_TYPES
@@ -1054,10 +1057,13 @@ fn assign_combat_positions(
             )
             .collect();
 
-        // Also collect friendly AmmoDepot positions as preferred staging anchors when ammo is empty
+        // Also collect friendly AmmoDepot / SupplyCache positions as preferred staging anchors when ammo is empty
         let depot_positions: Vec<Vec2> = depots_q
             .iter()
-            .filter(|(f, b, _, _)| **f == faction && b.kind == BuildingKind::AmmoDepot)
+            .filter(|(f, b, _, _)| {
+                **f == faction
+                    && matches!(b.kind, BuildingKind::AmmoDepot | BuildingKind::SupplyCache)
+            })
             .map(|(_, _, tf, _)| tf.translation.truncate())
             .collect();
 

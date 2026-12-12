@@ -117,6 +117,10 @@ pub struct HealthConfig {
     pub demolition_time: f32,
 }
 
+fn default_grid_dim() -> u32 {
+    1
+}
+
 #[derive(Deserialize, Clone, Debug)]
 pub struct BuildingStats {
     pub metal_cost: f32,
@@ -128,6 +132,10 @@ pub struct BuildingStats {
     #[serde(default)]
     pub output_capacity: f32,
     pub power_draw: f32,
+    #[serde(default = "default_grid_dim")]
+    pub grid_w: u32,
+    #[serde(default = "default_grid_dim")]
+    pub grid_h: u32,
     pub radius: f32,
     pub vision_radius: f32,
     pub service_radius: f32,
@@ -179,6 +187,7 @@ pub struct BuildingStats {
 #[derive(Deserialize, Clone, Debug)]
 pub struct BuildingsConfig {
     pub warehouse: BuildingStats,
+    pub supply_cache: BuildingStats,
     pub smelter: BuildingStats,
     pub recycling_plant: BuildingStats,
     pub factory: BuildingStats,
@@ -241,7 +250,7 @@ pub struct DronesConfig {
     pub transport: DroneStats,
     pub recharge: DroneStats,
     pub repair: DroneStats,
-    pub ammo: DroneStats,
+    pub supply: DroneStats,
     pub hauler: DroneStats,
     pub light_combat: DroneStats,
     pub heavy_combat: DroneStats,
@@ -278,7 +287,7 @@ pub struct EnemyAiConfig {
     pub target_transports: usize,
     pub target_recharge_drones: usize,
     pub target_repair_drones: usize,
-    pub target_ammo_drones: usize,
+    pub target_supply_drones: usize,
     pub target_haulers: usize,
     pub heavy_per_lights: usize,
     pub artillery_per_lights: usize,
@@ -300,11 +309,19 @@ mod tests {
         assert!(cfg.health.heavy_threshold > 0.0);
         // Passive storage/parking structures do not require power (design.txt L32, L39, L40)
         assert!(!BuildingKind::Warehouse.requires_power());
+        assert!(!BuildingKind::SupplyCache.requires_power());
         assert!(!BuildingKind::AmmoDepot.requires_power());
         assert!(!BuildingKind::ParkingStation.requires_power());
         assert!(BuildingKind::Smelter.requires_power());
         assert!(BuildingKind::RecyclingPlant.requires_power());
         assert!(BuildingKind::Factory.requires_power());
+        // Supply Cache footprint must be smaller than Warehouse
+        let sc = &cfg.buildings.supply_cache;
+        let wh = &cfg.buildings.warehouse;
+        assert!(
+            sc.grid_w * sc.grid_h < wh.grid_w * wh.grid_h,
+            "Supply Cache footprint must be smaller than Warehouse"
+        );
         assert!(
             cfg.buildings.factory.section_switch_downtime > cfg.buildings.factory.switch_downtime,
             "Cross-section factory retool penalty must exceed same-section penalty"
@@ -317,6 +334,8 @@ mod tests {
             cfg.drones.light_combat.battery_pack_cost >= 1.0,
             "Light Combat drones must require Battery Packs"
         );
+        assert!(DroneKind::LightCombat.uses_battery_packs());
+        assert!(!DroneKind::HeavyCombat.uses_battery_packs());
         assert!(
             cfg.drones.harvester.scrap_rate > cfg.drones.harvester.mine_rate
                 && cfg.drones.harvester.mine_rate < cfg.drones.miner.mine_rate,
@@ -335,7 +354,7 @@ mod tests {
         for &fk in &[
             DroneKind::Recharge,
             DroneKind::Repair,
-            DroneKind::Ammo,
+            DroneKind::Supply,
             DroneKind::Hauler,
             DroneKind::LightCombat,
             DroneKind::HeavyCombat,

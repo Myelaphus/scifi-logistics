@@ -481,10 +481,59 @@ mod ecs_integration_tests {
             .iter(app.world())
             .filter(|(f, b)| **f == Faction::Red && b.kind == BuildingKind::PowerPlant)
             .count();
-        assert!(
-            lights_at_2m >= 3,
-            "Red AI should produce at least 3 LightCombat drones by 2:00 (got {lights_at_2m})"
-        );
+        if lights_at_2m < 3 {
+            let mut bldgs_info = Vec::new();
+            for (f, b, inv, fs, ps) in app
+                .world_mut()
+                .query::<(
+                    &Faction,
+                    &crate::types::Building,
+                    &crate::types::Inventory,
+                    Option<&crate::types::FactoryState>,
+                    &crate::types::PowerStatus,
+                )>()
+                .iter(app.world())
+            {
+                if *f == Faction::Red {
+                    bldgs_info.push(format!(
+                        "{:?}(m={:.0},sm={:.0},sc={:.0},bp={:.0},eff={:.2},rec={:?})",
+                        b.kind,
+                        inv.amount(crate::types::ResourceKind::Metal),
+                        inv.amount(crate::types::ResourceKind::ScrapMetal),
+                        inv.amount(crate::types::ResourceKind::Scrap),
+                        inv.amount(crate::types::ResourceKind::BatteryPack),
+                        ps.efficiency,
+                        fs.and_then(|x| x.active)
+                    ));
+                }
+            }
+            let mut sites_info = Vec::new();
+            for (f, s) in app
+                .world_mut()
+                .query::<(&Faction, &crate::types::ConstructionSite)>()
+                .iter(app.world())
+            {
+                if *f == Faction::Red {
+                    sites_info.push(format!(
+                        "{:?}({:.0}/{:.0},w={:.1}/{:.1})",
+                        s.kind, s.metal_delivered, s.metal_required, s.work_done, s.work_required
+                    ));
+                }
+            }
+            let mut hub_m = 0.0;
+            for (f, _, inv) in app
+                .world_mut()
+                .query::<(&Faction, &HubState, &crate::types::Inventory)>()
+                .iter(app.world())
+            {
+                if *f == Faction::Red {
+                    hub_m = inv.amount(crate::types::ResourceKind::Metal);
+                }
+            }
+            panic!(
+                "Red AI should produce at least 3 LightCombat drones by 2:00 (got {lights_at_2m}); hub_m={hub_m:.0}, bldgs={bldgs_info:?}, sites={sites_info:?}"
+            );
+        }
         assert!(
             pp_at_2m <= 2,
             "Red AI should not over-build duplicate PowerPlants by 2:00 (got {pp_at_2m})"
@@ -1766,9 +1815,14 @@ mod ecs_integration_tests {
             (total_scrap_metal - 320.0).abs() < 0.1,
             "RecyclingPlant should yield 100% ScrapMetal per scrap (expected 320, got {total_scrap_metal:.1})"
         );
+        let expected_packs = 320.0 * cfg.buildings.recycling_plant.battery_pack_chance;
+        let std_dev = (expected_packs * (1.0 - cfg.buildings.recycling_plant.battery_pack_chance)).sqrt().max(2.0);
+        let lo = (expected_packs - 5.0 * std_dev).max(1.0);
+        let hi = expected_packs + 5.0 * std_dev;
         assert!(
-            total_battery_packs >= 45.0 && total_battery_packs <= 120.0,
-            "RecyclingPlant should yield ~25% BatteryPacks per scrap over 320 trials (expected ~80, got {total_battery_packs:.1})"
+            total_battery_packs >= lo && total_battery_packs <= hi,
+            "RecyclingPlant should yield ~{:.0}% BatteryPacks per scrap over 320 trials (expected ~{expected_packs:.1}, got {total_battery_packs:.1})",
+            cfg.buildings.recycling_plant.battery_pack_chance * 100.0
         );
 
         // 3. Test Smelter converting ScrapMetal -> Metal
@@ -1900,7 +1954,8 @@ mod ecs_integration_tests {
         }
 
         // Spawn Warehouse stocked with Metal & Battery Packs, two powered Factories, and 2 empty Transports at Warehouse
-        let wh_pos = hub_pos + Vec2::new(-160.0, 20.0);
+        // (spaced cleanly for the 2x2 Warehouse/PowerPlant and 3x2 Factory grid footprints)
+        let wh_pos = hub_pos + Vec2::new(-200.0, 40.0);
         let (wh, ammo_fac, drone_fac) = {
             let mut commands = app.world_mut().commands();
             crate::map::spawn_completed_building(
@@ -1909,7 +1964,7 @@ mod ecs_integration_tests {
                 &assets,
                 Faction::Blue,
                 BuildingKind::PowerPlant,
-                hub_pos + Vec2::new(-80.0, -80.0),
+                hub_pos + Vec2::new(-80.0, -120.0),
             );
             let wh = crate::map::spawn_completed_building(
                 &mut commands,
@@ -1925,7 +1980,7 @@ mod ecs_integration_tests {
                 &assets,
                 Faction::Blue,
                 BuildingKind::Factory,
-                hub_pos + Vec2::new(-120.0, -140.0),
+                hub_pos + Vec2::new(-220.0, -160.0),
             );
             let df = crate::map::spawn_completed_building(
                 &mut commands,
@@ -1933,7 +1988,7 @@ mod ecs_integration_tests {
                 &assets,
                 Faction::Blue,
                 BuildingKind::Factory,
-                hub_pos + Vec2::new(-40.0, -200.0),
+                hub_pos + Vec2::new(60.0, -240.0),
             );
             crate::map::spawn_drone(
                 &mut commands,
@@ -1941,7 +1996,7 @@ mod ecs_integration_tests {
                 &assets,
                 Faction::Blue,
                 DroneKind::Transport,
-                wh_pos + Vec2::new(34.0, 0.0),
+                wh_pos + Vec2::new(56.0, 0.0),
             );
             crate::map::spawn_drone(
                 &mut commands,
@@ -1949,7 +2004,7 @@ mod ecs_integration_tests {
                 &assets,
                 Faction::Blue,
                 DroneKind::Transport,
-                wh_pos + Vec2::new(34.0, -18.0),
+                wh_pos + Vec2::new(56.0, -24.0),
             );
             (wh, af, df)
         };
@@ -2018,6 +2073,414 @@ mod ecs_integration_tests {
         assert!(
             drone_supplied,
             "Drone Factory should receive Metal and Battery Packs from Warehouse (metal={drone_fac_metal:.1}, bat={drone_fac_bat:.1}, lights={lights_built})",
+        );
+    }
+
+    #[test]
+    fn light_combat_uses_battery_packs_not_electric_recharging() {
+        use crate::types::{Inventory, Power, ResourceKind};
+
+        let mut app = build_headless_app();
+        app.set_error_handler(bevy::ecs::error::panic);
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(100),
+        ));
+        app.update();
+
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let assets = app.world().resource::<VisualAssets>().clone();
+        let base = Vec2::new(-1600.0, -900.0);
+
+        let (_rc, light) = {
+            let mut commands = app.world_mut().commands();
+            crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::PowerPlant,
+                base + Vec2::new(0.0, 120.0),
+            );
+            let rc = crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::RechargeStation,
+                base,
+            );
+            crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Recharge,
+                base + Vec2::new(-60.0, 0.0),
+            );
+            let lc = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::LightCombat,
+                base + Vec2::new(55.0, 0.0),
+            );
+            (rc, lc)
+        };
+        app.world_mut().flush();
+
+        // Drain LightCombat to 25% power inside RechargeStation radius + next to a Recharge Drone
+        let max_p = cfg.drones.light_combat.max_power;
+        app.world_mut()
+            .entity_mut(light)
+            .get_mut::<Power>()
+            .unwrap()
+            .current = max_p * 0.25;
+
+        for _ in 0..20 {
+            app.update();
+        }
+        let p_after_electric = app.world().entity(light).get::<Power>().unwrap().current;
+        assert!(
+            p_after_electric <= max_p * 0.25 + 0.01,
+            "LightCombat must NOT recharge from RechargeStation or RechargeDrone (got {p_after_electric:.1})"
+        );
+
+        // Now spawn an UNPOWERED SupplyCache holding 1 BatteryPack right next to the LightCombat drone
+        let light_pos = app
+            .world()
+            .entity(light)
+            .get::<Transform>()
+            .unwrap()
+            .translation
+            .truncate();
+        let cache = {
+            let mut commands = app.world_mut().commands();
+            crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::SupplyCache,
+                light_pos + Vec2::new(45.0, 0.0),
+            )
+        };
+        app.world_mut().flush();
+
+        // Verify SupplyCache filter accepts Ammo & BatteryPack, rejects Ore/Metal/Scrap
+        {
+            let mut inv_e = app.world_mut().entity_mut(cache);
+            let mut inv = inv_e.get_mut::<Inventory>().unwrap();
+            assert!(!inv.accepts(ResourceKind::Metal));
+            assert!(!inv.accepts(ResourceKind::Ore));
+            assert!(!inv.accepts(ResourceKind::Scrap));
+            assert!(inv.accepts(ResourceKind::BatteryPack));
+            assert!(inv.accepts(ResourceKind::LightAmmo));
+            assert_eq!(inv.add(ResourceKind::Metal, 10.0), 0.0);
+            assert_eq!(inv.add(ResourceKind::BatteryPack, 1.0), 1.0);
+        }
+
+        app.update();
+
+        let p_after_battery = app.world().entity(light).get::<Power>().unwrap().current;
+        let packs_left = app
+            .world()
+            .entity(cache)
+            .get::<Inventory>()
+            .unwrap()
+            .amount(ResourceKind::BatteryPack);
+        assert!(
+            p_after_battery >= max_p - 1.0,
+            "1 BatteryPack should restore LightCombat to full power ({max_p:.0}), got {p_after_battery:.1}"
+        );
+        assert!(
+            packs_left < 0.01,
+            "SupplyCache should consume 1 BatteryPack (remaining={packs_left:.2})"
+        );
+    }
+
+    #[test]
+    fn supply_drone_carries_and_delivers_battery_packs_from_supply_cache() {
+        use crate::types::{CombatUnit, Inventory, Power, ResourceKind};
+
+        let mut app = build_headless_app();
+        app.set_error_handler(bevy::ecs::error::panic);
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(100),
+        ));
+        app.update();
+
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let assets = app.world().resource::<VisualAssets>().clone();
+        let base = Vec2::new(-1800.0, 1400.0);
+
+        let (cache, supply, light) = {
+            let mut commands = app.world_mut().commands();
+            let sc = crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::SupplyCache,
+                base,
+            );
+            let sd = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Supply,
+                base + Vec2::new(40.0, 0.0),
+            );
+            let lc = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::LightCombat,
+                base + Vec2::new(260.0, 0.0),
+            );
+            (sc, sd, lc)
+        };
+        app.world_mut().flush();
+
+        // Stock SupplyCache with BatteryPacks & LightAmmo
+        {
+            let mut e = app.world_mut().entity_mut(cache);
+            let mut inv = e.get_mut::<Inventory>().unwrap();
+            inv.add(ResourceKind::BatteryPack, 5.0);
+            inv.add(ResourceKind::LightAmmo, 80.0);
+        }
+        // Set LightCombat to low power (offline!) and low ammo, far outside SupplyCache's service_radius
+        let max_p = cfg.drones.light_combat.max_power;
+        {
+            let mut e = app.world_mut().entity_mut(light);
+            e.get_mut::<Power>().unwrap().current = 0.0;
+            let mut c = e.get_mut::<CombatUnit>().unwrap();
+            c.ready_to_deploy = true;
+            c.ammo = 4.0;
+        }
+
+        // Run up to 12 seconds so Supply Drone refills at SupplyCache and delivers to LightCombat
+        for _ in 0..120 {
+            app.update();
+        }
+
+        let light_power = app.world().entity(light).get::<Power>().unwrap().current;
+        let light_ammo = app.world().entity(light).get::<CombatUnit>().unwrap().ammo;
+        let supply_has_packs_or_delivered = app
+            .world()
+            .entity(supply)
+            .get::<Inventory>()
+            .unwrap()
+            .amount(ResourceKind::BatteryPack)
+            > 0.0
+            || light_power > max_p * 0.7;
+        assert!(
+            supply_has_packs_or_delivered,
+            "Supply Drone should pick up Battery Packs from SupplyCache"
+        );
+        assert!(
+            light_power >= max_p * 0.75,
+            "Supply Drone should deliver 1 Battery Pack restoring offline LightCombat to full power (got {light_power:.1}/{max_p:.1})"
+        );
+        assert!(
+            light_ammo > 15.0,
+            "Supply Drone should also resupply LightAmmo (got {light_ammo:.1})"
+        );
+    }
+
+    #[test]
+    fn grid_matched_building_footprints_snap_scale_and_allow_flush_placement() {
+        let mut app = build_headless_app();
+        app.update();
+
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let assets = app.world().resource::<VisualAssets>().clone();
+        let g = cfg.map.build_grid_size;
+
+        // Every building's snapped edges align cleanly with multiples of build_grid_size
+        for &kind in &BuildingKind::ALL {
+            if kind == BuildingKind::Trench {
+                continue;
+            }
+            let pos = crate::map::snap_building_to_grid(Vec2::new(17.3, -63.9), kind, &cfg);
+            let half = kind.half_extents(&cfg);
+            let min_edge = pos - half;
+            let max_edge = pos + half;
+            assert!(
+                (min_edge.x / g - (min_edge.x / g).round()).abs() < 0.001
+                    && (min_edge.y / g - (min_edge.y / g).round()).abs() < 0.001,
+                "{kind:?} min edge {:?} should lie on exact grid line (g={g})",
+                min_edge
+            );
+            assert!(
+                (max_edge.x / g - (max_edge.x / g).round()).abs() < 0.001
+                    && (max_edge.y / g - (max_edge.y / g).round()).abs() < 0.001,
+                "{kind:?} max edge {:?} should lie on exact grid line (g={g})",
+                max_edge
+            );
+        }
+
+        // SupplyCache (1x1) is strictly smaller than Warehouse (2x2), and Factory (3x2) is larger still
+        let sc_half = BuildingKind::SupplyCache.half_extents(&cfg);
+        let wh_half = BuildingKind::Warehouse.half_extents(&cfg);
+        let fa_half = BuildingKind::Factory.half_extents(&cfg);
+        assert!(sc_half.x < wh_half.x && sc_half.y < wh_half.y);
+        assert!(fa_half.x > wh_half.x);
+
+        // Two adjacent 2x2 Warehouses sharing a grid border do NOT overlap, while shifting by 1 cell DOES
+        let w1 = crate::map::snap_building_to_grid(Vec2::new(0.0, 0.0), BuildingKind::Warehouse, &cfg);
+        let w_adj = w1 + Vec2::new(wh_half.x * 2.0, 0.0);
+        let w_overlap = w1 + Vec2::new(g, 0.0);
+        assert!(!crate::map::overlaps_box_footprint(
+            w_adj,
+            wh_half,
+            [],
+            [(w1, wh_half)]
+        ));
+        assert!(crate::map::overlaps_box_footprint(
+            w_overlap,
+            wh_half,
+            [],
+            [(w1, wh_half)]
+        ));
+
+        // Spawned Factory transform scale matches its 3x2 grid footprint (minus 2px seam)
+        let fac = {
+            let mut commands = app.world_mut().commands();
+            crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::Factory,
+                Vec2::new(-200.0, 200.0),
+            )
+        };
+        app.world_mut().flush();
+        let scale = app.world().entity(fac).get::<Transform>().unwrap().scale;
+        assert!((scale.x - (fa_half.x - 2.0)).abs() < 0.01);
+        assert!((scale.y - (fa_half.y - 2.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn transport_delivers_metal_to_queued_construction_site_and_constructor_builds_it() {
+        use crate::types::{Building, ConstructionSite, Inventory, ResourceKind};
+
+        let mut app = build_headless_app();
+        app.set_error_handler(bevy::ecs::error::panic);
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(50),
+        ));
+        app.update();
+
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let assets = app.world().resource::<VisualAssets>().clone();
+        let mut queue_counter = BuildQueueCounter::default();
+
+        // Despawn Blue's starting non-hub drones so only our Transport and later Constructor act
+        let old_blue_workers: Vec<Entity> = app
+            .world_mut()
+            .query_filtered::<(Entity, &Faction), (With<Drone>, Without<HubState>)>()
+            .iter(app.world())
+            .filter(|(_, f)| **f == Faction::Blue)
+            .map(|(e, _)| e)
+            .collect();
+        for e in old_blue_workers {
+            app.world_mut().despawn(e);
+        }
+
+        let base = Vec2::new(-1600.0, -900.0);
+        let wh_pos = base + Vec2::new(-120.0, 0.0);
+        let site_pos = base + Vec2::new(120.0, 0.0);
+        let (wh, site, _transport) = {
+            let mut commands = app.world_mut().commands();
+            let wh = crate::map::spawn_completed_building(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                BuildingKind::Warehouse,
+                wh_pos,
+            );
+            let site = crate::map::spawn_construction_site(
+                &mut commands,
+                &cfg,
+                &assets,
+                &mut queue_counter,
+                Faction::Blue,
+                BuildingKind::SupplyCache,
+                site_pos,
+            );
+            let transport = crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Transport,
+                wh_pos + Vec2::new(60.0, 0.0),
+            );
+            (wh, site, transport)
+        };
+        app.world_mut().flush();
+        app.insert_resource(queue_counter);
+
+        app.world_mut()
+            .entity_mut(wh)
+            .get_mut::<Inventory>()
+            .unwrap()
+            .add_unfiltered(ResourceKind::Metal, 100.0);
+
+        let site_cost = cfg.buildings.supply_cache.metal_cost;
+
+        // Tick without any Constructor: Transport must fetch Metal from Warehouse and deliver it all to the site
+        for _ in 0..160 {
+            app.update();
+        }
+
+        let delivered = app
+            .world()
+            .entity(site)
+            .get::<ConstructionSite>()
+            .expect("Site should remain a ConstructionSite until a Constructor builds it")
+            .metal_delivered;
+        assert!(
+            delivered >= site_cost - 0.01,
+            "Transport should deliver all {site_cost:.0} Metal to queued site (got {delivered:.1})"
+        );
+
+        // Now spawn a Constructor with 0 Metal right near the site (and empty the Warehouse so it cannot fetch!)
+        app.world_mut()
+            .entity_mut(wh)
+            .get_mut::<Inventory>()
+            .unwrap()
+            .take(ResourceKind::Metal, 1000.0);
+        {
+            let mut commands = app.world_mut().commands();
+            crate::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                &assets,
+                Faction::Blue,
+                DroneKind::Constructor,
+                site_pos + Vec2::new(50.0, 0.0),
+            );
+        }
+        app.world_mut().flush();
+
+        for _ in 0..160 {
+            app.update();
+        }
+
+        let completed_sc = app
+            .world_mut()
+            .query::<(&Faction, &Building)>()
+            .iter(app.world())
+            .any(|(f, b)| *f == Faction::Blue && b.kind == BuildingKind::SupplyCache);
+        assert!(
+            completed_sc,
+            "Constructor should complete the pre-supplied SupplyCache site without fetching any Metal"
         );
     }
 }

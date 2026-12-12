@@ -286,7 +286,10 @@ fn run_station_and_hub_recharging(
     for (src_faction, src_pos, radius, rate, max_targets) in sources {
         let mut candidates: Vec<(Entity, f32)> = Vec::new();
         for (entity, faction, drone, tf, power, _) in drones_q.iter() {
-            if *faction != src_faction || drone.kind == DroneKind::Hub {
+            if *faction != src_faction
+                || drone.kind == DroneKind::Hub
+                || drone.kind.uses_battery_packs()
+            {
                 continue;
             }
             if power.current >= power.max - 0.1 {

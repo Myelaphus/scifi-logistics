@@ -8,8 +8,9 @@ use crate::enemy_ai::EnemyAiState;
 use crate::fog::{FogOfWar, FogOverlay};
 use crate::map::{
     compute_trench_line, effective_start_x_offset, is_trench_cell_blocked, overlaps_any_obstacle,
-    snap_to_build_grid, spawn_construction_site, spawn_construction_site_with_rotation,
-    spawn_initial_match_entities, CameraZoomTarget, MapGround, MatchEntity,
+    overlaps_box_footprint, snap_building_to_grid, snap_to_build_grid, spawn_construction_site,
+    spawn_construction_site_with_rotation, spawn_initial_match_entities, CameraZoomTarget,
+    MapGround, MatchEntity,
 };
 use crate::nav::NavGrid;
 use crate::power::PowerSummary;
@@ -72,7 +73,7 @@ impl MatchClock {
 
 #[derive(Component)]
 struct BuildToolbarLabel {
-    hotkey: usize,
+    hotkey: &'static str,
     kind: BuildingKind,
 }
 
@@ -122,8 +123,9 @@ enum UiAction {
     ToggleBuildingPause,
     ToggleWarehouseFilter(ResourceKind),
     ToggleAmmoDepotFilter(ResourceKind),
+    ToggleSupplyCacheFilter(ResourceKind),
     ToggleParkingFilter(DroneKind),
-    ToggleAmmoDroneFilter(ResourceKind),
+    ToggleSupplyDroneFilter(ResourceKind),
     ToggleArtilleryContinuous,
     StartAssignTransport,
     SetTransportFocus(TransportFocus),
@@ -217,8 +219,9 @@ fn setup_hud_ui(mut commands: Commands, cfg: Res<GameConfig>) {
             BackgroundColor(Color::srgba(0.08, 0.10, 0.14, 0.88)),
         ))
         .with_children(|bar| {
+            let hotkeys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-"];
             for (idx, &kind) in BuildingKind::ALL.iter().enumerate() {
-                let hotkey = if idx == 9 { 0 } else { idx + 1 };
+                let hotkey = hotkeys.get(idx).copied().unwrap_or("?");
                 let cost = kind.stats(&cfg).metal_cost as i32;
                 let label = format!("[{}] {} ({}m)", hotkey, kind.short_tag(), cost);
                 let bg = Color::srgb(0.18, 0.22, 0.30);
@@ -424,6 +427,7 @@ fn handle_hotkeys(
         (KeyCode::Digit8, BuildingKind::ParkingStation),
         (KeyCode::Digit9, BuildingKind::RecyclingPlant),
         (KeyCode::Digit0, BuildingKind::Trench),
+        (KeyCode::Minus, BuildingKind::SupplyCache),
     ];
     for (kc, kind) in build_keys {
         if keys.just_pressed(kc) {
@@ -586,20 +590,38 @@ fn handle_world_mouse_input(
     // Left click: assign transport, place grid-snapped structure, OR select Blue entity
     if mouse.just_pressed(MouseButton::Left) {
         if let Some(transport_e) = control.assigning_transport {
-            // Find clicked Blue building or deployed Blue Hub
+            // Find clicked Blue building, queued construction site, or deployed Blue Hub
             let mut best_target: Option<(Entity, f32)> = None;
-            for (e, f, _, tf, br) in bldgs_q.iter() {
+            for (e, f, b, tf, br) in bldgs_q.iter() {
                 if *f == Faction::Blue {
-                    let d = tf.translation.truncate().distance(wpos);
-                    if d <= br.0 + 12.0 && best_target.is_none_or(|b| d < b.1) {
+                    let bpos = tf.translation.truncate();
+                    let d = if b.kind == BuildingKind::Trench {
+                        bpos.distance(wpos) - br.0
+                    } else {
+                        box_signed_distance(wpos, bpos, b.kind.half_extents(&cfg))
+                    };
+                    if d <= 12.0 && best_target.is_none_or(|best| d < best.1) {
+                        best_target = Some((e, d));
+                    }
+                }
+            }
+            for (e, f, site, tf, br) in sites_q.iter() {
+                if *f == Faction::Blue {
+                    let spos = tf.translation.truncate();
+                    let d = if site.kind == BuildingKind::Trench {
+                        spos.distance(wpos) - br.0
+                    } else {
+                        box_signed_distance(wpos, spos, site.kind.half_extents(&cfg))
+                    };
+                    if d <= 12.0 && best_target.is_none_or(|best| d < best.1) {
                         best_target = Some((e, d));
                     }
                 }
             }
             for (e, f, tf, br, hs) in hubs_q.iter() {
                 if *f == Faction::Blue && hs.mode == HubMode::Building {
-                    let d = tf.translation.truncate().distance(wpos);
-                    if d <= br.0 + 12.0 && best_target.is_none_or(|b| d < b.1) {
+                    let d = tf.translation.truncate().distance(wpos) - br.0;
+                    if d <= 12.0 && best_target.is_none_or(|best| d < best.1) {
                         best_target = Some((e, d));
                     }
                 }
@@ -661,24 +683,15 @@ fn handle_world_mouse_input(
         }
 
         if let Some(kind) = control.placing {
-            let snapped = snap_to_build_grid(wpos, &cfg);
-            let obstacles = ores_q
+            let snapped = snap_building_to_grid(wpos, kind, &cfg);
+            let half = kind.half_extents(&cfg);
+            let circle_obstacles = ores_q
                 .iter()
                 .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
                 .chain(
                     scraps_q
                         .iter()
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
-                )
-                .chain(
-                    bldgs_q
-                        .iter()
-                        .map(|(_, _, _, tf, br)| (tf.translation.truncate(), br.0)),
-                )
-                .chain(
-                    sites_q
-                        .iter()
-                        .map(|(_, _, _, tf, br)| (tf.translation.truncate(), br.0)),
                 )
                 .chain(hubs_q.iter().filter_map(|(_, _, tf, br, hs)| {
                     if hs.mode == HubMode::Building {
@@ -687,7 +700,15 @@ fn handle_world_mouse_input(
                         None
                     }
                 }));
-            let blocked = overlaps_any_obstacle(snapped, kind.stats(&cfg).radius, obstacles);
+            let box_obstacles = bldgs_q
+                .iter()
+                .map(|(_, _, b, tf, _)| (tf.translation.truncate(), b.kind.half_extents(&cfg)))
+                .chain(
+                    sites_q
+                        .iter()
+                        .map(|(_, _, s, tf, _)| (tf.translation.truncate(), s.kind.half_extents(&cfg))),
+                );
+            let blocked = overlaps_box_footprint(snapped, half, circle_obstacles, box_obstacles);
             if blocked {
                 return;
             }
@@ -709,6 +730,30 @@ fn handle_world_mouse_input(
 
         // Find nearest clickable Blue entity under cursor
         let mut best: Option<(Entity, f32)> = None;
+        for (e, f, b, tf, _) in bldgs_q.iter() {
+            if *f == Faction::Blue {
+                let pos = tf.translation.truncate();
+                let half = b.kind.half_extents(&cfg);
+                if box_signed_distance(wpos, pos, half) <= 8.0 {
+                    let d = pos.distance(wpos);
+                    if best.is_none_or(|b| d < b.1) {
+                        best = Some((e, d));
+                    }
+                }
+            }
+        }
+        for (e, f, s, tf, _) in sites_q.iter() {
+            if *f == Faction::Blue {
+                let pos = tf.translation.truncate();
+                let half = s.kind.half_extents(&cfg);
+                if box_signed_distance(wpos, pos, half) <= 8.0 {
+                    let d = pos.distance(wpos);
+                    if best.is_none_or(|b| d < b.1) {
+                        best = Some((e, d));
+                    }
+                }
+            }
+        }
         let mut consider = |e: Entity, pos: Vec2, r: f32| {
             let d = pos.distance(wpos);
             if d <= r + 10.0 && best.is_none_or(|b| d < b.1) {
@@ -717,16 +762,6 @@ fn handle_world_mouse_input(
         };
 
         for (e, f, tf, br, _) in hubs_q.iter() {
-            if *f == Faction::Blue {
-                consider(e, tf.translation.truncate(), br.0);
-            }
-        }
-        for (e, f, _, tf, br) in bldgs_q.iter() {
-            if *f == Faction::Blue {
-                consider(e, tf.translation.truncate(), br.0);
-            }
-        }
-        for (e, f, _, tf, br) in sites_q.iter() {
             if *f == Faction::Blue {
                 consider(e, tf.translation.truncate(), br.0);
             }
@@ -931,6 +966,13 @@ fn process_pending_ui_actions(
                     }
                 }
             }
+            UiAction::ToggleSupplyCacheFilter(rk) => {
+                if let Some(sel) = state.control.selected {
+                    if let Ok(mut inv) = queries.inv_q.get_mut(sel) {
+                        inv.toggle_filter(rk, &ResourceKind::SUPPLY_CACHE_TYPES);
+                    }
+                }
+            }
             UiAction::ToggleParkingFilter(dk) => {
                 if let Some(sel) = state.control.selected {
                     if let Ok(mut park) = queries.park_q.get_mut(sel) {
@@ -938,10 +980,10 @@ fn process_pending_ui_actions(
                     }
                 }
             }
-            UiAction::ToggleAmmoDroneFilter(ak) => {
+            UiAction::ToggleSupplyDroneFilter(rk) => {
                 if let Some(sel) = state.control.selected {
                     if let Ok(mut inv) = queries.inv_q.get_mut(sel) {
-                        inv.toggle_filter(ak, &ResourceKind::ACTIVE_AMMO_TYPES);
+                        inv.toggle_filter(rk, &ResourceKind::ACTIVE_SUPPLY_TYPES);
                     }
                 }
             }
@@ -1361,7 +1403,10 @@ fn sync_selection_panel(
                         .fold(0u64, |acc, (i, k)| acc | ((p.accepts(*k) as u64) << i));
                     s = s.wrapping_mul(31) ^ mask;
                 }
-                if b.kind == BuildingKind::Warehouse || b.kind == BuildingKind::AmmoDepot {
+                if matches!(
+                    b.kind,
+                    BuildingKind::Warehouse | BuildingKind::AmmoDepot | BuildingKind::SupplyCache
+                ) {
                     let mask = ResourceKind::ALL
                         .iter()
                         .enumerate()
@@ -1379,8 +1424,8 @@ fn sync_selection_panel(
                 2000
             } else if let Ok((d, _, _, inv, c, _, assign, miner_assign)) = drone_q.get(e) {
                 let mut s = 3000 + d.kind as u64;
-                if d.kind == DroneKind::Ammo {
-                    let mask = ResourceKind::ACTIVE_AMMO_TYPES
+                if d.kind == DroneKind::Supply {
+                    let mask = ResourceKind::ACTIVE_SUPPLY_TYPES
                         .iter()
                         .enumerate()
                         .fold(0u64, |acc, (i, r)| acc | ((inv.accepts(*r) as u64) << i));
@@ -1449,7 +1494,7 @@ fn sync_selection_panel(
             }
         } else {
             header.0 = "No Selection".into();
-            body.0 = "Click Blue Hub, building, Ammo Drone, or Artillery.\nRight-click to move Hub (Vehicle mode).\nKeys 1-9: Structures | Key 0: Trench (Left-click draw).".into();
+            body.0 = "Click Blue Hub, building, Supply Drone, or Artillery.\nRight-click to move Hub (Vehicle mode).\nKeys 1-9, -: Structures | Key 0: Trench (Left-click draw).".into();
         }
         return;
     };
@@ -1835,6 +1880,16 @@ fn sync_selection_panel(
                         );
                     }
                 }
+                if bldg.kind == BuildingKind::SupplyCache {
+                    for &rk in &ResourceKind::SUPPLY_CACHE_TYPES {
+                        spawn_styled_button(
+                            a,
+                            rk.label(),
+                            UiAction::ToggleSupplyCacheFilter(rk),
+                            inv.accepts(rk),
+                        );
+                    }
+                }
                 if let Some(p) = park {
                     for &wk in &DroneKind::WORKER_TYPES {
                         spawn_styled_button(
@@ -1907,6 +1962,9 @@ fn sync_selection_panel(
             power.max,
             if power.is_offline() { " [OFFLINE]" } else { "" }
         );
+        if drone.kind.uses_battery_packs() {
+            lines.push_str("\nPower Source: Battery Pack (1 = 100%)");
+        }
         if let Some(c) = combat {
             lines.push_str(&format!(
                 "\n{}: {:.0}/{:.0}{}",
@@ -1928,11 +1986,13 @@ fn sync_selection_panel(
         if drone.kind == DroneKind::Transport {
             if let Some(a) = assign {
                 let target_name = if let Ok((_, _, b, ..)) = bldg_q.get(a.building) {
-                    b.kind.label()
+                    b.kind.label().to_string()
                 } else if hub_q.get(a.building).is_ok() {
-                    "Hub Drone"
+                    "Hub Drone".to_string()
+                } else if let Ok((_, _, site)) = site_q.get(a.building) {
+                    format!("Queued: {}", site.kind.label())
                 } else {
-                    "Unknown"
+                    "Unknown".to_string()
                 };
                 lines.push_str(&format!(
                     "\nAssigned: {} ({})",
@@ -2023,13 +2083,13 @@ fn sync_selection_panel(
                         );
                     }
                 }
-                if drone.kind == DroneKind::Ammo {
-                    for &ak in &ResourceKind::ACTIVE_AMMO_TYPES {
+                if drone.kind == DroneKind::Supply {
+                    for &rk in &ResourceKind::ACTIVE_SUPPLY_TYPES {
                         spawn_styled_button(
                             a,
-                            ak.label(),
-                            UiAction::ToggleAmmoDroneFilter(ak),
-                            inv.accepts(ak),
+                            rk.label(),
+                            UiAction::ToggleSupplyDroneFilter(rk),
+                            inv.accepts(rk),
                         );
                     }
                 }

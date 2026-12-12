@@ -3,7 +3,7 @@ use bevy::prelude::*;
 use crate::config::GameConfig;
 use crate::fog::FogOfWar;
 use crate::map::{
-    build_grid_to_world, compute_trench_line, is_trench_cell_blocked, overlaps_any_obstacle,
+    compute_trench_line, is_trench_cell_blocked, overlaps_box_footprint, snap_building_to_grid,
     snap_to_build_grid, world_to_build_grid,
 };
 use crate::territory::TerritoryState;
@@ -121,38 +121,40 @@ fn draw_world_overlays(
         }
     }
 
-    // 4. Construction sites (progress & metal bars)
-    for (entity, faction, tf, br, site) in sites_q.iter() {
+    // 4. Construction sites (progress & metal bars + grid-matched rectangle outline)
+    for (entity, faction, tf, _br, site) in sites_q.iter() {
         let pos = tf.translation.truncate();
         if *faction == Faction::Red && !fog.is_visible(Faction::Blue, pos) {
             continue;
         }
-        let r = br.0;
-        gizmos.circle_2d(
+        let half = site.kind.half_extents(&cfg);
+        let size = (half * 2.0 - Vec2::splat(2.0)).max(Vec2::splat(8.0));
+        gizmos.rect_2d(
             Isometry2d::from_translation(pos),
-            r + 2.0,
+            size,
             Color::srgba(0.95, 0.95, 0.95, 0.55),
         );
+        let bar_w = (half.x * 1.6).max(24.0);
         let metal_frac = (site.metal_delivered / site.metal_required.max(1.0)).clamp(0.0, 1.0);
         let work_frac = (site.work_done / site.work_required.max(0.1)).clamp(0.0, 1.0);
         draw_mini_bar(
             &mut gizmos,
-            pos + Vec2::new(0.0, r + 6.0),
-            r * 1.6,
+            pos + Vec2::new(0.0, half.y + 6.0),
+            bar_w,
             metal_frac,
             Color::srgb(0.85, 0.85, 0.92),
         );
         draw_mini_bar(
             &mut gizmos,
-            pos + Vec2::new(0.0, r + 11.0),
-            r * 1.6,
+            pos + Vec2::new(0.0, half.y + 11.0),
+            bar_w,
             work_frac,
             Color::srgb(0.35, 0.92, 0.55),
         );
         if control.selected == Some(entity) {
-            gizmos.circle_2d(
+            gizmos.rect_2d(
                 Isometry2d::from_translation(pos),
-                r + 6.0,
+                half * 2.0 + Vec2::splat(6.0),
                 Color::srgb(1.0, 0.95, 0.3),
             );
         }
@@ -167,8 +169,18 @@ fn draw_world_overlays(
         if !is_vis {
             continue;
         }
-        let r = br.0;
+        let half = bldg.kind.half_extents(&cfg);
+        let r = half.x.min(half.y);
         let selected = control.selected == Some(entity);
+
+        // Crisp border matching the exact grid footprint occupied by this building
+        if bldg.kind != BuildingKind::Trench {
+            gizmos.rect_2d(
+                Isometry2d::from_translation(pos),
+                (half * 2.0 - Vec2::splat(4.0)).max(Vec2::splat(6.0)),
+                faction.accent_color().with_alpha(0.55),
+            );
+        }
 
         // Distinctive crisp inner geometric symbols so buildings are readable at a glance
         match bldg.kind {
@@ -223,6 +235,32 @@ fn draw_world_overlays(
                         Isometry2d::from_translation(pos),
                         bldg.kind.stats(&cfg).service_radius,
                         Color::srgba(1.0, 0.72, 0.2, 0.4),
+                    );
+                }
+            }
+            BuildingKind::SupplyCache => {
+                let col = Color::srgb(0.95, 0.78, 0.28);
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(pos),
+                    Vec2::splat(r * 0.95),
+                    col,
+                );
+                let s = r * 0.32;
+                gizmos.line_2d(
+                    pos + Vec2::new(-s, 0.0),
+                    pos + Vec2::new(s, 0.0),
+                    Color::srgb(0.35, 0.95, 0.75),
+                );
+                gizmos.line_2d(
+                    pos + Vec2::new(0.0, -s),
+                    pos + Vec2::new(0.0, s),
+                    Color::srgb(0.35, 0.95, 0.75),
+                );
+                if selected {
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(pos),
+                        bldg.kind.stats(&cfg).service_radius,
+                        Color::srgba(0.95, 0.78, 0.28, 0.4),
                     );
                 }
             }
@@ -313,21 +351,26 @@ fn draw_world_overlays(
             }
         }
 
-        // Power shortage ring
+        // Power shortage outline
         if bldg.kind.requires_power() && pstatus.efficiency < 0.99 {
             let col = if pstatus.efficiency <= 0.01 {
                 Color::srgb(1.0, 0.2, 0.2)
             } else {
                 Color::srgb(1.0, 0.8, 0.15)
             };
-            gizmos.circle_2d(Isometry2d::from_translation(pos), r + 3.0, col);
+            gizmos.rect_2d(
+                Isometry2d::from_translation(pos),
+                half * 2.0 + Vec2::splat(2.0),
+                col,
+            );
         }
 
         // Demolition X marker
         if demo.is_some() {
-            let s = r * 0.8;
-            gizmos.line_2d(pos + Vec2::new(-s, -s), pos + Vec2::new(s, s), Color::srgb(1.0, 0.25, 0.2));
-            gizmos.line_2d(pos + Vec2::new(-s, s), pos + Vec2::new(s, -s), Color::srgb(1.0, 0.25, 0.2));
+            let sx = half.x * 0.75;
+            let sy = half.y * 0.75;
+            gizmos.line_2d(pos + Vec2::new(-sx, -sy), pos + Vec2::new(sx, sy), Color::srgb(1.0, 0.25, 0.2));
+            gizmos.line_2d(pos + Vec2::new(-sx, sy), pos + Vec2::new(sx, -sy), Color::srgb(1.0, 0.25, 0.2));
         }
 
         // Manual production pause indicator (||)
@@ -343,19 +386,27 @@ fn draw_world_overlays(
         if bldg.kind != BuildingKind::Trench && health.fraction() < 0.995 {
             draw_mini_bar(
                 &mut gizmos,
-                pos + Vec2::new(0.0, r + 6.0),
-                r * 1.7,
+                pos + Vec2::new(0.0, half.y + 6.0),
+                half.x * 1.7,
                 health.fraction(),
                 tier_color(health.tier(&cfg.health)),
             );
         }
 
         if selected {
-            gizmos.circle_2d(
-                Isometry2d::from_translation(pos),
-                r + 6.0,
-                Color::srgb(1.0, 0.95, 0.3),
-            );
+            if bldg.kind == BuildingKind::Trench {
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(pos),
+                    br.0 + 6.0,
+                    Color::srgb(1.0, 0.95, 0.3),
+                );
+            } else {
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(pos),
+                    half * 2.0 + Vec2::splat(6.0),
+                    Color::srgb(1.0, 0.95, 0.3),
+                );
+            }
         }
     }
 
@@ -493,6 +544,12 @@ fn draw_world_overlays(
                             .get(asgn.building)
                             .ok()
                             .map(|(_, _, _, htf, hbr, ..)| (htf.translation.truncate(), hbr.0))
+                    })
+                    .or_else(|| {
+                        sites_q
+                            .get(asgn.building)
+                            .ok()
+                            .map(|(_, _, stf, sbr, _)| (stf.translation.truncate(), sbr.0))
                     });
                 if let Some((tpos, trad)) = target_pos {
                     let link_col = Color::srgba(0.35, 0.95, 1.0, 0.85);
@@ -671,7 +728,9 @@ fn draw_world_overlays(
             }
         } else {
             let stats = kind.stats(&cfg);
-            let obstacles = ores_q
+            let bpos = snap_building_to_grid(raw_cpos, kind, &cfg);
+            let half = kind.half_extents(&cfg);
+            let circle_obstacles = ores_q
                 .iter()
                 .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
                 .chain(
@@ -679,44 +738,50 @@ fn draw_world_overlays(
                         .iter()
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
                 )
-                .chain(
-                    bldgs_q
-                        .iter()
-                        .map(|(_, _, _, tf, br, _, _, _, _, _, _)| (tf.translation.truncate(), br.0)),
-                )
-                .chain(
-                    sites_q
-                        .iter()
-                        .map(|(_, _, tf, br, _)| (tf.translation.truncate(), br.0)),
-                )
                 .chain(drones_q.iter().filter_map(|(_, _, _, tf, br, _, _, hs, _, _, _, _, _)| {
                     hs.filter(|h| h.mode == HubMode::Building)
                         .map(|_| (tf.translation.truncate(), br.0))
                 }));
-            let blocked = overlaps_any_obstacle(cpos, stats.radius, obstacles);
+            let box_obstacles = bldgs_q
+                .iter()
+                .map(|(_, _, b, tf, ..)| (tf.translation.truncate(), b.kind.half_extents(&cfg)))
+                .chain(
+                    sites_q
+                        .iter()
+                        .map(|(_, _, tf, _, s)| (tf.translation.truncate(), s.kind.half_extents(&cfg))),
+                );
+            let blocked = overlaps_box_footprint(bpos, half, circle_obstacles, box_obstacles);
             let ghost_col = if blocked {
                 Color::srgba(1.0, 0.25, 0.22, 0.95)
             } else {
                 Color::srgba(0.45, 0.95, 0.55, 0.9)
             };
-            // Highlight snapped grid cell under building
-            let cell_center = build_grid_to_world(cgx, cgy, &cfg);
+            // Highlight every grid cell occupied by this building's (grid_w x grid_h) footprint
+            let gw = stats.grid_w.max(1);
+            let gh = stats.grid_h.max(1);
+            let origin = bpos - half;
+            for iy in 0..gh {
+                for ix in 0..gw {
+                    let cell_c = origin + Vec2::new((ix as f32 + 0.5) * g, (iy as f32 + 0.5) * g);
+                    gizmos.rect_2d(
+                        Isometry2d::from_translation(cell_c),
+                        Vec2::splat(g - 2.0),
+                        ghost_col.with_alpha(0.35),
+                    );
+                }
+            }
             gizmos.rect_2d(
-                Isometry2d::from_translation(cell_center),
-                Vec2::splat(g),
-                ghost_col.with_alpha(0.35),
-            );
-            gizmos.circle_2d(
-                Isometry2d::from_translation(cpos),
-                stats.radius,
+                Isometry2d::from_translation(bpos),
+                (half * 2.0 - Vec2::splat(4.0)).max(Vec2::splat(6.0)),
                 ghost_col,
             );
             if blocked {
-                let s = stats.radius * 0.7;
-                gizmos.line_2d(cpos + Vec2::new(-s, -s), cpos + Vec2::new(s, s), ghost_col);
-                gizmos.line_2d(cpos + Vec2::new(-s, s), cpos + Vec2::new(s, -s), ghost_col);
+                let sx = half.x * 0.7;
+                let sy = half.y * 0.7;
+                gizmos.line_2d(bpos + Vec2::new(-sx, -sy), bpos + Vec2::new(sx, sy), ghost_col);
+                gizmos.line_2d(bpos + Vec2::new(-sx, sy), bpos + Vec2::new(sx, -sy), ghost_col);
             }
-            if stats.service_radius > stats.radius + 5.0 {
+            if stats.service_radius > half.x.max(half.y) + 5.0 {
                 let ring_col = if blocked {
                     Color::srgba(1.0, 0.25, 0.22, 0.35)
                 } else if kind == BuildingKind::PowerPlant {
@@ -725,7 +790,7 @@ fn draw_world_overlays(
                     Color::srgba(0.45, 0.85, 1.0, 0.38)
                 };
                 gizmos.circle_2d(
-                    Isometry2d::from_translation(cpos),
+                    Isometry2d::from_translation(bpos),
                     stats.service_radius,
                     ring_col,
                 );

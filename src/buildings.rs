@@ -393,7 +393,7 @@ fn update_ammo_depots_and_hub_ammo(
     cfg: Res<GameConfig>,
     mut depots_q: Query<(&Faction, &Building, &Transform, &mut Inventory), Without<CombatUnit>>,
     mut hubs_q: Query<(&Faction, &HubState, &Transform, &mut Inventory), (Without<Building>, Without<CombatUnit>)>,
-    mut combat_q: Query<(&Faction, &Transform, &Health, &mut CombatUnit)>,
+    mut combat_q: Query<(&Faction, &Drone, &Transform, &Health, &mut Power, &mut CombatUnit)>,
 ) {
     if sim.paused || *outcome != MatchOutcome::Playing {
         return;
@@ -401,27 +401,37 @@ fn update_ammo_depots_and_hub_ammo(
     let dt = time.delta_secs() * sim.multiplier;
     let depot_stats = &cfg.buildings.ammo_depot;
 
-    // Ammo Depots supply units in radius
+    // Ammo Depots & Supply Caches supply ammo (and Battery Packs for Light Combat power) in radius
     for (dfaction, bldg, dtf, mut dinv) in depots_q.iter_mut() {
-        if bldg.kind != BuildingKind::AmmoDepot {
+        if !matches!(bldg.kind, BuildingKind::AmmoDepot | BuildingKind::SupplyCache) {
             continue;
         }
+        let bstats = bldg.kind.stats(&cfg);
         let dpos = dtf.translation.truncate();
-        for (cfaction, ctf, health, mut combat) in combat_q.iter_mut() {
-            if cfaction != dfaction || health.is_disabled(&cfg.health) {
+        for (cfaction, drone, ctf, health, mut power, mut combat) in combat_q.iter_mut() {
+            if cfaction != dfaction || health.is_disabled(&cfg.health) || health.is_destroyed() {
                 continue;
+            }
+            if ctf.translation.truncate().distance(dpos) > bstats.service_radius {
+                continue;
+            }
+            // Light Combat Drones consume 1 Battery Pack to restore full power
+            if drone.kind.uses_battery_packs()
+                && power.fraction() <= 0.55
+                && dinv.amount(ResourceKind::BatteryPack) >= 1.0
+            {
+                dinv.take(ResourceKind::BatteryPack, 1.0);
+                power.current = power.max;
             }
             let need = (combat.max_ammo - combat.ammo).max(0.0);
             if need <= 0.1 {
                 continue;
             }
-            if ctf.translation.truncate().distance(dpos) <= depot_stats.service_radius {
-                let want = (depot_stats.transfer_rate * dt).min(need);
-                let taken = dinv.take(combat.ammo_kind, want);
-                combat.ammo += taken;
-                if combat.ammo >= combat.max_ammo * 0.95 {
-                    combat.ready_to_deploy = true;
-                }
+            let want = (bstats.transfer_rate * dt).min(need);
+            let taken = dinv.take(combat.ammo_kind, want);
+            combat.ammo += taken;
+            if combat.ammo >= combat.max_ammo * 0.95 {
+                combat.ready_to_deploy = true;
             }
         }
     }
@@ -432,8 +442,8 @@ fn update_ammo_depots_and_hub_ammo(
             continue;
         }
         let hpos = htf.translation.truncate();
-        for (cfaction, ctf, health, mut combat) in combat_q.iter_mut() {
-            if cfaction != hfaction || health.is_disabled(&cfg.health) {
+        for (cfaction, _, ctf, health, _, mut combat) in combat_q.iter_mut() {
+            if cfaction != hfaction || health.is_disabled(&cfg.health) || health.is_destroyed() {
                 continue;
             }
             let need = (combat.max_ammo - combat.ammo).max(0.0);

@@ -91,6 +91,24 @@ impl ResourceKind {
         ResourceKind::ExplodingShell,
     ];
 
+    /// Resources accepted by Supply Caches (all ammo types + battery packs).
+    pub const SUPPLY_CACHE_TYPES: [ResourceKind; 6] = [
+        ResourceKind::BatteryPack,
+        ResourceKind::LightAmmo,
+        ResourceKind::HeavyAmmo,
+        ResourceKind::LightShell,
+        ResourceKind::HeavyShell,
+        ResourceKind::ExplodingShell,
+    ];
+
+    /// Active supply types carried by Supply Drones (battery packs + active ammo types).
+    pub const ACTIVE_SUPPLY_TYPES: [ResourceKind; 4] = [
+        ResourceKind::BatteryPack,
+        ResourceKind::LightAmmo,
+        ResourceKind::LightShell,
+        ResourceKind::ExplodingShell,
+    ];
+
     pub fn is_ammo(self) -> bool {
         matches!(
             self,
@@ -140,10 +158,11 @@ pub enum BuildingKind {
     ParkingStation,
     RecyclingPlant,
     Trench,
+    SupplyCache,
 }
 
 impl BuildingKind {
-    pub const ALL: [BuildingKind; 10] = [
+    pub const ALL: [BuildingKind; 11] = [
         BuildingKind::Warehouse,
         BuildingKind::Smelter,
         BuildingKind::Factory,
@@ -154,12 +173,14 @@ impl BuildingKind {
         BuildingKind::ParkingStation,
         BuildingKind::RecyclingPlant,
         BuildingKind::Trench,
+        BuildingKind::SupplyCache,
     ];
 
     #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             BuildingKind::Warehouse => "Warehouse",
+            BuildingKind::SupplyCache => "Supply Cache",
             BuildingKind::Smelter => "Smelter",
             BuildingKind::Factory => "Factory",
             BuildingKind::PowerPlant => "Power Plant",
@@ -175,6 +196,7 @@ impl BuildingKind {
     pub fn short_tag(self) -> &'static str {
         match self {
             BuildingKind::Warehouse => "WH",
+            BuildingKind::SupplyCache => "SC",
             BuildingKind::Smelter => "SM",
             BuildingKind::Factory => "FA",
             BuildingKind::PowerPlant => "PP",
@@ -191,6 +213,7 @@ impl BuildingKind {
         !matches!(
             self,
             BuildingKind::Warehouse
+                | BuildingKind::SupplyCache
                 | BuildingKind::AmmoDepot
                 | BuildingKind::ParkingStation
                 | BuildingKind::PowerPlant
@@ -201,6 +224,7 @@ impl BuildingKind {
     pub fn stats<'a>(self, cfg: &'a GameConfig) -> &'a BuildingStats {
         match self {
             BuildingKind::Warehouse => &cfg.buildings.warehouse,
+            BuildingKind::SupplyCache => &cfg.buildings.supply_cache,
             BuildingKind::Smelter => &cfg.buildings.smelter,
             BuildingKind::RecyclingPlant => &cfg.buildings.recycling_plant,
             BuildingKind::Factory => &cfg.buildings.factory,
@@ -211,6 +235,16 @@ impl BuildingKind {
             BuildingKind::ParkingStation => &cfg.buildings.parking_station,
             BuildingKind::Trench => &cfg.buildings.trench,
         }
+    }
+
+    /// World-space half-extents `(half_w, half_h)` matching this building's `(grid_w, grid_h)` grid cells.
+    pub fn half_extents(self, cfg: &GameConfig) -> Vec2 {
+        let stats = self.stats(cfg);
+        let g = cfg.map.build_grid_size.max(8.0);
+        Vec2::new(
+            stats.grid_w.max(1) as f32 * g * 0.5,
+            stats.grid_h.max(1) as f32 * g * 0.5,
+        )
     }
 }
 
@@ -223,7 +257,7 @@ pub enum DroneKind {
     Transport,
     Recharge,
     Repair,
-    Ammo,
+    Supply,
     Hauler,
     LightCombat,
     HeavyCombat,
@@ -241,7 +275,7 @@ impl DroneKind {
     pub const FACTORY_BUILDABLE: [DroneKind; 7] = [
         DroneKind::Recharge,
         DroneKind::Repair,
-        DroneKind::Ammo,
+        DroneKind::Supply,
         DroneKind::Hauler,
         DroneKind::LightCombat,
         DroneKind::HeavyCombat,
@@ -255,7 +289,7 @@ impl DroneKind {
         DroneKind::Transport,
         DroneKind::Recharge,
         DroneKind::Repair,
-        DroneKind::Ammo,
+        DroneKind::Supply,
         DroneKind::Hauler,
     ];
 
@@ -269,7 +303,7 @@ impl DroneKind {
             DroneKind::Transport => "Transport",
             DroneKind::Recharge => "Recharge Drone",
             DroneKind::Repair => "Repair Drone",
-            DroneKind::Ammo => "Ammo Drone",
+            DroneKind::Supply => "Supply Drone",
             DroneKind::Hauler => "Hauler",
             DroneKind::LightCombat => "Light Combat",
             DroneKind::HeavyCombat => "Heavy Combat",
@@ -285,11 +319,16 @@ impl DroneKind {
             | DroneKind::Transport
             | DroneKind::LightCombat => SizeClass::Small,
             DroneKind::HeavyCombat | DroneKind::Artillery => SizeClass::Medium,
-            DroneKind::Recharge | DroneKind::Repair | DroneKind::Ammo | DroneKind::Hauler => {
+            DroneKind::Recharge | DroneKind::Repair | DroneKind::Supply | DroneKind::Hauler => {
                 SizeClass::Large
             }
             DroneKind::Hub => SizeClass::VeryLarge,
         }
+    }
+
+    /// True if this drone regains power by consuming Battery Packs instead of electric recharging.
+    pub fn uses_battery_packs(self) -> bool {
+        self == DroneKind::LightCombat
     }
 
     pub fn is_combat(self) -> bool {
@@ -331,7 +370,7 @@ impl DroneKind {
             DroneKind::Transport => &cfg.drones.transport,
             DroneKind::Recharge => &cfg.drones.recharge,
             DroneKind::Repair => &cfg.drones.repair,
-            DroneKind::Ammo => &cfg.drones.ammo,
+            DroneKind::Supply => &cfg.drones.supply,
             DroneKind::Hauler => &cfg.drones.hauler,
             DroneKind::LightCombat => &cfg.drones.light_combat,
             DroneKind::HeavyCombat => &cfg.drones.heavy_combat,
@@ -633,6 +672,18 @@ pub struct VisionRadius(pub f32);
 
 #[derive(Component, Clone, Copy, Debug)]
 pub struct BodyRadius(pub f32);
+
+/// Axis-aligned rectangular footprint half-extents `(half_w, half_h)` for grid-aligned buildings.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct BodyHalfExtents(pub Vec2);
+
+/// Exact signed distance from `point` to an axis-aligned box centered at `center` with `half` extents.
+/// Negative when inside the box, zero on the boundary, positive outside.
+#[inline]
+pub fn box_signed_distance(point: Vec2, center: Vec2, half: Vec2) -> f32 {
+    let q = (point - center).abs() - half;
+    q.max(Vec2::ZERO).length() + q.x.max(q.y).min(0.0)
+}
 
 #[derive(Component, Clone, Debug)]
 pub struct OreDeposit {
@@ -955,8 +1006,8 @@ pub enum WorkerBehavior {
     // Repair drone
     RefillingRepairMetal(Entity),
     RepairingTarget(Entity),
-    // Ammo drone
-    RefillingAmmo(Entity),
+    // Supply drone
+    RefillingSupply(Entity),
     ResupplyingUnit(Entity),
     // Hauler drone
     FetchingDisabledUnit(Entity),

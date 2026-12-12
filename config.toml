@@ -135,10 +135,27 @@ build_time = 4.0
 max_health = 350.0
 storage_capacity = 300.0
 power_draw = 0.0
-radius = 28.0
+grid_w = 2
+grid_h = 2
+radius = 40.0
 vision_radius = 180.0
-service_radius = 65.0
+service_radius = 85.0
 production_time = 0.0
+
+[buildings.supply_cache]
+metal_cost = 25.0
+build_time = 3.0
+max_health = 240.0
+storage_capacity = 180.0
+power_draw = 0.0
+grid_w = 1
+grid_h = 1
+radius = 20.0
+vision_radius = 160.0
+service_radius = 90.0
+production_time = 0.0
+# Ammo transferred per second to combat units in radius (and 1 Battery Pack -> full power for Light Combat)
+transfer_rate = 30.0
 
 [buildings.smelter]
 metal_cost = 45.0
@@ -149,9 +166,11 @@ storage_capacity = 120.0
 input_capacity = 60.0
 output_capacity = 60.0
 power_draw = 25.0
-radius = 28.0
+grid_w = 2
+grid_h = 2
+radius = 40.0
 vision_radius = 180.0
-service_radius = 65.0
+service_radius = 85.0
 # Seconds to smelt 1 batch of ore/scrap metal -> metal
 production_time = 2.5
 # Ore or scrap metal consumed and metal produced per batch
@@ -167,9 +186,11 @@ storage_capacity = 140.0
 input_capacity = 60.0
 output_capacity = 80.0
 power_draw = 20.0
-radius = 28.0
+grid_w = 2
+grid_h = 2
+radius = 40.0
 vision_radius = 180.0
-service_radius = 65.0
+service_radius = 85.0
 # Seconds to recycle 1 unit of scrap
 production_time = 0.25
 scrap_per_batch = 1.0
@@ -182,13 +203,15 @@ metal_cost = 60.0
 build_time = 6.0
 max_health = 380.0
 storage_capacity = 240.0
-# Separate input (metal) and secondary/output (ammo / armor plates) storage capacities
+# Separate input (metal) and secondary/output (ammo / armor plates / battery packs) storage capacities
 input_capacity = 140.0
 output_capacity = 100.0
 power_draw = 30.0
-radius = 30.0
+grid_w = 3
+grid_h = 2
+radius = 60.0
 vision_radius = 200.0
-service_radius = 70.0
+service_radius = 105.0
 # Seconds to produce 1 ammo batch
 production_time = 2.0
 metal_per_batch = 5.0
@@ -209,9 +232,11 @@ storage_capacity = 0.0
 power_draw = 0.0
 # Power output capacity shared among buildings in service_radius
 power_output = 110.0
-radius = 28.0
+grid_w = 2
+grid_h = 2
+radius = 40.0
 vision_radius = 190.0
-service_radius = 340.0
+service_radius = 380.0
 production_time = 0.0
 
 [buildings.recharge_station]
@@ -220,9 +245,11 @@ build_time = 4.0
 max_health = 260.0
 storage_capacity = 0.0
 power_draw = 30.0
-radius = 24.0
+grid_w = 2
+grid_h = 1
+radius = 40.0
 vision_radius = 180.0
-service_radius = 95.0
+service_radius = 110.0
 production_time = 0.0
 # Power/sec delivered to each drone in radius (scaled by power efficiency; faster than Hub)
 recharge_rate = 42.0
@@ -234,9 +261,11 @@ build_time = 5.5
 max_health = 350.0
 storage_capacity = 120.0
 power_draw = 30.0
-radius = 30.0
+grid_w = 2
+grid_h = 2
+radius = 40.0
 vision_radius = 180.0
-service_radius = 85.0
+service_radius = 115.0
 production_time = 0.0
 # Health restored per second to disabled units in radius
 repair_rate = 25.0
@@ -250,9 +279,11 @@ build_time = 4.5
 max_health = 550.0
 storage_capacity = 400.0
 power_draw = 0.0
-radius = 26.0
+grid_w = 2
+grid_h = 2
+radius = 40.0
 vision_radius = 180.0
-service_radius = 95.0
+service_radius = 115.0
 production_time = 0.0
 # Ammo transferred per second to units in radius
 transfer_rate = 30.0
@@ -263,9 +294,11 @@ build_time = 3.0
 max_health = 240.0
 storage_capacity = 0.0
 power_draw = 0.0
-radius = 28.0
+grid_w = 3
+grid_h = 2
+radius = 60.0
 vision_radius = 170.0
-service_radius = 70.0
+service_radius = 115.0
 production_time = 0.0
 # Maximum number of idle worker drones that can park and power down here
 parking_capacity = 8
@@ -276,7 +309,9 @@ build_time = 2.5
 max_health = 9999.0
 storage_capacity = 0.0
 power_draw = 0.0
-radius = 22.0
+grid_w = 1
+grid_h = 1
+radius = 20.0
 vision_radius = 60.0
 service_radius = 28.0
 production_time = 0.0
@@ -400,7 +435,7 @@ metal_per_hp = 0.10
 power_per_hp = 0.35
 max_simultaneous_targets = 1
 
-[drones.ammo]
+[drones.supply]
 speed = 70.0
 max_health = 180.0
 max_power = 240.0
@@ -412,7 +447,7 @@ build_time = 6.5
 storage_capacity = 120.0
 body_radius = 18.0
 service_radius = 65.0
-# Ammo units/sec transferred to friendly combat units
+# Ammo units/sec transferred to friendly combat units (and 1 Battery Pack -> full power for Light Combat)
 service_rate = 26.0
 max_simultaneous_targets = 1
 
@@ -529,7 +564,7 @@ target_miners = 3
 target_transports = 6
 target_recharge_drones = 2
 target_repair_drones = 2
-target_ammo_drones = 2
+target_supply_drones = 2
 target_haulers = 1
 # Ratio of heavy and artillery drones relative to light combat drones
 heavy_per_lights = 4

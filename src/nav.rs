@@ -47,6 +47,8 @@ pub struct NavGrid {
     pub clearance: Vec<f32>,
     /// Exact solid obstacle circles `(center, radius)` for continuous line-of-sight & clearance checks.
     pub obstacles: Vec<(Vec2, f32)>,
+    /// Exact solid axis-aligned box obstacles `(center, half_extents)` for rectangular buildings.
+    pub box_obstacles: Vec<(Vec2, Vec2)>,
     pub version: u64,
     pub refresh_timer: f32,
 }
@@ -64,6 +66,7 @@ impl NavGrid {
             map_height: cfg.map.height,
             clearance: vec![999.0; cols * rows],
             obstacles: Vec::new(),
+            box_obstacles: Vec::new(),
             version: 1,
             refresh_timer: 999.0,
         }
@@ -95,14 +98,19 @@ impl NavGrid {
         !self.is_passable(cx, cy, 10.0)
     }
 
+    #[cfg(test)]
     pub fn rebuild_from_obstacles(&mut self, obstacles: &[(Vec2, f32)]) {
+        self.rebuild_from_shapes(obstacles, &[]);
+    }
+
+    pub fn rebuild_from_shapes(&mut self, circles: &[(Vec2, f32)], boxes: &[(Vec2, Vec2)]) {
         let mut next = vec![999.0_f32; self.cols * self.rows];
         let hw = self.map_width * 0.5;
         let hh = self.map_height * 0.5;
         // Max drone body radius (~36 for Hub) + margin
         let max_influence = 44.0;
 
-        for &(center, radius) in obstacles {
+        for &(center, radius) in circles {
             let reach = radius + max_influence;
             let min_cx = (((center.x - reach + hw) / self.cell_size).floor() as isize)
                 .clamp(0, self.cols as isize - 1) as usize;
@@ -129,13 +137,40 @@ impl NavGrid {
             }
         }
 
+        for &(center, half) in boxes {
+            let reach_x = half.x + max_influence;
+            let reach_y = half.y + max_influence;
+            let min_cx = (((center.x - reach_x + hw) / self.cell_size).floor() as isize)
+                .clamp(0, self.cols as isize - 1) as usize;
+            let max_cx = (((center.x + reach_x + hw) / self.cell_size).ceil() as isize)
+                .clamp(0, self.cols as isize - 1) as usize;
+            let min_cy = (((center.y - reach_y + hh) / self.cell_size).floor() as isize)
+                .clamp(0, self.rows as isize - 1) as usize;
+            let max_cy = (((center.y + reach_y + hh) / self.cell_size).ceil() as isize)
+                .clamp(0, self.rows as isize - 1) as usize;
+
+            for cy in min_cy..=max_cy {
+                let wy = (cy as f32 + 0.5) * self.cell_size - hh;
+                for cx in min_cx..=max_cx {
+                    let wx = (cx as f32 + 0.5) * self.cell_size - hw;
+                    let dist = box_signed_distance(Vec2::new(wx, wy), center, half);
+                    let idx = cy * self.cols + cx;
+                    if dist < next[idx] {
+                        next[idx] = dist;
+                    }
+                }
+            }
+        }
+
         // Detect meaningful occupancy change to bump version
-        let changed = self.obstacles.len() != obstacles.len()
+        let changed = self.obstacles.len() != circles.len()
+            || self.box_obstacles.len() != boxes.len()
             || next
                 .iter()
                 .zip(self.clearance.iter())
                 .any(|(a, b)| (*a - *b).abs() > 3.0);
-        self.obstacles = obstacles.to_vec();
+        self.obstacles = circles.to_vec();
+        self.box_obstacles = boxes.to_vec();
         if changed {
             self.clearance = next;
             self.version = self.version.wrapping_add(1);
@@ -151,11 +186,17 @@ impl NavGrid {
                 min_c = c;
             }
         }
+        for &(center, half) in &self.box_obstacles {
+            let c = box_signed_distance(pos, center, half);
+            if c < min_c {
+                min_c = c;
+            }
+        }
         min_c
     }
 
-    /// Exact continuous segment-vs-circle line-of-sight check along `from -> to` for `body_radius`.
-    /// Matches `resolve_collisions` (`radius + body_radius + 1.5`) so drones never try to force
+    /// Exact continuous segment-vs-circle / segment-vs-box line-of-sight check along `from -> to`
+    /// for `body_radius`. Matches `resolve_collisions` (`+ 1.5`) so drones never try to force
     /// their way through gaps that are too narrow to fit.
     pub fn line_of_sight_clear(&self, from: Vec2, to: Vec2, body_radius: f32) -> bool {
         let ab = to - from;
@@ -163,8 +204,9 @@ impl NavGrid {
         if ab_len_sq < 1.0 {
             return true;
         }
+        let pad = body_radius + 1.5;
         for &(center, radius) in &self.obstacles {
-            let req = radius + body_radius + 1.5;
+            let req = radius + pad;
             let t = ((center - from).dot(ab) / ab_len_sq).clamp(0.0, 1.0);
             let closest = from + ab * t;
             if closest.distance_squared(center) < req * req {
@@ -173,6 +215,35 @@ impl NavGrid {
                     continue;
                 }
                 return false;
+            }
+        }
+        if !self.box_obstacles.is_empty() {
+            let ab_len = ab_len_sq.sqrt();
+            let steps = (ab_len / 12.0).ceil().clamp(2.0, 48.0) as usize;
+            for &(center, half) in &self.box_obstacles {
+                // Quick AABB broadphase against segment bounding box expanded by pad
+                let seg_min = from.min(to);
+                let seg_max = from.max(to);
+                if seg_max.x < center.x - half.x - pad
+                    || seg_min.x > center.x + half.x + pad
+                    || seg_max.y < center.y - half.y - pad
+                    || seg_min.y > center.y + half.y + pad
+                {
+                    continue;
+                }
+                let start_d = box_signed_distance(from, center, half);
+                for i in 1..=steps {
+                    let t = i as f32 / steps as f32;
+                    let p = from + ab * t;
+                    let d = box_signed_distance(p, center, half);
+                    if d < pad {
+                        // Allow pulling strictly away when starting tangent to the wall
+                        if i == 1 && d > start_d + 0.25 {
+                            continue;
+                        }
+                        return false;
+                    }
+                }
             }
         }
         true
@@ -692,7 +763,7 @@ fn update_nav_grid(
     time: Res<Time>,
     cfg: Res<GameConfig>,
     mut nav: ResMut<NavGrid>,
-    bldgs_q: Query<(&Building, &Transform, &BodyRadius)>,
+    bldgs_q: Query<(&Building, &Transform, &BodyRadius, Option<&BodyHalfExtents>)>,
     drones_q: Query<
         (
             &Transform,
@@ -712,11 +783,16 @@ fn update_nav_grid(
     }
     nav.refresh_timer = 0.0;
 
-    let mut obstacles: Vec<(Vec2, f32)> = Vec::new();
-    for (bldg, tf, br) in bldgs_q.iter() {
+    let mut circle_obstacles: Vec<(Vec2, f32)> = Vec::new();
+    let mut box_obstacles: Vec<(Vec2, Vec2)> = Vec::new();
+    for (bldg, tf, br, half_opt) in bldgs_q.iter() {
         // Trenches are passable/occupiable, not solid walls
         if bldg.kind != BuildingKind::Trench {
-            obstacles.push((tf.translation.truncate(), br.0));
+            if let Some(half) = half_opt {
+                box_obstacles.push((tf.translation.truncate(), half.0));
+            } else {
+                circle_obstacles.push((tf.translation.truncate(), br.0));
+            }
         }
     }
     for (tf, br, health, power, hub, worker, carried) in drones_q.iter() {
@@ -729,10 +805,10 @@ fn update_nav_grid(
             || worker.is_some_and(|w| matches!(w.state, WorkerBehavior::Parked(_)));
 
         if is_building_hub || is_immobile_drone {
-            obstacles.push((tf.translation.truncate(), br.0));
+            circle_obstacles.push((tf.translation.truncate(), br.0));
         }
     }
-    nav.rebuild_from_obstacles(&obstacles);
+    nav.rebuild_from_shapes(&circle_obstacles, &box_obstacles);
 }
 
 fn size_weight(size: SizeClass) -> f32 {
@@ -750,7 +826,7 @@ fn resolve_collisions(
     cfg: Res<GameConfig>,
     sim: Res<SimSpeed>,
     outcome: Res<MatchOutcome>,
-    bldgs_q: Query<(&Building, &Transform, &BodyRadius), Without<Drone>>,
+    bldgs_q: Query<(&Building, &Transform, &BodyRadius, Option<&BodyHalfExtents>), Without<Drone>>,
     mut drones_q: Query<
         (
             Entity,
@@ -771,11 +847,16 @@ fn resolve_collisions(
         return;
     }
 
-    // Collect solid buildings + deployed Hubs
-    let mut solid_buildings: Vec<(Vec2, f32)> = Vec::new();
-    for (bldg, tf, br) in bldgs_q.iter() {
+    // Collect solid buildings (axis-aligned boxes) + deployed Hubs (circles)
+    let mut solid_circles: Vec<(Vec2, f32)> = Vec::new();
+    let mut solid_boxes: Vec<(Vec2, Vec2)> = Vec::new();
+    for (bldg, tf, br, half_opt) in bldgs_q.iter() {
         if bldg.kind != BuildingKind::Trench {
-            solid_buildings.push((tf.translation.truncate(), br.0));
+            if let Some(half) = half_opt {
+                solid_boxes.push((tf.translation.truncate(), half.0));
+            } else {
+                solid_circles.push((tf.translation.truncate(), br.0));
+            }
         }
     }
 
@@ -794,7 +875,7 @@ fn resolve_collisions(
         }
         let pos = tf.translation.truncate();
         if hub.is_some_and(|h| h.mode == HubMode::Building) {
-            solid_buildings.push((pos, br.0));
+            solid_circles.push((pos, br.0));
             continue;
         }
         // Offline/disabled/parked units resist being shoved heavily, but yield a tiny bit
@@ -880,9 +961,9 @@ fn resolve_collisions(
             }
         }
 
-        // Hard projection out of all solid buildings & deployed Hubs
+        // Hard projection out of all solid buildings (boxes) & deployed Hubs (circles)
         for u in &mut mobiles {
-            for &(bpos, brad) in &solid_buildings {
+            for &(bpos, brad) in &solid_circles {
                 let min_dist = u.radius + brad + 1.5;
                 let delta = u.pos - bpos;
                 let dist_sq = delta.length_squared();
@@ -893,6 +974,27 @@ fn resolve_collisions(
                         Vec2::X
                     };
                     u.pos = bpos + dir * min_dist;
+                }
+            }
+            for &(bpos, bhalf) in &solid_boxes {
+                let clamped = (u.pos - bpos).clamp(-bhalf, bhalf);
+                let closest = bpos + clamped;
+                let delta = u.pos - closest;
+                let dist_sq = delta.length_squared();
+                let min_dist = u.radius + 1.5;
+                if dist_sq <= 0.0001 {
+                    let rel = u.pos - bpos;
+                    let dx = bhalf.x - rel.x.abs();
+                    let dy = bhalf.y - rel.y.abs();
+                    if dx <= dy {
+                        let sign = if rel.x >= 0.0 { 1.0 } else { -1.0 };
+                        u.pos.x = bpos.x + sign * (bhalf.x + min_dist);
+                    } else {
+                        let sign = if rel.y >= 0.0 { 1.0 } else { -1.0 };
+                        u.pos.y = bpos.y + sign * (bhalf.y + min_dist);
+                    }
+                } else if dist_sq < min_dist * min_dist {
+                    u.pos = closest + (delta / dist_sq.sqrt()) * min_dist;
                 }
             }
             u.pos = clamp_to_map(u.pos, &cfg, u.radius + 4.0);

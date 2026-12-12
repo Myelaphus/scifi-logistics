@@ -3,7 +3,9 @@ use bevy::prelude::*;
 
 use crate::config::GameConfig;
 use crate::fog::FogOfWar;
-use crate::map::{clamp_to_map, overlaps_ore_deposit, snap_to_build_grid, spawn_construction_site};
+use crate::map::{
+    clamp_to_map, overlaps_ore_deposit, snap_building_to_grid, spawn_construction_site,
+};
 use crate::power::PowerSummary;
 use crate::territory::TerritoryState;
 use crate::types::*;
@@ -156,9 +158,10 @@ fn run_enemy_ai(
     let count_d = |k: DroneKind| drone_counts.get(&k).copied().unwrap_or(0);
 
     let mut bldg_counts = std::collections::HashMap::<BuildingKind, usize>::new();
-    let mut occupied_positions: Vec<(Vec2, f32)> = vec![(hub_pos, 66.0)];
+    let mut occupied_boxes: Vec<(Vec2, Vec2)> = Vec::new();
+    let mut occupied_circles: Vec<(Vec2, f32)> = vec![(hub_pos, cfg.drones.hub.body_radius + 12.0)];
     for &np in &all_node_positions {
-        occupied_positions.push((np, node_radius + 20.0));
+        occupied_circles.push((np, node_radius + 14.0));
     }
     let has_revealed_scrap = nodes
         .scrap_q
@@ -194,7 +197,7 @@ fn run_enemy_ai(
 
     for (f, b, tf, pstatus, inv, _, _) in bldgs_q.iter() {
         let p = tf.translation.truncate();
-        occupied_positions.push((p, b.kind.stats(&cfg).radius + 18.0));
+        occupied_boxes.push((p, b.kind.half_extents(&cfg)));
         if *f == Faction::Red {
             *bldg_counts.entry(b.kind).or_insert(0) += 1;
             red_armor_plates += inv.amount(ResourceKind::ArmorPlate);
@@ -207,7 +210,7 @@ fn run_enemy_ai(
                     underpowered_positions.push(p);
                 }
             }
-            if b.kind == BuildingKind::AmmoDepot {
+            if matches!(b.kind, BuildingKind::AmmoDepot | BuildingKind::SupplyCache) {
                 ammo_depots.push(p);
                 for &ak in &ResourceKind::ACTIVE_AMMO_TYPES {
                     *depot_ammo.entry(ak).or_insert(0.0) += inv.amount(ak);
@@ -216,7 +219,7 @@ fn run_enemy_ai(
         }
     }
     for (f, tf, site) in sites_q.iter() {
-        occupied_positions.push((tf.translation.truncate(), site.kind.stats(&cfg).radius + 14.0));
+        occupied_boxes.push((tf.translation.truncate(), site.kind.half_extents(&cfg)));
         if *f == Faction::Red {
             red_queued_sites += 1;
             if site.kind == BuildingKind::PowerPlant {
@@ -291,7 +294,7 @@ fn run_enemy_ai(
         power_sum.red_supply + pending_power_plants as f32 * cfg.buildings.power_plant.power_output;
     let projected_demand = power_sum.red_demand + pending_power_demand;
     let needs_power = pending_power_plants == 0
-        && (projected_demand > projected_supply * 0.78 || !underpowered_positions.is_empty())
+        && (projected_demand > projected_supply * 0.70 || !underpowered_positions.is_empty())
         && count_b(BuildingKind::PowerPlant) < 6;
 
     if red_queued_sites < 2 {
@@ -315,11 +318,16 @@ fn run_enemy_ai(
             None
         } else if count_b(BuildingKind::Warehouse) == 0 {
             Some(BuildingKind::Warehouse)
+        } else if lights_now < 3 {
+            // Finish the opening 3-drone combat screen before spending metal on Factory #2 & support buildings
+            None
         } else if count_b(BuildingKind::Factory) < 2 {
             // Factory #2: dedicated Ammo production
             Some(BuildingKind::Factory)
         } else if count_b(BuildingKind::RechargeStation) == 0 {
             Some(BuildingKind::RechargeStation)
+        } else if count_b(BuildingKind::SupplyCache) == 0 {
+            Some(BuildingKind::SupplyCache)
         } else if count_b(BuildingKind::AmmoDepot) == 0 {
             Some(BuildingKind::AmmoDepot)
         } else if count_b(BuildingKind::RecyclingPlant) < 2 && harvesters_now >= 2 {
@@ -407,9 +415,9 @@ fn run_enemy_ai(
                         hub_pos + Vec2::new(-90.0, -90.0)
                     }
                 }
-                BuildingKind::AmmoDepot => {
-                    // Stage Ammo Depots on the front (west) edge of Red's base so waiting combat
-                    // drones never clog worker roads around the Hub & Ore deposit.
+                BuildingKind::AmmoDepot | BuildingKind::SupplyCache => {
+                    // Stage Ammo Depots & Supply Caches on the front (west) edge of Red's base so
+                    // waiting combat drones never clog worker roads around the Hub & resource nodes.
                     let y_off = if ammo_depots.is_empty() { 145.0 } else { -145.0 };
                     hub_pos + Vec2::new(-245.0, y_off)
                 }
@@ -450,24 +458,25 @@ fn run_enemy_ai(
 
             let (min_r, max_r) = match kind {
                 BuildingKind::Trench => (15.0, 90.0),
-                BuildingKind::PowerPlant => (45.0, 260.0),
-                BuildingKind::AmmoDepot => (40.0, 220.0),
-                _ if kind.requires_power() && !power_plants.is_empty() => (75.0, 290.0),
-                _ => (110.0, 320.0),
+                BuildingKind::PowerPlant => (55.0, 280.0),
+                BuildingKind::AmmoDepot | BuildingKind::SupplyCache => (45.0, 240.0),
+                _ if kind.requires_power() && !power_plants.is_empty() => (85.0, 340.0),
+                _ => (110.0, 360.0),
             };
 
             let require_power_cover = if kind.requires_power() && !power_plants.is_empty() {
-                Some((power_plants.as_slice(), pp_service - 25.0))
+                Some((power_plants.as_slice(), pp_service - 20.0))
             } else {
                 None
             };
 
             if let Some(spot) = find_build_spot(
                 anchor,
-                kind.stats(&cfg).radius,
+                kind,
                 min_r,
                 max_r,
-                &occupied_positions,
+                &occupied_circles,
+                &occupied_boxes,
                 require_power_cover,
                 &cfg,
             ) {
@@ -506,8 +515,10 @@ fn run_enemy_ai(
         DroneKind::LightCombat
     } else if count_d(DroneKind::Recharge) < 1 {
         DroneKind::Recharge
-    } else if count_d(DroneKind::Ammo) < 1 && count_b(BuildingKind::AmmoDepot) > 0 {
-        DroneKind::Ammo
+    } else if count_d(DroneKind::Supply) < 1
+        && (count_b(BuildingKind::AmmoDepot) > 0 || count_b(BuildingKind::SupplyCache) > 0)
+    {
+        DroneKind::Supply
     } else if count_d(DroneKind::Repair) < 1 {
         DroneKind::Repair
     } else if count_d(DroneKind::Hauler) < cfg.enemy_ai.target_haulers
@@ -517,10 +528,10 @@ fn run_enemy_ai(
     } else if lights >= 8 && count_d(DroneKind::Recharge) < cfg.enemy_ai.target_recharge_drones {
         DroneKind::Recharge
     } else if lights >= 8
-        && count_d(DroneKind::Ammo) < cfg.enemy_ai.target_ammo_drones
-        && count_b(BuildingKind::AmmoDepot) > 0
+        && count_d(DroneKind::Supply) < cfg.enemy_ai.target_supply_drones
+        && (count_b(BuildingKind::AmmoDepot) > 0 || count_b(BuildingKind::SupplyCache) > 0)
     {
-        DroneKind::Ammo
+        DroneKind::Supply
     } else if lights >= 10 && count_d(DroneKind::Repair) < cfg.enemy_ai.target_repair_drones {
         DroneKind::Repair
     } else if ready_for_heavy
@@ -636,30 +647,32 @@ fn run_enemy_ai(
 
 fn find_build_spot(
     anchor: Vec2,
-    radius: f32,
+    kind: BuildingKind,
     min_r: f32,
     max_r: f32,
-    occupied: &[(Vec2, f32)],
+    occupied_circles: &[(Vec2, f32)],
+    occupied_boxes: &[(Vec2, Vec2)],
     power_cover: Option<(&[Vec2], f32)>,
     cfg: &GameConfig,
 ) -> Option<Vec2> {
-    // Always prioritize PowerPlant coverage first (trying wide 56u roads then 42u)
+    // Always prioritize PowerPlant coverage first (trying wide 48u roads then 32u)
     // before ever falling back to uncovered spots.
-    let edge_margin = radius + 64.0;
+    let half = kind.half_extents(cfg);
+    let edge_margin = half.x.max(half.y) + 64.0;
     for require_power in [true, false] {
         if require_power && power_cover.is_none() {
             continue;
         }
-        for &road_clearance in &[56.0_f32, 42.0_f32] {
-            for ring in 0..7 {
-                let r = min_r + (max_r - min_r) * (ring as f32 / 6.0);
+        for &road_clearance in &[48.0_f32, 34.0_f32] {
+            for ring in 0..8 {
+                let r = min_r + (max_r - min_r) * (ring as f32 / 7.0);
                 for step in 0..24 {
                     let angle =
                         (step as f32 / 24.0) * std::f32::consts::TAU + ring as f32 * 0.19;
                     let raw = anchor + Vec2::from_angle(angle) * r;
-                    let cand = snap_to_build_grid(clamp_to_map(raw, cfg, edge_margin), cfg);
+                    let cand = snap_building_to_grid(clamp_to_map(raw, cfg, edge_margin), kind, cfg);
                     // Reject points that got heavily squashed against the map edge
-                    if cand.distance(raw) > cfg.map.build_grid_size + 12.0 {
+                    if cand.distance(raw) > cfg.map.build_grid_size * 1.5 + 12.0 {
                         continue;
                     }
                     if require_power {
@@ -669,10 +682,15 @@ fn find_build_spot(
                             }
                         }
                     }
-                    let clear = occupied
-                        .iter()
-                        .all(|&(op, or)| op.distance(cand) >= or + radius + road_clearance);
-                    if clear {
+                    let clear_circles = occupied_circles.iter().all(|&(op, or)| {
+                        box_signed_distance(op, cand, half) >= or + road_clearance
+                    });
+                    let clear_boxes = occupied_boxes.iter().all(|&(bp, bhalf)| {
+                        let dx = (cand.x - bp.x).abs() - (half.x + bhalf.x);
+                        let dy = (cand.y - bp.y).abs() - (half.y + bhalf.y);
+                        dx.max(dy) >= road_clearance
+                    });
+                    if clear_circles && clear_boxes {
                         return Some(cand);
                     }
                 }

@@ -334,7 +334,15 @@ fn update_projectiles_and_explosions(
         (With<Drone>, Without<Projectile>),
     >,
     mut bldgs_q: Query<
-        (Entity, &Faction, &Building, &Transform, &BodyRadius, &mut Health),
+        (
+            Entity,
+            &Faction,
+            &Building,
+            &Transform,
+            &BodyRadius,
+            Option<&BodyHalfExtents>,
+            &mut Health,
+        ),
         (Without<Drone>, Without<Projectile>),
     >,
 ) {
@@ -377,13 +385,17 @@ fn update_projectiles_and_explosions(
                         dh.current -= proj.damage * falloff * cover;
                     }
                 }
-                for (_, _, bldg, btf, bbr, mut bh) in bldgs_q.iter_mut() {
+                for (_, _, bldg, btf, bbr, bhalf, mut bh) in bldgs_q.iter_mut() {
                     if bldg.kind == BuildingKind::Trench {
                         continue; // Trenches cannot be destroyed by pass-1 combat drones (L114)
                     }
-                    let dist = btf.translation.truncate().distance(ppos);
-                    if dist <= rad + bbr.0 {
-                        let falloff = (1.0 - (dist / (rad + bbr.0 + 1.0)) * 0.5).clamp(0.35, 1.0);
+                    let edge_dist = if let Some(h) = bhalf {
+                        box_signed_distance(ppos, btf.translation.truncate(), h.0).max(0.0)
+                    } else {
+                        (btf.translation.truncate().distance(ppos) - bbr.0).max(0.0)
+                    };
+                    if edge_dist <= rad {
+                        let falloff = (1.0 - (edge_dist / (rad + 1.0)) * 0.5).clamp(0.35, 1.0);
                         bh.current -= proj.damage * falloff;
                     }
                 }
@@ -424,12 +436,17 @@ fn update_projectiles_and_explosions(
         }
 
         if !hit && proj.can_hit_structures {
-            for (_, bfaction, bldg, btf, bbr, mut bh) in bldgs_q.iter_mut() {
+            for (_, bfaction, bldg, btf, bbr, bhalf, mut bh) in bldgs_q.iter_mut() {
                 if *bfaction == proj.faction || bldg.kind == BuildingKind::Trench || bh.is_destroyed()
                 {
                     continue;
                 }
-                if btf.translation.truncate().distance(ppos) <= bbr.0 + proj.size {
+                let hit_bldg = if let Some(h) = bhalf {
+                    box_signed_distance(ppos, btf.translation.truncate(), h.0) <= proj.size
+                } else {
+                    btf.translation.truncate().distance(ppos) <= bbr.0 + proj.size
+                };
+                if hit_bldg {
                     bh.current -= proj.damage;
                     hit = true;
                     break;

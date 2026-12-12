@@ -247,7 +247,7 @@ pub fn drone_mesh_and_mat(
         DroneKind::Transport => (assets.circle.clone(), faction_material(assets, faction, 1)),
         DroneKind::Recharge => (assets.hex.clone(), faction_material(assets, faction, 1)),
         DroneKind::Repair => (assets.rect.clone(), faction_material(assets, faction, 2)),
-        DroneKind::Ammo => (assets.diamond.clone(), faction_material(assets, faction, 2)),
+        DroneKind::Supply => (assets.diamond.clone(), faction_material(assets, faction, 2)),
         DroneKind::Hauler => (assets.rect.clone(), faction_material(assets, faction, 0)),
         DroneKind::LightCombat => (assets.triangle.clone(), faction_material(assets, faction, 0)),
         DroneKind::HeavyCombat => (assets.rect.clone(), faction_material(assets, faction, 0)),
@@ -262,13 +262,14 @@ pub fn building_mesh_and_mat(
 ) -> (Handle<Mesh>, Handle<ColorMaterial>) {
     match kind {
         BuildingKind::Trench => (assets.trench_rect.clone(), assets.trench_mat.clone()),
-        BuildingKind::PowerPlant => (assets.hex.clone(), faction_material(assets, faction, 1)),
-        BuildingKind::RechargeStation => (assets.circle.clone(), faction_material(assets, faction, 1)),
-        BuildingKind::RepairStation => (assets.diamond.clone(), faction_material(assets, faction, 2)),
-        BuildingKind::AmmoDepot => (assets.hex.clone(), faction_material(assets, faction, 2)),
+        BuildingKind::PowerPlant => (assets.rect.clone(), faction_material(assets, faction, 1)),
+        BuildingKind::RechargeStation => (assets.rect.clone(), faction_material(assets, faction, 1)),
+        BuildingKind::RepairStation => (assets.rect.clone(), faction_material(assets, faction, 2)),
+        BuildingKind::AmmoDepot => (assets.rect.clone(), faction_material(assets, faction, 2)),
+        BuildingKind::SupplyCache => (assets.rect.clone(), faction_material(assets, faction, 2)),
         BuildingKind::Warehouse => (assets.rect.clone(), faction_material(assets, faction, 2)),
         BuildingKind::ParkingStation => (assets.rect.clone(), faction_material(assets, faction, 1)),
-        BuildingKind::RecyclingPlant => (assets.hex.clone(), faction_material(assets, faction, 0)),
+        BuildingKind::RecyclingPlant => (assets.rect.clone(), faction_material(assets, faction, 0)),
         _ => (assets.rect.clone(), faction_material(assets, faction, 0)),
     }
 }
@@ -351,11 +352,17 @@ pub fn spawn_construction_site_with_rotation(
     rotation: f32,
 ) -> Entity {
     let stats = kind.stats(cfg);
-    let pos = snap_to_build_grid(clamp_to_map(pos, cfg, stats.radius + 8.0), cfg);
+    let half = kind.half_extents(cfg);
+    let pos = snap_building_to_grid(pos, kind, cfg);
     let (mesh, _) = building_mesh_and_mat(assets, faction, kind);
     let ghost_mat = match faction {
         Faction::Blue => assets.ghost_blue_mat.clone(),
         Faction::Red => assets.ghost_red_mat.clone(),
+    };
+    let scale = if kind == BuildingKind::Trench {
+        Vec3::splat(stats.radius)
+    } else {
+        Vec3::new((half.x - 2.0).max(4.0), (half.y - 2.0).max(4.0), 1.0)
     };
 
     commands
@@ -372,12 +379,13 @@ pub fn spawn_construction_site_with_rotation(
                 rotation,
             },
             Health::new((stats.max_health * 0.25).max(30.0)),
-            BodyRadius(stats.radius),
+            BodyRadius(half.x.max(half.y)),
+            BodyHalfExtents(half),
             Mesh2d(mesh),
             MeshMaterial2d(ghost_mat),
             Transform::from_xyz(pos.x, pos.y, 1.5)
                 .with_rotation(Quat::from_rotation_z(rotation))
-                .with_scale(Vec3::splat(stats.radius)),
+                .with_scale(scale),
             Visibility::Visible,
         ))
         .id()
@@ -405,8 +413,14 @@ pub fn spawn_completed_building_with_rotation(
     rotation: f32,
 ) -> Entity {
     let stats = kind.stats(cfg);
+    let half = kind.half_extents(cfg);
     let (mesh, mat) = building_mesh_and_mat(assets, faction, kind);
     let z = if kind == BuildingKind::Trench { 1.0 } else { 2.0 };
+    let scale = if kind == BuildingKind::Trench {
+        Vec3::splat(stats.radius)
+    } else {
+        Vec3::new((half.x - 2.0).max(4.0), (half.y - 2.0).max(4.0), 1.0)
+    };
 
     let mut inv = match kind {
         BuildingKind::Smelter => Inventory::new_multi_input_producer(
@@ -428,6 +442,8 @@ pub fn spawn_completed_building_with_rotation(
     };
     if kind == BuildingKind::AmmoDepot {
         inv.allowed = Some(ResourceKind::AMMO_TYPES.iter().copied().collect());
+    } else if kind == BuildingKind::SupplyCache {
+        inv.allowed = Some(ResourceKind::SUPPLY_CACHE_TYPES.iter().copied().collect());
     }
 
     let mut cmd = commands.spawn((
@@ -438,12 +454,13 @@ pub fn spawn_completed_building_with_rotation(
         PowerStatus::default(),
         inv,
         VisionRadius(stats.vision_radius),
-        BodyRadius(stats.radius),
+        BodyRadius(half.x.max(half.y)),
+        BodyHalfExtents(half),
         Mesh2d(mesh),
         MeshMaterial2d(mat),
         Transform::from_xyz(pos.x, pos.y, z)
             .with_rotation(Quat::from_rotation_z(rotation))
-            .with_scale(Vec3::splat(stats.radius)),
+            .with_scale(scale),
         Visibility::Visible,
     ));
 
@@ -501,6 +518,59 @@ pub fn build_grid_to_world(gx: i32, gy: i32, cfg: &GameConfig) -> Vec2 {
 pub fn snap_to_build_grid(pos: Vec2, cfg: &GameConfig) -> Vec2 {
     let (gx, gy) = world_to_build_grid(pos, cfg);
     build_grid_to_world(gx, gy, cfg)
+}
+
+/// Snaps a building of kind `kind` (with grid dimensions `grid_w x grid_h`) so its edges
+/// align cleanly with the build grid lines and stay within map bounds.
+pub fn snap_building_to_grid(pos: Vec2, kind: BuildingKind, cfg: &GameConfig) -> Vec2 {
+    let g = cfg.map.build_grid_size.max(8.0);
+    let stats = kind.stats(cfg);
+    let gw = stats.grid_w.max(1);
+    let gh = stats.grid_h.max(1);
+    let half_w = gw as f32 * g * 0.5;
+    let half_h = gh as f32 * g * 0.5;
+
+    let max_x = (cfg.map.width * 0.5 - half_w).max(0.0);
+    let max_y = (cfg.map.height * 0.5 - half_h).max(0.0);
+    let cx = pos.x.clamp(-max_x, max_x);
+    let cy = pos.y.clamp(-max_y, max_y);
+
+    let sx = if gw % 2 == 1 {
+        ((cx / g).floor() + 0.5) * g
+    } else {
+        (cx / g).round() * g
+    };
+    let sy = if gh % 2 == 1 {
+        ((cy / g).floor() + 0.5) * g
+    } else {
+        (cy / g).round() * g
+    };
+
+    Vec2::new(sx.clamp(-max_x, max_x), sy.clamp(-max_y, max_y))
+}
+
+/// Returns true if an axis-aligned building footprint at `pos` with `half` extents overlaps
+/// any existing circular obstacle (ore, scrap, deployed Hub) or rectangular building/site footprint.
+/// Adjacent buildings sharing a grid border are allowed.
+pub fn overlaps_box_footprint(
+    pos: Vec2,
+    half: Vec2,
+    circle_obstacles: impl IntoIterator<Item = (Vec2, f32)>,
+    box_obstacles: impl IntoIterator<Item = (Vec2, Vec2)>,
+) -> bool {
+    for (op, or) in circle_obstacles {
+        if box_signed_distance(op, pos, half) < or + 4.0 {
+            return true;
+        }
+    }
+    for (bp, bhalf) in box_obstacles {
+        if (pos.x - bp.x).abs() < half.x + bhalf.x - 0.5
+            && (pos.y - bp.y).abs() < half.y + bhalf.y - 0.5
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Computes an 8-connected grid-aligned trench line from `start` to `end`, returning
