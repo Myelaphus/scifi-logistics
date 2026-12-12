@@ -57,6 +57,7 @@ pub struct VisualAssets {
     pub red_dark_mat: Handle<ColorMaterial>,
     pub ore_mat: Handle<ColorMaterial>,
     pub scrap_mat: Handle<ColorMaterial>,
+    pub forest_mat: Handle<ColorMaterial>,
     pub ghost_blue_mat: Handle<ColorMaterial>,
     pub ghost_red_mat: Handle<ColorMaterial>,
     pub trench_mat: Handle<ColorMaterial>,
@@ -79,6 +80,7 @@ pub fn resource_pile_color(kind: ResourceKind) -> Color {
         ResourceKind::LightShell => Color::srgb(0.96, 0.50, 0.24),
         ResourceKind::HeavyShell => Color::srgb(0.90, 0.36, 0.26),
         ResourceKind::ExplodingShell => Color::srgb(1.0, 0.28, 0.28),
+        ResourceKind::Wood => Color::srgb(0.56, 0.38, 0.22),
     }
 }
 
@@ -105,6 +107,7 @@ impl Plugin for VisualsPlugin {
             .add_observer(on_construction_site_added)
             .add_observer(on_ore_deposit_added)
             .add_observer(on_scrap_heap_added)
+            .add_observer(on_forest_tile_added)
             .add_observer(on_resource_pile_added)
             .add_observer(on_match_entity_removed)
             .add_observer(on_match_reset_visuals)
@@ -144,6 +147,7 @@ fn init_visual_assets(
         red_dark_mat: materials.add(Faction::Red.dark_color()),
         ore_mat: materials.add(Color::srgb(0.45, 0.36, 0.20)),
         scrap_mat: materials.add(Color::srgb(0.38, 0.32, 0.30)),
+        forest_mat: materials.add(Color::srgb(0.14, 0.32, 0.14)),
         ghost_blue_mat: materials.add(Color::srgba(0.25, 0.58, 0.96, 0.45)),
         ghost_red_mat: materials.add(Color::srgba(0.92, 0.30, 0.28, 0.45)),
         trench_mat: materials.add(Color::srgb(0.36, 0.28, 0.19)),
@@ -297,6 +301,18 @@ fn on_scrap_heap_added(
     commands.entity(trigger.entity).try_insert((
         Mesh2d(assets.diamond.clone()),
         MeshMaterial2d(assets.scrap_mat.clone()),
+        Visibility::Visible,
+    ));
+}
+
+fn on_forest_tile_added(
+    trigger: On<Add<ForestTile>>,
+    mut commands: Commands,
+    assets: Res<VisualAssets>,
+) {
+    commands.entity(trigger.entity).try_insert((
+        Mesh2d(assets.circle.clone()),
+        MeshMaterial2d(assets.forest_mat.clone()),
         Visibility::Visible,
     ));
 }
@@ -477,6 +493,7 @@ type FogOreQuery<'w, 's> = Query<
     (
         With<OreDeposit>,
         Without<ScrapHeap>,
+        Without<ForestTile>,
         Without<ResourcePile>,
         Without<Faction>,
     ),
@@ -488,6 +505,19 @@ type FogScrapQuery<'w, 's> = Query<
     (
         With<ScrapHeap>,
         Without<OreDeposit>,
+        Without<ForestTile>,
+        Without<ResourcePile>,
+        Without<Faction>,
+    ),
+>;
+type FogForestQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static Transform, &'static mut Visibility),
+    (
+        With<ForestTile>,
+        Without<OreDeposit>,
+        Without<ScrapHeap>,
         Without<ResourcePile>,
         Without<Faction>,
     ),
@@ -500,6 +530,7 @@ type FogPileQuery<'w, 's> = Query<
         With<ResourcePile>,
         Without<OreDeposit>,
         Without<ScrapHeap>,
+        Without<ForestTile>,
         Without<Faction>,
     ),
 >;
@@ -517,6 +548,7 @@ type FogDroneQuery<'w, 's> = Query<
     (
         Without<OreDeposit>,
         Without<ScrapHeap>,
+        Without<ForestTile>,
         Without<ResourcePile>,
         Without<Building>,
         Without<ConstructionSite>,
@@ -536,6 +568,7 @@ type FogBuildingQuery<'w, 's> = Query<
     (
         Without<OreDeposit>,
         Without<ScrapHeap>,
+        Without<ForestTile>,
         Without<ResourcePile>,
         Without<Drone>,
         Without<ConstructionSite>,
@@ -553,6 +586,7 @@ type FogSiteQuery<'w, 's> = Query<
         With<ConstructionSite>,
         Without<OreDeposit>,
         Without<ScrapHeap>,
+        Without<ForestTile>,
         Without<ResourcePile>,
         Without<Drone>,
         Without<Building>,
@@ -565,12 +599,13 @@ fn apply_fog_visibility(
     assets: Res<VisualAssets>,
     mut ore_q: FogOreQuery,
     mut scrap_q: FogScrapQuery,
+    mut forest_q: FogForestQuery,
     mut pile_q: FogPileQuery,
     mut drone_q: FogDroneQuery,
     mut bldg_q: FogBuildingQuery,
     mut site_q: FogSiteQuery,
 ) {
-    // Ore deposits, Scrap heaps, and loose Resource piles: hidden until revealed by Blue
+    // Ore deposits, Scrap heaps, Forest tiles, and loose Resource piles: hidden until revealed by Blue
     for (tf, mut vis) in ore_q.iter_mut() {
         let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
         *vis = if revealed {
@@ -580,6 +615,14 @@ fn apply_fog_visibility(
         };
     }
     for (tf, mut vis) in scrap_q.iter_mut() {
+        let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
+        *vis = if revealed {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+    for (tf, mut vis) in forest_q.iter_mut() {
         let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
         *vis = if revealed {
             Visibility::Visible

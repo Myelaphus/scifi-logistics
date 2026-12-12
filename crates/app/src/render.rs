@@ -83,6 +83,7 @@ fn draw_world_overlays(
     control: Res<PlayerControl>,
     ores_q: Query<(Entity, &Transform, &OreDeposit)>,
     scraps_q: Query<(Entity, &Transform, &ScrapHeap)>,
+    forests_q: Query<(Entity, &Transform, &ForestTile)>,
     piles_q: Query<(Entity, &Transform, &BodyRadius, &ResourcePile)>,
     sites_q: RenderSiteQuery,
     bldgs_q: RenderBuildingQuery,
@@ -149,6 +150,45 @@ fn draw_world_overlays(
             gizmos.circle_2d(
                 Isometry2d::from_translation(pos),
                 cfg.map.scrap_heap_radius + 6.0,
+                Color::srgb(1.0, 0.95, 0.3),
+            );
+        }
+    }
+
+    // 3b2. Forest tiles (layered green tree canopies scaling with remaining wood + selection ring)
+    for (entity, tf, forest) in forests_q.iter() {
+        let pos = tf.translation.truncate();
+        if !fog.is_revealed(Faction::Blue, pos) {
+            continue;
+        }
+        let frac = (forest.remaining / forest.max_wood.max(1.0)).clamp(0.0, 1.0);
+        if frac > 0.01 {
+            let r = cfg.map.forest_tile_radius * (0.40 + 0.55 * frac);
+            let outer_col = Color::srgb(0.24, 0.62, 0.24);
+            let inner_col = Color::srgb(0.36, 0.78, 0.30);
+            gizmos.circle_2d(Isometry2d::from_translation(pos), r, outer_col);
+            let sub_r = r * 0.42;
+            let off = r * 0.36;
+            gizmos.circle_2d(
+                Isometry2d::from_translation(pos + Vec2::new(-off, off * 0.6)),
+                sub_r,
+                inner_col,
+            );
+            gizmos.circle_2d(
+                Isometry2d::from_translation(pos + Vec2::new(off, off * 0.3)),
+                sub_r * 0.9,
+                inner_col,
+            );
+            gizmos.circle_2d(
+                Isometry2d::from_translation(pos + Vec2::new(0.0, -off * 0.7)),
+                sub_r * 0.85,
+                inner_col,
+            );
+        }
+        if control.selected == Some(entity) {
+            gizmos.circle_2d(
+                Isometry2d::from_translation(pos),
+                cfg.map.forest_tile_radius + 6.0,
                 Color::srgb(1.0, 0.95, 0.3),
             );
         }
@@ -887,6 +927,12 @@ fn draw_world_overlays(
                         .iter()
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
                 )
+                .chain(
+                    forests_q
+                        .iter()
+                        .filter(|(_, _, f)| f.remaining > 0.05)
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
+                )
                 .chain(bldgs_q.iter().filter_map(|(_, _, b, tf, br, ..)| {
                     if b.kind != BuildingKind::Trench {
                         Some((tf.translation.truncate(), br.0))
@@ -976,6 +1022,12 @@ fn draw_world_overlays(
                     scraps_q
                         .iter()
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+                )
+                .chain(
+                    forests_q
+                        .iter()
+                        .filter(|(_, _, f)| f.remaining > 0.05)
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
                 )
                 .collect();
             let hub_half = hub_half_extents(&cfg);
@@ -1120,6 +1172,12 @@ fn draw_world_overlays(
                     scraps_q
                         .iter()
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+                )
+                .chain(
+                    forests_q
+                        .iter()
+                        .filter(|(_, _, f)| f.remaining > 0.05)
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
                 );
             let hub_half = hub_half_extents(&cfg);
             let box_obstacles =

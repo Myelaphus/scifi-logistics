@@ -352,6 +352,7 @@ pub(crate) fn update_top_hud_text(
 
     let mut ore = 0.0;
     let mut scrap = 0.0;
+    let mut wood = 0.0;
     let mut metal = 0.0;
     let mut plates = 0.0;
     let mut batteries = 0.0;
@@ -362,6 +363,7 @@ pub(crate) fn update_top_hud_text(
         if *f == Faction::Blue {
             ore += inv.amount(ResourceKind::Ore);
             scrap += inv.amount(ResourceKind::Scrap);
+            wood += inv.amount(ResourceKind::Wood);
             metal += inv.amount(ResourceKind::Metal);
             plates += inv.amount(ResourceKind::ArmorPlate);
             batteries += inv.amount(ResourceKind::BatteryPack);
@@ -426,12 +428,13 @@ pub(crate) fn update_top_hud_text(
     let time_tag = clock.formatted();
 
     text.0 = format!(
-        "BLUE | Metal: {:.0}  Bat: {:.0}  Plates: {:.0}  Scrap: {:.0}  Ore: {:.0}  Ammo(L/LS/ES): {:.0}/{:.0}/{:.0} | Power: {:.0}/{:.0} | Drones W:{} L:{} H:{} A:{} | {} | FoW: {} | FPS: {:.0} | Time: {} | Seed: {}{}",
+        "BLUE | Metal: {:.0}  Bat: {:.0}  Plates: {:.0}  Scrap: {:.0}  Ore: {:.0}  Wood: {:.0}  Ammo(L/LS/ES): {:.0}/{:.0}/{:.0} | Power: {:.0}/{:.0} | Drones W:{} L:{} H:{} A:{} | {} | FoW: {} | FPS: {:.0} | Time: {} | Seed: {}{}",
         metal,
         batteries,
         plates,
         scrap,
         ore,
+        wood,
         l_ammo,
         l_shell,
         e_shell,

@@ -268,8 +268,23 @@ pub struct OreSnap {
     pub patch_id: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NodePatchKind {
+    Ore,
+    Scrap,
+    Forest,
+}
+
 #[derive(Clone)]
 pub struct ScrapSnap {
+    pub entity: Entity,
+    pub pos: Vec2,
+    pub remaining: f32,
+    pub patch_id: u32,
+}
+
+#[derive(Clone)]
+pub struct ForestSnap {
     pub entity: Entity,
     pub pos: Vec2,
     pub remaining: f32,
@@ -325,9 +340,10 @@ pub struct WorldSnapshot {
     pub pending_line_ids: HashSet<(Faction, u64)>,
     pub ores: Vec<OreSnap>,
     pub scraps: Vec<ScrapSnap>,
+    pub forests: Vec<ForestSnap>,
     pub piles: Vec<PileSnap>,
-    /// Maps every OreDeposit/ScrapHeap entity (including depleted tiles) to `(is_scrap, patch_id)`.
-    pub node_patches: HashMap<Entity, (bool, u32)>,
+    /// Maps every OreDeposit/ScrapHeap/ForestTile entity (including depleted tiles) to `(kind, patch_id)`.
+    pub node_patches: HashMap<Entity, (NodePatchKind, u32)>,
     pub units: Vec<UnitSnap>,
     pub claims: ClaimSets,
 }

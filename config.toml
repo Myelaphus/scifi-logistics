@@ -37,6 +37,15 @@ extra_ore_tiles_max = 9
 extra_ore_amount = 1500.0
 # Visual & mining interaction radius of each ore tile (fits inside build_grid_size)
 ore_deposit_radius = 18.0
+# Number of procedurally generated forest patches scattered across the map (mirrored pairs)
+forest_patches = 6
+# Number of grid tiles in each forest patch (randomized min..=max; much larger than scrap/ore patches)
+forest_tiles_min = 48
+forest_tiles_max = 96
+# Amount of harvestable wood per tile in each forest patch
+forest_tile_wood = 200.0
+# Visual & harvesting interaction radius of each forest tile (fits inside build_grid_size)
+forest_tile_radius = 18.0
 # Grid cell size in world units for grid-based building & trench placement
 build_grid_size = 40.0
 
@@ -386,6 +395,7 @@ build_power_drain = 1.1
 build_speed_mult = 0.45
 scrap_rate = 4.5
 mine_rate = 4.5
+wood_rate = 4.5
 service_radius = 55.0
 service_rate = 10.0
 metal_per_hp = 0.14
@@ -424,6 +434,8 @@ storage_capacity = 40.0
 body_radius = 12.0
 # Scrap harvested per second while at a scrap heap
 scrap_rate = 12.0
+# Wood harvested per second while at a forest tile
+wood_rate = 12.0
 # Ore mined per second while at an ore deposit (much less efficient than dedicated Miners)
 mine_rate = 3.5
 

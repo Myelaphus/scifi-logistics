@@ -34,6 +34,13 @@ pub struct ScrapHeap {
     pub patch_id: u32,
 }
 
+#[derive(Component, Clone, Debug)]
+pub struct ForestTile {
+    pub remaining: f32,
+    pub max_wood: f32,
+    pub patch_id: u32,
+}
+
 /// Loose jettisoned resource pile lying on a 1x1 build-grid tile on the ground.
 /// Can be picked up later by worker-type units when storage/consumers have space.
 #[derive(Component, Clone, Copy, Debug)]

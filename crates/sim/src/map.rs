@@ -272,6 +272,76 @@ pub fn spawn_initial_match_entities(
             }
         }
     }
+
+    // Procedurally generated multi-tile forest patches (mirrored pairs; much larger than scrap/ore patches)
+    let forest_pairs = cfg.map.forest_patches;
+    let forest_min_t = cfg.map.forest_tiles_min.max(1);
+    let forest_max_t = cfg.map.forest_tiles_max.max(forest_min_t);
+    let forest_hub_keep_clear = [(blue_start, 360.0), (red_start, 360.0)];
+    for _ in 0..forest_pairs {
+        let tile_count = rng.random_range(forest_min_t..=forest_max_t);
+        for _attempt in 0..32 {
+            let x = rng.random_range(-half_w * 0.88..=-160.0);
+            let y = rng.random_range(-half_h * 0.90..=half_h * 0.90);
+            let c1 = world_to_build_grid(Vec2::new(x, y), cfg);
+            let p1 = build_grid_to_world(c1.0, c1.1, cfg);
+            let raw2 = clamp_to_map(
+                Vec2::new(
+                    -x + rng.random_range(-100.0..=100.0),
+                    -y + rng.random_range(-100.0..=100.0),
+                ),
+                cfg,
+                160.0,
+            );
+            let c2 = world_to_build_grid(raw2, cfg);
+            let p2 = build_grid_to_world(c2.0, c2.1, cfg);
+
+            let too_close = patch_centers
+                .iter()
+                .any(|p| p.distance(p1) < 320.0 || p.distance(p2) < 320.0)
+                || p1.distance(p2) < 340.0
+                || p1.distance(blue_start) < 420.0
+                || p2.distance(red_start) < 420.0
+                || occupied_cells.contains(&c1)
+                || occupied_cells.contains(&c2);
+            if !too_close {
+                patch_centers.push(p1);
+                patch_centers.push(p2);
+                let cells1 = generate_patch_cells(
+                    c1,
+                    tile_count,
+                    &occupied_cells,
+                    &forest_hub_keep_clear,
+                    cfg,
+                    rng,
+                );
+                let pid1 = next_patch_id;
+                next_patch_id += 1;
+                reserve_patch_cells(&cells1, &mut occupied_cells);
+                for (gx, gy) in cells1 {
+                    let pos = build_grid_to_world(gx, gy, cfg);
+                    spawn_forest_tile_in_patch(commands, cfg, pos, cfg.map.forest_tile_wood, pid1);
+                }
+
+                let cells2 = generate_patch_cells(
+                    c2,
+                    tile_count,
+                    &occupied_cells,
+                    &forest_hub_keep_clear,
+                    cfg,
+                    rng,
+                );
+                let pid2 = next_patch_id;
+                next_patch_id += 1;
+                reserve_patch_cells(&cells2, &mut occupied_cells);
+                for (gx, gy) in cells2 {
+                    let pos = build_grid_to_world(gx, gy, cfg);
+                    spawn_forest_tile_in_patch(commands, cfg, pos, cfg.map.forest_tile_wood, pid2);
+                }
+                break;
+            }
+        }
+    }
 }
 
 fn reserve_patch_cells(cells: &[(i32, i32)], occupied: &mut HashSet<(i32, i32)>) {
@@ -373,6 +443,37 @@ pub fn spawn_scrap_heap_in_patch(
             },
             BodyRadius(r),
             Transform::from_xyz(pos.x, pos.y, 0.5).with_scale(Vec3::splat(r)),
+        ))
+        .id()
+}
+
+pub fn spawn_forest_tile(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    pos: Vec2,
+    amount: f32,
+) -> Entity {
+    spawn_forest_tile_in_patch(commands, cfg, pos, amount, 0)
+}
+
+pub fn spawn_forest_tile_in_patch(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    pos: Vec2,
+    amount: f32,
+    patch_id: u32,
+) -> Entity {
+    let r = cfg.map.forest_tile_radius;
+    commands
+        .spawn((
+            MatchEntity,
+            ForestTile {
+                remaining: amount,
+                max_wood: amount,
+                patch_id,
+            },
+            BodyRadius(r),
+            Transform::from_xyz(pos.x, pos.y, 0.55).with_scale(Vec3::splat(r)),
         ))
         .id()
 }

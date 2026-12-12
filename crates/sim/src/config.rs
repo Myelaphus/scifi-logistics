@@ -57,6 +57,11 @@ pub struct MapConfig {
     pub extra_ore_tiles_max: usize,
     pub extra_ore_amount: f32,
     pub ore_deposit_radius: f32,
+    pub forest_patches: usize,
+    pub forest_tiles_min: usize,
+    pub forest_tiles_max: usize,
+    pub forest_tile_wood: f32,
+    pub forest_tile_radius: f32,
     pub build_grid_size: f32,
 }
 
@@ -249,6 +254,8 @@ pub struct DroneStats {
     #[serde(default)]
     pub scrap_rate: f32,
     #[serde(default)]
+    pub wood_rate: f32,
+    #[serde(default)]
     pub mine_rate: f32,
     #[serde(default)]
     pub service_radius: f32,
@@ -410,6 +417,18 @@ mod tests {
             cfg.drones.harvester.scrap_rate > cfg.drones.harvester.mine_rate
                 && cfg.drones.harvester.mine_rate < cfg.drones.miner.mine_rate,
             "Harvester must harvest scrap efficiently and mine ore much slower than Miner"
+        );
+        assert!(
+            cfg.map.forest_patches > 0
+                && cfg.map.forest_tiles_min > cfg.map.extra_scrap_tiles_max
+                && cfg.map.forest_tiles_max >= cfg.map.forest_tiles_min
+                && cfg.map.forest_tile_wood > 0.0,
+            "Forest patches must be configured as much larger multi-tile patches than scrap/ore"
+        );
+        assert!(
+            cfg.drones.harvester.wood_rate > cfg.drones.worker.wood_rate
+                && cfg.drones.worker.wood_rate > 0.0,
+            "Harvester must gather wood faster than generalist Worker"
         );
         // Only generalist Worker is buildable at Hub; all non-Hub drones are buildable at Factory
         assert_eq!(DroneKind::HUB_BUILDABLE, [DroneKind::Worker]);

@@ -23,6 +23,7 @@ use crate::types::*;
 struct EnemyAiNodes<'w, 's> {
     ore_q: Query<'w, 's, (&'static Transform, &'static OreDeposit)>,
     scrap_q: Query<'w, 's, (&'static Transform, &'static ScrapHeap)>,
+    forest_q: Query<'w, 's, (&'static Transform, &'static ForestTile)>,
 }
 
 #[derive(Resource, Default)]
@@ -101,8 +102,19 @@ fn run_enemy_ai(
                 .iter()
                 .map(|(stf, _)| stf.translation.truncate()),
         )
+        .chain(
+            nodes
+                .forest_q
+                .iter()
+                .filter(|(_, f)| f.remaining > 0.05)
+                .map(|(ftf, _)| ftf.translation.truncate()),
+        )
         .collect();
-    let node_radius = cfg.map.ore_deposit_radius.max(cfg.map.scrap_heap_radius);
+    let node_radius = cfg
+        .map
+        .ore_deposit_radius
+        .max(cfg.map.scrap_heap_radius)
+        .max(cfg.map.forest_tile_radius);
 
     let mut red_hub_pos: Option<Vec2> = None;
     let mut red_hub_deployed = false;

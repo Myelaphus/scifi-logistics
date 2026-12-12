@@ -1024,3 +1024,208 @@ fn enemy_ai_specializes_buildings_and_scales_without_caps() {
         "Red AI should sustain strong LightCombat production without deadlocking (got {red_lights})"
     );
 }
+
+#[test]
+fn procedural_forest_patches_spawn_large_clusters_and_workers_and_harvesters_gather_wood() {
+    use sim::map::{
+        spawn_completed_building, spawn_drone, spawn_forest_tile, spawn_forest_tile_in_patch,
+    };
+    use sim::types::{
+        ForestTile, Inventory, MinerAssignment, OreDeposit, ResourceKind, ScrapHeap, WorkerFocus,
+    };
+    use std::collections::HashMap;
+
+    let mut app = common::build_sim_app();
+    app.set_error_handler(bevy::ecs::error::panic);
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+
+    // 1. Verify procedural map generation spawns large multi-tile forest patches
+    let mut patch_sizes: HashMap<u32, usize> = HashMap::new();
+    let mut forest_positions: Vec<Vec2> = Vec::new();
+    for (tf, f) in app
+        .world_mut()
+        .query::<(&Transform, &ForestTile)>()
+        .iter(app.world())
+    {
+        assert!(
+            f.patch_id > 0,
+            "Generated forest tiles should have patch_id > 0"
+        );
+        assert!(
+            (f.remaining - cfg.map.forest_tile_wood).abs() < 0.01,
+            "Each generated forest tile should start with configured wood pool"
+        );
+        *patch_sizes.entry(f.patch_id).or_insert(0) += 1;
+        forest_positions.push(tf.translation.truncate());
+    }
+    assert!(
+        patch_sizes.len() >= cfg.map.forest_patches,
+        "Expected at least {} procedural forest patches, got {}",
+        cfg.map.forest_patches,
+        patch_sizes.len()
+    );
+    let max_patch_size = patch_sizes.values().copied().max().unwrap_or(0);
+    assert!(
+        max_patch_size >= cfg.map.forest_tiles_min,
+        "Forest patches should be much larger than scrap/ore patches (max={max_patch_size}, min_cfg={})",
+        cfg.map.forest_tiles_min
+    );
+
+    // Ensure no forest tile overlaps any OreDeposit or ScrapHeap
+    let mut other_nodes: Vec<Vec2> = app
+        .world_mut()
+        .query::<(&Transform, &OreDeposit)>()
+        .iter(app.world())
+        .map(|(tf, _)| tf.translation.truncate())
+        .collect();
+    other_nodes.extend(
+        app.world_mut()
+            .query::<(&Transform, &ScrapHeap)>()
+            .iter(app.world())
+            .map(|(tf, _)| tf.translation.truncate()),
+    );
+    for fp in &forest_positions {
+        for on in &other_nodes {
+            assert!(
+                fp.distance(*on) >= cfg.map.build_grid_size * 0.9,
+                "Forest tile at {fp:?} should not overlap Ore/Scrap node at {on:?}"
+            );
+        }
+    }
+
+    // 2. Test Worker & Harvester gathering Wood into a Wood-whitelisted Warehouse,
+    //    Harvester outpacing Worker, and Harvester auto-advancing across tiles in a Forest patch
+    //    while depleted ForestTile despawns cleanly.
+    let existing_blue: Vec<Entity> = app
+        .world_mut()
+        .query::<(Entity, &Faction, &Drone)>()
+        .iter(app.world())
+        .filter(|(_, f, d)| **f == Faction::Blue && d.kind != DroneKind::Hub)
+        .map(|(e, _, _)| e)
+        .collect();
+    for e in existing_blue {
+        app.world_mut().entity_mut(e).despawn();
+    }
+    app.world_mut()
+        .resource_mut::<sim::fog::FogOfWar>()
+        .debug_reveal_all = true;
+
+    let base = Vec2::new(-1600.0, 1400.0);
+    let (wh, worker, harvester, f_worker, f_harv1, f_harv2) = {
+        let mut commands = app.world_mut().commands();
+        let wh = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            base,
+        );
+        let f_worker = spawn_forest_tile(&mut commands, &cfg, base + Vec2::new(100.0, 0.0), 400.0);
+        let f_harv1 = spawn_forest_tile_in_patch(
+            &mut commands,
+            &cfg,
+            base + Vec2::new(-100.0, 0.0),
+            12.0,
+            999,
+        );
+        let f_harv2 = spawn_forest_tile_in_patch(
+            &mut commands,
+            &cfg,
+            base + Vec2::new(-140.0, 0.0),
+            400.0,
+            999,
+        );
+        let worker = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Worker,
+            base + Vec2::new(80.0, 0.0),
+        );
+        commands.entity(worker).insert(WorkerFocus {
+            harvest: true,
+            transport: false,
+            construction: false,
+        });
+        let harvester = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Harvester,
+            base + Vec2::new(-90.0, 0.0),
+        );
+        commands.entity(harvester).insert(MinerAssignment {
+            ore_deposit: f_harv1,
+        });
+        (wh, worker, harvester, f_worker, f_harv1, f_harv2)
+    };
+    app.world_mut().flush();
+
+    // Whitelist Warehouse strictly to Wood so Worker picks Wood autonomously
+    app.world_mut()
+        .get_mut::<Inventory>(wh)
+        .unwrap()
+        .set_allowed_slice(&[ResourceKind::Wood]);
+    // Set worker directly to harvest f_worker to avoid picking a distant map forest
+    app.world_mut()
+        .get_mut::<sim::types::WorkerTask>(worker)
+        .unwrap()
+        .state = sim::types::WorkerBehavior::HarvestingWood(f_worker);
+
+    // Run 12 seconds (120 ticks @ 100ms)
+    for _ in 0..120 {
+        app.update();
+    }
+
+    // f_harv1 (12 wood) must be depleted & despawned, and Harvester auto-advanced to f_harv2
+    assert!(
+        app.world().get_entity(f_harv1).is_err(),
+        "Depleted ForestTile should despawn cleanly to open the tile"
+    );
+    let f2_rem = app
+        .world()
+        .entity(f_harv2)
+        .get::<ForestTile>()
+        .unwrap()
+        .remaining;
+    assert!(
+        f2_rem < 395.0,
+        "Harvester should auto-advance to the next ForestTile in the same patch (f2_rem={f2_rem:.1})"
+    );
+    assert_eq!(
+        app.world()
+            .entity(harvester)
+            .get::<MinerAssignment>()
+            .map(|a| a.ore_deposit),
+        Some(f_harv2)
+    );
+
+    // Worker also harvested wood from f_worker
+    let fw_rem = app
+        .world()
+        .entity(f_worker)
+        .get::<ForestTile>()
+        .unwrap()
+        .remaining;
+    assert!(
+        fw_rem < 385.0,
+        "Worker should harvest Wood from ForestTile (fw_rem={fw_rem:.1})"
+    );
+
+    // Warehouse received deposited Wood
+    let wh_wood = app
+        .world()
+        .entity(wh)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::Wood);
+    assert!(
+        wh_wood >= 20.0,
+        "Wood harvested by Worker/Harvester should be deposited in Warehouse (wh_wood={wh_wood:.1})"
+    );
+}

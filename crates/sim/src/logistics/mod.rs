@@ -19,7 +19,7 @@ use crate::logistics::dispatch::{
     pick_supply_job, pick_worker_job,
 };
 use crate::logistics::exec::{
-    BuildingQuery, CombatQuery, HubQuery, OreQuery, PileQuery, ScrapQuery, SiteQuery,
+    BuildingQuery, CombatQuery, ForestQuery, HubQuery, OreQuery, PileQuery, ScrapQuery, SiteQuery,
     WorkerExecCtx, WorkerQuery, apply_deferred_effects, execute_worker_behavior, in_source_reach,
     move_toward, take_from_source,
 };
@@ -27,8 +27,9 @@ use crate::logistics::lines::{
     build_transport_line_snaps, pick_line_transport_job, project_onto_line,
 };
 use crate::logistics::snapshot::{
-    BuildingSnap, ClaimSets, DeferredEffect, HubSnap, OreSnap, PileSnap, ScrapSnap, SiteSnap,
-    UnitSnap, WorldSnapshot, apply_in_flight_reservations, build_building_snap,
+    BuildingSnap, ClaimSets, DeferredEffect, ForestSnap, HubSnap, NodePatchKind, OreSnap, PileSnap,
+    ScrapSnap, SiteSnap, UnitSnap, WorldSnapshot, apply_in_flight_reservations,
+    build_building_snap,
 };
 use crate::nav::NavGrid;
 use crate::types::*;
@@ -93,6 +94,7 @@ fn run_worker_logistics(
     nav: Res<NavGrid>,
     mut ore_q: OreQuery,
     mut scrap_q: ScrapQuery,
+    mut forest_q: ForestQuery,
     mut piles_q: PileQuery,
     mut sites_q: SiteQuery,
     mut bldgs_q: BuildingQuery,
@@ -111,6 +113,7 @@ fn run_worker_logistics(
         &cfg,
         &ore_q,
         &scrap_q,
+        &forest_q,
         &piles_q,
         &sites_q,
         &mut bldgs_q,
@@ -579,6 +582,7 @@ fn run_worker_logistics(
             &mut nav_path,
             &mut ore_q,
             &mut scrap_q,
+            &mut forest_q,
             &mut piles_q,
             &mut sites_q,
             &mut bldgs_q,
@@ -600,6 +604,7 @@ fn run_worker_logistics(
         &mut combat_q,
         &mut workers_q,
         &mut piles_q,
+        &forest_q,
     );
 }
 
@@ -608,6 +613,7 @@ fn capture_world_snapshot(
     cfg: &GameConfig,
     ore_q: &OreQuery,
     scrap_q: &ScrapQuery,
+    forest_q: &ForestQuery,
     piles_q: &PileQuery,
     sites_q: &SiteQuery,
     bldgs_q: &mut BuildingQuery,
@@ -737,10 +743,10 @@ fn capture_world_snapshot(
         .collect();
     sites.sort_by_key(|s| s.queue_order);
 
-    let mut node_patches: HashMap<Entity, (bool, u32)> = HashMap::new();
+    let mut node_patches: HashMap<Entity, (NodePatchKind, u32)> = HashMap::new();
     let mut ores: Vec<OreSnap> = Vec::new();
     for (e, tf, o) in ore_q.iter() {
-        node_patches.insert(e, (false, o.patch_id));
+        node_patches.insert(e, (NodePatchKind::Ore, o.patch_id));
         if o.remaining > 0.05 {
             ores.push(OreSnap {
                 entity: e,
@@ -753,13 +759,26 @@ fn capture_world_snapshot(
 
     let mut scraps: Vec<ScrapSnap> = Vec::new();
     for (e, tf, s) in scrap_q.iter() {
-        node_patches.insert(e, (true, s.patch_id));
+        node_patches.insert(e, (NodePatchKind::Scrap, s.patch_id));
         if s.remaining > 0.05 {
             scraps.push(ScrapSnap {
                 entity: e,
                 pos: tf.translation.truncate(),
                 remaining: s.remaining,
                 patch_id: s.patch_id,
+            });
+        }
+    }
+
+    let mut forests: Vec<ForestSnap> = Vec::new();
+    for (e, tf, f) in forest_q.iter() {
+        node_patches.insert(e, (NodePatchKind::Forest, f.patch_id));
+        if f.remaining > 0.05 {
+            forests.push(ForestSnap {
+                entity: e,
+                pos: tf.translation.truncate(),
+                remaining: f.remaining,
+                patch_id: f.patch_id,
             });
         }
     }
@@ -843,8 +862,10 @@ fn capture_world_snapshot(
         match wt.state {
             WorkerBehavior::HarvestingScrap(_)
             | WorkerBehavior::Mining(_)
+            | WorkerBehavior::HarvestingWood(_)
             | WorkerBehavior::DepositingScrap(_)
-            | WorkerBehavior::DepositingOre(_) => {
+            | WorkerBehavior::DepositingOre(_)
+            | WorkerBehavior::DepositingWood(_) => {
                 *claims.harvest_workers.entry(*f).or_insert(0) += 1;
             }
             WorkerBehavior::Demolishing(_) => {
@@ -994,6 +1015,7 @@ fn capture_world_snapshot(
         pending_line_ids,
         ores,
         scraps,
+        forests,
         piles,
         node_patches,
         units,
@@ -1032,6 +1054,7 @@ fn dispatch_job_for_worker(
         &snap.sites,
         &snap.ores,
         &snap.scraps,
+        &snap.forests,
         &snap.piles,
         cfg,
     ) {
@@ -1050,6 +1073,7 @@ fn dispatch_job_for_worker(
             &snap.sites,
             &snap.ores,
             &snap.scraps,
+            &snap.forests,
             &snap.piles,
             &snap.units,
             &mut snap.claims,
@@ -1070,7 +1094,8 @@ fn dispatch_job_for_worker(
         DroneKind::Harvester => {
             let valid_assign = miner_assign.and_then(|a| {
                 let exists = snap.scraps.iter().any(|s| s.entity == a.ore_deposit)
-                    || snap.ores.iter().any(|o| o.entity == a.ore_deposit);
+                    || snap.ores.iter().any(|o| o.entity == a.ore_deposit)
+                    || snap.forests.iter().any(|f| f.entity == a.ore_deposit);
                 if exists {
                     Some(a.ore_deposit)
                 } else {
@@ -1078,26 +1103,35 @@ fn dispatch_job_for_worker(
                     let next_in_patch =
                         snap.node_patches
                             .get(&a.ore_deposit)
-                            .and_then(|&(is_scrap, pid)| {
+                            .and_then(|&(pkind, pid)| {
                                 if pid == 0 {
                                     return None;
                                 }
-                                if is_scrap {
-                                    snap.scraps
+                                match pkind {
+                                    NodePatchKind::Scrap => snap
+                                        .scraps
                                         .iter()
                                         .filter(|s| s.patch_id == pid)
                                         .min_by(|x, y| {
                                             pos.distance(x.pos).total_cmp(&pos.distance(y.pos))
                                         })
-                                        .map(|s| s.entity)
-                                } else {
-                                    snap.ores
+                                        .map(|s| s.entity),
+                                    NodePatchKind::Ore => snap
+                                        .ores
                                         .iter()
                                         .filter(|o| o.patch_id == pid)
                                         .min_by(|x, y| {
                                             pos.distance(x.pos).total_cmp(&pos.distance(y.pos))
                                         })
-                                        .map(|o| o.entity)
+                                        .map(|o| o.entity),
+                                    NodePatchKind::Forest => snap
+                                        .forests
+                                        .iter()
+                                        .filter(|f| f.patch_id == pid)
+                                        .min_by(|x, y| {
+                                            pos.distance(x.pos).total_cmp(&pos.distance(y.pos))
+                                        })
+                                        .map(|f| f.entity),
                                 }
                             });
                     if let Some(next_e) = next_in_patch {
@@ -1120,6 +1154,7 @@ fn dispatch_job_for_worker(
                 &snap.sites,
                 &snap.scraps,
                 &snap.ores,
+                &snap.forests,
                 &snap.piles,
                 fog,
                 valid_assign,
@@ -1134,8 +1169,8 @@ fn dispatch_job_for_worker(
                     let next_in_patch =
                         snap.node_patches
                             .get(&a.ore_deposit)
-                            .and_then(|&(is_scrap, pid)| {
-                                if is_scrap || pid == 0 {
+                            .and_then(|&(pkind, pid)| {
+                                if pkind != NodePatchKind::Ore || pid == 0 {
                                     return None;
                                 }
                                 snap.ores

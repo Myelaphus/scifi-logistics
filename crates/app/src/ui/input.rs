@@ -1,3 +1,4 @@
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use std::collections::HashMap;
 
@@ -134,6 +135,23 @@ type InputSiteQuery<'w, 's> = Query<
     Without<Building>,
 >;
 
+#[derive(SystemParam)]
+pub(crate) struct InputWorldNodes<'w, 's> {
+    ores_q: Query<'w, 's, (Entity, &'static Transform, &'static BodyRadius), With<OreDeposit>>,
+    scraps_q: Query<'w, 's, (Entity, &'static Transform, &'static BodyRadius), With<ScrapHeap>>,
+    forests_q: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static Transform,
+            &'static BodyRadius,
+            &'static ForestTile,
+        ),
+    >,
+    piles_q: Query<'w, 's, (Entity, &'static Transform, &'static BodyRadius), With<ResourcePile>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_world_mouse_input(
     mut commands: Commands,
@@ -148,9 +166,7 @@ pub(crate) fn handle_world_mouse_input(
     mut bldgs_q: InputBuildingQuery,
     mut sites_q: InputSiteQuery,
     mut drones_q: InputDroneQuery,
-    ores_q: Query<(Entity, &Transform, &BodyRadius), With<OreDeposit>>,
-    scraps_q: Query<(Entity, &Transform, &BodyRadius), With<ScrapHeap>>,
-    piles_q: Query<(Entity, &Transform, &BodyRadius), With<ResourcePile>>,
+    nodes: InputWorldNodes,
 ) {
     // Interactive multi-waypoint Transport Line drawing & extension controls:
     // - Left-click empty tile: designate start tile for a new line
@@ -169,13 +185,22 @@ pub(crate) fn handle_world_mouse_input(
 
         let half = BuildingKind::TransportLine.half_extents(&cfg);
         let hub_half = hub_half_extents(&cfg);
-        let circle_obstacles: Vec<(Vec2, f32)> = ores_q
+        let circle_obstacles: Vec<(Vec2, f32)> = nodes
+            .ores_q
             .iter()
             .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
             .chain(
-                scraps_q
+                nodes
+                    .scraps_q
                     .iter()
                     .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+            )
+            .chain(
+                nodes
+                    .forests_q
+                    .iter()
+                    .filter(|(_, _, _, f)| f.remaining > 0.05)
+                    .map(|(_, tf, _, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
             )
             .collect();
         let box_obstacles: Vec<(Vec2, Vec2)> =
@@ -420,12 +445,22 @@ pub(crate) fn handle_world_mouse_input(
         if mouse.just_pressed(MouseButton::Left) {
             if let Some(start) = control.trench_start.take() {
                 let solid_obstacles: Vec<(Vec2, f32)> =
-                    ores_q
+                    nodes
+                        .ores_q
                         .iter()
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
-                        .chain(scraps_q.iter().map(|(_, tf, _)| {
+                        .chain(nodes.scraps_q.iter().map(|(_, tf, _)| {
                             (tf.translation.truncate(), cfg.map.scrap_heap_radius)
                         }))
+                        .chain(
+                            nodes
+                                .forests_q
+                                .iter()
+                                .filter(|(_, _, _, f)| f.remaining > 0.05)
+                                .map(|(_, tf, _, _)| {
+                                    (tf.translation.truncate(), cfg.map.forest_tile_radius)
+                                }),
+                        )
                         .chain(bldgs_q.iter().filter_map(|(_, _, b, tf, br, _)| {
                             if b.kind != BuildingKind::Trench {
                                 Some((tf.translation.truncate(), br.0))
@@ -577,7 +612,7 @@ pub(crate) fn handle_world_mouse_input(
                 .get(miner_e)
                 .is_ok_and(|(_, _, d, ..)| d.kind == DroneKind::Harvester);
             let mut best_node: Option<(Entity, f32)> = None;
-            for (e, tf, br) in ores_q.iter() {
+            for (e, tf, br) in nodes.ores_q.iter() {
                 let opos = tf.translation.truncate();
                 if fog.is_revealed(Faction::Blue, opos) {
                     let d = opos.distance(wpos);
@@ -587,10 +622,22 @@ pub(crate) fn handle_world_mouse_input(
                 }
             }
             if is_harvester {
-                for (e, tf, br) in scraps_q.iter() {
+                for (e, tf, br) in nodes.scraps_q.iter() {
                     let spos = tf.translation.truncate();
                     if fog.is_revealed(Faction::Blue, spos) {
                         let d = spos.distance(wpos);
+                        if d <= br.0 + 14.0 && best_node.is_none_or(|b| d < b.1) {
+                            best_node = Some((e, d));
+                        }
+                    }
+                }
+                for (e, tf, br, f) in nodes.forests_q.iter() {
+                    if f.remaining <= 0.05 {
+                        continue;
+                    }
+                    let fpos = tf.translation.truncate();
+                    if fog.is_revealed(Faction::Blue, fpos) {
+                        let d = fpos.distance(wpos);
                         if d <= br.0 + 14.0 && best_node.is_none_or(|b| d < b.1) {
                             best_node = Some((e, d));
                         }
@@ -604,7 +651,9 @@ pub(crate) fn handle_world_mouse_input(
                     });
                     if matches!(
                         wt.state,
-                        WorkerBehavior::Mining(_) | WorkerBehavior::HarvestingScrap(_)
+                        WorkerBehavior::Mining(_)
+                            | WorkerBehavior::HarvestingScrap(_)
+                            | WorkerBehavior::HarvestingWood(_)
                     ) {
                         wt.state = WorkerBehavior::Idle;
                     }
@@ -619,13 +668,24 @@ pub(crate) fn handle_world_mouse_input(
             let snapped = snap_building_to_grid(wpos, kind, &cfg);
             let half = kind.half_extents(&cfg);
             let hub_half = hub_half_extents(&cfg);
-            let circle_obstacles = ores_q
+            let circle_obstacles = nodes
+                .ores_q
                 .iter()
                 .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
                 .chain(
-                    scraps_q
+                    nodes
+                        .scraps_q
                         .iter()
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+                )
+                .chain(
+                    nodes
+                        .forests_q
+                        .iter()
+                        .filter(|(_, _, _, f)| f.remaining > 0.05)
+                        .map(|(_, tf, _, _)| {
+                            (tf.translation.truncate(), cfg.map.forest_tile_radius)
+                        }),
                 );
             let box_obstacles = bldgs_q
                 .iter()
@@ -725,7 +785,7 @@ pub(crate) fn handle_world_mouse_input(
                 }
             }
         }
-        for (e, tf, br) in ores_q.iter() {
+        for (e, tf, br) in nodes.ores_q.iter() {
             let pos = tf.translation.truncate();
             if fog.is_revealed(Faction::Blue, pos) {
                 let d = pos.distance(wpos);
@@ -734,7 +794,7 @@ pub(crate) fn handle_world_mouse_input(
                 }
             }
         }
-        for (e, tf, br) in scraps_q.iter() {
+        for (e, tf, br) in nodes.scraps_q.iter() {
             let pos = tf.translation.truncate();
             if fog.is_revealed(Faction::Blue, pos) {
                 let d = pos.distance(wpos);
@@ -743,7 +803,19 @@ pub(crate) fn handle_world_mouse_input(
                 }
             }
         }
-        for (e, tf, br) in piles_q.iter() {
+        for (e, tf, br, f) in nodes.forests_q.iter() {
+            if f.remaining <= 0.05 {
+                continue;
+            }
+            let pos = tf.translation.truncate();
+            if fog.is_revealed(Faction::Blue, pos) {
+                let d = pos.distance(wpos);
+                if d <= br.0 + 10.0 {
+                    consider_ranked(e, 1, d);
+                }
+            }
+        }
+        for (e, tf, br) in nodes.piles_q.iter() {
             let pos = tf.translation.truncate();
             if fog.is_revealed(Faction::Blue, pos) {
                 let d = pos.distance(wpos);

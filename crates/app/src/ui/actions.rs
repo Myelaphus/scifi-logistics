@@ -66,6 +66,7 @@ type ActionHubQuery<'w, 's> = Query<
     (
         Without<OreDeposit>,
         Without<ScrapHeap>,
+        Without<ForestTile>,
         Without<ConstructionSite>,
         Without<Building>,
     ),
@@ -76,6 +77,7 @@ pub(crate) struct UiEntityQueries<'w, 's> {
     hubs_q: ActionHubQuery<'w, 's>,
     ores_q: Query<'w, 's, &'static Transform, With<OreDeposit>>,
     scraps_q: Query<'w, 's, &'static Transform, With<ScrapHeap>>,
+    forests_q: Query<'w, 's, (&'static Transform, &'static ForestTile)>,
     factory_q: Query<'w, 's, &'static mut FactoryState>,
     inv_q: Query<'w, 's, &'static mut Inventory>,
     park_q: Query<'w, 's, &'static mut ParkingStationState>,
@@ -167,7 +169,19 @@ pub(crate) fn process_pending_ui_actions(
                             .map(|tf| (tf.translation.truncate(), state.cfg.map.ore_deposit_radius))
                             .chain(queries.scraps_q.iter().map(|tf| {
                                 (tf.translation.truncate(), state.cfg.map.scrap_heap_radius)
-                            }));
+                            }))
+                            .chain(
+                                queries
+                                    .forests_q
+                                    .iter()
+                                    .filter(|(_, f)| f.remaining > 0.05)
+                                    .map(|(tf, _)| {
+                                        (
+                                            tf.translation.truncate(),
+                                            state.cfg.map.forest_tile_radius,
+                                        )
+                                    }),
+                            );
                         let box_obstacles = queries
                             .bldgs_q
                             .iter()
@@ -285,6 +299,7 @@ pub(crate) fn process_pending_ui_actions(
                             wt.state,
                             WorkerBehavior::Mining(_)
                                 | WorkerBehavior::HarvestingScrap(_)
+                                | WorkerBehavior::HarvestingWood(_)
                                 | WorkerBehavior::MovingToPark(_)
                                 | WorkerBehavior::Parked(_)
                         )

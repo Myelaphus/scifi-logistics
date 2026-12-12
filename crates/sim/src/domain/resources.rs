@@ -12,10 +12,11 @@ pub enum ResourceKind {
     LightShell = 8,
     HeavyShell = 9,
     ExplodingShell = 10,
+    Wood = 11,
 }
 
 impl ResourceKind {
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 12;
 
     pub const ALL: [ResourceKind; Self::COUNT] = [
         ResourceKind::Ore,
@@ -29,6 +30,7 @@ impl ResourceKind {
         ResourceKind::LightShell,
         ResourceKind::HeavyShell,
         ResourceKind::ExplodingShell,
+        ResourceKind::Wood,
     ];
 
     pub const AMMO_TYPES: [ResourceKind; 5] = [
@@ -46,9 +48,10 @@ impl ResourceKind {
     ];
 
     /// Active cargo resources displayed in general whitelist UIs (Warehouses & Transport Drones).
-    pub const ACTIVE_CARGO_TYPES: [ResourceKind; 9] = [
+    pub const ACTIVE_CARGO_TYPES: [ResourceKind; 10] = [
         ResourceKind::Ore,
         ResourceKind::Scrap,
+        ResourceKind::Wood,
         ResourceKind::ScrapMetal,
         ResourceKind::Metal,
         ResourceKind::ArmorPlate,
@@ -110,6 +113,7 @@ impl ResourceKind {
             ResourceKind::LightShell => "Light Shell",
             ResourceKind::HeavyShell => "Heavy Shell",
             ResourceKind::ExplodingShell => "Exploding Shell",
+            ResourceKind::Wood => "Wood",
         }
     }
 }

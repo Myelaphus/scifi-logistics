@@ -1,3 +1,4 @@
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 use sim::config::GameConfig;
@@ -193,6 +194,14 @@ type PanelDroneQuery<'w, 's> = Query<
     Without<HubState>,
 >;
 
+#[derive(SystemParam)]
+pub(crate) struct PanelWorldNodes<'w, 's> {
+    ores_q: Query<'w, 's, (&'static Transform, &'static OreDeposit)>,
+    scraps_q: Query<'w, 's, (&'static Transform, &'static ScrapHeap)>,
+    forests_q: Query<'w, 's, (&'static Transform, &'static ForestTile)>,
+    piles_q: Query<'w, 's, &'static ResourcePile>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_selection_panel(
     mut commands: Commands,
@@ -204,9 +213,7 @@ pub(crate) fn sync_selection_panel(
     mut body_q: Query<&mut Text, (With<SelectionBodyText>, Without<SelectionHeaderText>)>,
     actions_root_q: Query<(Entity, Option<&Children>), With<SelectionActionsRoot>>,
     hub_q: PanelHubQuery,
-    ores_q: Query<(&Transform, &OreDeposit)>,
-    scraps_q: Query<(&Transform, &ScrapHeap)>,
-    piles_q: Query<&ResourcePile>,
+    nodes: PanelWorldNodes,
     bldg_q: PanelBuildingQuery,
     site_q: PanelSiteQuery,
     drone_q: PanelDroneQuery,
@@ -227,13 +234,22 @@ pub(crate) fn sync_selection_panel(
     let hub_deploy_blocked = |sel_e: Entity, hpos: Vec2| -> bool {
         let snapped = snap_hub_to_grid(hpos, &cfg);
         let hub_half = hub_half_extents(&cfg);
-        let circle_obstacles = ores_q
+        let circle_obstacles = nodes
+            .ores_q
             .iter()
             .map(|(tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
             .chain(
-                scraps_q
+                nodes
+                    .scraps_q
                     .iter()
                     .map(|(tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+            )
+            .chain(
+                nodes
+                    .forests_q
+                    .iter()
+                    .filter(|(_, f)| f.remaining > 0.05)
+                    .map(|(tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
             );
         let box_obstacles = bldg_q
             .iter()
@@ -349,9 +365,11 @@ pub(crate) fn sync_selection_panel(
                     s ^= 0xF00D;
                 }
                 s
-            } else if ores_q.get(e).is_ok() {
+            } else if nodes.ores_q.get(e).is_ok() {
                 4000
-            } else if piles_q.get(e).is_ok() {
+            } else if nodes.forests_q.get(e).is_ok() {
+                4200
+            } else if nodes.piles_q.get(e).is_ok() {
                 4500
             } else {
                 0
@@ -1047,14 +1065,14 @@ pub(crate) fn sync_selection_panel(
     }
 
     // Ore Deposit
-    if let Ok((_, ore)) = ores_q.get(entity) {
+    if let Ok((_, ore)) = nodes.ores_q.get(entity) {
         let rem = sanitize_non_neg(ore.remaining);
         let pct = (rem / ore.max_ore.max(1.0) * 100.0).clamp(0.0, 100.0);
         header.0 = "Ore Deposit".into();
         let mut lines = format!("Tile Ore: {:.0}/{:.0} ({:.0}%)", rem, ore.max_ore, pct);
         if ore.patch_id != 0 {
             let (mut patch_rem, mut patch_max, mut tile_cnt) = (0.0_f32, 0.0_f32, 0usize);
-            for (_, o) in ores_q.iter() {
+            for (_, o) in nodes.ores_q.iter() {
                 if o.patch_id == ore.patch_id {
                     patch_rem += sanitize_non_neg(o.remaining);
                     patch_max += o.max_ore;
@@ -1073,7 +1091,7 @@ pub(crate) fn sync_selection_panel(
     }
 
     // Scrap Heap
-    if let Ok((_, scrap)) = scraps_q.get(entity) {
+    if let Ok((_, scrap)) = nodes.scraps_q.get(entity) {
         let rem = sanitize_non_neg(scrap.remaining);
         let pct = (rem / scrap.max_scrap.max(1.0) * 100.0).clamp(0.0, 100.0);
         header.0 = "Scrap Heap".into();
@@ -1083,7 +1101,7 @@ pub(crate) fn sync_selection_panel(
         );
         if scrap.patch_id != 0 {
             let (mut patch_rem, mut patch_max, mut tile_cnt) = (0.0_f32, 0.0_f32, 0usize);
-            for (_, s) in scraps_q.iter() {
+            for (_, s) in nodes.scraps_q.iter() {
                 if s.patch_id == scrap.patch_id {
                     patch_rem += sanitize_non_neg(s.remaining);
                     patch_max += s.max_scrap;
@@ -1101,8 +1119,34 @@ pub(crate) fn sync_selection_panel(
         return;
     }
 
+    // Forest Tile
+    if let Ok((_, forest)) = nodes.forests_q.get(entity) {
+        let rem = sanitize_non_neg(forest.remaining);
+        let pct = (rem / forest.max_wood.max(1.0) * 100.0).clamp(0.0, 100.0);
+        header.0 = "Forest".into();
+        let mut lines = format!("Tile Wood: {:.0}/{:.0} ({:.0}%)", rem, forest.max_wood, pct);
+        if forest.patch_id != 0 {
+            let (mut patch_rem, mut patch_max, mut tile_cnt) = (0.0_f32, 0.0_f32, 0usize);
+            for (_, f) in nodes.forests_q.iter() {
+                if f.patch_id == forest.patch_id {
+                    patch_rem += sanitize_non_neg(f.remaining);
+                    patch_max += f.max_wood;
+                    tile_cnt += 1;
+                }
+            }
+            if tile_cnt > 1 {
+                lines.push_str(&format!(
+                    "\nPatch Total ({} tiles): {:.0}/{:.0}",
+                    tile_cnt, patch_rem, patch_max
+                ));
+            }
+        }
+        body.0 = lines;
+        return;
+    }
+
     // Loose Jettisoned Resource Pile
-    if let Ok(pile) = piles_q.get(entity) {
+    if let Ok(pile) = nodes.piles_q.get(entity) {
         header.0 = "Resource Pile".into();
         body.0 = format!(
             "{}: {:.0}\nLoose cargo on ground.\nWorker-type units will pick this up once storage has space.",
@@ -1209,21 +1253,26 @@ pub(crate) fn sync_selection_panel(
         }
         if drone.kind == DroneKind::Miner || drone.kind == DroneKind::Harvester {
             if let Some(ma) = miner_assign {
-                if let Ok((_, ore)) = ores_q.get(ma.ore_deposit) {
+                if let Ok((_, ore)) = nodes.ores_q.get(ma.ore_deposit) {
                     lines.push_str(&format!(
                         "\nAssigned: Ore Deposit ({:.0} rem)",
                         ore.remaining
                     ));
-                } else if let Ok((_, scrap)) = scraps_q.get(ma.ore_deposit) {
+                } else if let Ok((_, scrap)) = nodes.scraps_q.get(ma.ore_deposit) {
                     lines.push_str(&format!(
                         "\nAssigned: Scrap Heap ({:.0} rem)",
                         scrap.remaining
+                    ));
+                } else if let Ok((_, forest)) = nodes.forests_q.get(ma.ore_deposit) {
+                    lines.push_str(&format!(
+                        "\nAssigned: Forest ({:.0} wood rem)",
+                        forest.remaining
                     ));
                 } else {
                     lines.push_str("\nAssigned: Node (Depleted)");
                 }
             } else if drone.kind == DroneKind::Harvester {
-                lines.push_str("\nAssigned: Auto (Nearest Scrap / Ore)");
+                lines.push_str("\nAssigned: Auto (Nearest Scrap / Ore / Forest)");
             } else {
                 lines.push_str("\nAssigned: Auto (Nearest Ore)");
             }
@@ -1279,9 +1328,9 @@ pub(crate) fn sync_selection_panel(
                     let picking = control.assigning_miner == Some(entity);
                     let lbl = if drone.kind == DroneKind::Harvester {
                         if picking {
-                            "Click Scrap/Ore..."
+                            "Click Scrap/Ore/Forest..."
                         } else {
-                            "Assign Scrap/Ore"
+                            "Assign Scrap/Ore/Forest"
                         }
                     } else if picking {
                         "Click Ore Deposit..."

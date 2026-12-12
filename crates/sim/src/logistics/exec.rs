@@ -12,13 +12,19 @@ pub type OreQuery<'w, 's> = Query<
     'w,
     's,
     (Entity, &'static Transform, &'static mut OreDeposit),
-    (Without<Drone>, Without<ScrapHeap>),
+    (Without<Drone>, Without<ScrapHeap>, Without<ForestTile>),
 >;
 pub type ScrapQuery<'w, 's> = Query<
     'w,
     's,
     (Entity, &'static Transform, &'static mut ScrapHeap),
-    (Without<Drone>, Without<OreDeposit>),
+    (Without<Drone>, Without<OreDeposit>, Without<ForestTile>),
+>;
+pub type ForestQuery<'w, 's> = Query<
+    'w,
+    's,
+    (Entity, &'static Transform, &'static mut ForestTile),
+    (Without<Drone>, Without<OreDeposit>, Without<ScrapHeap>),
 >;
 pub type PileQuery<'w, 's> = Query<
     'w,
@@ -35,6 +41,7 @@ pub type PileQuery<'w, 's> = Query<
         Without<ConstructionSite>,
         Without<OreDeposit>,
         Without<ScrapHeap>,
+        Without<ForestTile>,
     ),
 >;
 pub type SiteQuery<'w, 's> = Query<
@@ -222,6 +229,7 @@ pub fn execute_worker_behavior(
     nav_path: &mut NavPath,
     ore_q: &mut OreQuery,
     scrap_q: &mut ScrapQuery,
+    forest_q: &mut ForestQuery,
     piles_q: &mut PileQuery,
     sites_q: &mut SiteQuery,
     bldgs_q: &mut BuildingQuery,
@@ -454,7 +462,7 @@ pub fn execute_worker_behavior(
                 ctx,
                 dest_e,
                 ResourceKind::Ore,
-                BuildingKind::Smelter,
+                Some(BuildingKind::Smelter),
                 pos,
                 inv,
                 task,
@@ -503,7 +511,59 @@ pub fn execute_worker_behavior(
                 ctx,
                 dest_e,
                 ResourceKind::Scrap,
-                BuildingKind::RecyclingPlant,
+                Some(BuildingKind::RecyclingPlant),
+                pos,
+                inv,
+                task,
+                moved,
+                nav_path,
+                bldgs_q,
+            );
+        }
+        WorkerBehavior::HarvestingWood(forest_e) => {
+            if inv.free_space() <= 0.5 {
+                task.state = WorkerBehavior::Idle;
+            } else if let Ok((_, ftf, mut forest)) = forest_q.get_mut(forest_e) {
+                let fpos = ftf.translation.truncate();
+                if forest.remaining <= 0.05 {
+                    task.state = WorkerBehavior::Idle;
+                } else if pos.distance(fpos)
+                    > ctx.cfg.map.forest_tile_radius + ctx.stats.body_radius + 12.0
+                {
+                    *pos = move_toward(
+                        ctx.nav,
+                        nav_path,
+                        *pos,
+                        fpos,
+                        ctx.speed,
+                        ctx.dt,
+                        ctx.cfg,
+                        ctx.stats.body_radius,
+                    );
+                    moved.moved = true;
+                } else {
+                    let rate = if ctx.stats.wood_rate > 0.0 {
+                        ctx.stats.wood_rate
+                    } else {
+                        ctx.stats.scrap_rate
+                    };
+                    let harvested = (rate * ctx.dt).min(forest.remaining).min(inv.free_space());
+                    forest.remaining -= harvested;
+                    inv.add_unfiltered(ResourceKind::Wood, harvested);
+                    if inv.free_space() <= 0.5 || forest.remaining <= 0.05 {
+                        task.state = WorkerBehavior::Idle;
+                    }
+                }
+            } else {
+                task.state = WorkerBehavior::Idle;
+            }
+        }
+        WorkerBehavior::DepositingWood(dest_e) => {
+            exec_raw_deposit(
+                ctx,
+                dest_e,
+                ResourceKind::Wood,
+                None,
                 pos,
                 inv,
                 task,
@@ -667,7 +727,7 @@ fn exec_raw_deposit(
     ctx: &WorkerExecCtx,
     dest_e: Entity,
     res: ResourceKind,
-    unfiltered_kind: BuildingKind,
+    unfiltered_kind: Option<BuildingKind>,
     pos: &mut Vec2,
     inv: &mut Inventory,
     task: &mut WorkerTask,
@@ -700,7 +760,7 @@ fn exec_raw_deposit(
             moved.moved = true;
         } else {
             let step = inv.amount(res).min(ctx.xfer_budget);
-            let deposited = if dest_bldg.kind == unfiltered_kind {
+            let deposited = if unfiltered_kind == Some(dest_bldg.kind) {
                 dinv.add_unfiltered(res, step)
             } else {
                 dinv.add(res, step)
@@ -1696,6 +1756,7 @@ fn exec_deliver_battery_to_worker(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn apply_deferred_effects(
     effects: Vec<DeferredEffect>,
     cfg: &GameConfig,
@@ -1704,6 +1765,7 @@ pub fn apply_deferred_effects(
     combat_q: &mut CombatQuery,
     workers_q: &mut WorkerQuery,
     piles_q: &mut PileQuery,
+    forest_q: &ForestQuery,
 ) {
     let mut demolished_buildings: HashSet<Entity> = HashSet::new();
     let mut pending_new_piles: HashMap<((i32, i32), ResourceKind), f32> = HashMap::new();
@@ -1839,6 +1901,38 @@ pub fn apply_deferred_effects(
     for (pe, _, _, pile) in piles_q.iter() {
         if pile.amount <= 0.05 {
             commands.entity(pe).try_despawn();
+        }
+    }
+    for (fe, ftf, forest) in forest_q.iter() {
+        if forest.remaining <= 0.05 {
+            let fpos = ftf.translation.truncate();
+            let pid = forest.patch_id;
+            for (we, _, _, _, _, _, _, _, _, _, _, _, miner_assign, _, _) in workers_q.iter() {
+                if miner_assign.is_some_and(|a| a.ore_deposit == fe) {
+                    let next_in_patch = if pid != 0 {
+                        forest_q
+                            .iter()
+                            .filter(|(oe, _, of)| {
+                                *oe != fe && of.patch_id == pid && of.remaining > 0.05
+                            })
+                            .min_by(|(_, a, _), (_, b, _)| {
+                                fpos.distance(a.translation.truncate())
+                                    .total_cmp(&fpos.distance(b.translation.truncate()))
+                            })
+                            .map(|(oe, _, _)| oe)
+                    } else {
+                        None
+                    };
+                    if let Some(next_fe) = next_in_patch {
+                        commands.entity(we).try_insert(MinerAssignment {
+                            ore_deposit: next_fe,
+                        });
+                    } else {
+                        commands.entity(we).try_remove::<MinerAssignment>();
+                    }
+                }
+            }
+            commands.entity(fe).try_despawn();
         }
     }
 }

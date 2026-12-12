@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use crate::config::GameConfig;
 use crate::fog::FogOfWar;
 use crate::logistics::snapshot::{
-    BuildingSnap, ClaimSets, HubSnap, OreSnap, PileSnap, ScrapSnap, SiteSnap, UnitSnap,
+    BuildingSnap, ClaimSets, ForestSnap, HubSnap, OreSnap, PileSnap, ScrapSnap, SiteSnap, UnitSnap,
 };
 use crate::logistics::transport::{
     dest_free_space, evacuate_rejected_storage, find_best_delivery_dest, pick_worker_transport_job,
@@ -107,6 +107,7 @@ pub fn find_unoccupied_adjacent_tile(
     sites: &[SiteSnap],
     ores: &[OreSnap],
     scraps: &[ScrapSnap],
+    forests: &[ForestSnap],
     piles: &[PileSnap],
     cfg: &GameConfig,
 ) -> Option<((i32, i32), Vec2)> {
@@ -134,7 +135,8 @@ pub fn find_unoccupied_adjacent_tile(
                 let circles = ores
                     .iter()
                     .map(|o| (o.pos, cfg.map.ore_deposit_radius))
-                    .chain(scraps.iter().map(|s| (s.pos, cfg.map.scrap_heap_radius)));
+                    .chain(scraps.iter().map(|s| (s.pos, cfg.map.scrap_heap_radius)))
+                    .chain(forests.iter().map(|f| (f.pos, cfg.map.forest_tile_radius)));
                 let boxes = bldgs
                     .iter()
                     .map(|b| (b.pos, b.half_extents))
@@ -166,6 +168,7 @@ pub fn pick_self_removal_delivery(
     sites: &[SiteSnap],
     ores: &[OreSnap],
     scraps: &[ScrapSnap],
+    forests: &[ForestSnap],
     piles: &[PileSnap],
     cfg: &GameConfig,
 ) -> Option<WorkerBehavior> {
@@ -178,9 +181,9 @@ pub fn pick_self_removal_delivery(
             {
                 return Some(WorkerBehavior::TransportDeliver { dest, resource: rk });
             }
-            if let Some((cell, tile_pos)) =
-                find_unoccupied_adjacent_tile(pos, rk, bldgs, hubs, sites, ores, scraps, piles, cfg)
-            {
+            if let Some((cell, tile_pos)) = find_unoccupied_adjacent_tile(
+                pos, rk, bldgs, hubs, sites, ores, scraps, forests, piles, cfg,
+            ) {
                 return Some(WorkerBehavior::JettisoningCargo {
                     cell,
                     pos: tile_pos,
@@ -250,6 +253,7 @@ pub fn pick_worker_job(
     sites: &[SiteSnap],
     ores: &[OreSnap],
     scraps: &[ScrapSnap],
+    forests: &[ForestSnap],
     piles: &[PileSnap],
     units: &[UnitSnap],
     claims: &mut ClaimSets,
@@ -416,6 +420,7 @@ pub fn pick_worker_job(
             sites,
             scraps,
             ores,
+            forests,
             piles,
             fog,
             None,
@@ -506,7 +511,7 @@ pub fn pick_worker_job(
         }
     }
 
-    // 5. Harvest Scrap / Mine Ore
+    // 5. Harvest Scrap / Mine Ore / Gather Wood
     if allow_harv
         && let Some(job) = pick_harvester_job(
             faction,
@@ -517,6 +522,7 @@ pub fn pick_worker_job(
             sites,
             scraps,
             ores,
+            forests,
             piles,
             fog,
             None,
@@ -911,6 +917,7 @@ pub fn pick_harvester_job(
     sites: &[SiteSnap],
     scraps: &[ScrapSnap],
     ores: &[OreSnap],
+    forests: &[ForestSnap],
     piles: &[PileSnap],
     fog: &FogOfWar,
     assigned_node: Option<Entity>,
@@ -918,6 +925,7 @@ pub fn pick_harvester_job(
 ) -> Option<WorkerBehavior> {
     let carrying_scrap = inv.amount(ResourceKind::Scrap);
     let carrying_ore = inv.amount(ResourceKind::Ore);
+    let carrying_wood = inv.amount(ResourceKind::Wood);
 
     let scrap_dropoff = find_raw_dropoff(
         faction,
@@ -933,6 +941,17 @@ pub fn pick_harvester_job(
         ResourceKind::Ore,
         BuildingKind::Smelter,
     );
+    let wood_dropoff = bldgs
+        .iter()
+        .filter(|b| {
+            b.faction == faction
+                && !b.has_demo
+                && b.kind == BuildingKind::Warehouse
+                && b.accepts(ResourceKind::Wood)
+                && b.free_space_for(ResourceKind::Wood) >= 1.0
+        })
+        .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+        .map(|b| b.entity);
 
     if inv.free_space() <= 0.5 {
         if carrying_scrap > 0.1 {
@@ -941,16 +960,19 @@ pub fn pick_harvester_job(
         if carrying_ore > 0.1 {
             return ore_dropoff.map(WorkerBehavior::DepositingOre);
         }
+        if carrying_wood > 0.1 {
+            return wood_dropoff.map(WorkerBehavior::DepositingWood);
+        }
         return None;
     }
 
-    // Reclaim any loose ground Scrap/Ore piles first when unassigned
+    // Reclaim any loose ground Scrap/Ore/Wood piles first when unassigned
     if assigned_node.is_none()
         && let Some(job) = pick_resource_pile_job(
             faction,
             pos,
             inv,
-            ResourceMask::from_slice(&[ResourceKind::Scrap, ResourceKind::Ore]),
+            ResourceMask::from_slice(&[ResourceKind::Scrap, ResourceKind::Ore, ResourceKind::Wood]),
             bldgs,
             hubs,
             sites,
@@ -971,6 +993,11 @@ pub fn pick_harvester_job(
             {
                 return Some(WorkerBehavior::DepositingOre(d));
             }
+            if carrying_wood > 0.1
+                && let Some(d) = wood_dropoff
+            {
+                return Some(WorkerBehavior::DepositingWood(d));
+            }
             if scrap_dropoff.is_some() || (!require_dropoff && inv.free_space() > 0.5) {
                 return Some(WorkerBehavior::HarvestingScrap(s.entity));
             }
@@ -983,8 +1010,30 @@ pub fn pick_harvester_job(
             {
                 return Some(WorkerBehavior::DepositingScrap(d));
             }
+            if carrying_wood > 0.1
+                && let Some(d) = wood_dropoff
+            {
+                return Some(WorkerBehavior::DepositingWood(d));
+            }
             if ore_dropoff.is_some() || (!require_dropoff && inv.free_space() > 0.5) {
                 return Some(WorkerBehavior::Mining(o.entity));
+            }
+        } else if let Some(f) = forests
+            .iter()
+            .find(|f| f.entity == target && f.remaining > 0.05)
+        {
+            if carrying_scrap > 0.1
+                && let Some(d) = scrap_dropoff
+            {
+                return Some(WorkerBehavior::DepositingScrap(d));
+            }
+            if carrying_ore > 0.1
+                && let Some(d) = ore_dropoff
+            {
+                return Some(WorkerBehavior::DepositingOre(d));
+            }
+            if wood_dropoff.is_some() || (!require_dropoff && inv.free_space() > 0.5) {
+                return Some(WorkerBehavior::HarvestingWood(f.entity));
             }
         }
     } else {
@@ -996,12 +1045,21 @@ pub fn pick_harvester_job(
             .iter()
             .filter(|o| o.remaining > 0.05 && fog.is_revealed(faction, o.pos))
             .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
+        let nearest_forest = forests
+            .iter()
+            .filter(|f| f.remaining > 0.05 && fog.is_revealed(faction, f.pos))
+            .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
 
         if let Some(s) = nearest_scrap {
             if carrying_ore > 0.1
                 && let Some(d) = ore_dropoff
             {
                 return Some(WorkerBehavior::DepositingOre(d));
+            }
+            if carrying_wood > 0.1
+                && let Some(d) = wood_dropoff
+            {
+                return Some(WorkerBehavior::DepositingWood(d));
             }
             if scrap_dropoff.is_some() || (!require_dropoff && inv.free_space() > 0.5) {
                 return Some(WorkerBehavior::HarvestingScrap(s.entity));
@@ -1013,8 +1071,28 @@ pub fn pick_harvester_job(
             {
                 return Some(WorkerBehavior::DepositingScrap(d));
             }
+            if carrying_wood > 0.1
+                && let Some(d) = wood_dropoff
+            {
+                return Some(WorkerBehavior::DepositingWood(d));
+            }
             if ore_dropoff.is_some() || (!require_dropoff && inv.free_space() > 0.5) {
                 return Some(WorkerBehavior::Mining(o.entity));
+            }
+        }
+        if let Some(f) = nearest_forest {
+            if carrying_scrap > 0.1
+                && let Some(d) = scrap_dropoff
+            {
+                return Some(WorkerBehavior::DepositingScrap(d));
+            }
+            if carrying_ore > 0.1
+                && let Some(d) = ore_dropoff
+            {
+                return Some(WorkerBehavior::DepositingOre(d));
+            }
+            if wood_dropoff.is_some() || (!require_dropoff && inv.free_space() > 0.5) {
+                return Some(WorkerBehavior::HarvestingWood(f.entity));
             }
         }
     }
@@ -1024,6 +1102,9 @@ pub fn pick_harvester_job(
     }
     if carrying_ore > 0.1 {
         return ore_dropoff.map(WorkerBehavior::DepositingOre);
+    }
+    if carrying_wood > 0.1 {
+        return wood_dropoff.map(WorkerBehavior::DepositingWood);
     }
     None
 }

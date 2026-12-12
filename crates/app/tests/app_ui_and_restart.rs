@@ -1251,6 +1251,35 @@ fn hub_worker_only_factory_three_drone_categories_worker_focus_and_removal_marks
         texts.contains(&"Resource Pile".to_string()),
         "Selecting a ResourcePile should display 'Resource Pile' header"
     );
+
+    // 6. Procedural ForestTiles receive visual mesh/material via observer and display 'Forest' when selected
+    let forest_e = app
+        .world_mut()
+        .query_filtered::<Entity, With<sim::types::ForestTile>>()
+        .iter(app.world())
+        .next()
+        .expect("Procedural ForestTiles should exist on match startup");
+    assert!(
+        app.world().entity(forest_e).get::<Mesh2d>().is_some()
+            && app
+                .world()
+                .entity(forest_e)
+                .get::<MeshMaterial2d<ColorMaterial>>()
+                .is_some(),
+        "ForestTile must receive visual mesh & material via On<Add<ForestTile>> observer"
+    );
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(forest_e);
+    app.update();
+    let forest_texts: Vec<String> = app
+        .world_mut()
+        .query::<&Text>()
+        .iter(app.world())
+        .map(|t| t.0.clone())
+        .collect();
+    assert!(
+        forest_texts.contains(&"Forest".to_string()),
+        "Selecting a ForestTile should display 'Forest' header"
+    );
 }
 
 #[test]

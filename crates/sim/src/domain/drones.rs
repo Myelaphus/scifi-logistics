@@ -297,6 +297,8 @@ pub enum WorkerBehavior {
     DepositingOre(Entity),
     HarvestingScrap(Entity),
     DepositingScrap(Entity),
+    HarvestingWood(Entity),
+    DepositingWood(Entity),
     // Transport & Worker pickup/delivery
     TransportPickup {
         source: Entity,
