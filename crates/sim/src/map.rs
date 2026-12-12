@@ -867,16 +867,18 @@ pub fn compute_trench_line(start: Vec2, end: Vec2, cfg: &GameConfig) -> Vec<(Vec
 }
 
 /// Computes an orthogonal 4-connected grid segment from `from` to `to` (excluding `from`,
-/// including `to`), moving along the longer axis first for clean 90-degree corners.
-pub fn compute_transport_line_segment(from: (i32, i32), to: (i32, i32)) -> Vec<(i32, i32)> {
+/// including `to`), choosing horizontal-first if `horiz_first` is true else vertical-first.
+pub fn compute_transport_line_segment_oriented(
+    from: (i32, i32),
+    to: (i32, i32),
+    horiz_first: bool,
+) -> Vec<(i32, i32)> {
     let mut out = Vec::new();
-    let dx = to.0 - from.0;
-    let dy = to.1 - from.1;
     let mut x = from.0;
     let mut y = from.1;
-    let sx = dx.signum();
-    let sy = dy.signum();
-    if dx.abs() >= dy.abs() {
+    let sx = (to.0 - from.0).signum();
+    let sy = (to.1 - from.1).signum();
+    if horiz_first {
         while x != to.0 {
             x += sx;
             out.push((x, y));
@@ -896,6 +898,43 @@ pub fn compute_transport_line_segment(from: (i32, i32), to: (i32, i32)) -> Vec<(
         }
     }
     out
+}
+
+/// Computes an orthogonal 4-connected grid segment from `from` to `to` (excluding `from`,
+/// including `to`), moving along the longer axis first for clean 90-degree corners.
+pub fn compute_transport_line_segment(from: (i32, i32), to: (i32, i32)) -> Vec<(i32, i32)> {
+    let horiz_first = (to.0 - from.0).abs() >= (to.1 - from.1).abs();
+    compute_transport_line_segment_oriented(from, to, horiz_first)
+}
+
+pub type GridCell = (i32, i32);
+
+/// Computes the best orthogonal L-segment from `from` to `to` given a blocked-cell predicate:
+/// uses the default longer-axis-first bend unless it hits a blocked cell and the alternate
+/// bend is completely clear (e.g. bending left/right around a building at a line terminus).
+/// Returns `(segment_cells, optional_elbow_waypoint)` where `optional_elbow_waypoint` is `Some`
+/// when the alternate bend was chosen so callers locking waypoints preserve the exact clear bend.
+pub fn compute_best_transport_line_segment(
+    from: GridCell,
+    to: GridCell,
+    is_blocked: impl Fn(GridCell) -> bool,
+) -> (Vec<GridCell>, Option<GridCell>) {
+    let default_horiz = (to.0 - from.0).abs() >= (to.1 - from.1).abs();
+    let primary = compute_transport_line_segment_oriented(from, to, default_horiz);
+    if from.0 == to.0 || from.1 == to.1 || primary.iter().all(|&c| !is_blocked(c)) {
+        return (primary, None);
+    }
+    let alt_horiz = !default_horiz;
+    let alt = compute_transport_line_segment_oriented(from, to, alt_horiz);
+    if alt.iter().all(|&c| !is_blocked(c)) {
+        let elbow = if alt_horiz {
+            (to.0, from.1)
+        } else {
+            (from.0, to.1)
+        };
+        return (alt, Some(elbow));
+    }
+    (primary, None)
 }
 
 /// Expands a sequence of locked grid waypoints (plus an optional live cursor terminus)

@@ -38,6 +38,51 @@ pub enum RightMenu {
     Army,
 }
 
+/// Which endpoint of an existing Transport Line is being extended.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TransportLineExtendEnd {
+    Start,
+    End,
+}
+
+/// Start and End grid cells + orders for an existing Transport Line.
+#[derive(Clone, Copy, Debug)]
+pub struct TransportLineEndpoints {
+    pub min_order: usize,
+    pub start_cell: (i32, i32),
+    pub max_order: usize,
+    pub end_cell: (i32, i32),
+}
+
+impl TransportLineEndpoints {
+    pub fn from_tile(order: usize, cell: (i32, i32)) -> Self {
+        Self {
+            min_order: order,
+            start_cell: cell,
+            max_order: order,
+            end_cell: cell,
+        }
+    }
+
+    pub fn include(&mut self, order: usize, cell: (i32, i32)) {
+        if order < self.min_order {
+            self.min_order = order;
+            self.start_cell = cell;
+        }
+        if order > self.max_order {
+            self.max_order = order;
+            self.end_cell = cell;
+        }
+    }
+}
+
+/// Active extension state when adding new tiles onto an existing Transport Line.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct TransportLineExtend {
+    pub line_id: u64,
+    pub end: TransportLineExtendEnd,
+}
+
 /// Resource tracking what the player has selected and whether they are placing a building.
 #[derive(Resource, Default)]
 pub struct PlayerControl {
@@ -49,6 +94,8 @@ pub struct PlayerControl {
     pub trench_start: Option<Vec2>,
     /// Locked grid waypoints while drawing a multi-segment Transport Line.
     pub transport_line_points: Vec<(i32, i32)>,
+    /// When `Some`, drawn Transport Line tiles extend an existing line instead of creating a new one.
+    pub extending_transport_line: Option<TransportLineExtend>,
     /// If Some(transport_entity), the next left-click on a friendly Transport Line assigns that transport.
     pub assigning_transport: Option<Entity>,
     /// If Some(miner_entity), the next left-click on a revealed ore deposit assigns that miner.

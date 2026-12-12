@@ -7,12 +7,12 @@ use sim::map::{
 };
 use sim::types::*;
 
-use crate::PlayerControl;
 use crate::ui::hud::spawn_styled_button;
 use crate::ui::{
     SelectionActionsRoot, SelectionBodyText, SelectionHeaderText, SelectionUiTracker, UiAction,
     WorkerFocusKind,
 };
+use crate::{PlayerControl, TransportLineExtendEnd};
 
 /// Returns the configurable opt-in whitelist resource options for buildings that use
 /// the shared checkbox whitelist UI.
@@ -391,9 +391,24 @@ pub(crate) fn sync_selection_panel(
                     body.0 = "Left-click to start trench on grid.\nMove cursor to extend, then left-click to finalize.\nRight-click or Esc to cancel.".into();
                 }
             } else if kind == BuildingKind::TransportLine {
-                if control.transport_line_points.is_empty() {
+                if let Some(ext) = control.extending_transport_line {
+                    let end_lbl = match ext.end {
+                        TransportLineExtendEnd::End => "End",
+                        TransportLineExtendEnd::Start => "Start",
+                    };
+                    header.0 = format!("Extending Line #{} ({})", ext.line_id, end_lbl);
+                    let preview_end = control.cursor_world.map(|w| world_to_build_grid(w, &cfg));
+                    let all_cells =
+                        build_transport_line_cells(&control.transport_line_points, preview_end);
+                    let added = all_cells.len().saturating_sub(1);
+                    let cost = added as f32 * cfg.buildings.transport_line.metal_cost;
                     body.0 = format!(
-                        "Cost: {:.0} Metal / tile (powered rail)\nLeft-click to set start tile.\nRight-click or Esc to cancel.",
+                        "Extending from {}: +{} tiles ({:.0}m total)\nLMB elsewhere: lock waypoint | LMB terminus or Enter: build\nRight-click at any point to cancel.",
+                        end_lbl, added, cost
+                    );
+                } else if control.transport_line_points.is_empty() {
+                    body.0 = format!(
+                        "Cost: {:.0} Metal / tile\nLeft-click an empty tile to start a new line,\nor click an existing line's Start/End tile to extend it.\nRight-click or Esc to cancel.",
                         cfg.buildings.transport_line.metal_cost
                     );
                 } else {
@@ -911,6 +926,21 @@ pub(crate) fn sync_selection_panel(
                 if let Some(lt) = line_tile {
                     spawn_styled_button(
                         a,
+                        "Extend from End",
+                        UiAction::StartExtendTransportLine(lt.line_id, TransportLineExtendEnd::End),
+                        false,
+                    );
+                    spawn_styled_button(
+                        a,
+                        "Extend from Start",
+                        UiAction::StartExtendTransportLine(
+                            lt.line_id,
+                            TransportLineExtendEnd::Start,
+                        ),
+                        false,
+                    );
+                    spawn_styled_button(
+                        a,
                         "Reverse Direction",
                         UiAction::ReverseTransportLine(lt.line_id),
                         false,
@@ -984,6 +1014,26 @@ pub(crate) fn sync_selection_panel(
                     );
                 }
                 if let Some(lt) = line_tile {
+                    if !site.cancelled {
+                        spawn_styled_button(
+                            a,
+                            "Extend from End",
+                            UiAction::StartExtendTransportLine(
+                                lt.line_id,
+                                TransportLineExtendEnd::End,
+                            ),
+                            false,
+                        );
+                        spawn_styled_button(
+                            a,
+                            "Extend from Start",
+                            UiAction::StartExtendTransportLine(
+                                lt.line_id,
+                                TransportLineExtendEnd::Start,
+                            ),
+                            false,
+                        );
+                    }
                     spawn_styled_button(
                         a,
                         "Cancel Whole Line",

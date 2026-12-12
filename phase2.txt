@@ -43,4 +43,3 @@ combat front advancement controls
 
 
 be able to rotate building before queuing?
-buildings have 1 tile 'road' perimeter?

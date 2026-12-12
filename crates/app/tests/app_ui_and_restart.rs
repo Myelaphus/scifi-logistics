@@ -1252,3 +1252,156 @@ fn hub_worker_only_factory_three_drone_categories_worker_focus_and_removal_marks
         "Selecting a ResourcePile should display 'Resource Pile' header"
     );
 }
+
+#[test]
+fn transport_lines_can_be_extended_from_end_and_start_around_buildings() {
+    use scifi_logistics::{TransportLineExtend, TransportLineExtendEnd};
+    use sim::map::{
+        build_grid_to_world, spawn_completed_building, spawn_completed_transport_line_tile,
+    };
+    use sim::types::{ConstructionSite, TransportLineTile};
+
+    let mut app = build_app_headless();
+    app.update();
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let g = cfg.map.build_grid_size;
+
+    // Spawn a completed 3-tile Transport Line #1 running North: (-10, 6) -> (-10, 7) -> (-10, 8)
+    // terminating against the bottom face of a 2x2 Warehouse occupying cells (-10..-8, 9..11).
+    let wh_pos = Vec2::new(-9.0 * g, 10.0 * g);
+    let (tile0, tile1, tile2) = {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            wh_pos,
+        );
+        let t0 =
+            spawn_completed_transport_line_tile(&mut commands, &cfg, Faction::Blue, 1, 0, (-10, 6));
+        let t1 =
+            spawn_completed_transport_line_tile(&mut commands, &cfg, Faction::Blue, 1, 1, (-10, 7));
+        let t2 =
+            spawn_completed_transport_line_tile(&mut commands, &cfg, Faction::Blue, 1, 2, (-10, 8));
+        (t0, t1, t2)
+    };
+    app.world_mut().flush();
+
+    let click_world = |app: &mut App, cell: (i32, i32)| {
+        let wp = build_grid_to_world(cell.0, cell.1, &cfg);
+        app.world_mut().resource_mut::<PlayerControl>().cursor_world = Some(wp);
+        app.world_mut()
+            .resource_mut::<PlayerControl>()
+            .pointer_over_ui = false;
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear_just_pressed(MouseButton::Left);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        app.update();
+    };
+
+    // 1. Clicking middle tile (-10, 7) in TransportLine placement mode must NOT start extending
+    app.world_mut().resource_mut::<PlayerControl>().placing = Some(BuildingKind::TransportLine);
+    click_world(&mut app, (-10, 7));
+    assert!(
+        app.world()
+            .resource::<PlayerControl>()
+            .transport_line_points
+            .is_empty(),
+        "Middle tile of an existing Transport Line must not start an extension"
+    );
+
+    // 2. Clicking the End tile (-10, 8) enters End-extension mode on line #1,
+    //    then clicking diagonally left-and-up (-11, 10) bends left around the Warehouse!
+    click_world(&mut app, (-10, 8));
+    assert_eq!(
+        app.world()
+            .resource::<PlayerControl>()
+            .extending_transport_line,
+        Some(TransportLineExtend {
+            line_id: 1,
+            end: TransportLineExtendEnd::End,
+        })
+    );
+    click_world(&mut app, (-11, 10));
+    // Finalize by clicking terminus again
+    click_world(&mut app, (-11, 10));
+
+    // Verify 3 new sites queued on line #1 with orders 3, 4, 5 at (-11, 8), (-11, 9), (-11, 10)
+    let mut line1_sites: Vec<(usize, (i32, i32))> = app
+        .world_mut()
+        .query::<(&ConstructionSite, &TransportLineTile)>()
+        .iter(app.world())
+        .filter(|(_, lt)| lt.line_id == 1)
+        .map(|(_, lt)| (lt.order, lt.cell))
+        .collect();
+    line1_sites.sort_by_key(|&(ord, _)| ord);
+    assert_eq!(
+        line1_sites,
+        vec![(3, (-11, 8)), (4, (-11, 9)), (5, (-11, 10))],
+        "Extending from End should bend left around the Warehouse on the same line_id=1"
+    );
+
+    // 3. Select tile1 and click 'Extend from Start' button to extend 2 tiles right from (-10, 6)
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(tile1);
+    app.update();
+    click_button(&mut app, "Extend from Start");
+    assert_eq!(
+        app.world()
+            .resource::<PlayerControl>()
+            .extending_transport_line,
+        Some(TransportLineExtend {
+            line_id: 1,
+            end: TransportLineExtendEnd::Start,
+        })
+    );
+    click_world(&mut app, (-8, 6));
+    click_world(&mut app, (-8, 6));
+
+    // Collect ALL tiles (completed + sites) on line #1 and verify contiguous orders 0..=7
+    let mut all_tiles: Vec<(usize, (i32, i32))> = app
+        .world_mut()
+        .query::<&TransportLineTile>()
+        .iter(app.world())
+        .filter(|lt| lt.line_id == 1)
+        .map(|lt| (lt.order, lt.cell))
+        .collect();
+    all_tiles.sort_by_key(|&(ord, _)| ord);
+    assert_eq!(
+        all_tiles,
+        vec![
+            (0, (-8, 6)),
+            (1, (-9, 6)),
+            (2, (-10, 6)),
+            (3, (-10, 7)),
+            (4, (-10, 8)),
+            (5, (-11, 8)),
+            (6, (-11, 9)),
+            (7, (-11, 10)),
+        ],
+        "Extending from Start should shift existing orders up and prepend contiguous new Start tiles"
+    );
+    assert_eq!(
+        app.world()
+            .entity(tile0)
+            .get::<TransportLineTile>()
+            .unwrap()
+            .order,
+        2
+    );
+    assert_eq!(
+        app.world()
+            .entity(tile2)
+            .get::<TransportLineTile>()
+            .unwrap()
+            .order,
+        4
+    );
+}

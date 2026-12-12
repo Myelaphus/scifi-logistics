@@ -1,16 +1,19 @@
 use bevy::prelude::*;
+use std::collections::HashMap;
 
 use sim::config::GameConfig;
 use sim::fog::FogOfWar;
 use sim::map::{
-    build_grid_to_world, build_transport_line_cells, compute_transport_line_segment,
+    build_grid_to_world, build_transport_line_cells, compute_best_transport_line_segment,
     compute_trench_line, is_trench_cell_blocked, overlaps_box_footprint, snap_building_to_grid,
     snap_to_build_grid, spawn_construction_site, spawn_construction_site_with_rotation,
     spawn_transport_line_site, world_to_build_grid,
 };
 use sim::types::*;
 
-use crate::{PlayerControl, RightMenu};
+use crate::{
+    PlayerControl, RightMenu, TransportLineEndpoints, TransportLineExtend, TransportLineExtendEnd,
+};
 
 pub(crate) fn handle_hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
@@ -21,12 +24,14 @@ pub(crate) fn handle_hotkeys(
         if control.placing.is_some()
             || control.trench_start.is_some()
             || !control.transport_line_points.is_empty()
+            || control.extending_transport_line.is_some()
             || control.assigning_transport.is_some()
             || control.assigning_miner.is_some()
         {
             control.placing = None;
             control.trench_start = None;
             control.transport_line_points.clear();
+            control.extending_transport_line = None;
             control.assigning_transport = None;
             control.assigning_miner = None;
         } else {
@@ -79,6 +84,7 @@ pub(crate) fn handle_hotkeys(
             control.placing = Some(kind);
             control.trench_start = None;
             control.transport_line_points.clear();
+            control.extending_transport_line = None;
             control.assigning_transport = None;
             control.assigning_miner = None;
         }
@@ -109,8 +115,9 @@ type InputBuildingQuery<'w, 's> = Query<
         &'static Building,
         &'static Transform,
         &'static BodyRadius,
-        Option<&'static TransportLineTile>,
+        Option<&'static mut TransportLineTile>,
     ),
+    Without<ConstructionSite>,
 >;
 
 type InputSiteQuery<'w, 's> = Query<
@@ -122,8 +129,9 @@ type InputSiteQuery<'w, 's> = Query<
         &'static ConstructionSite,
         &'static Transform,
         &'static BodyRadius,
-        Option<&'static TransportLineTile>,
+        Option<&'static mut TransportLineTile>,
     ),
+    Without<Building>,
 >;
 
 #[allow(clippy::too_many_arguments)]
@@ -137,22 +145,24 @@ pub(crate) fn handle_world_mouse_input(
     mut queue_counter: ResMut<BuildQueueCounter>,
     mut line_counter: ResMut<TransportLineCounter>,
     mut hubs_q: Query<(Entity, &Faction, &Transform, &BodyRadius, &mut HubState), With<Drone>>,
-    bldgs_q: InputBuildingQuery,
-    sites_q: InputSiteQuery,
+    mut bldgs_q: InputBuildingQuery,
+    mut sites_q: InputSiteQuery,
     mut drones_q: InputDroneQuery,
     ores_q: Query<(Entity, &Transform, &BodyRadius), With<OreDeposit>>,
     scraps_q: Query<(Entity, &Transform, &BodyRadius), With<ScrapHeap>>,
     piles_q: Query<(Entity, &Transform, &BodyRadius), With<ResourcePile>>,
 ) {
-    // Interactive multi-waypoint Transport Line drawing controls:
-    // - Left-click once: designate start tile
-    // - Move mouse: previews orthogonal 1x1 path
+    // Interactive multi-waypoint Transport Line drawing & extension controls:
+    // - Left-click empty tile: designate start tile for a new line
+    // - Left-click Start or End tile of an existing friendly line: extend that line from that endpoint
+    // - Move mouse: previews orthogonal 1x1 path (bending cleanly around buildings when possible)
     // - Left-click elsewhere: locks in path to that cell and continues drawing
-    // - Left-click on terminus OR hit Enter: queues the entire line for construction
+    // - Left-click on terminus OR hit Enter: queues the new tiles for construction
     // - Right-click at any point: cancels the build
     if control.placing == Some(BuildingKind::TransportLine) {
         if mouse.just_pressed(MouseButton::Right) {
             control.transport_line_points.clear();
+            control.extending_transport_line = None;
             control.placing = None;
             return;
         }
@@ -184,6 +194,30 @@ pub(crate) fn handle_world_mouse_input(
                 }))
                 .collect();
 
+        // Collect Start/End cells & orders for every existing Blue Transport Line
+        let mut line_endpoints: HashMap<u64, TransportLineEndpoints> = HashMap::new();
+        for (_, f, _, _, _, tile) in bldgs_q.iter() {
+            if *f == Faction::Blue
+                && let Some(t) = tile
+            {
+                line_endpoints
+                    .entry(t.line_id)
+                    .and_modify(|e| e.include(t.order, t.cell))
+                    .or_insert_with(|| TransportLineEndpoints::from_tile(t.order, t.cell));
+            }
+        }
+        for (_, f, s, _, _, tile) in sites_q.iter() {
+            if *f == Faction::Blue
+                && !s.cancelled
+                && let Some(t) = tile
+            {
+                line_endpoints
+                    .entry(t.line_id)
+                    .and_modify(|e| e.include(t.order, t.cell))
+                    .or_insert_with(|| TransportLineEndpoints::from_tile(t.order, t.cell));
+            }
+        }
+
         let is_cell_blocked = |cell: (i32, i32)| -> bool {
             let pos = build_grid_to_world(cell.0, cell.1, &cfg);
             overlaps_box_footprint(
@@ -198,26 +232,88 @@ pub(crate) fn handle_world_mouse_input(
                              control: &mut PlayerControl,
                              commands: &mut Commands,
                              queue_counter: &mut BuildQueueCounter,
-                             line_counter: &mut TransportLineCounter| {
-            let cells: Vec<(i32, i32)> = build_transport_line_cells(points, None)
-                .into_iter()
-                .filter(|&c| !is_cell_blocked(c))
-                .collect();
-            if !cells.is_empty() {
-                let line_id = line_counter.next_line_id();
-                for (order, cell) in cells.into_iter().enumerate() {
-                    spawn_transport_line_site(
-                        commands,
-                        &cfg,
-                        queue_counter,
-                        Faction::Blue,
-                        line_id,
-                        order,
-                        cell,
-                    );
+                             line_counter: &mut TransportLineCounter,
+                             bldgs_q: &mut InputBuildingQuery,
+                             sites_q: &mut InputSiteQuery| {
+            if let Some(ext) = control.extending_transport_line {
+                let new_cells: Vec<(i32, i32)> = build_transport_line_cells(points, None)
+                    .into_iter()
+                    .skip(1)
+                    .filter(|&c| !is_cell_blocked(c))
+                    .collect();
+                if !new_cells.is_empty()
+                    && let Some(&ep) = line_endpoints.get(&ext.line_id)
+                {
+                    match ext.end {
+                        TransportLineExtendEnd::End => {
+                            for (i, cell) in new_cells.into_iter().enumerate() {
+                                spawn_transport_line_site(
+                                    commands,
+                                    &cfg,
+                                    queue_counter,
+                                    Faction::Blue,
+                                    ext.line_id,
+                                    ep.max_order + 1 + i,
+                                    cell,
+                                );
+                            }
+                        }
+                        TransportLineExtendEnd::Start => {
+                            let k = new_cells.len();
+                            for (_, f, _, _, _, tile) in bldgs_q.iter_mut() {
+                                if *f == Faction::Blue
+                                    && let Some(mut t) = tile
+                                    && t.line_id == ext.line_id
+                                {
+                                    t.order += k;
+                                }
+                            }
+                            for (_, f, _, _, _, tile) in sites_q.iter_mut() {
+                                if *f == Faction::Blue
+                                    && let Some(mut t) = tile
+                                    && t.line_id == ext.line_id
+                                {
+                                    t.order += k;
+                                }
+                            }
+                            // Queue outward from old Start (order k-1) to new Start (order 0)
+                            // so FIFO construction keeps the completed line contiguous.
+                            for (i, cell) in new_cells.into_iter().enumerate() {
+                                spawn_transport_line_site(
+                                    commands,
+                                    &cfg,
+                                    queue_counter,
+                                    Faction::Blue,
+                                    ext.line_id,
+                                    k - 1 - i,
+                                    cell,
+                                );
+                            }
+                        }
+                    }
+                }
+            } else {
+                let cells: Vec<(i32, i32)> = build_transport_line_cells(points, None)
+                    .into_iter()
+                    .filter(|&c| !is_cell_blocked(c))
+                    .collect();
+                if !cells.is_empty() {
+                    let line_id = line_counter.next_line_id();
+                    for (order, cell) in cells.into_iter().enumerate() {
+                        spawn_transport_line_site(
+                            commands,
+                            &cfg,
+                            queue_counter,
+                            Faction::Blue,
+                            line_id,
+                            order,
+                            cell,
+                        );
+                    }
                 }
             }
             control.transport_line_points.clear();
+            control.extending_transport_line = None;
             let keep_placing =
                 keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
             if !keep_placing {
@@ -235,6 +331,8 @@ pub(crate) fn handle_world_mouse_input(
                 &mut commands,
                 &mut queue_counter,
                 &mut line_counter,
+                &mut bldgs_q,
+                &mut sites_q,
             );
             return;
         }
@@ -249,7 +347,27 @@ pub(crate) fn handle_world_mouse_input(
         if mouse.just_pressed(MouseButton::Left) {
             let clicked_cell = world_to_build_grid(wpos, &cfg);
             if control.transport_line_points.is_empty() {
-                if !is_cell_blocked(clicked_cell) {
+                // Clicking either endpoint of an existing friendly line starts extending it
+                let endpoint_match = line_endpoints.iter().find_map(|(&lid, ep)| {
+                    if clicked_cell == ep.end_cell {
+                        Some(TransportLineExtend {
+                            line_id: lid,
+                            end: TransportLineExtendEnd::End,
+                        })
+                    } else if clicked_cell == ep.start_cell {
+                        Some(TransportLineExtend {
+                            line_id: lid,
+                            end: TransportLineExtendEnd::Start,
+                        })
+                    } else {
+                        None
+                    }
+                });
+                if let Some(ext) = endpoint_match {
+                    control.extending_transport_line = Some(ext);
+                    control.transport_line_points.push(clicked_cell);
+                } else if !is_cell_blocked(clicked_cell) {
+                    control.extending_transport_line = None;
                     control.transport_line_points.push(clicked_cell);
                 }
             } else if control.transport_line_points.last() == Some(&clicked_cell) {
@@ -260,10 +378,16 @@ pub(crate) fn handle_world_mouse_input(
                     &mut commands,
                     &mut queue_counter,
                     &mut line_counter,
+                    &mut bldgs_q,
+                    &mut sites_q,
                 );
             } else if let Some(&last) = control.transport_line_points.last() {
-                let seg = compute_transport_line_segment(last, clicked_cell);
+                let (seg, elbow_opt) =
+                    compute_best_transport_line_segment(last, clicked_cell, is_cell_blocked);
                 if !seg.is_empty() && seg.iter().all(|&c| !is_cell_blocked(c)) {
+                    if let Some(elbow) = elbow_opt {
+                        control.transport_line_points.push(elbow);
+                    }
                     control.transport_line_points.push(clicked_cell);
                 }
             }

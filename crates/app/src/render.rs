@@ -4,15 +4,15 @@ use std::collections::{HashMap, HashSet};
 use sim::config::GameConfig;
 use sim::fog::FogOfWar;
 use sim::map::{
-    build_grid_to_world, build_transport_line_cells, compute_transport_line_segment,
+    build_grid_to_world, build_transport_line_cells, compute_best_transport_line_segment,
     compute_trench_line, is_trench_cell_blocked, overlaps_box_footprint, snap_building_to_grid,
     snap_to_build_grid, world_to_build_grid,
 };
 use sim::territory::TerritoryState;
 use sim::types::*;
 
-use crate::PlayerControl;
 use crate::visuals::FactionColors;
+use crate::{PlayerControl, TransportLineEndpoints, TransportLineExtendEnd};
 
 pub struct RenderOverlayPlugin;
 
@@ -1003,10 +1003,41 @@ fn draw_world_overlays(
                 )
             };
 
+            // Collect existing Blue Transport Line endpoints so hovering one highlights it as extendable
+            let mut line_endpoints: HashMap<u64, TransportLineEndpoints> = HashMap::new();
+            for (_, f, _, _, _, _, _, _, _, _, _, tile) in bldgs_q.iter() {
+                if *f == Faction::Blue
+                    && let Some(t) = tile
+                {
+                    line_endpoints
+                        .entry(t.line_id)
+                        .and_modify(|e| e.include(t.order, t.cell))
+                        .or_insert_with(|| TransportLineEndpoints::from_tile(t.order, t.cell));
+                }
+            }
+            for (_, f, _, _, s, tile) in sites_q.iter() {
+                if *f == Faction::Blue
+                    && !s.cancelled
+                    && let Some(t) = tile
+                {
+                    line_endpoints
+                        .entry(t.line_id)
+                        .and_modify(|e| e.include(t.order, t.cell))
+                        .or_insert_with(|| TransportLineEndpoints::from_tile(t.order, t.cell));
+                }
+            }
+            let is_extendable_endpoint = |cell: (i32, i32)| -> bool {
+                line_endpoints
+                    .values()
+                    .any(|ep| cell == ep.start_cell || cell == ep.end_cell)
+            };
+
             let cursor_cell = (cgx, cgy);
+            let extending = control.extending_transport_line;
+            let reverse_arrows = extending.is_some_and(|e| e.end == TransportLineExtendEnd::Start);
             let locked_cells = build_transport_line_cells(&control.transport_line_points, None);
             let live_cells = if let Some(&last) = control.transport_line_points.last() {
-                compute_transport_line_segment(last, cursor_cell)
+                compute_best_transport_line_segment(last, cursor_cell, is_blocked).0
             } else {
                 vec![cursor_cell]
             };
@@ -1014,7 +1045,10 @@ fn draw_world_overlays(
             // Draw locked tiles + centerline
             for (idx, &cell) in locked_cells.iter().enumerate() {
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
-                let col = if is_blocked(cell) {
+                let is_extend_anchor = idx == 0 && extending.is_some();
+                let col = if is_extend_anchor {
+                    Color::srgba(1.0, 0.90, 0.32, 0.95)
+                } else if is_blocked(cell) {
                     Color::srgba(1.0, 0.25, 0.22, 0.95)
                 } else {
                     Color::srgba(0.32, 0.95, 0.85, 0.95)
@@ -1024,7 +1058,8 @@ fn draw_world_overlays(
                     let prev_p =
                         build_grid_to_world(locked_cells[idx - 1].0, locked_cells[idx - 1].1, &cfg);
                     gizmos.line_2d(prev_p, p, col);
-                    let dir = (p - prev_p).normalize_or_zero();
+                    let raw_dir = (p - prev_p).normalize_or_zero();
+                    let dir = if reverse_arrows { -raw_dir } else { raw_dir };
                     let perp = Vec2::new(-dir.y, dir.x);
                     let mid = (prev_p + p) * 0.5;
                     gizmos.line_2d(mid - dir * 3.0 + perp * 4.5, mid + dir * 5.0, col);
@@ -1047,8 +1082,12 @@ fn draw_world_overlays(
                 .map(|&(x, y)| build_grid_to_world(x, y, &cfg));
             for cell in live_cells {
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
-                let blocked = is_blocked(cell);
-                let col = if blocked {
+                let hover_extend =
+                    control.transport_line_points.is_empty() && is_extendable_endpoint(cell);
+                let blocked = !hover_extend && is_blocked(cell);
+                let col = if hover_extend {
+                    Color::srgba(1.0, 0.90, 0.32, 0.95)
+                } else if blocked {
                     Color::srgba(1.0, 0.25, 0.22, 0.95)
                 } else {
                     Color::srgba(0.45, 0.95, 0.55, 0.80)
@@ -1056,7 +1095,8 @@ fn draw_world_overlays(
                 gizmos.rect_2d(Isometry2d::from_translation(p), Vec2::splat(g - 4.0), col);
                 if let Some(pp) = prev_live {
                     gizmos.line_2d(pp, p, col);
-                    let dir = (p - pp).normalize_or_zero();
+                    let raw_dir = (p - pp).normalize_or_zero();
+                    let dir = if reverse_arrows { -raw_dir } else { raw_dir };
                     let perp = Vec2::new(-dir.y, dir.x);
                     let mid = (pp + p) * 0.5;
                     gizmos.line_2d(mid - dir * 3.0 + perp * 4.5, mid + dir * 5.0, col);

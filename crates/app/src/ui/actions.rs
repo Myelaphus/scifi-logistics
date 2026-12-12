@@ -8,10 +8,10 @@ use sim::map::{overlaps_box_footprint, snap_hub_to_grid};
 use sim::territory::TerritoryState;
 use sim::types::*;
 
-use crate::PlayerControl;
 use crate::ui::{
     PendingUiActions, RightMenuUiTracker, SelectionUiTracker, UiAction, WorkerFocusKind,
 };
+use crate::{PlayerControl, TransportLineExtend, TransportLineExtendEnd};
 
 #[derive(SystemParam)]
 pub(crate) struct UiWorldState<'w> {
@@ -118,12 +118,14 @@ pub(crate) fn process_pending_ui_actions(
                 state.control.assigning_miner = None;
                 state.control.trench_start = None;
                 state.control.transport_line_points.clear();
+                state.control.extending_transport_line = None;
                 state.control.placing = Some(kind);
             }
             UiAction::CancelPlacement => {
                 state.control.placing = None;
                 state.control.trench_start = None;
                 state.control.transport_line_points.clear();
+                state.control.extending_transport_line = None;
                 state.control.assigning_transport = None;
                 state.control.assigning_miner = None;
             }
@@ -345,6 +347,7 @@ pub(crate) fn process_pending_ui_actions(
                     state.control.placing = None;
                     state.control.trench_start = None;
                     state.control.transport_line_points.clear();
+                    state.control.extending_transport_line = None;
                     state.control.assigning_miner = None;
                     state.control.assigning_transport = Some(sel);
                 }
@@ -437,6 +440,47 @@ pub(crate) fn process_pending_ui_actions(
                     }
                 }
             }
+            UiAction::StartExtendTransportLine(line_id, end) => {
+                let mut best: Option<(usize, (i32, i32))> = None;
+                let mut consider = |t: &TransportLineTile| {
+                    if t.line_id != line_id {
+                        return;
+                    }
+                    let better = match (best, end) {
+                        (None, _) => true,
+                        (Some((ord, _)), TransportLineExtendEnd::Start) => t.order < ord,
+                        (Some((ord, _)), TransportLineExtendEnd::End) => t.order > ord,
+                    };
+                    if better {
+                        best = Some((t.order, t.cell));
+                    }
+                };
+                for (_, f, _, _, _, tile) in queries.bldgs_q.iter() {
+                    if *f == Faction::Blue
+                        && let Some(t) = tile
+                    {
+                        consider(t);
+                    }
+                }
+                for (_, f, _, _, s, tile) in queries.sites_q.iter() {
+                    if *f == Faction::Blue
+                        && !s.cancelled
+                        && let Some(t) = tile
+                    {
+                        consider(t);
+                    }
+                }
+                if let Some((_, anchor_cell)) = best {
+                    state.control.selected = None;
+                    state.control.assigning_transport = None;
+                    state.control.assigning_miner = None;
+                    state.control.trench_start = None;
+                    state.control.placing = Some(BuildingKind::TransportLine);
+                    state.control.extending_transport_line =
+                        Some(TransportLineExtend { line_id, end });
+                    state.control.transport_line_points = vec![anchor_cell];
+                }
+            }
             UiAction::DemolishTransportLine(line_id) => {
                 for (be, f, _, _, _, tile) in queries.bldgs_q.iter() {
                     if *f == Faction::Blue && tile.is_some_and(|t| t.line_id == line_id) {
@@ -463,6 +507,7 @@ pub(crate) fn process_pending_ui_actions(
                     state.control.placing = None;
                     state.control.trench_start = None;
                     state.control.transport_line_points.clear();
+                    state.control.extending_transport_line = None;
                     state.control.assigning_transport = None;
                     state.control.assigning_miner = Some(sel);
                 }

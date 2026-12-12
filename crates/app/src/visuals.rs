@@ -341,6 +341,7 @@ fn on_match_reset_visuals(
     control.placing = None;
     control.trench_start = None;
     control.transport_line_points.clear();
+    control.extending_transport_line = None;
     control.assigning_transport = None;
     control.assigning_miner = None;
 

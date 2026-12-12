@@ -9,7 +9,7 @@ use sim::core::MatchResetWorld;
 pub use sim::core::{MatchClock, MatchRestartRequest};
 use sim::types::*;
 
-use crate::RightMenu;
+use crate::{RightMenu, TransportLineExtendEnd};
 
 pub struct UiPlugin;
 
@@ -120,6 +120,7 @@ pub(crate) enum UiAction {
     ClearTransportAssignment,
     UnassignTransportLine(u64),
     ReverseTransportLine(u64),
+    StartExtendTransportLine(u64, TransportLineExtendEnd),
     DemolishTransportLine(u64),
     StartAssignMiner,
     ClearMinerAssignment,
