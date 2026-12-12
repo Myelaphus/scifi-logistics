@@ -50,9 +50,25 @@ pub fn spawn_initial_match_entities(
     let blue_start = snap_hub_to_grid(Vec2::new(-start_x, 0.0), cfg);
     let red_start = snap_hub_to_grid(Vec2::new(start_x, 0.0), cfg);
 
-    // Spawn both Hubs already deployed in Building mode, snapped to the build grid
+    // Spawn both Hubs already deployed in Building mode, snapped to the build grid,
+    // plus each player's starting Worker Drone beside their Hub.
     spawn_drone(commands, cfg, Faction::Blue, DroneKind::Hub, blue_start);
     spawn_drone(commands, cfg, Faction::Red, DroneKind::Hub, red_start);
+    let hub_half = hub_half_extents(cfg);
+    spawn_drone(
+        commands,
+        cfg,
+        Faction::Blue,
+        DroneKind::Worker,
+        blue_start + Vec2::new(hub_half.x + 28.0, 0.0),
+    );
+    spawn_drone(
+        commands,
+        cfg,
+        Faction::Red,
+        DroneKind::Worker,
+        red_start + Vec2::new(-(hub_half.x + 28.0), 0.0),
+    );
 
     // Guaranteed starting scrap patch within each Hub's initial vision radius
     let mut patch_centers: Vec<Vec2> = Vec::new();
@@ -361,6 +377,25 @@ pub fn spawn_scrap_heap_in_patch(
         .id()
 }
 
+pub fn spawn_resource_pile(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    kind: ResourceKind,
+    amount: f32,
+    cell: (i32, i32),
+) -> Entity {
+    let pos = build_grid_to_world(cell.0, cell.1, cfg);
+    let r = cfg.map.build_grid_size * 0.34;
+    commands
+        .spawn((
+            MatchEntity,
+            ResourcePile { kind, amount, cell },
+            BodyRadius(r),
+            Transform::from_xyz(pos.x, pos.y, 1.2).with_scale(Vec3::splat(r)),
+        ))
+        .id()
+}
+
 pub fn spawn_ore_deposit(
     commands: &mut Commands,
     cfg: &GameConfig,
@@ -419,12 +454,22 @@ pub fn spawn_drone(
         };
         supply_inv.set_allowed_slice(&ResourceKind::ACTIVE_SUPPLY_TYPES);
         supply_inv
+    } else if kind == DroneKind::Hub && stats.battery_pack_capacity > 0.0 {
+        Inventory::new_with_dedicated(
+            stats.storage_capacity,
+            &[(ResourceKind::BatteryPack, stats.battery_pack_capacity)],
+        )
     } else {
         Inventory::new(stats.storage_capacity)
     };
     if kind == DroneKind::Hub {
         inv.add_unfiltered(ResourceKind::Metal, stats.starting_metal);
-        inv.add_unfiltered(ResourceKind::LightAmmo, stats.starting_light_ammo);
+        if stats.starting_battery_packs > 0.0 {
+            inv.add_unfiltered(ResourceKind::BatteryPack, stats.starting_battery_packs);
+        }
+        if stats.starting_light_ammo > 0.0 {
+            inv.add_unfiltered(ResourceKind::LightAmmo, stats.starting_light_ammo);
+        }
     }
 
     let (spawn_pos, body_radius, scale) = if kind == DroneKind::Hub {
@@ -460,6 +505,8 @@ pub fn spawn_drone(
         ));
     } else if kind.is_combat() {
         entity_cmd.insert(CombatUnit::new(kind, stats.storage_capacity));
+    } else if kind == DroneKind::Worker {
+        entity_cmd.insert((WorkerTask::default(), WorkerFocus::default()));
     } else {
         entity_cmd.insert(WorkerTask::default());
     }

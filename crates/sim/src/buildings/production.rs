@@ -96,6 +96,7 @@ pub fn update_recycling_plants(
     let outputs = [
         RecipeOutput::per_unit_chance(ResourceKind::ScrapMetal, units, stats.scrap_metal_chance),
         RecipeOutput::per_unit_chance(ResourceKind::BatteryPack, units, stats.battery_pack_chance),
+        RecipeOutput::per_unit_chance(ResourceKind::LightAmmo, units, stats.light_ammo_chance),
     ];
     let recipe = ProductionRecipe {
         inputs: &inputs,

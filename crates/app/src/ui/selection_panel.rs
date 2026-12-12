@@ -11,6 +11,7 @@ use crate::PlayerControl;
 use crate::ui::hud::spawn_styled_button;
 use crate::ui::{
     SelectionActionsRoot, SelectionBodyText, SelectionHeaderText, SelectionUiTracker, UiAction,
+    WorkerFocusKind,
 };
 
 /// Returns the configurable opt-in whitelist resource options for buildings that use
@@ -75,6 +76,57 @@ fn spawn_whitelist_controls(
     }
 }
 
+fn removal_marks_ui_signature(inv: &Inventory) -> u64 {
+    let mut present_bits = 0u64;
+    let mut marked_bits = 0u64;
+    for (i, &rk) in ResourceKind::ALL.iter().enumerate() {
+        if inv.amount(rk) > 0.05 {
+            present_bits |= 1u64 << i;
+        }
+        if inv.is_marked_for_removal(rk) {
+            marked_bits |= 1u64 << i;
+        }
+    }
+    present_bits ^ (marked_bits << 16)
+}
+
+fn spawn_removal_mark_controls(parent: &mut ChildSpawnerCommands, inv: &Inventory) {
+    let items: Vec<ResourceKind> = ResourceKind::ALL
+        .into_iter()
+        .filter(|&rk| inv.amount(rk) > 0.05 || inv.is_marked_for_removal(rk))
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    parent.spawn((
+        Node {
+            width: Val::Percent(100.0),
+            margin: UiRect::top(Val::Px(4.0)),
+            ..default()
+        },
+        Text::new("Mark for Removal:".to_string()),
+        TextFont {
+            font_size: FontSize::Px(11.5),
+            ..default()
+        },
+        TextColor(Color::srgb(1.0, 0.58, 0.42)),
+    ));
+    for rk in items {
+        let marked = inv.is_marked_for_removal(rk);
+        let lbl = if marked {
+            format!("[x] Remove {}", rk.label())
+        } else {
+            format!("Remove {}", rk.label())
+        };
+        spawn_styled_button(
+            parent,
+            &lbl,
+            UiAction::ToggleInventoryRemovalMark(rk),
+            marked,
+        );
+    }
+}
+
 type PanelHubQuery<'w, 's> = Query<
     'w,
     's,
@@ -136,6 +188,7 @@ type PanelDroneQuery<'w, 's> = Query<
         Option<&'static WorkerTask>,
         Option<&'static TransportAssignment>,
         Option<&'static MinerAssignment>,
+        Option<&'static WorkerFocus>,
     ),
     Without<HubState>,
 >;
@@ -153,6 +206,7 @@ pub(crate) fn sync_selection_panel(
     hub_q: PanelHubQuery,
     ores_q: Query<(&Transform, &OreDeposit)>,
     scraps_q: Query<(&Transform, &ScrapHeap)>,
+    piles_q: Query<&ResourcePile>,
     bldg_q: PanelBuildingQuery,
     site_q: PanelSiteQuery,
     drone_q: PanelDroneQuery,
@@ -216,7 +270,7 @@ pub(crate) fn sync_selection_panel(
             {
                 let mut s = 1000 + b.kind as u64;
                 if let Some(lt) = line_tile {
-                    let has_drone = drone_q.iter().any(|(df, _, _, _, _, _, _, a, _)| {
+                    let has_drone = drone_q.iter().any(|(df, _, _, _, _, _, _, a, _, _)| {
                         *df == Faction::Blue && a.is_some_and(|asgn| asgn.line_id == lt.line_id)
                     });
                     s = s.wrapping_mul(31) ^ (lt.line_id << 1) ^ (has_drone as u64);
@@ -252,10 +306,12 @@ pub(crate) fn sync_selection_panel(
                 if bp.is_some_and(|p| p.0) {
                     s ^= 0xBEEF;
                 }
+                s = s.wrapping_mul(31) ^ removal_marks_ui_signature(inv);
                 s
             } else if let Ok((_, _, _, s, line_tile)) = site_q.get(e) {
                 (2000 + line_tile.map(|t| t.line_id).unwrap_or(0)) ^ ((s.cancelled as u64) << 32)
-            } else if let Ok((_, d, _, _, inv, c, _, assign, miner_assign)) = drone_q.get(e) {
+            } else if let Ok((_, d, _, _, inv, c, _, assign, miner_assign, wfocus)) = drone_q.get(e)
+            {
                 let mut s = 3000 + d.kind as u64;
                 if d.kind == DroneKind::Transport {
                     s = s.wrapping_mul(31)
@@ -267,6 +323,15 @@ pub(crate) fn sync_selection_panel(
                         .enumerate()
                         .fold(0u64, |acc, (i, r)| acc | ((inv.accepts(*r) as u64) << i));
                     s = s.wrapping_mul(31) ^ mask;
+                }
+                if let Some(wf) = wfocus {
+                    let fbits = (wf.harvest as u64)
+                        | ((wf.transport as u64) << 1)
+                        | ((wf.construction as u64) << 2);
+                    s = s.wrapping_mul(31) ^ (fbits << 24);
+                }
+                if d.kind.is_worker_class() {
+                    s = s.wrapping_mul(31) ^ removal_marks_ui_signature(inv);
                 }
                 if let Some(cu) = c {
                     s = s.wrapping_mul(31) ^ (cu.continuous_fire as u64);
@@ -286,6 +351,8 @@ pub(crate) fn sync_selection_panel(
                 s
             } else if ores_q.get(e).is_ok() {
                 4000
+            } else if piles_q.get(e).is_ok() {
+                4500
             } else {
                 0
             }
@@ -369,17 +436,23 @@ pub(crate) fn sync_selection_panel(
         };
         header.0 = format!("Hub Drone ({})", mode_str);
         let mut lines = format!(
-            "HP: {:.0}/{:.0} ({})\nPower: {:.0}/{:.0}\nMetal: {:.0} | Light Ammo: {:.0}\nStorage: {:.0}/{:.0}",
+            "HP: {:.0}/{:.0} ({})\nPower: {:.0}/{:.0}\nMetal: {:.0}/{:.0}\nBattery Packs: {:.0}/{:.0}",
             health.current,
             health.max,
             health.tier(&cfg.health).label(),
             power.current,
             power.max,
             inv.amount(ResourceKind::Metal),
-            inv.amount(ResourceKind::LightAmmo),
-            inv.total(),
-            inv.capacity,
+            inv.general_capacity(),
+            inv.amount(ResourceKind::BatteryPack),
+            inv.dedicated_capacity(ResourceKind::BatteryPack),
         );
+        if inv.amount(ResourceKind::LightAmmo) > 0.1 {
+            lines.push_str(&format!(
+                " | Light Ammo: {:.0}",
+                inv.amount(ResourceKind::LightAmmo)
+            ));
+        }
         if deploy_blocked {
             lines.push_str("\nCannot deploy: Area obstructed");
         }
@@ -417,8 +490,17 @@ pub(crate) fn sync_selection_panel(
                     }
                     HubMode::Building => {
                         for &dk in &DroneKind::HUB_BUILDABLE {
-                            let cost = dk.stats(&cfg).metal_cost as i32;
-                            let lbl = format!("+ {} ({}m)", dk.label(), cost);
+                            let dstats = dk.stats(&cfg);
+                            let lbl = if dstats.battery_pack_cost > 0.0 {
+                                format!(
+                                    "+ {} ({}m+{}b)",
+                                    dk.label(),
+                                    dstats.metal_cost as i32,
+                                    dstats.battery_pack_cost as i32
+                                )
+                            } else {
+                                format!("+ {} ({}m)", dk.label(), dstats.metal_cost as i32)
+                            };
                             spawn_styled_button(a, &lbl, UiAction::QueueHubDrone(dk), false);
                         }
                         if !hub.build_queue.is_empty() {
@@ -639,7 +721,7 @@ pub(crate) fn sync_selection_panel(
             ));
         }
         let assigned_line_drone = line_tile.is_some_and(|lt| {
-            drone_q.iter().any(|(df, _, _, _, _, _, _, a, _)| {
+            drone_q.iter().any(|(df, _, _, _, _, _, _, a, _, _)| {
                 *df == Faction::Blue && a.is_some_and(|asgn| asgn.line_id == lt.line_id)
             })
         });
@@ -711,43 +793,61 @@ pub(crate) fn sync_selection_panel(
                             ));
                         };
 
-                    // Section 1: Drones
-                    spawn_section_hdr(a, "Drones:", Color::srgb(0.62, 0.84, 1.0));
-                    for &dk in &DroneKind::FACTORY_BUILDABLE {
-                        let dstats = dk.stats(&cfg);
-                        let lbl = if dstats.armor_plate_cost > 0.0 && dstats.battery_pack_cost > 0.0
-                        {
-                            format!(
-                                "{} ({}m+{}p+{}b)",
-                                dk.label(),
-                                dstats.metal_cost as i32,
-                                dstats.armor_plate_cost as i32,
-                                dstats.battery_pack_cost as i32
-                            )
-                        } else if dstats.armor_plate_cost > 0.0 {
-                            format!(
-                                "{} ({}m+{}p)",
-                                dk.label(),
-                                dstats.metal_cost as i32,
-                                dstats.armor_plate_cost as i32
-                            )
-                        } else if dstats.battery_pack_cost > 0.0 {
-                            format!(
-                                "{} ({}m+{}b)",
-                                dk.label(),
-                                dstats.metal_cost as i32,
-                                dstats.battery_pack_cost as i32
-                            )
-                        } else {
-                            format!("{} ({}m)", dk.label(), dstats.metal_cost as i32)
+                    let spawn_drone_recipe_btn =
+                        |parent: &mut ChildSpawnerCommands, dk: DroneKind| {
+                            let dstats = dk.stats(&cfg);
+                            let lbl = if dstats.armor_plate_cost > 0.0
+                                && dstats.battery_pack_cost > 0.0
+                            {
+                                format!(
+                                    "{} ({}m+{}p+{}b)",
+                                    dk.label(),
+                                    dstats.metal_cost as i32,
+                                    dstats.armor_plate_cost as i32,
+                                    dstats.battery_pack_cost as i32
+                                )
+                            } else if dstats.armor_plate_cost > 0.0 {
+                                format!(
+                                    "{} ({}m+{}p)",
+                                    dk.label(),
+                                    dstats.metal_cost as i32,
+                                    dstats.armor_plate_cost as i32
+                                )
+                            } else if dstats.battery_pack_cost > 0.0 {
+                                format!(
+                                    "{} ({}m+{}b)",
+                                    dk.label(),
+                                    dstats.metal_cost as i32,
+                                    dstats.battery_pack_cost as i32
+                                )
+                            } else {
+                                format!("{} ({}m)", dk.label(), dstats.metal_cost as i32)
+                            };
+                            let recipe = FactoryRecipe::Drone(dk);
+                            spawn_styled_button(
+                                parent,
+                                &lbl,
+                                UiAction::SetFactoryRecipe(Some(recipe)),
+                                f.selected == Some(recipe),
+                            );
                         };
-                        let recipe = FactoryRecipe::Drone(dk);
-                        spawn_styled_button(
-                            a,
-                            &lbl,
-                            UiAction::SetFactoryRecipe(Some(recipe)),
-                            f.selected == Some(recipe),
-                        );
+
+                    // Section 1: Worker Drones
+                    spawn_section_hdr(a, "Worker Drones:", Color::srgb(0.62, 0.88, 0.96));
+                    for &dk in &DroneKind::FACTORY_WORKER_DRONES {
+                        spawn_drone_recipe_btn(a, dk);
+                    }
+
+                    // Section 2: Support Drones
+                    spawn_section_hdr(a, "Support Drones:", Color::srgb(0.72, 0.94, 0.68));
+                    for &dk in &DroneKind::FACTORY_SUPPORT_DRONES {
+                        spawn_drone_recipe_btn(a, dk);
+                    }
+
+                    // Section 3: Combat Drones
+                    spawn_section_hdr(a, "Combat Drones:", Color::srgb(0.98, 0.68, 0.68));
+                    for &dk in &DroneKind::FACTORY_COMBAT_DRONES {
+                        spawn_drone_recipe_btn(a, dk);
                     }
 
                     // Section 2: Ammo
@@ -829,6 +929,9 @@ pub(crate) fn sync_selection_panel(
                         UiAction::DemolishTransportLine(lt.line_id),
                         false,
                     );
+                }
+                if inv.capacity > 0.0 {
+                    spawn_removal_mark_controls(a, inv);
                 }
                 if demo.is_none() {
                     let lbl = if line_tile.is_some() {
@@ -948,8 +1051,19 @@ pub(crate) fn sync_selection_panel(
         return;
     }
 
-    // Other Drone (Ammo Drone, Artillery, Combat, Workers)
-    if let Ok((_, drone, health, power, inv, combat, worker, assign, miner_assign)) =
+    // Loose Jettisoned Resource Pile
+    if let Ok(pile) = piles_q.get(entity) {
+        header.0 = "Resource Pile".into();
+        body.0 = format!(
+            "{}: {:.0}\nLoose cargo on ground.\nWorker-type units will pick this up once storage has space.",
+            pile.kind.label(),
+            sanitize_non_neg(pile.amount),
+        );
+        return;
+    }
+
+    // Other Drone (Worker, Transport, Support, Combat)
+    if let Ok((_, drone, health, power, inv, combat, worker, assign, miner_assign, wfocus)) =
         drone_q.get(entity)
     {
         header.0 = drone.kind.label().to_string();
@@ -973,11 +1087,6 @@ pub(crate) fn sync_selection_panel(
                 c.max_ammo,
                 if c.trench.is_some() {
                     " [ENTRENCHED]"
-                } else {
-                    ""
-                },
-                if c.resupplying {
-                    " [RESUPPLYING]"
                 } else {
                     ""
                 },
@@ -1021,11 +1130,30 @@ pub(crate) fn sync_selection_panel(
                 }
             }
         }
+        if drone.kind == DroneKind::Worker
+            && let Some(wf) = wfocus
+        {
+            if wf.is_all_allowed() {
+                lines.push_str("\nFocus: All Tasks");
+            } else {
+                let mut parts = Vec::new();
+                if wf.harvest {
+                    parts.push("Harvest");
+                }
+                if wf.transport {
+                    parts.push("Transport");
+                }
+                if wf.construction {
+                    parts.push("Construction");
+                }
+                lines.push_str(&format!("\nFocus: {}", parts.join(", ")));
+            }
+        }
         if drone.kind == DroneKind::Transport {
             if let Some(a) = assign {
                 lines.push_str(&format!("\nAssigned: Transport Line #{}", a.line_id));
             } else {
-                lines.push_str("\nAssigned: Auto (All Jobs)");
+                lines.push_str("\nAssigned: None (Transport Line only)");
             }
             append_whitelist_status(&mut lines, inv, "All resources", "carrying nothing");
         }
@@ -1057,6 +1185,28 @@ pub(crate) fn sync_selection_panel(
 
         if needs_button_rebuild {
             commands.entity(actions_root).with_children(|a| {
+                if drone.kind == DroneKind::Worker
+                    && let Some(wf) = wfocus
+                {
+                    spawn_styled_button(
+                        a,
+                        "Harvest",
+                        UiAction::ToggleWorkerFocus(WorkerFocusKind::Harvest),
+                        wf.harvest,
+                    );
+                    spawn_styled_button(
+                        a,
+                        "Transport",
+                        UiAction::ToggleWorkerFocus(WorkerFocusKind::Transport),
+                        wf.transport,
+                    );
+                    spawn_styled_button(
+                        a,
+                        "Construction",
+                        UiAction::ToggleWorkerFocus(WorkerFocusKind::Construction),
+                        wf.construction,
+                    );
+                }
                 if drone.kind == DroneKind::Transport {
                     let picking = control.assigning_transport == Some(entity);
                     let lbl = if picking {
@@ -1107,6 +1257,9 @@ pub(crate) fn sync_selection_panel(
                             inv.accepts(rk),
                         );
                     }
+                }
+                if drone.kind.is_worker_class() {
+                    spawn_removal_mark_controls(a, inv);
                 }
                 if drone.kind == DroneKind::Artillery
                     && let Some(c) = combat

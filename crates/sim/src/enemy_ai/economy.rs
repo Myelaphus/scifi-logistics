@@ -59,32 +59,23 @@ impl AiWorldEval {
     }
 }
 
-/// Picks the next worker for Red's Hub build queue with dynamic, unbounded scaling.
+/// Picks the next worker for Red's Hub build queue (Hub can only build generalist Worker Drones).
 pub fn pick_next_worker_for_hub(eval: &AiWorldEval, cfg: &GameConfig) -> Option<DroneKind> {
+    let workers = eval.count_d(DroneKind::Worker);
     let harvesters = eval.count_d(DroneKind::Harvester);
     let miners = eval.count_d(DroneKind::Miner);
-    let transports = eval.count_d(DroneKind::Transport);
     let constructors = eval.count_d(DroneKind::Constructor);
-    let gatherers = harvesters + miners;
 
-    // Opening bootstrap: keep Metal available for the opening 3 LightCombat drones.
-    if constructors < 1 {
-        return Some(DroneKind::Constructor);
+    // Opening bootstrap: print 6 early Workers so Red builds, harvests, and hauls quickly
+    // while keeping Metal & Battery Packs available for opening LightCombat drones.
+    if workers < 5 {
+        return Some(DroneKind::Worker);
     }
-    if harvesters < 1 {
-        return Some(DroneKind::Harvester);
-    }
-    if transports < 2 {
-        return Some(DroneKind::Transport);
-    }
-    if harvesters < 2 {
-        return Some(DroneKind::Harvester);
-    }
-    if eval.lights < 3 {
+    if eval.lights < 2 {
         return None;
     }
 
-    // Dynamic unbounded targets driven by active nodes & base size.
+    // Dynamic unbounded Worker scaling driven by active nodes & base size.
     let logistics_bldgs = eval.count_b(BuildingKind::Smelter)
         + eval.count_b(BuildingKind::RecyclingPlant)
         + eval.count_b(BuildingKind::Factory)
@@ -92,34 +83,14 @@ pub fn pick_next_worker_for_hub(eval: &AiWorldEval, cfg: &GameConfig) -> Option<
         + eval.count_b(BuildingKind::AmmoDepot)
         + eval.count_b(BuildingKind::SupplyCache);
 
-    let target_harvesters = if eval.revealed_scrap_nodes.is_empty() {
-        0
-    } else {
-        (eval.revealed_scrap_nodes.len() * 3).max(cfg.enemy_ai.target_harvesters)
-    };
-    let target_miners = if eval.revealed_ore_nodes.is_empty() {
-        0
-    } else {
-        (eval.revealed_ore_nodes.len() * 3).max(cfg.enemy_ai.target_miners)
-    };
-    let target_transports = (2 + logistics_bldgs / 2).max(cfg.enemy_ai.target_transports);
-    let target_constructors = (2 + eval.built_factories / 4).max(cfg.enemy_ai.target_constructors);
-
-    if transports < 3 {
-        Some(DroneKind::Transport)
-    } else if constructors < cfg.enemy_ai.target_constructors.max(2) {
-        Some(DroneKind::Constructor)
-    } else if transports < target_transports
-        && (transports <= gatherers + 2
-            || (harvesters >= target_harvesters && miners >= target_miners))
-    {
-        Some(DroneKind::Transport)
-    } else if harvesters < target_harvesters {
-        Some(DroneKind::Harvester)
-    } else if miners < target_miners {
-        Some(DroneKind::Miner)
-    } else if constructors < target_constructors {
-        Some(DroneKind::Constructor)
+    let desired_workers = (6 + logistics_bldgs * 2).max(
+        cfg.enemy_ai.target_constructors
+            + cfg.enemy_ai.target_harvesters
+            + cfg.enemy_ai.target_transports,
+    );
+    let _ = (harvesters, miners, constructors);
+    if workers < desired_workers {
+        Some(DroneKind::Worker)
     } else {
         None
     }
@@ -132,7 +103,8 @@ pub fn pick_next_building(
     power_sum: &PowerSummary,
     cfg: &GameConfig,
 ) -> Option<BuildingKind> {
-    let constructors = eval.count_d(DroneKind::Constructor);
+    let workers = eval.count_d(DroneKind::Worker);
+    let constructors = eval.count_d(DroneKind::Constructor) + workers / 2;
     let max_concurrent_sites = 2 + constructors / 3;
     if eval.red_queued_sites >= max_concurrent_sites {
         return None;
@@ -141,10 +113,10 @@ pub fn pick_next_building(
     let harvesters = eval.count_d(DroneKind::Harvester);
     let miners = eval.count_d(DroneKind::Miner);
     let transports = eval.count_d(DroneKind::Transport);
-    let gatherers = harvesters + miners;
+    let gatherers = harvesters + miners + workers;
     let total_combat = eval.lights + eval.heavies + eval.artys;
 
-    let has_bootstrap_econ = harvesters >= 1 && transports >= 1;
+    let has_bootstrap_econ = workers >= 2 || (harvesters >= 1 && transports >= 1);
     let projected_supply = power_sum.red_supply
         + eval.pending_power_plants as f32 * cfg.buildings.power_plant.power_output;
     let projected_demand = power_sum.red_demand + eval.pending_power_demand;
@@ -185,16 +157,16 @@ pub fn pick_next_building(
         // Factory #2: dedicated LightAmmo
         return Some(BuildingKind::Factory);
     }
-    if eval.count_b(BuildingKind::RechargeStation) == 0 {
-        return Some(BuildingKind::RechargeStation);
+    if eval.count_b(BuildingKind::AmmoDepot) == 0 {
+        // Depot #1: dedicated LightAmmo (Hub starts with 0 LightAmmo, so arm LightCombat early)
+        return Some(BuildingKind::AmmoDepot);
     }
     if eval.count_b(BuildingKind::SupplyCache) == 0 {
-        // Dedicated BatteryPack staging cache
+        // Dedicated BatteryPack staging cache for worker-class + LightCombat drones
         return Some(BuildingKind::SupplyCache);
     }
-    if eval.count_b(BuildingKind::AmmoDepot) == 0 {
-        // Depot #1: dedicated LightAmmo
-        return Some(BuildingKind::AmmoDepot);
+    if eval.count_b(BuildingKind::RechargeStation) == 0 && eval.lights >= 4 {
+        return Some(BuildingKind::RechargeStation);
     }
 
     // 2. Dynamic processing & storage scaling (no caps)
@@ -203,7 +175,7 @@ pub fn pick_next_building(
     let desired_recyclers = if eval.revealed_scrap_nodes.is_empty() {
         recyclers
     } else {
-        let by_harv = harvesters.div_ceil(2).max(1);
+        let by_harv = (harvesters + workers / 3).div_ceil(2).max(1);
         let extra = if eval.saturated_recyclers >= recyclers && eval.red_metal < 180.0 {
             1
         } else {
@@ -281,11 +253,16 @@ pub fn pick_next_building(
     }
 
     // 4. Unbounded scaling of support stations, depots, trenches, and additional specialized Factories
-    let electric_drones = eval.total_workers + eval.heavies + eval.artys;
+    let electric_drones = eval.count_d(DroneKind::Recharge)
+        + eval.count_d(DroneKind::Supply)
+        + eval.count_d(DroneKind::Repair)
+        + eval.count_d(DroneKind::Hauler)
+        + eval.heavies
+        + eval.artys;
     if eval.count_b(BuildingKind::RechargeStation) < 1 + electric_drones / 14 {
         return Some(BuildingKind::RechargeStation);
     }
-    if eval.count_b(BuildingKind::SupplyCache) < 1 + eval.lights / 25 {
+    if eval.count_b(BuildingKind::SupplyCache) < 1 + (eval.lights + eval.total_workers) / 25 {
         return Some(BuildingKind::SupplyCache);
     }
     if eval.count_b(BuildingKind::RepairStation) < 1 + total_combat / 30 && eval.lights >= 6 {

@@ -8,6 +8,7 @@ use crate::domain::resources::ResourceKind;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum DroneKind {
     Hub,
+    Worker,
     Constructor,
     Harvester,
     Miner,
@@ -22,14 +23,35 @@ pub enum DroneKind {
 }
 
 impl DroneKind {
-    pub const HUB_BUILDABLE: [DroneKind; 4] = [
+    pub const HUB_BUILDABLE: [DroneKind; 1] = [DroneKind::Worker];
+
+    pub const FACTORY_WORKER_DRONES: [DroneKind; 5] = [
+        DroneKind::Worker,
         DroneKind::Constructor,
         DroneKind::Harvester,
         DroneKind::Miner,
         DroneKind::Transport,
     ];
 
-    pub const FACTORY_BUILDABLE: [DroneKind; 7] = [
+    pub const FACTORY_SUPPORT_DRONES: [DroneKind; 4] = [
+        DroneKind::Recharge,
+        DroneKind::Repair,
+        DroneKind::Supply,
+        DroneKind::Hauler,
+    ];
+
+    pub const FACTORY_COMBAT_DRONES: [DroneKind; 3] = [
+        DroneKind::LightCombat,
+        DroneKind::HeavyCombat,
+        DroneKind::Artillery,
+    ];
+
+    pub const FACTORY_BUILDABLE: [DroneKind; 12] = [
+        DroneKind::Worker,
+        DroneKind::Constructor,
+        DroneKind::Harvester,
+        DroneKind::Miner,
+        DroneKind::Transport,
         DroneKind::Recharge,
         DroneKind::Repair,
         DroneKind::Supply,
@@ -39,7 +61,8 @@ impl DroneKind {
         DroneKind::Artillery,
     ];
 
-    pub const WORKER_TYPES: [DroneKind; 8] = [
+    pub const WORKER_TYPES: [DroneKind; 9] = [
+        DroneKind::Worker,
         DroneKind::Constructor,
         DroneKind::Harvester,
         DroneKind::Miner,
@@ -53,6 +76,7 @@ impl DroneKind {
     pub fn label(self) -> &'static str {
         match self {
             DroneKind::Hub => "Hub Drone",
+            DroneKind::Worker => "Worker Drone",
             DroneKind::Constructor => "Constructor",
             DroneKind::Harvester => "Harvester",
             DroneKind::Miner => "Miner",
@@ -69,7 +93,8 @@ impl DroneKind {
 
     pub fn size_class(self) -> SizeClass {
         match self {
-            DroneKind::Constructor
+            DroneKind::Worker
+            | DroneKind::Constructor
             | DroneKind::Harvester
             | DroneKind::Miner
             | DroneKind::Transport
@@ -82,9 +107,21 @@ impl DroneKind {
         }
     }
 
+    /// True if this drone is one of the 5 worker-type drones (battery-pack powered).
+    pub fn is_worker_class(self) -> bool {
+        matches!(
+            self,
+            DroneKind::Worker
+                | DroneKind::Constructor
+                | DroneKind::Harvester
+                | DroneKind::Miner
+                | DroneKind::Transport
+        )
+    }
+
     /// True if this drone regains power by consuming Battery Packs instead of electric recharging.
     pub fn uses_battery_packs(self) -> bool {
-        self == DroneKind::LightCombat
+        self.is_worker_class() || self == DroneKind::LightCombat
     }
 
     pub fn is_combat(self) -> bool {
@@ -119,6 +156,7 @@ impl DroneKind {
     pub fn stats(self, cfg: &GameConfig) -> &DroneStats {
         match self {
             DroneKind::Hub => &cfg.drones.hub,
+            DroneKind::Worker => &cfg.drones.worker,
             DroneKind::Constructor => &cfg.drones.constructor,
             DroneKind::Harvester => &cfg.drones.harvester,
             DroneKind::Miner => &cfg.drones.miner,
@@ -151,6 +189,38 @@ pub struct RailSnapped;
 #[derive(Component, Clone, Copy, Debug)]
 pub struct MinerAssignment {
     pub ore_deposit: Entity,
+}
+
+/// Optional focus filter for generalist `DroneKind::Worker` drones.
+/// When no focus flags are selected (all `false`), all tasks are allowed;
+/// selecting one or more flags restricts the Worker to only those categories.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkerFocus {
+    pub harvest: bool,
+    pub transport: bool,
+    pub construction: bool,
+}
+
+impl WorkerFocus {
+    #[inline]
+    pub fn is_all_allowed(&self) -> bool {
+        !self.harvest && !self.transport && !self.construction
+    }
+
+    #[inline]
+    pub fn allows_harvest(&self) -> bool {
+        self.is_all_allowed() || self.harvest
+    }
+
+    #[inline]
+    pub fn allows_transport(&self) -> bool {
+        self.is_all_allowed() || self.transport
+    }
+
+    #[inline]
+    pub fn allows_construction(&self) -> bool {
+        self.is_all_allowed() || self.construction
+    }
 }
 
 #[derive(Component, Clone, Copy, Debug)]
@@ -227,7 +297,7 @@ pub enum WorkerBehavior {
     DepositingOre(Entity),
     HarvestingScrap(Entity),
     DepositingScrap(Entity),
-    // Transport
+    // Transport & Worker pickup/delivery
     TransportPickup {
         source: Entity,
         dest: Entity,
@@ -238,6 +308,26 @@ pub enum WorkerBehavior {
         dest: Entity,
         resource: ResourceKind,
     },
+    /// Free-roaming worker-type drone jettisoning marked-for-removal cargo onto an unoccupied map tile.
+    JettisoningCargo {
+        cell: (i32, i32),
+        pos: Vec2,
+        resource: ResourceKind,
+    },
+    /// Worker Drone pulling manually marked cargo directly out of another drone (e.g. line-bound Transport).
+    PickupFromDrone {
+        source_drone: Entity,
+        dest: Entity,
+        resource: ResourceKind,
+        amount: f32,
+    },
+    /// Worker Drone fetching 1 Battery Pack from a storage source to deliver to a low-power worker-type unit.
+    FetchingBatteryForWorker {
+        source: Entity,
+        target: Entity,
+    },
+    /// Worker Drone carrying a Battery Pack to resupply a low-power worker-type unit (including line Transports).
+    DeliveringBatteryToWorker(Entity),
     // Recharge drone
     RechargingUnit(Entity),
     // Repair drone

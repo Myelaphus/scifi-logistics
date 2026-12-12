@@ -3,19 +3,20 @@ use bevy::prelude::*;
 use crate::logistics::snapshot::{BuildingSnap, HubSnap, SiteSnap};
 use crate::types::*;
 
-/// Transport job dispatcher for both autonomous (unassigned) Transport Drones and
-/// line-scoped Transport Drones (via filtered `bldgs`/`hubs`/`sites` slices from `lines.rs`).
-pub fn pick_transport_job(
+/// Transport job dispatcher for legacy off-line hauling (used by generalist Worker Drones
+/// and unit tests). When `skip_transporter_serviced` is true, buildings/hubs already serviced
+/// by an assigned Transport Line drone are skipped except for whitelist-excluded or
+/// manually marked-for-removal evacuations.
+pub fn pick_worker_transport_job(
     faction: Faction,
     pos: Vec2,
     inv: &Inventory,
     bldgs: &[BuildingSnap],
     hubs: &[HubSnap],
     sites: &[SiteSnap],
+    skip_transporter_serviced: bool,
 ) -> Option<WorkerBehavior> {
-    // -------------------------------------------------------------------------
     // 0. Deliver any already-carried cargo to a valid destination first
-    // -------------------------------------------------------------------------
     if let Some(job) = pick_carried_delivery(faction, pos, inv, bldgs, hubs, sites) {
         return Some(job);
     }
@@ -30,26 +31,109 @@ pub fn pick_transport_job(
         return None;
     }
 
-    // -------------------------------------------------------------------------
-    // 1. Supply/demand priority waterfall
-    // -------------------------------------------------------------------------
-    // 2.1 Highest priority: feed active Hub with queued drone Metal deficit
-    if allowed.contains(ResourceKind::Metal)
-        && let Some(job) = feed_hub_metal_deficit(faction, pos, cap, bldgs, hubs, false)
-    {
-        return Some(job);
-    }
-
-    // 2.2 Evacuate excluded resources from filtered storage buildings and non-required resources from Factories
+    // 2.0 Evacuate excluded resources (whitelist/recipe mismatch) and manually marked removal items
+    //     from ALL buildings & Hubs — even those serviced by Transport Lines!
     if let Some(job) =
         evacuate_rejected_storage(faction, pos, cap, allowed, bldgs, hubs, sites, None)
     {
         return Some(job);
     }
 
+    // For routine hauling below, exclude buildings/hubs already serviced by an assigned Transport Line
+    // when requested by generalist Worker Drones.
+    let filtered_bldgs: Vec<BuildingSnap>;
+    let filtered_hubs: Vec<HubSnap>;
+    let (bldgs_ref, hubs_ref): (&[BuildingSnap], &[HubSnap]) = if skip_transporter_serviced {
+        filtered_bldgs = bldgs
+            .iter()
+            .filter(|b| !b.serviced_by_transporter)
+            .cloned()
+            .collect();
+        filtered_hubs = hubs
+            .iter()
+            .filter(|h| !h.serviced_by_transporter)
+            .cloned()
+            .collect();
+        (&filtered_bldgs, &filtered_hubs)
+    } else {
+        (bldgs, hubs)
+    };
+
+    pick_routine_transport_job(faction, pos, cap, allowed, bldgs_ref, hubs_ref, sites)
+}
+
+/// Legacy autonomous transport dispatcher (operates across all provided snapshots).
+pub fn pick_transport_job(
+    faction: Faction,
+    pos: Vec2,
+    inv: &Inventory,
+    bldgs: &[BuildingSnap],
+    hubs: &[HubSnap],
+    sites: &[SiteSnap],
+) -> Option<WorkerBehavior> {
+    // 0. Deliver any already-carried cargo to a valid destination first
+    if let Some(job) = pick_carried_delivery(faction, pos, inv, bldgs, hubs, sites) {
+        return Some(job);
+    }
+
+    let cap = inv.free_space();
+    if cap < 1.0 {
+        return None;
+    }
+
+    let allowed = inv.effective_allowed_mask();
+    if allowed.count() == 0 {
+        return None;
+    }
+
+    // 2.1 Highest priority: feed active Hub with queued drone Metal / BatteryPack deficit
+    if allowed.contains(ResourceKind::Metal)
+        && let Some(job) = feed_hub_metal_deficit(faction, pos, cap, bldgs, hubs, false)
+    {
+        return Some(job);
+    }
+    if allowed.contains(ResourceKind::BatteryPack)
+        && let Some(job) = feed_hub_battery_deficit(faction, pos, cap, bldgs, hubs, false)
+    {
+        return Some(job);
+    }
+
+    // 2.2 Evacuate excluded resources from filtered storage buildings, non-required Factory items,
+    //     and manually marked removal items
+    if let Some(job) =
+        evacuate_rejected_storage(faction, pos, cap, allowed, bldgs, hubs, sites, None)
+    {
+        return Some(job);
+    }
+
+    pick_routine_transport_job(faction, pos, cap, allowed, bldgs, hubs, sites)
+}
+
+fn pick_routine_transport_job(
+    faction: Faction,
+    pos: Vec2,
+    cap: f32,
+    allowed: ResourceMask,
+    bldgs: &[BuildingSnap],
+    hubs: &[HubSnap],
+    sites: &[SiteSnap],
+) -> Option<WorkerBehavior> {
+    // 2.1 Feed active Hub with queued drone Metal / BatteryPack deficit
+    if allowed.contains(ResourceKind::Metal)
+        && let Some(job) = feed_hub_metal_deficit(faction, pos, cap, bldgs, hubs, false)
+    {
+        return Some(job);
+    }
+    if allowed.contains(ResourceKind::BatteryPack)
+        && let Some(job) = feed_hub_battery_deficit(faction, pos, cap, bldgs, hubs, false)
+    {
+        return Some(job);
+    }
+
     // 2.3 Critically low active (unpaused) Factory inputs so production never stalls
     if allowed.contains(ResourceKind::BatteryPack)
-        && let Some(job) = feed_factory_battery_packs(faction, pos, cap, bldgs, false, true, None)
+        && let Some(job) =
+            feed_factory_battery_packs(faction, pos, cap, bldgs, hubs, false, true, None)
     {
         return Some(job);
     }
@@ -96,7 +180,8 @@ pub fn pick_transport_job(
 
     // 2.7 Top off remaining active Battery Pack & Metal consumer buffers
     if allowed.contains(ResourceKind::BatteryPack)
-        && let Some(job) = feed_factory_battery_packs(faction, pos, cap, bldgs, false, false, None)
+        && let Some(job) =
+            feed_factory_battery_packs(faction, pos, cap, bldgs, hubs, false, false, None)
     {
         return Some(job);
     }
@@ -138,7 +223,8 @@ pub fn pick_transport_job(
         return Some(job);
     }
     if allowed.contains(ResourceKind::BatteryPack)
-        && let Some(job) = feed_factory_battery_packs(faction, pos, cap, bldgs, true, false, None)
+        && let Some(job) =
+            feed_factory_battery_packs(faction, pos, cap, bldgs, hubs, true, false, None)
     {
         return Some(job);
     }
@@ -365,11 +451,11 @@ pub(crate) fn find_best_delivery_dest(
         return Some(wh.entity);
     }
 
-    // Final fallback for Metal: deployed Hub
-    if res == ResourceKind::Metal
-        && let Some(h) = hubs
-            .iter()
-            .find(|h| h.faction == faction && not_excluded(h.entity) && h.free_space >= 0.5)
+    // Final fallback for Metal / BatteryPack: deployed Hub
+    if matches!(res, ResourceKind::Metal | ResourceKind::BatteryPack)
+        && let Some(h) = hubs.iter().find(|h| {
+            h.faction == faction && not_excluded(h.entity) && h.free_space_for(res) >= 0.5
+        })
     {
         return Some(h.entity);
     }
@@ -392,7 +478,7 @@ pub(crate) fn dest_free_space(
         return b.free_space_for(res);
     }
     if let Some(h) = hubs.iter().find(|h| h.entity == dest) {
-        return h.free_space;
+        return h.free_space_for(res);
     }
     if res == ResourceKind::Metal
         && let Some(s) = sites.iter().find(|s| s.entity == dest && !s.cancelled)
@@ -491,8 +577,62 @@ fn feed_hub_metal_deficit(
     }
 }
 
+fn feed_hub_battery_deficit(
+    faction: Faction,
+    pos: Vec2,
+    cap: f32,
+    bldgs: &[BuildingSnap],
+    hubs: &[HubSnap],
+    want_paused: bool,
+) -> Option<WorkerBehavior> {
+    let res = ResourceKind::BatteryPack;
+    let hub = hubs.iter().find(|h| {
+        h.faction == faction
+            && h.is_paused == want_paused
+            && !h.removal_marks.contains(res)
+            && h.battery_free_space >= 1.0
+            && h.battery_deficit() > 0.01
+    })?;
+    let src = bldgs
+        .iter()
+        .filter(|b| {
+            b.faction == faction
+                && b.offers_as_output(res, 1.0)
+                && matches!(
+                    b.kind,
+                    BuildingKind::RecyclingPlant | BuildingKind::Warehouse
+                )
+        })
+        .min_by(|a, b| {
+            let a_p = if a.kind == BuildingKind::RecyclingPlant {
+                0
+            } else {
+                1
+            };
+            let b_p = if b.kind == BuildingKind::RecyclingPlant {
+                0
+            } else {
+                1
+            };
+            a_p.cmp(&b_p)
+                .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+        })?;
+    let target = hub.battery_deficit().min(hub.battery_free_space);
+    let amt = cap.min(target).min(src.amount(res));
+    if amt >= 0.99 {
+        Some(WorkerBehavior::TransportPickup {
+            source: src.entity,
+            dest: hub.entity,
+            resource: res,
+            amount: amt,
+        })
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn evacuate_rejected_storage(
+pub(crate) fn evacuate_rejected_storage(
     faction: Faction,
     pos: Vec2,
     cap: f32,
@@ -511,7 +651,8 @@ fn evacuate_rejected_storage(
             if !allowed.contains(res) {
                 continue;
             }
-            let min_avail = if src.has_demo { 0.05 } else { 1.0 };
+            let urgent = src.has_demo || src.removal_marks.contains(res);
+            let min_avail = if urgent { 0.05 } else { 1.0 };
             if avail < min_avail {
                 continue;
             }
@@ -520,7 +661,7 @@ fn evacuate_rejected_storage(
             {
                 let space = dest_free_space(dest, res, bldgs, hubs, sites);
                 let amt = cap.min(avail).min(space);
-                let min_take = if src.has_demo { 0.05 } else { 0.5 };
+                let min_take = if urgent { 0.05 } else { 0.5 };
                 if amt >= min_take {
                     return Some(WorkerBehavior::TransportPickup {
                         source: src.entity,
@@ -532,14 +673,41 @@ fn evacuate_rejected_storage(
             }
         }
     }
+    for hub in hubs.iter().filter(|h| {
+        h.faction == faction
+            && only_source.is_none_or(|e| e == h.entity)
+            && !h.rejected_resources.is_empty()
+    }) {
+        for &(res, avail) in &hub.rejected_resources {
+            if !allowed.contains(res) || avail < 0.05 {
+                continue;
+            }
+            if let Some(dest) =
+                find_best_delivery_dest(faction, pos, res, bldgs, hubs, sites, Some(hub.entity))
+            {
+                let space = dest_free_space(dest, res, bldgs, hubs, sites);
+                let amt = cap.min(avail).min(space);
+                if amt >= 0.05 {
+                    return Some(WorkerBehavior::TransportPickup {
+                        source: hub.entity,
+                        dest,
+                        resource: res,
+                        amount: amt,
+                    });
+                }
+            }
+        }
+    }
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn feed_factory_battery_packs(
     faction: Faction,
     pos: Vec2,
     cap: f32,
     bldgs: &[BuildingSnap],
+    hubs: &[HubSnap],
     want_paused: bool,
     critical_only: bool,
     only_dest: Option<Entity>,
@@ -565,7 +733,7 @@ fn feed_factory_battery_packs(
                 .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
         })?;
 
-    let src = bldgs
+    let (src_entity, src_avail) = if let Some(b) = bldgs
         .iter()
         .filter(|b| {
             b.faction == faction
@@ -585,16 +753,24 @@ fn feed_factory_battery_packs(
             prio(a.kind)
                 .cmp(&prio(b.kind))
                 .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
-        })?;
+        }) {
+        (b.entity, b.amount(res))
+    } else {
+        let h = hubs
+            .iter()
+            .filter(|h| h.faction == faction && h.battery_surplus() >= 1.0)
+            .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))?;
+        (h.entity, h.battery_surplus())
+    };
 
     let target_buf = (fac.needs_battery_packs * 6.0).max(6.0);
     let need = (target_buf - fac.amount(res))
         .max(0.0)
         .min(fac.free_space_for(res));
-    let amt = cap.min(need).min(src.amount(res));
+    let amt = cap.min(need).min(src_avail);
     if amt >= 0.5 {
         Some(WorkerBehavior::TransportPickup {
-            source: src.entity,
+            source: src_entity,
             dest: fac.entity,
             resource: res,
             amount: amt,
@@ -930,17 +1106,28 @@ fn unload_recycling_outputs(
             b.faction == faction
                 && only_source.is_none_or(|e| e == b.entity)
                 && b.kind == BuildingKind::RecyclingPlant
-                && (b.amount(ResourceKind::ScrapMetal) + b.amount(ResourceKind::BatteryPack))
+                && (b.amount(ResourceKind::ScrapMetal)
+                    + b.amount(ResourceKind::BatteryPack)
+                    + b.amount(ResourceKind::LightAmmo))
                     >= min_output
         })
         .max_by(|a, b| {
-            let ao = a.amount(ResourceKind::ScrapMetal) + a.amount(ResourceKind::BatteryPack);
-            let bo = b.amount(ResourceKind::ScrapMetal) + b.amount(ResourceKind::BatteryPack);
+            let ao = a.amount(ResourceKind::ScrapMetal)
+                + a.amount(ResourceKind::BatteryPack)
+                + a.amount(ResourceKind::LightAmmo);
+            let bo = b.amount(ResourceKind::ScrapMetal)
+                + b.amount(ResourceKind::BatteryPack)
+                + b.amount(ResourceKind::LightAmmo);
             ao.total_cmp(&bo)
         })?;
 
-    // Prefer moving ScrapMetal -> Smelter or Warehouse, BatteryPack -> Factory, SupplyCache, or Warehouse
-    for res in [ResourceKind::ScrapMetal, ResourceKind::BatteryPack] {
+    // Prefer moving ScrapMetal -> Smelter or Warehouse, BatteryPack -> Factory/SupplyCache/Warehouse,
+    // LightAmmo -> AmmoDepot/SupplyCache/Warehouse
+    for res in [
+        ResourceKind::ScrapMetal,
+        ResourceKind::BatteryPack,
+        ResourceKind::LightAmmo,
+    ] {
         if !allowed.contains(res) {
             continue;
         }
@@ -953,6 +1140,7 @@ fn unload_recycling_outputs(
                 .iter()
                 .filter(|b| {
                     b.faction == faction
+                        && !b.has_demo
                         && b.kind == BuildingKind::Smelter
                         && b.free_space_for(res) >= 1.0
                 })
@@ -961,11 +1149,23 @@ fn unload_recycling_outputs(
                         .cmp(&(b.is_paused as u8))
                         .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
                 })
+        } else if res == ResourceKind::LightAmmo {
+            bldgs
+                .iter()
+                .filter(|b| {
+                    b.faction == faction
+                        && !b.has_demo
+                        && matches!(b.kind, BuildingKind::AmmoDepot | BuildingKind::SupplyCache)
+                        && b.accepts(res)
+                        && b.free_space >= 1.0
+                })
+                .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
         } else {
             bldgs
                 .iter()
                 .filter(|b| {
                     b.faction == faction
+                        && !b.has_demo
                         && b.kind == BuildingKind::Factory
                         && b.needs_battery_packs > 0.0
                         && b.free_space_for(res) >= 1.0
@@ -980,6 +1180,7 @@ fn unload_recycling_outputs(
                         .iter()
                         .filter(|b| {
                             b.faction == faction
+                                && !b.has_demo
                                 && b.kind == BuildingKind::SupplyCache
                                 && b.accepts(res)
                                 && b.free_space >= 1.0
@@ -992,6 +1193,7 @@ fn unload_recycling_outputs(
                 .iter()
                 .filter(|b| {
                     b.faction == faction
+                        && !b.has_demo
                         && b.kind == BuildingKind::Warehouse
                         && b.accepts(res)
                         && b.free_space >= 1.0

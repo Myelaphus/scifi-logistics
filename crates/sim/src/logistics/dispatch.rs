@@ -3,8 +3,13 @@ use std::collections::HashSet;
 
 use crate::config::GameConfig;
 use crate::fog::FogOfWar;
-use crate::logistics::snapshot::{BuildingSnap, HubSnap, OreSnap, ScrapSnap, SiteSnap, UnitSnap};
-use crate::logistics::transport::{dest_free_space, find_best_delivery_dest};
+use crate::logistics::snapshot::{
+    BuildingSnap, ClaimSets, HubSnap, OreSnap, PileSnap, ScrapSnap, SiteSnap, UnitSnap,
+};
+use crate::logistics::transport::{
+    dest_free_space, evacuate_rejected_storage, find_best_delivery_dest, pick_worker_transport_job,
+};
+use crate::map::{build_grid_to_world, overlaps_box_footprint, world_to_build_grid};
 use crate::types::*;
 
 /// Picks the preferred recharge destination for a unit: always prefers the nearest
@@ -44,6 +49,497 @@ pub fn pick_preferred_charger(
         }
     }
     best_hub
+}
+
+/// Picks the nearest friendly source holding at least 1 Battery Pack for worker-type drones
+/// (Supply Cache, Warehouse, Recycling Plant, or deployed Hub).
+pub fn pick_battery_source(
+    faction: Faction,
+    from: Vec2,
+    bldgs: &[BuildingSnap],
+    hubs: &[HubSnap],
+    cfg: &GameConfig,
+) -> Option<(Entity, Vec2, f32)> {
+    let bldg_src = bldgs
+        .iter()
+        .filter(|b| {
+            b.faction == faction
+                && matches!(
+                    b.kind,
+                    BuildingKind::SupplyCache
+                        | BuildingKind::Warehouse
+                        | BuildingKind::RecyclingPlant
+                )
+                && b.amount(ResourceKind::BatteryPack) >= 1.0
+        })
+        .min_by(|a, b| from.distance(a.pos).total_cmp(&from.distance(b.pos)))
+        .map(|b| (b.entity, b.pos, b.radius));
+
+    let hub_src = hubs
+        .iter()
+        .filter(|h| h.faction == faction && h.amount(ResourceKind::BatteryPack) >= 1.0)
+        .min_by(|a, b| from.distance(a.pos).total_cmp(&from.distance(b.pos)))
+        .map(|h| (h.entity, h.pos, cfg.power.hub_service_radius));
+
+    match (bldg_src, hub_src) {
+        (Some(a), Some(b)) => {
+            if from.distance(a.1) <= from.distance(b.1) {
+                Some(a)
+            } else {
+                Some(b)
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Finds the nearest unoccupied 1x1 build-grid tile near `pos` where a drone can jettison `kind`.
+/// Existing piles of the *same* `ResourceKind` may be stacked onto; buildings, construction sites,
+/// hubs, ore deposits, scrap heaps, and different-kind piles are excluded.
+#[allow(clippy::too_many_arguments)]
+pub fn find_unoccupied_adjacent_tile(
+    pos: Vec2,
+    kind: ResourceKind,
+    bldgs: &[BuildingSnap],
+    hubs: &[HubSnap],
+    sites: &[SiteSnap],
+    ores: &[OreSnap],
+    scraps: &[ScrapSnap],
+    piles: &[PileSnap],
+    cfg: &GameConfig,
+) -> Option<((i32, i32), Vec2)> {
+    let grid = cfg.map.build_grid_size;
+    let half_w = cfg.map.width * 0.5 - grid * 0.75;
+    let half_h = cfg.map.height * 0.5 - grid * 0.75;
+    let tile_half = Vec2::splat(grid * 0.45);
+    let (ox, oy) = world_to_build_grid(pos, cfg);
+
+    for ring in 0..=5_i32 {
+        let mut candidates: Vec<((i32, i32), Vec2, f32)> = Vec::new();
+        for dx in -ring..=ring {
+            for dy in -ring..=ring {
+                if dx.abs().max(dy.abs()) != ring {
+                    continue;
+                }
+                let cell = (ox + dx, oy + dy);
+                let cpos = build_grid_to_world(cell.0, cell.1, cfg);
+                if cpos.x.abs() > half_w || cpos.y.abs() > half_h {
+                    continue;
+                }
+                if piles.iter().any(|p| p.cell == cell && p.kind != kind) {
+                    continue;
+                }
+                let circles = ores
+                    .iter()
+                    .map(|o| (o.pos, cfg.map.ore_deposit_radius))
+                    .chain(scraps.iter().map(|s| (s.pos, cfg.map.scrap_heap_radius)));
+                let boxes = bldgs
+                    .iter()
+                    .map(|b| (b.pos, b.half_extents))
+                    .chain(sites.iter().map(|s| (s.pos, s.half_extents)))
+                    .chain(hubs.iter().map(|h| (h.pos, h.half_extents)));
+                if overlaps_box_footprint(cpos, tile_half, circles, boxes) {
+                    continue;
+                }
+                candidates.push((cell, cpos, pos.distance_squared(cpos)));
+            }
+        }
+        if let Some((cell, cpos, _)) = candidates.into_iter().min_by(|a, b| a.2.total_cmp(&b.2)) {
+            return Some((cell, cpos));
+        }
+    }
+    None
+}
+
+/// If a free-roaming drone has any resource in its own inventory manually marked for removal:
+/// - drops it off directly at an accepting building/Hub/site if one with free space exists;
+/// - otherwise jettisons it onto an unoccupied adjacent build-grid tile as a `ResourcePile`.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_self_removal_delivery(
+    faction: Faction,
+    pos: Vec2,
+    inv: &Inventory,
+    bldgs: &[BuildingSnap],
+    hubs: &[HubSnap],
+    sites: &[SiteSnap],
+    ores: &[OreSnap],
+    scraps: &[ScrapSnap],
+    piles: &[PileSnap],
+    cfg: &GameConfig,
+) -> Option<WorkerBehavior> {
+    if !inv.has_any_removal_mark() {
+        return None;
+    }
+    for &rk in &ResourceKind::ALL {
+        if inv.is_marked_for_removal(rk) && inv.amount(rk) > 0.05 {
+            if let Some(dest) = find_best_delivery_dest(faction, pos, rk, bldgs, hubs, sites, None)
+            {
+                return Some(WorkerBehavior::TransportDeliver { dest, resource: rk });
+            }
+            if let Some((cell, tile_pos)) =
+                find_unoccupied_adjacent_tile(pos, rk, bldgs, hubs, sites, ores, scraps, piles, cfg)
+            {
+                return Some(WorkerBehavior::JettisoningCargo {
+                    cell,
+                    pos: tile_pos,
+                    resource: rk,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Picks up the nearest revealed loose `ResourcePile` matching `allowed` for which a valid
+/// accepting destination with free space exists.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_resource_pile_job(
+    faction: Faction,
+    pos: Vec2,
+    inv: &Inventory,
+    allowed: ResourceMask,
+    bldgs: &[BuildingSnap],
+    hubs: &[HubSnap],
+    sites: &[SiteSnap],
+    piles: &[PileSnap],
+    fog: &FogOfWar,
+) -> Option<WorkerBehavior> {
+    if inv.free_space() < 0.5 {
+        return None;
+    }
+    let mut candidates: Vec<&PileSnap> = piles
+        .iter()
+        .filter(|p| p.amount > 0.05 && allowed.contains(p.kind) && fog.is_revealed(faction, p.pos))
+        .collect();
+    candidates.sort_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
+    for pile in candidates {
+        if let Some(dest) =
+            find_best_delivery_dest(faction, pile.pos, pile.kind, bldgs, hubs, sites, None)
+        {
+            let space = dest_free_space(dest, pile.kind, bldgs, hubs, sites);
+            let amt = inv.free_space().min(pile.amount).min(space);
+            if amt > 0.05 {
+                return Some(WorkerBehavior::TransportPickup {
+                    source: pile.entity,
+                    dest,
+                    resource: pile.kind,
+                    amount: amt,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Generalist `DroneKind::Worker` dispatcher: can construct/demolish/repair, run legacy off-line
+/// transport (skipping buildings already serviced by Transport Line drones except for whitelist or
+/// manual-removal evacuations), bring Battery Packs to low-power worker-type units (including
+/// line-bound Transports), remove marked items from drones that can't self-drop, pick up loose
+/// ground resource piles, and harvest/mine.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_worker_job(
+    w_entity: Entity,
+    faction: Faction,
+    pos: Vec2,
+    inv: &Inventory,
+    focus: WorkerFocus,
+    bldgs: &[BuildingSnap],
+    hubs: &[HubSnap],
+    sites: &[SiteSnap],
+    ores: &[OreSnap],
+    scraps: &[ScrapSnap],
+    piles: &[PileSnap],
+    units: &[UnitSnap],
+    claims: &mut ClaimSets,
+    fog: &FogOfWar,
+    cfg: &GameConfig,
+) -> Option<WorkerBehavior> {
+    let allow_const = focus.allows_construction();
+    let allow_trans = focus.allows_transport();
+    let allow_harv = focus.allows_harvest();
+
+    // 0. Resupply low-power / offline worker-type units with Battery Packs (especially line Transports)
+    if allow_trans {
+        let needy_worker = units
+            .iter()
+            .filter(|u| {
+                if u.entity == w_entity
+                    || u.faction != faction
+                    || !u.kind.is_worker_class()
+                    || u.is_carried
+                    || claims.worker_battery.contains(&u.entity)
+                {
+                    return false;
+                }
+                if u.kind == DroneKind::Transport && u.is_rail_snapped {
+                    u.power_frac < 0.55
+                } else {
+                    u.power_frac <= 0.01 || u.power_frac < 0.35
+                }
+            })
+            .min_by(|a, b| {
+                let prio = |u: &UnitSnap| -> u8 {
+                    if u.power_frac <= 0.01 {
+                        0
+                    } else if u.kind == DroneKind::Transport && u.is_rail_snapped {
+                        1
+                    } else {
+                        2
+                    }
+                };
+                prio(a)
+                    .cmp(&prio(b))
+                    .then_with(|| a.power_frac.total_cmp(&b.power_frac))
+                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            });
+        if let Some(target) = needy_worker {
+            if inv.amount(ResourceKind::BatteryPack) >= 1.0 {
+                claims.worker_battery.insert(target.entity);
+                return Some(WorkerBehavior::DeliveringBatteryToWorker(target.entity));
+            }
+            if inv.free_space() >= 1.0
+                && let Some((src, _, _)) = pick_battery_source(faction, pos, bldgs, hubs, cfg)
+            {
+                claims.worker_battery.insert(target.entity);
+                return Some(WorkerBehavior::FetchingBatteryForWorker {
+                    source: src,
+                    target: target.entity,
+                });
+            }
+        }
+
+        // 1. Remove manually marked cargo from drones that cannot drop it off themselves (e.g. Transports)
+        if inv.free_space() >= 0.5 {
+            let mut drone_candidates: Vec<&UnitSnap> = units
+                .iter()
+                .filter(|u| {
+                    u.entity != w_entity
+                        && u.faction == faction
+                        && !u.is_carried
+                        && !u.marked_removal_cargo.is_empty()
+                        && !claims.drone_removal.contains(&u.entity)
+                })
+                .collect();
+            drone_candidates.sort_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
+            for du in drone_candidates {
+                for &(res, avail) in &du.marked_removal_cargo {
+                    if avail <= 0.05 {
+                        continue;
+                    }
+                    if let Some(dest) =
+                        find_best_delivery_dest(faction, pos, res, bldgs, hubs, sites, None)
+                    {
+                        let space = dest_free_space(dest, res, bldgs, hubs, sites);
+                        let amt = inv.free_space().min(avail).min(space);
+                        if amt > 0.05 {
+                            claims.drone_removal.insert(du.entity);
+                            return Some(WorkerBehavior::PickupFromDrone {
+                                source_drone: du.entity,
+                                dest,
+                                resource: res,
+                                amount: amt,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Evacuate whitelist-excluded or manually marked items from ALL buildings & Hubs
+        //    (including buildings serviced by Transport Lines)
+        if inv.free_space() >= 0.5
+            && let Some(job) = evacuate_rejected_storage(
+                faction,
+                pos,
+                inv.free_space(),
+                ResourceMask::ALL,
+                bldgs,
+                hubs,
+                sites,
+                None,
+            )
+        {
+            return Some(job);
+        }
+    }
+
+    // Balanced multi-role dispatch for generalist Workers so unfocused Workers don't
+    // starve raw-resource gathering or hauling when construction sites are queued.
+    let active_harvesters = claims.harvest_workers.get(&faction).copied().unwrap_or(0);
+    let active_builders = claims.build_workers.get(&faction).copied().unwrap_or(0);
+    let faction_workers = units
+        .iter()
+        .filter(|u| u.faction == faction && u.kind == DroneKind::Worker)
+        .count()
+        .max(1);
+    let has_recycler_scrap_metal = bldgs.iter().any(|b| {
+        b.faction == faction
+            && b.kind == BuildingKind::RecyclingPlant
+            && b.amount(ResourceKind::ScrapMetal) >= 10.0
+    });
+    let hungry_processor = bldgs.iter().any(|b| {
+        if b.faction != faction || b.has_demo || b.is_paused || b.power_eff <= 0.05 {
+            return false;
+        }
+        match b.kind {
+            BuildingKind::RecyclingPlant => {
+                let out_total = b.amount(ResourceKind::ScrapMetal)
+                    + b.amount(ResourceKind::BatteryPack)
+                    + b.amount(ResourceKind::LightAmmo);
+                b.amount(ResourceKind::Scrap) < 20.0 && out_total < 45.0
+            }
+            BuildingKind::Smelter => {
+                !has_recycler_scrap_metal
+                    && b.amount(ResourceKind::Ore) + b.amount(ResourceKind::ScrapMetal) < 15.0
+                    && b.amount(ResourceKind::Metal) < 45.0
+            }
+            _ => false,
+        }
+    });
+    let desired_gatherers = (faction_workers / 3).max(1);
+
+    let require_dropoff = allow_trans || allow_const;
+
+    // 2.5 If a powered RecyclingPlant/Smelter is hungry and too few drones are gathering,
+    //     let an unfocused Worker harvest Scrap/Ore before piling onto build/transport.
+    if allow_harv
+        && hungry_processor
+        && active_harvesters < desired_gatherers
+        && let Some(job) = pick_harvester_job(
+            faction,
+            pos,
+            inv,
+            bldgs,
+            hubs,
+            sites,
+            scraps,
+            ores,
+            piles,
+            fog,
+            None,
+            require_dropoff,
+        )
+    {
+        *claims.harvest_workers.entry(faction).or_insert(0) += 1;
+        return Some(job);
+    }
+
+    // 3. Construction, demolition, cancelled site evacuation, and building repair
+    //    (If 2+ builders are already active and hauling is allowed, try hauling first so
+    //     factories & refineries keep flowing alongside construction.)
+    let defer_const_for_haul = allow_const && allow_trans && active_builders >= 2;
+    if allow_const
+        && !defer_const_for_haul
+        && let Some(job) = pick_constructor_job(
+            faction,
+            pos,
+            inv,
+            bldgs,
+            hubs,
+            sites,
+            piles,
+            fog,
+            &mut claims.repair,
+        )
+    {
+        // Note: skip Constructor step 5 (idle Metal deposit) if we still have transport/harvest work
+        let is_idle_metal_dump = matches!(
+            job,
+            WorkerBehavior::TransportDeliver {
+                resource: ResourceKind::Metal,
+                ..
+            }
+        );
+        if !is_idle_metal_dump || (!allow_trans && !allow_harv) {
+            *claims.build_workers.entry(faction).or_insert(0) += 1;
+            return Some(job);
+        }
+    }
+
+    // 4. Legacy off-line transport (excluding buildings already serviced by Transport Line drones)
+    //    plus picking up loose ground ResourcePiles when an accepting destination exists.
+    if allow_trans {
+        if let Some(job) = pick_worker_transport_job(faction, pos, inv, bldgs, hubs, sites, true) {
+            return Some(job);
+        }
+        if let Some(job) = pick_resource_pile_job(
+            faction,
+            pos,
+            inv,
+            ResourceMask::ALL,
+            bldgs,
+            hubs,
+            sites,
+            piles,
+            fog,
+        ) {
+            return Some(job);
+        }
+    }
+
+    // 4.5 Deferred construction fallback when no transport work is pending
+    if defer_const_for_haul
+        && let Some(job) = pick_constructor_job(
+            faction,
+            pos,
+            inv,
+            bldgs,
+            hubs,
+            sites,
+            piles,
+            fog,
+            &mut claims.repair,
+        )
+    {
+        let is_idle_metal_dump = matches!(
+            job,
+            WorkerBehavior::TransportDeliver {
+                resource: ResourceKind::Metal,
+                ..
+            }
+        );
+        if !is_idle_metal_dump || !allow_harv {
+            *claims.build_workers.entry(faction).or_insert(0) += 1;
+            return Some(job);
+        }
+    }
+
+    // 5. Harvest Scrap / Mine Ore
+    if allow_harv
+        && let Some(job) = pick_harvester_job(
+            faction,
+            pos,
+            inv,
+            bldgs,
+            hubs,
+            sites,
+            scraps,
+            ores,
+            piles,
+            fog,
+            None,
+            require_dropoff,
+        )
+    {
+        *claims.harvest_workers.entry(faction).or_insert(0) += 1;
+        return Some(job);
+    }
+
+    // 6. Deposit any leftover carried resources when otherwise idle
+    for &res in &ResourceKind::ALL {
+        if inv.amount(res) > 0.05
+            && let Some(dest) = find_best_delivery_dest(faction, pos, res, bldgs, hubs, sites, None)
+        {
+            return Some(WorkerBehavior::TransportDeliver {
+                dest,
+                resource: res,
+            });
+        }
+    }
+
+    None
 }
 
 pub fn find_metal_source(
@@ -103,6 +599,7 @@ fn find_constructor_metal_dropoff(
         .map(|h| h.entity)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn pick_constructor_job(
     faction: Faction,
     pos: Vec2,
@@ -110,6 +607,8 @@ pub fn pick_constructor_job(
     bldgs: &[BuildingSnap],
     hubs: &[HubSnap],
     sites: &[SiteSnap],
+    piles: &[PileSnap],
+    fog: &FogOfWar,
     claimed_repair: &mut HashSet<Entity>,
 ) -> Option<WorkerBehavior> {
     // 0. Deliver any carried non-Metal resources first (e.g., evacuated from a demolishing structure)
@@ -226,17 +725,25 @@ pub fn pick_constructor_job(
     }
 
     let find_ctor_metal = || {
-        find_metal_source(faction, pos, bldgs, hubs, 1.0).or_else(|| {
-            bldgs
-                .iter()
-                .filter(|b| {
-                    b.faction == faction
-                        && b.kind == BuildingKind::Smelter
-                        && b.amount(ResourceKind::Metal) >= 1.0
-                })
-                .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
-                .map(|b| b.entity)
-        })
+        piles
+            .iter()
+            .filter(|p| {
+                p.kind == ResourceKind::Metal && p.amount >= 0.5 && fog.is_revealed(faction, p.pos)
+            })
+            .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            .map(|p| p.entity)
+            .or_else(|| find_metal_source(faction, pos, bldgs, hubs, 1.0))
+            .or_else(|| {
+                bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && b.kind == BuildingKind::Smelter
+                            && b.amount(ResourceKind::Metal) >= 1.0
+                    })
+                    .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+                    .map(|b| b.entity)
+            })
     };
 
     // 3. Strict FIFO order for active (non-cancelled) queued construction sites
@@ -245,7 +752,9 @@ pub fn pick_constructor_job(
             if inv.amount(ResourceKind::Metal) > 0.1 || site.uncovered_metal() <= 0.01 {
                 return Some(WorkerBehavior::BuildingSite(site.entity));
             }
-            if let Some(src) = find_ctor_metal() {
+            if inv.free_space() > 0.5
+                && let Some(src) = find_ctor_metal()
+            {
                 return Some(WorkerBehavior::FetchingMetalForBuild {
                     source: src,
                     site: site.entity,
@@ -269,7 +778,9 @@ pub fn pick_constructor_job(
         .min_by(|a, b| (a.health / a.max_health).total_cmp(&(b.health / b.max_health)))
     {
         if inv.amount(ResourceKind::Metal) < 1.0 {
-            if let Some(src) = find_ctor_metal() {
+            if inv.free_space() > 0.5
+                && let Some(src) = find_ctor_metal()
+            {
                 return Some(WorkerBehavior::RefillingRepairMetal(src));
             }
             return None;
@@ -322,12 +833,16 @@ fn find_raw_dropoff(
         .map(|b| b.entity)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn pick_miner_job(
     faction: Faction,
     pos: Vec2,
     inv: &Inventory,
     bldgs: &[BuildingSnap],
+    hubs: &[HubSnap],
+    sites: &[SiteSnap],
     ores: &[OreSnap],
+    piles: &[PileSnap],
     fog: &FogOfWar,
     assigned_ore: Option<Entity>,
 ) -> Option<WorkerBehavior> {
@@ -340,8 +855,29 @@ pub fn pick_miner_job(
         BuildingKind::Smelter,
     );
 
-    if inv.free_space() <= 0.5 && carrying_ore > 0.1 {
-        return dropoff.map(WorkerBehavior::DepositingOre);
+    if inv.free_space() <= 0.5 {
+        return if carrying_ore > 0.1 {
+            dropoff.map(WorkerBehavior::DepositingOre)
+        } else {
+            None
+        };
+    }
+
+    // Pick up any loose ground Ore pile first (when unassigned) so dropped Ore gets reclaimed
+    if assigned_ore.is_none()
+        && let Some(job) = pick_resource_pile_job(
+            faction,
+            pos,
+            inv,
+            ResourceMask::from_kind(ResourceKind::Ore),
+            bldgs,
+            hubs,
+            sites,
+            piles,
+            fog,
+        )
+    {
+        return Some(job);
     }
 
     let deposit = if let Some(target_ore) = assigned_ore {
@@ -371,10 +907,14 @@ pub fn pick_harvester_job(
     pos: Vec2,
     inv: &Inventory,
     bldgs: &[BuildingSnap],
+    hubs: &[HubSnap],
+    sites: &[SiteSnap],
     scraps: &[ScrapSnap],
     ores: &[OreSnap],
+    piles: &[PileSnap],
     fog: &FogOfWar,
     assigned_node: Option<Entity>,
+    require_dropoff: bool,
 ) -> Option<WorkerBehavior> {
     let carrying_scrap = inv.amount(ResourceKind::Scrap);
     let carrying_ore = inv.amount(ResourceKind::Ore);
@@ -401,6 +941,24 @@ pub fn pick_harvester_job(
         if carrying_ore > 0.1 {
             return ore_dropoff.map(WorkerBehavior::DepositingOre);
         }
+        return None;
+    }
+
+    // Reclaim any loose ground Scrap/Ore piles first when unassigned
+    if assigned_node.is_none()
+        && let Some(job) = pick_resource_pile_job(
+            faction,
+            pos,
+            inv,
+            ResourceMask::from_slice(&[ResourceKind::Scrap, ResourceKind::Ore]),
+            bldgs,
+            hubs,
+            sites,
+            piles,
+            fog,
+        )
+    {
+        return Some(job);
     }
 
     if let Some(target) = assigned_node {
@@ -413,7 +971,7 @@ pub fn pick_harvester_job(
             {
                 return Some(WorkerBehavior::DepositingOre(d));
             }
-            if scrap_dropoff.is_some() || inv.free_space() > 0.5 {
+            if scrap_dropoff.is_some() || (!require_dropoff && inv.free_space() > 0.5) {
                 return Some(WorkerBehavior::HarvestingScrap(s.entity));
             }
         } else if let Some(o) = ores
@@ -425,7 +983,7 @@ pub fn pick_harvester_job(
             {
                 return Some(WorkerBehavior::DepositingScrap(d));
             }
-            if ore_dropoff.is_some() || inv.free_space() > 0.5 {
+            if ore_dropoff.is_some() || (!require_dropoff && inv.free_space() > 0.5) {
                 return Some(WorkerBehavior::Mining(o.entity));
             }
         }
@@ -445,7 +1003,7 @@ pub fn pick_harvester_job(
             {
                 return Some(WorkerBehavior::DepositingOre(d));
             }
-            if scrap_dropoff.is_some() || inv.free_space() > 0.5 {
+            if scrap_dropoff.is_some() || (!require_dropoff && inv.free_space() > 0.5) {
                 return Some(WorkerBehavior::HarvestingScrap(s.entity));
             }
         }
@@ -455,7 +1013,7 @@ pub fn pick_harvester_job(
             {
                 return Some(WorkerBehavior::DepositingScrap(d));
             }
-            if ore_dropoff.is_some() || inv.free_space() > 0.5 {
+            if ore_dropoff.is_some() || (!require_dropoff && inv.free_space() > 0.5) {
                 return Some(WorkerBehavior::Mining(o.entity));
             }
         }

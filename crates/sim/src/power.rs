@@ -94,7 +94,7 @@ fn update_building_power_network(
                 demand: 0.0,
             });
             status.efficiency = 1.0;
-        } else if !building.kind.requires_power() {
+        } else if !building.kind.requires_power() || stats.power_draw <= 0.0 {
             status.efficiency = 1.0;
         } else {
             match faction {
@@ -267,7 +267,7 @@ fn update_building_power_network(
 
     // Assign efficiency to every power-requiring building
     for (entity, _, building, _, _, mut status, _) in bldgs_q.iter_mut() {
-        if !building.kind.requires_power() {
+        if !building.kind.requires_power() || building.kind.stats(&cfg).power_draw <= 0.0 {
             status.efficiency = 1.0;
             continue;
         }
@@ -386,9 +386,9 @@ fn run_station_and_hub_recharging(
     }
 
     // Electrified Transport Lines continuously keep their snapped Transport Drone charged
-    if !electrified_lines.is_empty() {
+    let rail_rate = cfg.buildings.transport_line.recharge_rate.max(0.0);
+    if !electrified_lines.is_empty() && rail_rate > 0.0 {
         let snap_dist = cfg.map.build_grid_size * 0.85;
-        let rail_rate = cfg.buildings.transport_line.recharge_rate.max(0.0);
         for (_, faction, drone, tf, mut power, _, _, assign) in drones_q.iter_mut() {
             if drone.kind != DroneKind::Transport {
                 continue;

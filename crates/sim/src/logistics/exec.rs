@@ -1,9 +1,10 @@
 use bevy::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::config::{DroneStats, GameConfig};
 use crate::logistics::lines::{TransportLineSnap, move_along_line};
 use crate::logistics::snapshot::{DeferredEffect, WorldSnapshot};
+use crate::map::spawn_resource_pile;
 use crate::nav::{NavGrid, NavPath, steer_with_nav};
 use crate::types::*;
 
@@ -18,6 +19,23 @@ pub type ScrapQuery<'w, 's> = Query<
     's,
     (Entity, &'static Transform, &'static mut ScrapHeap),
     (Without<Drone>, Without<OreDeposit>),
+>;
+pub type PileQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Transform,
+        &'static BodyRadius,
+        &'static mut ResourcePile,
+    ),
+    (
+        Without<Drone>,
+        Without<Building>,
+        Without<ConstructionSite>,
+        Without<OreDeposit>,
+        Without<ScrapHeap>,
+    ),
 >;
 pub type SiteQuery<'w, 's> = Query<
     'w,
@@ -103,6 +121,7 @@ pub type WorkerQuery<'w, 's> = Query<
         Option<&'static CarriedBy>,
         Option<&'static TransportAssignment>,
         Option<&'static MinerAssignment>,
+        Option<&'static WorkerFocus>,
         Has<RailSnapped>,
     ),
     (Without<Building>, Without<CombatUnit>),
@@ -137,7 +156,13 @@ pub fn move_toward(
     steer_with_nav(nav, nav_path, pos, target, speed, dt, cfg, margin).0
 }
 
-fn in_source_reach(pos: Vec2, spos: Vec2, shalf: Vec2, is_box: bool, body_radius: f32) -> bool {
+pub(crate) fn in_source_reach(
+    pos: Vec2,
+    spos: Vec2,
+    shalf: Vec2,
+    is_box: bool,
+    body_radius: f32,
+) -> bool {
     if is_box {
         box_signed_distance(pos, spos, shalf) <= body_radius + 18.0
     } else {
@@ -145,7 +170,7 @@ fn in_source_reach(pos: Vec2, spos: Vec2, shalf: Vec2, is_box: bool, body_radius
     }
 }
 
-fn take_from_source(
+pub(crate) fn take_from_source(
     entity: Entity,
     kind: ResourceKind,
     amount: f32,
@@ -157,6 +182,29 @@ fn take_from_source(
     }
     if let Ok((_, _, _, _, _, mut inv)) = hubs_q.get_mut(entity) {
         return inv.take(kind, amount);
+    }
+    0.0
+}
+
+pub(crate) fn take_from_source_or_pile(
+    entity: Entity,
+    kind: ResourceKind,
+    amount: f32,
+    bldgs_q: &mut BuildingQuery,
+    hubs_q: &mut HubQuery,
+    piles_q: &mut PileQuery,
+) -> f32 {
+    let taken = take_from_source(entity, kind, amount, bldgs_q, hubs_q);
+    if taken > 0.0 {
+        return taken;
+    }
+    if let Ok((_, _, _, mut pile)) = piles_q.get_mut(entity)
+        && pile.kind == kind
+        && amount > 0.0
+    {
+        let take = amount.min(pile.amount);
+        pile.amount = (pile.amount - take).max(0.0);
+        return take;
     }
     0.0
 }
@@ -174,6 +222,7 @@ pub fn execute_worker_behavior(
     nav_path: &mut NavPath,
     ore_q: &mut OreQuery,
     scrap_q: &mut ScrapQuery,
+    piles_q: &mut PileQuery,
     sites_q: &mut SiteQuery,
     bldgs_q: &mut BuildingQuery,
     hubs_q: &mut HubQuery,
@@ -182,11 +231,12 @@ pub fn execute_worker_behavior(
 ) {
     match task.state.clone() {
         WorkerBehavior::FetchingMetalForBuild { source, site } => {
-            if !ctx
-                .snap
-                .sites
-                .iter()
-                .any(|s| s.entity == site && !s.cancelled)
+            if inv.free_space() <= 0.05
+                || !ctx
+                    .snap
+                    .sites
+                    .iter()
+                    .any(|s| s.entity == site && !s.cancelled)
             {
                 task.state = WorkerBehavior::Idle;
             } else if let Some((spos, shalf, is_box)) = ctx.snap.source_pos_and_shape(source) {
@@ -204,8 +254,14 @@ pub fn execute_worker_behavior(
                     moved.moved = true;
                 } else {
                     let want = inv.free_space().min(ctx.xfer_budget);
-                    let taken =
-                        take_from_source(source, ResourceKind::Metal, want, bldgs_q, hubs_q);
+                    let taken = take_from_source_or_pile(
+                        source,
+                        ResourceKind::Metal,
+                        want,
+                        bldgs_q,
+                        hubs_q,
+                        piles_q,
+                    );
                     inv.add_unfiltered(ResourceKind::Metal, taken);
                     if inv.free_space() <= 0.1 || taken <= 0.001 {
                         if inv.amount(ResourceKind::Metal) > 0.1 {
@@ -260,8 +316,14 @@ pub fn execute_worker_behavior(
                             task.state = WorkerBehavior::Idle;
                         }
                     } else {
-                        site.work_done +=
-                            ctx.dt * health.mobility_multiplier(&ctx.cfg.health).max(0.4);
+                        let work_mult = if ctx.stats.build_speed_mult > 0.0 {
+                            ctx.stats.build_speed_mult
+                        } else {
+                            1.0
+                        };
+                        site.work_done += ctx.dt
+                            * work_mult
+                            * health.mobility_multiplier(&ctx.cfg.health).max(0.4);
                         power.current =
                             (power.current - ctx.stats.build_power_drain * ctx.dt).max(0.0);
                         if site.work_done >= site.work_required {
@@ -310,13 +372,19 @@ pub fn execute_worker_behavior(
                         task.state = WorkerBehavior::Idle;
                         return;
                     }
+                    let work_mult = if ctx.stats.build_speed_mult > 0.0 {
+                        ctx.stats.build_speed_mult
+                    } else {
+                        1.0
+                    };
+                    let eff_dt = ctx.dt * work_mult;
                     let rem_time = (demo.duration - demo.progress).max(0.0);
                     let step_dt = if rem_refund > 0.001 && demo.duration > 0.001 {
                         let rate = total_refund / demo.duration;
                         let max_dt_by_space = inv.free_space() / rate.max(0.001);
-                        ctx.dt.min(rem_time).min(max_dt_by_space)
+                        eff_dt.min(rem_time).min(max_dt_by_space)
                     } else {
-                        ctx.dt.min(rem_time)
+                        eff_dt.min(rem_time)
                     };
                     demo.progress = (demo.progress + step_dt).min(demo.duration);
                     let target_extracted = if demo.duration > 0.001 {
@@ -452,13 +520,76 @@ pub fn execute_worker_behavior(
         } => {
             exec_transport_pickup(
                 ctx, source, dest, resource, amount, pos, inv, task, moved, nav_path, sites_q,
-                bldgs_q, hubs_q,
+                bldgs_q, hubs_q, piles_q,
             );
         }
         WorkerBehavior::TransportDeliver { dest, resource } => {
             exec_transport_deliver(
                 ctx, dest, resource, pos, inv, task, moved, nav_path, sites_q, bldgs_q, hubs_q,
             );
+        }
+        WorkerBehavior::JettisoningCargo {
+            cell,
+            pos: target_pos,
+            resource,
+        } => {
+            if !inv.is_marked_for_removal(resource) || inv.amount(resource) <= 0.05 {
+                task.state = WorkerBehavior::Idle;
+            } else {
+                let reach = ctx.stats.body_radius + ctx.cfg.map.build_grid_size * 0.55;
+                if pos.distance(target_pos) > reach {
+                    *pos = move_toward(
+                        ctx.nav,
+                        nav_path,
+                        *pos,
+                        target_pos,
+                        ctx.speed,
+                        ctx.dt,
+                        ctx.cfg,
+                        ctx.stats.body_radius,
+                    );
+                    moved.moved = true;
+                } else {
+                    let amt = inv.amount(resource);
+                    let dropped = inv.take(resource, amt);
+                    if dropped > 0.05 {
+                        effects.push(DeferredEffect::JettisonResource {
+                            cell,
+                            kind: resource,
+                            amount: dropped,
+                        });
+                    }
+                    task.state = WorkerBehavior::Idle;
+                }
+            }
+        }
+        WorkerBehavior::PickupFromDrone {
+            source_drone,
+            dest,
+            resource,
+            amount,
+        } => {
+            exec_pickup_from_drone(
+                ctx,
+                source_drone,
+                dest,
+                resource,
+                amount,
+                pos,
+                inv,
+                task,
+                moved,
+                nav_path,
+                effects,
+            );
+        }
+        WorkerBehavior::FetchingBatteryForWorker { source, target } => {
+            exec_fetch_battery_for_worker(
+                ctx, source, target, pos, inv, task, moved, nav_path, bldgs_q, hubs_q,
+            );
+        }
+        WorkerBehavior::DeliveringBatteryToWorker(target_e) => {
+            exec_deliver_battery_to_worker(ctx, target_e, pos, inv, task, moved, nav_path, effects);
         }
         WorkerBehavior::RechargingUnit(target_e) => {
             exec_recharge_unit(ctx, target_e, pos, power, task, moved, nav_path, effects);
@@ -481,7 +612,14 @@ pub fn execute_worker_behavior(
                     moved.moved = true;
                 } else {
                     let want = inv.free_space().min(ctx.xfer_budget);
-                    let taken = take_from_source(src_e, ResourceKind::Metal, want, bldgs_q, hubs_q);
+                    let taken = take_from_source_or_pile(
+                        src_e,
+                        ResourceKind::Metal,
+                        want,
+                        bldgs_q,
+                        hubs_q,
+                        piles_q,
+                    );
                     inv.add_unfiltered(ResourceKind::Metal, taken);
                     if inv.free_space() <= 0.5 || taken <= 0.001 {
                         task.state = WorkerBehavior::Idle;
@@ -592,7 +730,12 @@ fn exec_transport_pickup(
     sites_q: &mut SiteQuery,
     bldgs_q: &mut BuildingQuery,
     hubs_q: &mut HubQuery,
+    piles_q: &mut PileQuery,
 ) {
+    if ctx.kind == DroneKind::Transport && ctx.assigned_line.is_none() {
+        task.state = WorkerBehavior::Idle;
+        return;
+    }
     if ctx.kind == DroneKind::Transport && !inv.accepts(resource) {
         task.state = if inv.amount(resource) > 0.001 {
             WorkerBehavior::TransportDeliver { dest, resource }
@@ -652,7 +795,7 @@ fn exec_transport_pickup(
     let dest_live_space = if let Ok((_, _, dbldg, _, _, _, _, dinv, demo, _, _, dfac, _)) =
         bldgs_q.get(dest)
     {
-        if demo.is_some() {
+        if demo.is_some() || dinv.is_marked_for_removal(resource) {
             0.0
         } else {
             let rejected_storage = matches!(
@@ -670,7 +813,11 @@ fn exec_transport_pickup(
             }
         }
     } else if let Ok((_, _, _, _, _, hinv)) = hubs_q.get(dest) {
-        hinv.free_space_for(resource)
+        if hinv.is_marked_for_removal(resource) {
+            0.0
+        } else {
+            hinv.free_space_for(resource)
+        }
     } else if let Ok((_, _, _, _, site, _)) = sites_q.get(dest) {
         if resource == ResourceKind::Metal && !site.cancelled {
             (site.metal_required - site.metal_delivered - inv.amount(ResourceKind::Metal)).max(0.0)
@@ -701,7 +848,7 @@ fn exec_transport_pickup(
             0.0
         }
     } else {
-        take_from_source(source, resource, step, bldgs_q, hubs_q)
+        take_from_source_or_pile(source, resource, step, bldgs_q, hubs_q, piles_q)
     };
     inv.add_unfiltered(resource, taken);
     let new_amount = (amount - taken).max(0.0);
@@ -739,6 +886,10 @@ fn exec_transport_deliver(
     bldgs_q: &mut BuildingQuery,
     hubs_q: &mut HubQuery,
 ) {
+    if ctx.kind == DroneKind::Transport && ctx.assigned_line.is_none() {
+        task.state = WorkerBehavior::Idle;
+        return;
+    }
     let carry = inv.amount(resource);
     if carry <= 0.001 {
         task.state = WorkerBehavior::Idle;
@@ -765,7 +916,7 @@ fn exec_transport_deliver(
         *pos = dock_pos;
     }
     if let Ok((_, _, bldg, dtf, _, _, _, mut dinv, demo, _, _, dfac, _)) = bldgs_q.get_mut(dest) {
-        if demo.is_some() {
+        if demo.is_some() || dinv.is_marked_for_removal(resource) {
             task.state = WorkerBehavior::Idle;
             return;
         }
@@ -809,6 +960,10 @@ fn exec_transport_deliver(
             }
         }
     } else if let Ok((_, _, htf, _, _, mut hinv)) = hubs_q.get_mut(dest) {
+        if hinv.is_marked_for_removal(resource) {
+            task.state = WorkerBehavior::Idle;
+            return;
+        }
         let dpos = htf.translation.truncate();
         let hhalf = hub_half_extents(ctx.cfg);
         if ctx.assigned_line.is_none()
@@ -989,7 +1144,7 @@ fn exec_repair_target(
                 amount: hp,
             });
         }
-    } else if ctx.kind == DroneKind::Constructor {
+    } else if matches!(ctx.kind, DroneKind::Constructor | DroneKind::Worker) {
         let Some(b) = ctx
             .snap
             .bldgs
@@ -1357,20 +1512,207 @@ fn exec_deliver_disabled(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn exec_pickup_from_drone(
+    ctx: &WorkerExecCtx,
+    source_drone: Entity,
+    dest: Entity,
+    resource: ResourceKind,
+    amount: f32,
+    pos: &mut Vec2,
+    inv: &mut Inventory,
+    task: &mut WorkerTask,
+    moved: &mut MovementFlag,
+    nav_path: &mut NavPath,
+    effects: &mut Vec<DeferredEffect>,
+) {
+    let Some(u) = ctx.snap.units.iter().find(|u| u.entity == source_drone) else {
+        task.state = if inv.amount(resource) > 0.05 {
+            WorkerBehavior::TransportDeliver { dest, resource }
+        } else {
+            WorkerBehavior::Idle
+        };
+        return;
+    };
+    let avail = u
+        .marked_removal_cargo
+        .iter()
+        .find(|(r, _)| *r == resource)
+        .map(|(_, a)| *a)
+        .unwrap_or(0.0);
+    if avail <= 0.05 || inv.free_space() <= 0.1 || amount <= 0.05 || u.is_carried {
+        task.state = if inv.amount(resource) > 0.05 {
+            WorkerBehavior::TransportDeliver { dest, resource }
+        } else {
+            WorkerBehavior::Idle
+        };
+        return;
+    }
+    let reach = ctx.stats.body_radius + 26.0;
+    if pos.distance(u.pos) > reach {
+        *pos = move_toward(
+            ctx.nav,
+            nav_path,
+            *pos,
+            u.pos,
+            ctx.speed,
+            ctx.dt,
+            ctx.cfg,
+            ctx.stats.body_radius,
+        );
+        moved.moved = true;
+    } else if u.kind == DroneKind::Transport && u.is_moving {
+        // Transport drones must stop while a Worker removes items from them.
+    } else {
+        let step = amount.min(avail).min(inv.free_space()).min(ctx.xfer_budget);
+        if step > 0.001 {
+            effects.push(DeferredEffect::TakeFromDrone {
+                source_drone,
+                worker: ctx.entity,
+                resource,
+                amount: step,
+            });
+            let new_amount = (amount - step).max(0.0);
+            if new_amount <= 0.05 || (inv.free_space() - step) <= 0.1 || (avail - step) <= 0.05 {
+                task.state = WorkerBehavior::TransportDeliver { dest, resource };
+            } else {
+                task.state = WorkerBehavior::PickupFromDrone {
+                    source_drone,
+                    dest,
+                    resource,
+                    amount: new_amount,
+                };
+            }
+        } else {
+            task.state = if inv.amount(resource) > 0.05 {
+                WorkerBehavior::TransportDeliver { dest, resource }
+            } else {
+                WorkerBehavior::Idle
+            };
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_fetch_battery_for_worker(
+    ctx: &WorkerExecCtx,
+    source: Entity,
+    target: Entity,
+    pos: &mut Vec2,
+    inv: &mut Inventory,
+    task: &mut WorkerTask,
+    moved: &mut MovementFlag,
+    nav_path: &mut NavPath,
+    bldgs_q: &mut BuildingQuery,
+    hubs_q: &mut HubQuery,
+) {
+    if inv.amount(ResourceKind::BatteryPack) >= 1.0 {
+        task.state = WorkerBehavior::DeliveringBatteryToWorker(target);
+        return;
+    }
+    let Some(u) = ctx.snap.units.iter().find(|u| u.entity == target) else {
+        task.state = WorkerBehavior::Idle;
+        return;
+    };
+    if u.power_frac >= 0.85 || u.is_carried {
+        task.state = WorkerBehavior::Idle;
+        return;
+    }
+    let Some((spos, shalf, is_box)) = ctx.snap.source_pos_and_shape(source) else {
+        task.state = WorkerBehavior::Idle;
+        return;
+    };
+    if !in_source_reach(*pos, spos, shalf, is_box, ctx.stats.body_radius) {
+        *pos = move_toward(
+            ctx.nav,
+            nav_path,
+            *pos,
+            spos,
+            ctx.speed,
+            ctx.dt,
+            ctx.cfg,
+            ctx.stats.body_radius,
+        );
+        moved.moved = true;
+    } else {
+        let want = (1.0 - inv.amount(ResourceKind::BatteryPack))
+            .max(0.0)
+            .min(inv.free_space())
+            .min(ctx.xfer_budget);
+        let taken = take_from_source(source, ResourceKind::BatteryPack, want, bldgs_q, hubs_q);
+        inv.add_unfiltered(ResourceKind::BatteryPack, taken);
+        if inv.amount(ResourceKind::BatteryPack) >= 0.99 {
+            task.state = WorkerBehavior::DeliveringBatteryToWorker(target);
+        } else if taken <= 0.001 {
+            task.state = WorkerBehavior::Idle;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_deliver_battery_to_worker(
+    ctx: &WorkerExecCtx,
+    target_e: Entity,
+    pos: &mut Vec2,
+    inv: &mut Inventory,
+    task: &mut WorkerTask,
+    moved: &mut MovementFlag,
+    nav_path: &mut NavPath,
+    effects: &mut Vec<DeferredEffect>,
+) {
+    if inv.amount(ResourceKind::BatteryPack) < 0.99 {
+        task.state = WorkerBehavior::Idle;
+        return;
+    }
+    let Some(u) = ctx.snap.units.iter().find(|u| u.entity == target_e) else {
+        task.state = WorkerBehavior::Idle;
+        return;
+    };
+    if u.power_frac >= 0.90 || u.is_carried {
+        task.state = WorkerBehavior::Idle;
+        return;
+    }
+    let reach = (ctx.stats.service_radius * 0.85).max(ctx.stats.body_radius + 24.0);
+    if pos.distance(u.pos) > reach {
+        *pos = move_toward(
+            ctx.nav,
+            nav_path,
+            *pos,
+            u.pos,
+            ctx.speed,
+            ctx.dt,
+            ctx.cfg,
+            ctx.stats.body_radius,
+        );
+        moved.moved = true;
+    } else if u.kind == DroneKind::Transport && u.is_moving {
+        // Transport drones must stop to be resupplied with a Battery Pack.
+    } else {
+        let used = inv.take(ResourceKind::BatteryPack, 1.0);
+        if used >= 0.99 {
+            effects.push(DeferredEffect::GiveWorkerBatteryPack { target: target_e });
+        }
+        task.state = WorkerBehavior::Idle;
+    }
+}
+
 pub fn apply_deferred_effects(
     effects: Vec<DeferredEffect>,
+    cfg: &GameConfig,
     commands: &mut Commands,
     bldgs_q: &mut BuildingQuery,
     combat_q: &mut CombatQuery,
     workers_q: &mut WorkerQuery,
+    piles_q: &mut PileQuery,
 ) {
     let mut demolished_buildings: HashSet<Entity> = HashSet::new();
+    let mut pending_new_piles: HashMap<((i32, i32), ResourceKind), f32> = HashMap::new();
     for eff in effects {
         match eff {
             DeferredEffect::PowerUnit { target, amount } => {
                 if let Ok((_, _, _, _, _, mut p, _, _, _)) = combat_q.get_mut(target) {
                     p.current = (p.current + amount).min(p.max);
-                } else if let Ok((_, _, _, _, _, mut p, _, _, _, _, _, _, _, _)) =
+                } else if let Ok((_, _, _, _, _, mut p, _, _, _, _, _, _, _, _, _)) =
                     workers_q.get_mut(target)
                 {
                     p.current = (p.current + amount).min(p.max);
@@ -1379,7 +1721,7 @@ pub fn apply_deferred_effects(
             DeferredEffect::RepairUnit { target, amount } => {
                 if let Ok((_, _, _, _, mut h, _, _, _, _)) = combat_q.get_mut(target) {
                     h.current = (h.current + amount).min(h.max);
-                } else if let Ok((_, _, _, _, mut h, _, _, _, _, _, _, _, _, _)) =
+                } else if let Ok((_, _, _, _, mut h, _, _, _, _, _, _, _, _, _, _)) =
                     workers_q.get_mut(target)
                 {
                     h.current = (h.current + amount).min(h.max);
@@ -1401,6 +1743,31 @@ pub fn apply_deferred_effects(
             DeferredEffect::GiveBatteryPack { target } => {
                 if let Ok((_, _, _, _, _, mut p, _, _, _)) = combat_q.get_mut(target) {
                     p.current = p.max;
+                }
+            }
+            DeferredEffect::GiveWorkerBatteryPack { target } => {
+                if let Ok((_, _, _, _, _, mut p, _, _, _, _, _, _, _, _, _)) =
+                    workers_q.get_mut(target)
+                {
+                    p.current = p.max;
+                }
+            }
+            DeferredEffect::TakeFromDrone {
+                source_drone,
+                worker,
+                resource,
+                amount,
+            } => {
+                if source_drone != worker
+                    && let Ok([mut src_row, mut wrk_row]) =
+                        workers_q.get_many_mut([source_drone, worker])
+                {
+                    let free = wrk_row.6.free_space();
+                    let want = amount.min(free);
+                    if want > 0.001 {
+                        let taken = src_row.6.take(resource, want);
+                        wrk_row.6.add_unfiltered(resource, taken);
+                    }
                 }
             }
             DeferredEffect::ParkAt { station, worker } => {
@@ -1429,7 +1796,7 @@ pub fn apply_deferred_effects(
                         tf.translation.y = pos.y;
                         alive = true;
                     }
-                } else if let Ok((_, _, _, mut tf, h, _, _, _, _, _, _, _, _, _)) =
+                } else if let Ok((_, _, _, mut tf, h, _, _, _, _, _, _, _, _, _, _)) =
                     workers_q.get_mut(unit)
                     && !h.is_destroyed()
                 {
@@ -1446,6 +1813,32 @@ pub fn apply_deferred_effects(
                     commands.entity(building).try_despawn();
                 }
             }
+            DeferredEffect::JettisonResource { cell, kind, amount } => {
+                if amount <= 0.05 {
+                    continue;
+                }
+                let mut merged = false;
+                for (_, _, _, mut pile) in piles_q.iter_mut() {
+                    if pile.cell == cell && pile.kind == kind && pile.amount > 0.05 {
+                        pile.amount += amount;
+                        merged = true;
+                        break;
+                    }
+                }
+                if !merged {
+                    *pending_new_piles.entry((cell, kind)).or_insert(0.0) += amount;
+                }
+            }
+        }
+    }
+    for ((cell, kind), amount) in pending_new_piles {
+        if amount > 0.05 {
+            spawn_resource_pile(commands, cfg, kind, amount, cell);
+        }
+    }
+    for (pe, _, _, pile) in piles_q.iter() {
+        if pile.amount <= 0.05 {
+            commands.entity(pe).try_despawn();
         }
     }
 }

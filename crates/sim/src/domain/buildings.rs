@@ -167,7 +167,9 @@ pub struct ProductionPaused(pub bool);
 /// Logical production sections inside the unified Factory building.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FactorySection {
-    Drones,
+    WorkerDrones,
+    SupportDrones,
+    CombatDrones,
     Ammo,
     Metals,
 }
@@ -175,14 +177,16 @@ pub enum FactorySection {
 impl FactorySection {
     pub fn label(self) -> &'static str {
         match self {
-            FactorySection::Drones => "Drones",
+            FactorySection::WorkerDrones => "Worker Drones",
+            FactorySection::SupportDrones => "Support Drones",
+            FactorySection::CombatDrones => "Combat Drones",
             FactorySection::Ammo => "Ammo",
             FactorySection::Metals => "Metals",
         }
     }
 }
 
-/// Recipe selectable inside a unified Factory (divided across Drones, Ammo, and Metals sections).
+/// Recipe selectable inside a unified Factory (divided across Worker, Support, Combat Drones, Ammo, and Metals).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FactoryRecipe {
     Drone(DroneKind),
@@ -193,7 +197,15 @@ pub enum FactoryRecipe {
 impl FactoryRecipe {
     pub fn section(self) -> FactorySection {
         match self {
-            FactoryRecipe::Drone(_) => FactorySection::Drones,
+            FactoryRecipe::Drone(dk) => {
+                if dk.is_worker_class() {
+                    FactorySection::WorkerDrones
+                } else if dk.is_combat() {
+                    FactorySection::CombatDrones
+                } else {
+                    FactorySection::SupportDrones
+                }
+            }
             FactoryRecipe::Ammo(_) => FactorySection::Ammo,
             FactoryRecipe::ArmorPlate => FactorySection::Metals,
         }

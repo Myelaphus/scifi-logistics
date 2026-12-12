@@ -1,5 +1,7 @@
 use bevy::prelude::*;
 
+use crate::domain::resources::ResourceKind;
+
 #[derive(Component, Clone, Copy, Debug)]
 pub struct VisionRadius(pub f32);
 
@@ -30,4 +32,13 @@ pub struct ScrapHeap {
     pub remaining: f32,
     pub max_scrap: f32,
     pub patch_id: u32,
+}
+
+/// Loose jettisoned resource pile lying on a 1x1 build-grid tile on the ground.
+/// Can be picked up later by worker-type units when storage/consumers have space.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct ResourcePile {
+    pub kind: ResourceKind,
+    pub amount: f32,
+    pub cell: (i32, i32),
 }

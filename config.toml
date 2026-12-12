@@ -202,6 +202,7 @@ scrap_per_batch = 1.0
 # Per-scrap output probabilities (0.0..1.0)
 scrap_metal_chance = 1.0
 battery_pack_chance = 0.1
+light_ammo_chance = 0.05
 
 [buildings.factory]
 metal_cost = 60.0
@@ -332,15 +333,16 @@ metal_cost = 4.0
 build_time = 0.8
 max_health = 100.0
 storage_capacity = 0.0
-power_draw = 1.5
+# Default Transport Lines are unpowered; powered lines will be a future upgrade
+power_draw = 0.0
 grid_w = 1
 grid_h = 1
 radius = 20.0
 vision_radius = 90.0
 service_radius = 0.0
 production_time = 0.0
-# Power/sec delivered by the electrified track to its snapped Transport Drone
-recharge_rate = 25.0
+# Power/sec delivered by an electrified track (0.0 for default unpowered lines)
+recharge_rate = 0.0
 
 # ==============================================================================
 # Drones (Workers & Combat)
@@ -354,41 +356,69 @@ idle_power_drain = 0.025
 vision_radius = 340.0
 metal_cost = 0.0
 build_time = 0.0
-storage_capacity = 600.0
+storage_capacity = 500.0
+# Dedicated storage bay reserved exclusively for Battery Packs (separate from Metal storage)
+battery_pack_capacity = 40.0
 grid_w = 2
 grid_h = 2
 body_radius = 40.0
 # Starting resources loaded in each player's Hub at match start
 starting_metal = 360.0
-starting_light_ammo = 160.0
+starting_battery_packs = 20.0
+starting_light_ammo = 0.0
 # Production speed multiplier when Hub produces drones (slow emergency/bootstrap factory)
 hub_build_time_mult = 1.9
+
+[drones.worker]
+speed = 64.0
+max_health = 75.0
+max_power = 110.0
+move_power_drain = 0.72
+idle_power_drain = 0.025
+vision_radius = 170.0
+metal_cost = 18.0
+battery_pack_cost = 1.0
+build_time = 4.0
+storage_capacity = 20.0
+body_radius = 10.0
+build_power_drain = 1.1
+# Slower construction/demolition speed multiplier compared to dedicated Constructors (1.0)
+build_speed_mult = 0.45
+scrap_rate = 4.5
+mine_rate = 4.5
+service_radius = 55.0
+service_rate = 10.0
+metal_per_hp = 0.14
+power_per_hp = 0.05
 
 [drones.constructor]
 speed = 100.0
 max_health = 90.0
 max_power = 120.0
-move_power_drain = 1.2
-idle_power_drain = 0.04
+move_power_drain = 0.85
+idle_power_drain = 0.025
 vision_radius = 180.0
 metal_cost = 25.0
+battery_pack_cost = 1.0
 build_time = 4.5
 storage_capacity = 35.0
 body_radius = 11.0
-build_power_drain = 3.0
+build_power_drain = 1.5
+build_speed_mult = 1.0
 # Building repair rate (HP/sec) and resource costs for Constructor Drones
 service_rate = 22.0
 metal_per_hp = 0.12
-power_per_hp = 0.08
+power_per_hp = 0.05
 
 [drones.harvester]
 speed = 92.0
 max_health = 100.0
 max_power = 130.0
-move_power_drain = 1.3
-idle_power_drain = 0.04
+move_power_drain = 0.85
+idle_power_drain = 0.025
 vision_radius = 190.0
 metal_cost = 25.0
+battery_pack_cost = 1.0
 build_time = 4.5
 storage_capacity = 40.0
 body_radius = 12.0
@@ -401,10 +431,11 @@ mine_rate = 3.5
 speed = 92.0
 max_health = 100.0
 max_power = 130.0
-move_power_drain = 1.3
-idle_power_drain = 0.04
+move_power_drain = 0.85
+idle_power_drain = 0.025
 vision_radius = 190.0
 metal_cost = 25.0
+battery_pack_cost = 1.0
 build_time = 4.5
 storage_capacity = 40.0
 body_radius = 12.0
@@ -415,12 +446,13 @@ mine_rate = 12.0
 speed = 112.0
 max_health = 85.0
 max_power = 130.0
-move_power_drain = 1.15
-idle_power_drain = 0.04
+move_power_drain = 0.78
+idle_power_drain = 0.025
 vision_radius = 175.0
 metal_cost = 22.0
+battery_pack_cost = 1.0
 build_time = 4.0
-storage_capacity = 45.0
+storage_capacity = 90.0
 body_radius = 11.0
 
 [drones.recharge]

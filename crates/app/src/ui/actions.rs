@@ -9,7 +9,9 @@ use sim::territory::TerritoryState;
 use sim::types::*;
 
 use crate::PlayerControl;
-use crate::ui::{PendingUiActions, RightMenuUiTracker, SelectionUiTracker, UiAction};
+use crate::ui::{
+    PendingUiActions, RightMenuUiTracker, SelectionUiTracker, UiAction, WorkerFocusKind,
+};
 
 #[derive(SystemParam)]
 pub(crate) struct UiWorldState<'w> {
@@ -81,6 +83,7 @@ pub(crate) struct UiEntityQueries<'w, 's> {
     paused_q: Query<'w, 's, &'static mut ProductionPaused>,
     assign_q: Query<'w, 's, (Entity, &'static Faction, &'static TransportAssignment)>,
     worker_q: Query<'w, 's, &'static mut WorkerTask>,
+    focus_q: Query<'w, 's, &'static mut WorkerFocus>,
     sites_q: ActionSiteQuery<'w, 's>,
     bldgs_q: ActionBuildingQuery<'w, 's>,
 }
@@ -263,6 +266,47 @@ pub(crate) fn process_pending_ui_actions(
                     if let Ok(mut wt) = queries.worker_q.get_mut(sel)
                         && let WorkerBehavior::TransportPickup { resource, .. } = wt.state
                         && !inv.accepts(resource)
+                    {
+                        wt.state = WorkerBehavior::Idle;
+                    }
+                }
+            }
+            UiAction::ToggleInventoryRemovalMark(res) => {
+                if let Some(sel) = state.control.selected
+                    && queries.hubs_q.get(sel).is_err()
+                    && let Ok(mut inv) = queries.inv_q.get_mut(sel)
+                {
+                    inv.toggle_removal_mark(res);
+                    if inv.is_marked_for_removal(res)
+                        && let Ok(mut wt) = queries.worker_q.get_mut(sel)
+                        && matches!(
+                            wt.state,
+                            WorkerBehavior::Mining(_)
+                                | WorkerBehavior::HarvestingScrap(_)
+                                | WorkerBehavior::MovingToPark(_)
+                                | WorkerBehavior::Parked(_)
+                        )
+                    {
+                        wt.state = WorkerBehavior::Idle;
+                    }
+                }
+            }
+            UiAction::ToggleWorkerFocus(focus_kind) => {
+                if let Some(sel) = state.control.selected
+                    && let Ok(mut focus) = queries.focus_q.get_mut(sel)
+                {
+                    match focus_kind {
+                        WorkerFocusKind::Harvest => focus.harvest = !focus.harvest,
+                        WorkerFocusKind::Transport => focus.transport = !focus.transport,
+                        WorkerFocusKind::Construction => focus.construction = !focus.construction,
+                    }
+                    if let Ok(mut wt) = queries.worker_q.get_mut(sel)
+                        && !matches!(
+                            wt.state,
+                            WorkerBehavior::SeekingRecharge(_)
+                                | WorkerBehavior::TransportDeliver { .. }
+                                | WorkerBehavior::DeliveringBatteryToWorker(_)
+                        )
                     {
                         wt.state = WorkerBehavior::Idle;
                     }

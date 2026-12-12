@@ -83,6 +83,7 @@ fn draw_world_overlays(
     control: Res<PlayerControl>,
     ores_q: Query<(Entity, &Transform, &OreDeposit)>,
     scraps_q: Query<(Entity, &Transform, &ScrapHeap)>,
+    piles_q: Query<(Entity, &Transform, &BodyRadius, &ResourcePile)>,
     sites_q: RenderSiteQuery,
     bldgs_q: RenderBuildingQuery,
     drones_q: RenderDroneQuery,
@@ -148,6 +149,29 @@ fn draw_world_overlays(
             gizmos.circle_2d(
                 Isometry2d::from_translation(pos),
                 cfg.map.scrap_heap_radius + 6.0,
+                Color::srgb(1.0, 0.95, 0.3),
+            );
+        }
+    }
+
+    // 3c. Loose jettisoned resource piles (color-coded crate outline + inner diamond/stack icon)
+    for (entity, tf, br, pile) in piles_q.iter() {
+        let pos = tf.translation.truncate();
+        if !fog.is_revealed(Faction::Blue, pos) {
+            continue;
+        }
+        let col = crate::visuals::resource_pile_color(pile.kind);
+        let r = br.0;
+        gizmos.rect_2d(Isometry2d::from_translation(pos), Vec2::splat(r * 2.0), col);
+        let d = r * 0.65;
+        gizmos.line_2d(pos + Vec2::new(-d, 0.0), pos + Vec2::new(0.0, d), col);
+        gizmos.line_2d(pos + Vec2::new(0.0, d), pos + Vec2::new(d, 0.0), col);
+        gizmos.line_2d(pos + Vec2::new(d, 0.0), pos + Vec2::new(0.0, -d), col);
+        gizmos.line_2d(pos + Vec2::new(0.0, -d), pos + Vec2::new(-d, 0.0), col);
+        if control.selected == Some(entity) {
+            gizmos.rect_2d(
+                Isometry2d::from_translation(pos),
+                Vec2::splat((r + 5.0) * 2.0),
                 Color::srgb(1.0, 0.95, 0.3),
             );
         }
@@ -376,11 +400,25 @@ fn draw_world_overlays(
                     .and_then(|f| f.effective_recipe())
                     .map(|r| r.section())
                 {
-                    Some(FactorySection::Drones) => {
+                    Some(FactorySection::WorkerDrones) => {
                         gizmos.circle_2d(
                             Isometry2d::from_translation(pos),
                             r * 0.24,
                             Color::srgb(0.45, 0.85, 1.0),
+                        );
+                    }
+                    Some(FactorySection::SupportDrones) => {
+                        gizmos.circle_2d(
+                            Isometry2d::from_translation(pos),
+                            r * 0.24,
+                            Color::srgb(0.45, 0.95, 0.55),
+                        );
+                    }
+                    Some(FactorySection::CombatDrones) => {
+                        gizmos.circle_2d(
+                            Isometry2d::from_translation(pos),
+                            r * 0.24,
+                            Color::srgb(1.0, 0.42, 0.42),
                         );
                     }
                     Some(FactorySection::Ammo) => {

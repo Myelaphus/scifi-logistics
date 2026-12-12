@@ -83,6 +83,13 @@ pub(crate) struct VictoryBannerText;
 #[derive(Component)]
 pub(crate) struct ButtonBaseColor(pub Color);
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum WorkerFocusKind {
+    Harvest,
+    Transport,
+    Construction,
+}
+
 #[derive(Component, Clone, Debug)]
 pub(crate) enum UiAction {
     ToggleRightMenu(RightMenu),
@@ -103,6 +110,8 @@ pub(crate) enum UiAction {
     ToggleBuildingPause,
     ToggleInventoryWhitelist,
     ToggleInventoryWhitelistItem(ResourceKind),
+    ToggleInventoryRemovalMark(ResourceKind),
+    ToggleWorkerFocus(WorkerFocusKind),
     ToggleSupplyCacheFilter(ResourceKind),
     ToggleParkingFilter(DroneKind),
     ToggleSupplyDroneFilter(ResourceKind),

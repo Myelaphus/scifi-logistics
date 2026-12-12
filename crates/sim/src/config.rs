@@ -159,6 +159,8 @@ pub struct BuildingStats {
     #[serde(default)]
     pub battery_pack_chance: f32,
     #[serde(default)]
+    pub light_ammo_chance: f32,
+    #[serde(default)]
     pub metal_per_batch: f32,
     #[serde(default)]
     pub ammo_per_batch: f32,
@@ -235,11 +237,15 @@ pub struct DroneStats {
     #[serde(default)]
     pub starting_metal: f32,
     #[serde(default)]
+    pub starting_battery_packs: f32,
+    #[serde(default)]
     pub starting_light_ammo: f32,
     #[serde(default)]
     pub hub_build_time_mult: f32,
     #[serde(default)]
     pub build_power_drain: f32,
+    #[serde(default)]
+    pub build_speed_mult: f32,
     #[serde(default)]
     pub scrap_rate: f32,
     #[serde(default)]
@@ -261,6 +267,7 @@ pub struct DroneStats {
 #[derive(Deserialize, Clone, Debug)]
 pub struct DronesConfig {
     pub hub: DroneStats,
+    pub worker: DroneStats,
     pub constructor: DroneStats,
     pub harvester: DroneStats,
     pub miner: DroneStats,
@@ -371,22 +378,51 @@ mod tests {
         );
         assert!(DroneKind::LightCombat.uses_battery_packs());
         assert!(!DroneKind::HeavyCombat.uses_battery_packs());
+        for &wk in &DroneKind::FACTORY_WORKER_DRONES {
+            assert!(
+                wk.uses_battery_packs(),
+                "{wk:?} must use Battery Packs instead of electric recharging"
+            );
+            assert!(
+                wk.stats(&cfg).battery_pack_cost >= 1.0,
+                "{wk:?} must cost at least 1 Battery Pack to build"
+            );
+        }
+        assert!(
+            cfg.drones.transport.storage_capacity > cfg.drones.worker.storage_capacity,
+            "Transport Drone must have larger cargo capacity than generalist Worker Drone"
+        );
+        assert!(
+            cfg.buildings.recycling_plant.light_ammo_chance > 0.0,
+            "Recycling Plant must have a positive chance to recover Light Ammo"
+        );
+        assert!(
+            cfg.buildings.transport_line.power_draw == 0.0
+                && cfg.buildings.transport_line.recharge_rate == 0.0,
+            "Default Transport Lines must be unpowered"
+        );
+        assert!(
+            cfg.drones.hub.starting_battery_packs > 0.0
+                && cfg.drones.hub.battery_pack_capacity >= cfg.drones.hub.starting_battery_packs,
+            "Hub must start with dedicated Battery Pack storage"
+        );
         assert!(
             cfg.drones.harvester.scrap_rate > cfg.drones.harvester.mine_rate
                 && cfg.drones.harvester.mine_rate < cfg.drones.miner.mine_rate,
             "Harvester must harvest scrap efficiently and mine ore much slower than Miner"
         );
-        // Constructor, Harvester, Miner, Transport only at Hub; support + combat drones only at Factory
-        for &hk in &[
-            DroneKind::Constructor,
-            DroneKind::Harvester,
-            DroneKind::Miner,
-            DroneKind::Transport,
-        ] {
-            assert!(DroneKind::HUB_BUILDABLE.contains(&hk));
-            assert!(!DroneKind::FACTORY_BUILDABLE.contains(&hk));
+        // Only generalist Worker is buildable at Hub; all non-Hub drones are buildable at Factory
+        assert_eq!(DroneKind::HUB_BUILDABLE, [DroneKind::Worker]);
+        for &fk in &DroneKind::FACTORY_BUILDABLE {
+            assert_ne!(fk, DroneKind::Hub);
         }
-        for &fk in &[
+        for &wk in &DroneKind::WORKER_TYPES {
+            assert!(
+                DroneKind::FACTORY_BUILDABLE.contains(&wk),
+                "Factory must be able to build {wk:?}"
+            );
+        }
+        for &sk in &[
             DroneKind::Recharge,
             DroneKind::Repair,
             DroneKind::Supply,
@@ -395,8 +431,8 @@ mod tests {
             DroneKind::HeavyCombat,
             DroneKind::Artillery,
         ] {
-            assert!(DroneKind::FACTORY_BUILDABLE.contains(&fk));
-            assert!(!DroneKind::HUB_BUILDABLE.contains(&fk));
+            assert!(DroneKind::FACTORY_BUILDABLE.contains(&sk));
+            assert!(!DroneKind::HUB_BUILDABLE.contains(&sk));
         }
         // Recharge Station must recharge faster than the Hub's emergency bay
         assert!(cfg.buildings.recharge_station.recharge_rate > cfg.power.hub_recharge_rate);

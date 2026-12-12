@@ -306,11 +306,20 @@ fn receiver_demand(
     sites: &[&SiteSnap],
 ) -> Option<(u8, f32)> {
     if let Some(h) = hubs.iter().find(|h| h.entity == entity) {
+        if h.removal_marks.contains(res) {
+            return None;
+        }
         if res == ResourceKind::Metal && h.free_space >= 1.0 {
             if !h.is_paused && h.metal_deficit() > 0.01 {
                 return Some((0, h.metal_deficit().min(h.free_space)));
             }
             return Some((6, h.free_space));
+        }
+        if res == ResourceKind::BatteryPack && h.battery_free_space >= 1.0 {
+            if !h.is_paused && h.battery_deficit() > 0.01 {
+                return Some((0, h.battery_deficit().min(h.battery_free_space)));
+            }
+            return Some((5, h.battery_free_space));
         }
         return None;
     }
@@ -371,8 +380,15 @@ fn source_supply(
         return None;
     }
     if let Some(h) = hubs.iter().find(|h| h.entity == entity) {
+        if let Some(&(_, rej_amt)) = h.rejected_resources.iter().find(|(r, _)| *r == res)
+            && rej_amt > 0.05
+        {
+            return Some((rej_amt, true));
+        }
         let avail = if res == ResourceKind::Metal {
             h.metal_surplus()
+        } else if res == ResourceKind::BatteryPack {
+            (h.amount(res) - h.queued_battery_needed - h.battery_outgoing).max(0.0)
         } else {
             h.amount(res)
         };
@@ -440,11 +456,14 @@ pub fn pick_line_transport_job(
     });
 
     // 0. Deliver any already-carried cargo to the best downstream (or fallback connected) receiver
+    //    (prioritizing manually marked removal items first).
     let cur_rank = cur_idx as f32;
-    for &res in &ResourceKind::ALL {
-        if inv.amount(res) <= 0.1 {
-            continue;
-        }
+    let mut carried_kinds: Vec<ResourceKind> = ResourceKind::ALL
+        .into_iter()
+        .filter(|&res| inv.amount(res) > 0.05)
+        .collect();
+    carried_kinds.sort_by_key(|&res| !inv.is_marked_for_removal(res));
+    for res in carried_kinds {
         let mut best_dest: Option<(Entity, bool, u8, f32)> = None;
         for &(de, drank) in &connected {
             let Some((tier, _)) = receiver_demand(de, res, &sub_bldgs, &sub_hubs, &sub_sites)

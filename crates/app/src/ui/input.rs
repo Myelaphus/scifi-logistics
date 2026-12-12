@@ -142,6 +142,7 @@ pub(crate) fn handle_world_mouse_input(
     mut drones_q: InputDroneQuery,
     ores_q: Query<(Entity, &Transform, &BodyRadius), With<OreDeposit>>,
     scraps_q: Query<(Entity, &Transform, &BodyRadius), With<ScrapHeap>>,
+    piles_q: Query<(Entity, &Transform, &BodyRadius), With<ResourcePile>>,
 ) {
     // Interactive multi-waypoint Transport Line drawing controls:
     // - Left-click once: designate start tile
@@ -610,6 +611,15 @@ pub(crate) fn handle_world_mouse_input(
             }
         }
         for (e, tf, br) in scraps_q.iter() {
+            let pos = tf.translation.truncate();
+            if fog.is_revealed(Faction::Blue, pos) {
+                let d = pos.distance(wpos);
+                if d <= br.0 + 10.0 {
+                    consider_ranked(e, 1, d);
+                }
+            }
+        }
+        for (e, tf, br) in piles_q.iter() {
             let pos = tf.translation.truncate();
             if fog.is_revealed(Faction::Blue, pos) {
                 let d = pos.distance(wpos);

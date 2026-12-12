@@ -45,6 +45,8 @@ fn mk_bldg(
         free_space: metal_free,
         free_space_by,
         accepts_mask,
+        removal_marks: ResourceMask::EMPTY,
+        serviced_by_transporter: false,
         rejected_resources: Vec::new(),
         has_demo: false,
         demolition_refund_remaining: 0.0,
@@ -79,7 +81,14 @@ fn mk_hub(id: u32, metal: f32, queued_metal_needed: f32, is_paused: bool) -> Hub
         metal_incoming: 0.0,
         metal_outgoing: 0.0,
         free_space: 300.0,
+        battery_free_space: 40.0,
         queued_metal_needed,
+        queued_battery_needed: 0.0,
+        battery_incoming: 0.0,
+        battery_outgoing: 0.0,
+        removal_marks: ResourceMask::EMPTY,
+        serviced_by_transporter: false,
+        rejected_resources: Vec::new(),
         is_paused,
         amounts,
     }
@@ -182,6 +191,7 @@ fn warehouse_evicts_excluded_resources_and_constructor_falls_back_to_smelter() {
         metal_needed: 25.0,
         metal_incoming: 0.0,
     };
+    let fog = FogOfWar::new(&GameConfig::load_from_disk());
     let mut claimed = HashSet::new();
     let cjob = pick_constructor_job(
         Faction::Blue,
@@ -190,6 +200,8 @@ fn warehouse_evicts_excluded_resources_and_constructor_falls_back_to_smelter() {
         &[wh1, smelter],
         std::slice::from_ref(&empty_hub),
         std::slice::from_ref(&site),
+        &[],
+        &fog,
         &mut claimed,
     );
     assert!(matches!(
@@ -282,6 +294,7 @@ fn transport_line_moves_requested_resources_strictly_start_to_end_including_ware
         pending_line_ids: HashSet::new(),
         ores: Vec::new(),
         scraps: Vec::new(),
+        piles: Vec::new(),
         node_patches: HashMap::new(),
         units: Vec::new(),
         claims: ClaimSets::default(),
@@ -322,6 +335,7 @@ fn transport_line_moves_requested_resources_strictly_start_to_end_including_ware
         pending_line_ids: HashSet::new(),
         ores: Vec::new(),
         scraps: Vec::new(),
+        piles: Vec::new(),
         node_patches: HashMap::new(),
         units: Vec::new(),
         claims: ClaimSets::default(),
@@ -426,6 +440,7 @@ fn flush_adjacent_warehouses_connected_by_short_bridge_and_u_loop_transfer_right
         pending_line_ids: HashSet::new(),
         ores: Vec::new(),
         scraps: Vec::new(),
+        piles: Vec::new(),
         node_patches: HashMap::new(),
         units: Vec::new(),
         claims: ClaimSets::default(),
@@ -573,7 +588,10 @@ fn assigned_miner_only_mines_its_assigned_ore_deposit() {
         Vec2::ZERO,
         &empty_inv,
         std::slice::from_ref(&smelter),
+        &[],
+        &[],
         &[near_ore.clone(), far_ore.clone()],
+        &[],
         &fog,
         None,
     );
@@ -584,7 +602,10 @@ fn assigned_miner_only_mines_its_assigned_ore_deposit() {
         Vec2::ZERO,
         &empty_inv,
         std::slice::from_ref(&smelter),
+        &[],
+        &[],
         &[near_ore, far_ore.clone()],
+        &[],
         &fog,
         Some(far_ore.entity),
     );
@@ -679,6 +700,7 @@ fn only_constructors_repair_and_demolish_buildings() {
     );
     assert!(repair_drone_job.is_none());
 
+    let fog = FogOfWar::new(&GameConfig::load_from_disk());
     let ctor_repair = pick_constructor_job(
         Faction::Blue,
         Vec2::ZERO,
@@ -686,6 +708,8 @@ fn only_constructors_repair_and_demolish_buildings() {
         std::slice::from_ref(&damaged_bldg),
         &[],
         &[],
+        &[],
+        &fog,
         &mut claimed,
     );
     assert!(
@@ -699,6 +723,8 @@ fn only_constructors_repair_and_demolish_buildings() {
         std::slice::from_ref(&demo_bldg),
         &[],
         &[],
+        &[],
+        &fog,
         &mut claimed,
     );
     assert!(matches!(ctor_demo, Some(WorkerBehavior::Demolishing(e)) if e == demo_bldg.entity));
@@ -720,6 +746,8 @@ fn hauler_ignores_disabled_unit_already_inside_repair_station_radius() {
         power_frac: 0.5,
         is_carried: false,
         is_moving: false,
+        is_rail_snapped: false,
+        marked_removal_cargo: Vec::new(),
         ammo_kind: Some(ResourceKind::LightAmmo),
         ammo_frac: 0.5,
     };
@@ -733,6 +761,8 @@ fn hauler_ignores_disabled_unit_already_inside_repair_station_radius() {
         power_frac: 0.5,
         is_carried: false,
         is_moving: false,
+        is_rail_snapped: false,
+        marked_removal_cargo: Vec::new(),
         ammo_kind: Some(ResourceKind::LightAmmo),
         ammo_frac: 0.5,
     };
@@ -912,6 +942,7 @@ fn transport_delivers_metal_to_queued_construction_sites_in_fifo_order() {
     ));
 
     // 3. Constructor heads straight to site1 without fetching metal when Transport covers it
+    let fog = FogOfWar::new(&GameConfig::load_from_disk());
     let mut claimed = HashSet::new();
     let cjob = pick_constructor_job(
         Faction::Blue,
@@ -920,6 +951,8 @@ fn transport_delivers_metal_to_queued_construction_sites_in_fifo_order() {
         std::slice::from_ref(&wh),
         &[],
         std::slice::from_ref(&site1_covered),
+        &[],
+        &fog,
         &mut claimed,
     );
     assert!(matches!(cjob, Some(WorkerBehavior::BuildingSite(e)) if e == site1.entity));
@@ -1130,6 +1163,7 @@ fn transport_whitelist_filters_both_autonomous_and_line_pickups_while_delivering
         pending_line_ids: HashSet::new(),
         ores: Vec::new(),
         scraps: Vec::new(),
+        piles: Vec::new(),
         node_patches: HashMap::new(),
         units: Vec::new(),
         claims: ClaimSets::default(),

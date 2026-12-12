@@ -14,21 +14,22 @@ use crate::config::GameConfig;
 use crate::core::SimSet;
 use crate::fog::FogOfWar;
 use crate::logistics::dispatch::{
-    pick_constructor_job, pick_harvester_job, pick_hauler_job, pick_miner_job,
-    pick_preferred_charger, pick_recharge_job, pick_repair_job, pick_supply_job,
+    pick_battery_source, pick_constructor_job, pick_harvester_job, pick_hauler_job, pick_miner_job,
+    pick_preferred_charger, pick_recharge_job, pick_repair_job, pick_self_removal_delivery,
+    pick_supply_job, pick_worker_job,
 };
 use crate::logistics::exec::{
-    BuildingQuery, CombatQuery, HubQuery, OreQuery, ScrapQuery, SiteQuery, WorkerExecCtx,
-    WorkerQuery, apply_deferred_effects, execute_worker_behavior, move_toward,
+    BuildingQuery, CombatQuery, HubQuery, OreQuery, PileQuery, ScrapQuery, SiteQuery,
+    WorkerExecCtx, WorkerQuery, apply_deferred_effects, execute_worker_behavior, in_source_reach,
+    move_toward, take_from_source,
 };
 use crate::logistics::lines::{
     build_transport_line_snaps, pick_line_transport_job, project_onto_line,
 };
 use crate::logistics::snapshot::{
-    BuildingSnap, ClaimSets, DeferredEffect, HubSnap, OreSnap, ScrapSnap, SiteSnap, UnitSnap,
-    WorldSnapshot, apply_in_flight_reservations, build_building_snap,
+    BuildingSnap, ClaimSets, DeferredEffect, HubSnap, OreSnap, PileSnap, ScrapSnap, SiteSnap,
+    UnitSnap, WorldSnapshot, apply_in_flight_reservations, build_building_snap,
 };
-use crate::logistics::transport::pick_transport_job;
 use crate::nav::NavGrid;
 use crate::types::*;
 
@@ -92,6 +93,7 @@ fn run_worker_logistics(
     nav: Res<NavGrid>,
     mut ore_q: OreQuery,
     mut scrap_q: ScrapQuery,
+    mut piles_q: PileQuery,
     mut sites_q: SiteQuery,
     mut bldgs_q: BuildingQuery,
     mut hubs_q: HubQuery,
@@ -109,6 +111,7 @@ fn run_worker_logistics(
         &cfg,
         &ore_q,
         &scrap_q,
+        &piles_q,
         &sites_q,
         &mut bldgs_q,
         &hubs_q,
@@ -119,6 +122,43 @@ fn run_worker_logistics(
     let mut effects: Vec<DeferredEffect> = Vec::new();
     let mut picked_up_this_tick: HashSet<Entity> = HashSet::new();
     let mut claimed_lines: HashSet<(Faction, u64)> = HashSet::new();
+
+    // Identify Transport Drones that must halt on their line while a Worker resupplies them
+    // with a Battery Pack or removes manually marked cargo from their inventory.
+    let mut halted_transporters: HashSet<Entity> = HashSet::new();
+    let w_stats = &cfg.drones.worker;
+    let bat_halt_rad = (w_stats.service_radius * 0.95).max(w_stats.body_radius + 32.0);
+    let rem_halt_rad = w_stats.body_radius + 36.0;
+    for (_, _, d, tf, h, p, _, wt, _, _, carried, _, _, _, _) in workers_q.iter() {
+        if d.kind != DroneKind::Worker
+            || carried.is_some()
+            || h.is_disabled(&cfg.health)
+            || h.is_destroyed()
+            || p.is_offline()
+        {
+            continue;
+        }
+        let wpos = tf.translation.truncate();
+        match wt.state {
+            WorkerBehavior::DeliveringBatteryToWorker(tgt) => {
+                if let Some(u) = snap.units.iter().find(|u| u.entity == tgt)
+                    && u.kind == DroneKind::Transport
+                    && wpos.distance(u.pos) <= bat_halt_rad
+                {
+                    halted_transporters.insert(tgt);
+                }
+            }
+            WorkerBehavior::PickupFromDrone { source_drone, .. } => {
+                if let Some(u) = snap.units.iter().find(|u| u.entity == source_drone)
+                    && u.kind == DroneKind::Transport
+                    && wpos.distance(u.pos) <= rem_halt_rad
+                {
+                    halted_transporters.insert(source_drone);
+                }
+            }
+            _ => {}
+        }
+    }
 
     // 2. Step each worker drone
     for (
@@ -135,6 +175,7 @@ fn run_worker_logistics(
         carried,
         transport_assign,
         miner_assign,
+        worker_focus,
         has_rail_snapped,
     ) in workers_q.iter_mut()
     {
@@ -143,7 +184,14 @@ fn run_worker_logistics(
             || health.is_destroyed()
             || power.is_offline()
         {
-            if has_rail_snapped {
+            // Keep an assigned offline Transport Drone snapped on its line so a Worker can
+            // bring it a Battery Pack without knocking it off the rail.
+            let keep_rail = drone.kind == DroneKind::Transport
+                && transport_assign.is_some()
+                && carried.is_none()
+                && !health.is_disabled(&cfg.health)
+                && !health.is_destroyed();
+            if has_rail_snapped && !keep_rail {
                 commands.entity(w_entity).try_remove::<RailSnapped>();
             }
             if let Some(st) = task.parked_at.take() {
@@ -207,8 +255,10 @@ fn run_worker_logistics(
             if dist <= 14.0 {
                 pos = proj_pt;
                 snapped_to_line = true;
-                on_powered_line = line.power_eff > 0.05;
-                if matches!(task.state, WorkerBehavior::SeekingRecharge(_)) && on_powered_line {
+                on_powered_line =
+                    cfg.buildings.transport_line.recharge_rate > 0.0 && line.power_eff > 0.05;
+                // Assigned Transport Drones cannot leave their line to seek recharge
+                if matches!(task.state, WorkerBehavior::SeekingRecharge(_)) {
                     task.state = WorkerBehavior::Idle;
                 }
             }
@@ -219,7 +269,15 @@ fn run_worker_logistics(
             commands.entity(w_entity).try_remove::<RailSnapped>();
         }
 
-        // Dynamic return-to-base power threshold (suppressed while snapped to an electrified rail)
+        // Transport Drones must stop while a Worker is resupplying them or removing marked items
+        if kind == DroneKind::Transport && halted_transporters.contains(&w_entity) {
+            tf.translation.x = pos.x;
+            tf.translation.y = pos.y;
+            continue;
+        }
+
+        // Dynamic return-to-base power threshold.
+        // Worker-type drones use Battery Packs (and line-assigned Transport Drones cannot leave their line).
         let base_thresh = if matches!(kind, DroneKind::Recharge | DroneKind::Repair) {
             cfg.power
                 .worker_recharge_threshold
@@ -227,16 +285,20 @@ fn run_worker_logistics(
         } else {
             cfg.power.worker_recharge_threshold
         };
-        let preferred_charger = pick_preferred_charger(
-            faction,
-            pos,
-            power.current,
-            speed,
-            stats.move_power_drain,
-            &snap.bldgs,
-            &snap.hubs,
-            &cfg,
-        );
+        let preferred_charger = if kind.uses_battery_packs() {
+            pick_battery_source(faction, pos, &snap.bldgs, &snap.hubs, &cfg)
+        } else {
+            pick_preferred_charger(
+                faction,
+                pos,
+                power.current,
+                speed,
+                stats.move_power_drain,
+                &snap.bldgs,
+                &snap.hubs,
+                &cfg,
+            )
+        };
         let return_cost = preferred_charger
             .map(|(_, cp, _)| {
                 (pos.distance(cp) / speed.max(1.0))
@@ -244,8 +306,10 @@ fn run_worker_logistics(
                     * cfg.power.return_power_safety_margin
             })
             .unwrap_or(0.0);
-        let needs_recharge =
-            !on_powered_line && power.current <= (power.max * base_thresh).max(return_cost);
+        let bound_to_line = kind == DroneKind::Transport && active_line_id.is_some();
+        let needs_recharge = !on_powered_line
+            && !bound_to_line
+            && power.current <= (power.max * base_thresh).max(return_cost);
 
         if needs_recharge
             && !matches!(
@@ -265,54 +329,93 @@ fn run_worker_logistics(
             }
         }
 
-        // Active recharge handling
+        // Active recharge / battery-pack swap handling
         if let WorkerBehavior::SeekingRecharge(mut target) = task.state {
-            let targeting_station = snap.bldgs.iter().any(|b| {
-                b.entity == target && b.kind == BuildingKind::RechargeStation && b.power_eff > 0.05
-            });
-            if !targeting_station
-                && let Some((pref_e, _, _)) = preferred_charger
-                && pref_e != target
-            {
-                target = pref_e;
-                task.state = WorkerBehavior::SeekingRecharge(target);
-            }
-            let target_info = snap
-                .bldgs
-                .iter()
-                .find(|b| {
+            if kind.uses_battery_packs() {
+                if power.fraction() >= 0.95 {
+                    task.state = WorkerBehavior::Idle;
+                } else if let Some((spos, shalf, is_box)) = snap.source_pos_and_shape(target) {
+                    if !in_source_reach(pos, spos, shalf, is_box, stats.body_radius) {
+                        pos = move_toward(
+                            &nav,
+                            &mut nav_path,
+                            pos,
+                            spos,
+                            speed,
+                            dt,
+                            &cfg,
+                            stats.body_radius,
+                        );
+                        moved.moved = true;
+                    } else {
+                        let taken = take_from_source(
+                            target,
+                            ResourceKind::BatteryPack,
+                            1.0,
+                            &mut bldgs_q,
+                            &mut hubs_q,
+                        );
+                        if taken >= 0.99 {
+                            power.current = power.max;
+                        }
+                        task.state = WorkerBehavior::Idle;
+                    }
+                    tf.translation.x = pos.x;
+                    tf.translation.y = pos.y;
+                    continue;
+                } else {
+                    task.state = WorkerBehavior::Idle;
+                }
+            } else {
+                let targeting_station = snap.bldgs.iter().any(|b| {
                     b.entity == target
                         && b.kind == BuildingKind::RechargeStation
                         && b.power_eff > 0.05
-                })
-                .map(|b| (b.pos, b.service_radius))
-                .or_else(|| {
-                    snap.hubs
-                        .iter()
-                        .find(|h| h.entity == target)
-                        .map(|h| (h.pos, cfg.power.hub_service_radius))
                 });
-            if power.fraction() >= 0.95 {
-                task.state = WorkerBehavior::Idle;
-            } else if let Some((tpos, srad)) = target_info {
-                if pos.distance(tpos) > srad * 0.72 {
-                    pos = move_toward(
-                        &nav,
-                        &mut nav_path,
-                        pos,
-                        tpos,
-                        speed,
-                        dt,
-                        &cfg,
-                        stats.body_radius,
-                    );
-                    moved.moved = true;
+                if !targeting_station
+                    && let Some((pref_e, _, _)) = preferred_charger
+                    && pref_e != target
+                {
+                    target = pref_e;
+                    task.state = WorkerBehavior::SeekingRecharge(target);
                 }
-                tf.translation.x = pos.x;
-                tf.translation.y = pos.y;
-                continue;
-            } else {
-                task.state = WorkerBehavior::Idle;
+                let target_info = snap
+                    .bldgs
+                    .iter()
+                    .find(|b| {
+                        b.entity == target
+                            && b.kind == BuildingKind::RechargeStation
+                            && b.power_eff > 0.05
+                    })
+                    .map(|b| (b.pos, b.service_radius))
+                    .or_else(|| {
+                        snap.hubs
+                            .iter()
+                            .find(|h| h.entity == target)
+                            .map(|h| (h.pos, cfg.power.hub_service_radius))
+                    });
+                if power.fraction() >= 0.95 {
+                    task.state = WorkerBehavior::Idle;
+                } else if let Some((tpos, srad)) = target_info {
+                    if pos.distance(tpos) > srad * 0.72 {
+                        pos = move_toward(
+                            &nav,
+                            &mut nav_path,
+                            pos,
+                            tpos,
+                            speed,
+                            dt,
+                            &cfg,
+                            stats.body_radius,
+                        );
+                        moved.moved = true;
+                    }
+                    tf.translation.x = pos.x;
+                    tf.translation.y = pos.y;
+                    continue;
+                } else {
+                    task.state = WorkerBehavior::Idle;
+                }
             }
         }
 
@@ -363,6 +466,29 @@ fn run_worker_logistics(
             continue;
         }
 
+        // Immediately interrupt a busy free-roaming worker-type drone when the player marks
+        // cargo in its inventory for removal so it promptly drops off or jettisons the marked item.
+        if matches!(
+            kind,
+            DroneKind::Worker | DroneKind::Constructor | DroneKind::Harvester | DroneKind::Miner
+        ) && inv.has_any_removal_mark()
+        {
+            let has_marked_cargo = ResourceKind::ALL
+                .iter()
+                .any(|&rk| inv.is_marked_for_removal(rk) && inv.amount(rk) > 0.05);
+            let already_clearing = match task.state {
+                WorkerBehavior::TransportDeliver { resource, .. }
+                | WorkerBehavior::JettisoningCargo { resource, .. } => {
+                    inv.is_marked_for_removal(resource)
+                }
+                WorkerBehavior::Idle | WorkerBehavior::SeekingRecharge(_) => true,
+                _ => false,
+            };
+            if has_marked_cargo && !already_clearing {
+                task.state = WorkerBehavior::Idle;
+            }
+        }
+
         // Job dispatch for idle / parked workers
         if matches!(
             task.state,
@@ -384,6 +510,7 @@ fn run_worker_logistics(
                     &power,
                     &inv,
                     miner_assign.copied(),
+                    worker_focus.copied().unwrap_or_default(),
                     &cfg,
                     &fog,
                     &mut snap,
@@ -452,6 +579,7 @@ fn run_worker_logistics(
             &mut nav_path,
             &mut ore_q,
             &mut scrap_q,
+            &mut piles_q,
             &mut sites_q,
             &mut bldgs_q,
             &mut hubs_q,
@@ -466,10 +594,12 @@ fn run_worker_logistics(
     // 3. Apply deferred cross-entity effects cleanly
     apply_deferred_effects(
         effects,
+        &cfg,
         &mut commands,
         &mut bldgs_q,
         &mut combat_q,
         &mut workers_q,
+        &mut piles_q,
     );
 }
 
@@ -478,6 +608,7 @@ fn capture_world_snapshot(
     cfg: &GameConfig,
     ore_q: &OreQuery,
     scrap_q: &ScrapQuery,
+    piles_q: &PileQuery,
     sites_q: &SiteQuery,
     bldgs_q: &mut BuildingQuery,
     hubs_q: &HubQuery,
@@ -536,6 +667,20 @@ fn capture_world_snapshot(
                 .iter()
                 .map(|k| k.stats(cfg).metal_cost)
                 .fold(0.0_f32, |a, b| a + b);
+            let queued_battery_needed: f32 = hstate
+                .build_queue
+                .iter()
+                .map(|k| k.stats(cfg).battery_pack_cost)
+                .fold(0.0_f32, |a, b| a + b);
+            let mut rejected_resources = Vec::new();
+            for &rk in &ResourceKind::ALL {
+                if inv.is_marked_for_removal(rk) {
+                    let amt = inv.amount(rk);
+                    if amt > 0.05 {
+                        rejected_resources.push((rk, amt));
+                    }
+                }
+            }
             let hub_half = hub_half_extents(cfg);
             hubs.push(HubSnap {
                 entity: e,
@@ -546,8 +691,15 @@ fn capture_world_snapshot(
                 metal: inv.amount(ResourceKind::Metal),
                 metal_incoming: 0.0,
                 metal_outgoing: 0.0,
-                free_space: inv.free_space(),
+                free_space: inv.general_free_space(),
+                battery_free_space: inv.free_space_for(ResourceKind::BatteryPack),
                 queued_metal_needed,
+                queued_battery_needed,
+                battery_incoming: 0.0,
+                battery_outgoing: 0.0,
+                removal_marks: inv.removal_marks,
+                serviced_by_transporter: false,
+                rejected_resources,
                 is_paused: hpaused.0,
                 amounts: inv.amounts_array(),
             });
@@ -612,6 +764,20 @@ fn capture_world_snapshot(
         }
     }
 
+    let mut piles: Vec<PileSnap> = Vec::new();
+    for (e, tf, br, p) in piles_q.iter() {
+        if p.amount > 0.05 {
+            piles.push(PileSnap {
+                entity: e,
+                kind: p.kind,
+                amount: p.amount,
+                pos: tf.translation.truncate(),
+                radius: br.0,
+                cell: p.cell,
+            });
+        }
+    }
+
     let mut units: Vec<UnitSnap> = Vec::new();
     for (e, f, d, tf, h, p, c, moved, carried) in combat_q.iter() {
         if !h.is_destroyed() {
@@ -625,13 +791,33 @@ fn capture_world_snapshot(
                 power_frac: p.fraction(),
                 is_carried: carried.is_some(),
                 is_moving: moved.is_moving(),
+                is_rail_snapped: false,
+                marked_removal_cargo: Vec::new(),
                 ammo_kind: Some(c.ammo_kind),
                 ammo_frac: c.ammo_fraction(),
             });
         }
     }
-    for (e, f, d, tf, h, p, _, _, moved, _, carried, _, _, _) in workers_q.iter() {
+    let mut active_assigned_lines: HashSet<(Faction, u64)> = HashSet::new();
+    for (e, f, d, tf, h, p, winv, _, moved, _, carried, t_asgn, _, _, has_rail) in workers_q.iter()
+    {
         if !h.is_destroyed() {
+            if d.kind == DroneKind::Transport
+                && let Some(a) = t_asgn
+            {
+                active_assigned_lines.insert((*f, a.line_id));
+            }
+            let mut marked_removal_cargo = Vec::new();
+            if d.kind == DroneKind::Transport && winv.has_any_removal_mark() {
+                for &rk in &ResourceKind::ALL {
+                    if winv.is_marked_for_removal(rk) {
+                        let amt = winv.amount(rk);
+                        if amt > 0.05 {
+                            marked_removal_cargo.push((rk, amt));
+                        }
+                    }
+                }
+            }
             units.push(UnitSnap {
                 entity: e,
                 faction: *f,
@@ -642,6 +828,8 @@ fn capture_world_snapshot(
                 power_frac: p.fraction(),
                 is_carried: carried.is_some(),
                 is_moving: moved.is_moving(),
+                is_rail_snapped: has_rail,
+                marked_removal_cargo,
                 ammo_kind: None,
                 ammo_frac: 1.0,
             });
@@ -651,8 +839,17 @@ fn capture_world_snapshot(
     let mut claims = ClaimSets::default();
     let mut in_flight_to_dest: HashMap<(Entity, ResourceKind), f32> = HashMap::new();
     let mut in_flight_from_src: HashMap<(Entity, ResourceKind), f32> = HashMap::new();
-    for (_, _, _, _, _, _, winv, wt, _, _, _, _, _, _) in workers_q.iter() {
+    for (_, f, _, _, _, _, winv, wt, _, _, _, _, _, _, _) in workers_q.iter() {
         match wt.state {
+            WorkerBehavior::HarvestingScrap(_)
+            | WorkerBehavior::Mining(_)
+            | WorkerBehavior::DepositingScrap(_)
+            | WorkerBehavior::DepositingOre(_) => {
+                *claims.harvest_workers.entry(*f).or_insert(0) += 1;
+            }
+            WorkerBehavior::Demolishing(_) => {
+                *claims.build_workers.entry(*f).or_insert(0) += 1;
+            }
             WorkerBehavior::FetchingDisabledUnit(u)
             | WorkerBehavior::DeliveringDisabledUnit { unit: u, .. } => {
                 claims.haul.insert(u);
@@ -666,7 +863,27 @@ fn capture_world_snapshot(
             WorkerBehavior::ResupplyingUnit(u) => {
                 claims.supply.insert(u);
             }
+            WorkerBehavior::FetchingBatteryForWorker { source, target } => {
+                claims.worker_battery.insert(target);
+                *in_flight_from_src
+                    .entry((source, ResourceKind::BatteryPack))
+                    .or_insert(0.0) += 1.0;
+            }
+            WorkerBehavior::DeliveringBatteryToWorker(u) => {
+                claims.worker_battery.insert(u);
+            }
+            WorkerBehavior::PickupFromDrone {
+                source_drone,
+                dest,
+                resource,
+                amount,
+            } => {
+                claims.drone_removal.insert(source_drone);
+                *in_flight_to_dest.entry((dest, resource)).or_insert(0.0) +=
+                    amount + winv.amount(resource);
+            }
             WorkerBehavior::FetchingMetalForBuild { source, site } => {
+                *claims.build_workers.entry(*f).or_insert(0) += 1;
                 let expected = winv.amount(ResourceKind::Metal) + winv.free_space();
                 *in_flight_to_dest
                     .entry((site, ResourceKind::Metal))
@@ -676,6 +893,7 @@ fn capture_world_snapshot(
                     .or_insert(0.0) += winv.free_space();
             }
             WorkerBehavior::BuildingSite(site) => {
+                *claims.build_workers.entry(*f).or_insert(0) += 1;
                 let carry = winv.amount(ResourceKind::Metal);
                 if carry > 0.01 {
                     *in_flight_to_dest
@@ -705,11 +923,68 @@ fn capture_world_snapshot(
         &mut bldgs,
         &mut hubs,
         &mut sites,
+        &mut piles,
         &in_flight_to_dest,
         &in_flight_from_src,
     );
 
     let lines = build_transport_line_snaps(&raw_line_tiles, &bldgs, &hubs, &sites, cfg);
+
+    // Mark every building & Hub connected to a Transport Line that has an assigned Transport Drone
+    // so generalist Workers will not interfere with them (except whitelist/manual-removal evacuation).
+    let mut serviced_entities: HashSet<Entity> = HashSet::new();
+    for (&key, line) in &lines {
+        if active_assigned_lines.contains(&key) {
+            serviced_entities.extend(line.connections.keys().copied());
+        }
+    }
+    for b in &mut bldgs {
+        if serviced_entities.contains(&b.entity) {
+            b.serviced_by_transporter = true;
+        }
+    }
+    for h in &mut hubs {
+        if serviced_entities.contains(&h.entity) {
+            h.serviced_by_transporter = true;
+        }
+    }
+
+    // If a line-assigned Transport Drone can drop a marked resource off at a connected building
+    // on its own line, let it handle delivery itself instead of summoning a Worker.
+    let transport_lines_by_drone: HashMap<Entity, (Faction, u64)> = workers_q
+        .iter()
+        .filter_map(|(e, f, d, _, _, _, _, _, _, _, _, t_asgn, _, _, _)| {
+            if d.kind == DroneKind::Transport {
+                t_asgn.map(|a| (e, (*f, a.line_id)))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for u in &mut units {
+        if u.kind != DroneKind::Transport || u.marked_removal_cargo.is_empty() {
+            continue;
+        }
+        let Some(key) = transport_lines_by_drone.get(&u.entity) else {
+            continue;
+        };
+        let Some(line) = lines.get(key) else {
+            continue;
+        };
+        u.marked_removal_cargo.retain(|&(res, _)| {
+            let line_can_receive = line.connections.keys().any(|&ce| {
+                bldgs
+                    .iter()
+                    .find(|b| b.entity == ce)
+                    .is_some_and(|b| b.accepts_as_input(res, 0.5))
+                    || hubs.iter().find(|h| h.entity == ce).is_some_and(|h| {
+                        matches!(res, ResourceKind::Metal | ResourceKind::BatteryPack)
+                            && h.free_space_for(res) >= 0.5
+                    })
+            });
+            !line_can_receive
+        });
+    }
 
     WorldSnapshot {
         bldgs,
@@ -719,6 +994,7 @@ fn capture_world_snapshot(
         pending_line_ids,
         ores,
         scraps,
+        piles,
         node_patches,
         units,
         claims,
@@ -737,11 +1013,49 @@ fn dispatch_job_for_worker(
     power: &Power,
     inv: &Inventory,
     miner_assign: Option<MinerAssignment>,
+    worker_focus: WorkerFocus,
     cfg: &GameConfig,
     fog: &FogOfWar,
     snap: &mut WorldSnapshot,
 ) -> Option<WorkerBehavior> {
+    // Free-roaming drones self-drop (or jettison onto an unoccupied adjacent tile) any items
+    // in their own inventory manually marked for removal.
+    if matches!(
+        kind,
+        DroneKind::Worker | DroneKind::Constructor | DroneKind::Harvester | DroneKind::Miner
+    ) && let Some(job) = pick_self_removal_delivery(
+        faction,
+        pos,
+        inv,
+        &snap.bldgs,
+        &snap.hubs,
+        &snap.sites,
+        &snap.ores,
+        &snap.scraps,
+        &snap.piles,
+        cfg,
+    ) {
+        return Some(job);
+    }
+
     match kind {
+        DroneKind::Worker => pick_worker_job(
+            w_entity,
+            faction,
+            pos,
+            inv,
+            worker_focus,
+            &snap.bldgs,
+            &snap.hubs,
+            &snap.sites,
+            &snap.ores,
+            &snap.scraps,
+            &snap.piles,
+            &snap.units,
+            &mut snap.claims,
+            fog,
+            cfg,
+        ),
         DroneKind::Constructor => pick_constructor_job(
             faction,
             pos,
@@ -749,6 +1063,8 @@ fn dispatch_job_for_worker(
             &snap.bldgs,
             &snap.hubs,
             &snap.sites,
+            &snap.piles,
+            fog,
             &mut snap.claims.repair,
         ),
         DroneKind::Harvester => {
@@ -800,10 +1116,14 @@ fn dispatch_job_for_worker(
                 pos,
                 inv,
                 &snap.bldgs,
+                &snap.hubs,
+                &snap.sites,
                 &snap.scraps,
                 &snap.ores,
+                &snap.piles,
                 fog,
                 valid_assign,
+                false,
             )
         }
         DroneKind::Miner => {
@@ -842,13 +1162,18 @@ fn dispatch_job_for_worker(
                 pos,
                 inv,
                 &snap.bldgs,
+                &snap.hubs,
+                &snap.sites,
                 &snap.ores,
+                &snap.piles,
                 fog,
                 valid_assign,
             )
         }
         DroneKind::Transport => {
-            pick_transport_job(faction, pos, inv, &snap.bldgs, &snap.hubs, &snap.sites)
+            // Transport Drones can only operate on assigned Transport Lines;
+            // legacy off-line hauling belongs to generalist Worker Drones.
+            None
         }
         DroneKind::Recharge => pick_recharge_job(
             faction,

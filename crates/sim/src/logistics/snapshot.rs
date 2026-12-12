@@ -21,9 +21,13 @@ pub struct BuildingSnap {
     pub free_space: f32,
     pub free_space_by: [f32; ResourceKind::COUNT],
     pub accepts_mask: ResourceMask,
+    /// Resources manually marked by the player for removal from this building.
+    pub removal_marks: ResourceMask,
+    /// True if this building is connected to a Transport Line with an assigned Transport Drone.
+    pub serviced_by_transporter: bool,
     /// Resources currently stored in a storage building that are excluded by its whitelist filter,
-    /// non-required leftover resources inside a Factory, or any stored resource inside a building
-    /// queued for demolition that must be evacuated first.
+    /// non-required leftover resources inside a Factory, manually marked for removal, or any
+    /// stored resource inside a building queued for demolition that must be evacuated first.
     pub rejected_resources: Vec<(ResourceKind, f32)>,
     pub has_demo: bool,
     /// Remaining salvaged Metal to extract from this building during demolition.
@@ -84,7 +88,7 @@ impl BuildingSnap {
     /// True if this building actively consumes `kind` as a production or storage input
     /// and currently has at least `min_space` free input capacity.
     pub fn accepts_as_input(&self, kind: ResourceKind, min_space: f32) -> bool {
-        if self.has_demo {
+        if self.has_demo || self.removal_marks.contains(kind) {
             return false;
         }
         match self.kind {
@@ -124,14 +128,15 @@ impl BuildingSnap {
         if self.amount(kind) < min_amount {
             return false;
         }
-        if self.has_demo {
+        if self.has_demo || self.removal_marks.contains(kind) {
             return true;
         }
         match self.kind {
             BuildingKind::Smelter => kind == ResourceKind::Metal,
-            BuildingKind::RecyclingPlant => {
-                matches!(kind, ResourceKind::ScrapMetal | ResourceKind::BatteryPack)
-            }
+            BuildingKind::RecyclingPlant => matches!(
+                kind,
+                ResourceKind::ScrapMetal | ResourceKind::BatteryPack | ResourceKind::LightAmmo
+            ),
             BuildingKind::Factory => !self.factory_required_inputs().contains(kind),
             BuildingKind::Warehouse | BuildingKind::AmmoDepot | BuildingKind::SupplyCache => true,
             BuildingKind::PowerPlant
@@ -155,7 +160,14 @@ pub struct HubSnap {
     pub metal_incoming: f32,
     pub metal_outgoing: f32,
     pub free_space: f32,
+    pub battery_free_space: f32,
     pub queued_metal_needed: f32,
+    pub queued_battery_needed: f32,
+    pub battery_incoming: f32,
+    pub battery_outgoing: f32,
+    pub removal_marks: ResourceMask,
+    pub serviced_by_transporter: bool,
+    pub rejected_resources: Vec<(ResourceKind, f32)>,
     pub is_paused: bool,
     pub amounts: [f32; ResourceKind::COUNT],
 }
@@ -170,6 +182,18 @@ impl HubSnap {
         }
     }
 
+    #[inline]
+    pub fn free_space_for(&self, kind: ResourceKind) -> f32 {
+        if self.removal_marks.contains(kind) {
+            return 0.0;
+        }
+        if kind == ResourceKind::BatteryPack {
+            self.battery_free_space
+        } else {
+            self.free_space
+        }
+    }
+
     /// Metal available to pull out of the Hub without touching its queued drone reserve.
     #[inline]
     pub fn metal_surplus(&self) -> f32 {
@@ -180,6 +204,24 @@ impl HubSnap {
     #[inline]
     pub fn metal_deficit(&self) -> f32 {
         (self.queued_metal_needed - self.metal - self.metal_incoming).max(0.0)
+    }
+
+    /// Remaining Battery Pack deficit needed for queued Hub drones (after counting incoming deliveries).
+    #[inline]
+    pub fn battery_deficit(&self) -> f32 {
+        (self.queued_battery_needed
+            - self.amount(ResourceKind::BatteryPack)
+            - self.battery_incoming)
+            .max(0.0)
+    }
+
+    /// Battery Packs available to pull out of the Hub without touching its queued drone reserve.
+    #[inline]
+    pub fn battery_surplus(&self) -> f32 {
+        (self.amount(ResourceKind::BatteryPack)
+            - self.queued_battery_needed
+            - self.battery_outgoing)
+            .max(0.0)
     }
 }
 
@@ -235,6 +277,16 @@ pub struct ScrapSnap {
 }
 
 #[derive(Clone)]
+pub struct PileSnap {
+    pub entity: Entity,
+    pub kind: ResourceKind,
+    pub amount: f32,
+    pub pos: Vec2,
+    pub radius: f32,
+    pub cell: (i32, i32),
+}
+
+#[derive(Clone)]
 pub struct UnitSnap {
     pub entity: Entity,
     pub faction: Faction,
@@ -245,6 +297,9 @@ pub struct UnitSnap {
     pub power_frac: f32,
     pub is_carried: bool,
     pub is_moving: bool,
+    pub is_rail_snapped: bool,
+    /// Resources manually marked for removal on a drone that cannot drop them off itself.
+    pub marked_removal_cargo: Vec<(ResourceKind, f32)>,
     pub ammo_kind: Option<ResourceKind>,
     pub ammo_frac: f32,
 }
@@ -255,6 +310,10 @@ pub struct ClaimSets {
     pub recharge: HashSet<Entity>,
     pub repair: HashSet<Entity>,
     pub supply: HashSet<Entity>,
+    pub worker_battery: HashSet<Entity>,
+    pub drone_removal: HashSet<Entity>,
+    pub harvest_workers: HashMap<Faction, usize>,
+    pub build_workers: HashMap<Faction, usize>,
 }
 
 /// Complete read-only world snapshot + live booking state for one worker logistics tick.
@@ -266,6 +325,7 @@ pub struct WorldSnapshot {
     pub pending_line_ids: HashSet<(Faction, u64)>,
     pub ores: Vec<OreSnap>,
     pub scraps: Vec<ScrapSnap>,
+    pub piles: Vec<PileSnap>,
     /// Maps every OreDeposit/ScrapHeap entity (including depleted tiles) to `(is_scrap, patch_id)`.
     pub node_patches: HashMap<Entity, (bool, u32)>,
     pub units: Vec<UnitSnap>,
@@ -292,6 +352,12 @@ impl WorldSnapshot {
                     .find(|s| s.entity == entity && s.cancelled)
                     .map(|s| (s.pos, s.half_extents, true))
             })
+            .or_else(|| {
+                self.piles
+                    .iter()
+                    .find(|p| p.entity == entity)
+                    .map(|p| (p.pos, Vec2::splat(p.radius), false))
+            })
     }
 
     /// Immediately reflects a newly assigned worker trip in snapshots so multiple idle workers
@@ -305,13 +371,33 @@ impl WorldSnapshot {
                 amount,
             } => {
                 if let Some(b) = self.bldgs.iter_mut().find(|b| b.entity == *source) {
-                    let min_keep = if b.has_demo { 0.05 } else { 1.0 };
                     for (res, avail) in b.rejected_resources.iter_mut() {
                         if *res == *resource {
                             *avail = (*avail - *amount).max(0.0);
                         }
                     }
-                    b.rejected_resources.retain(|(_, avail)| *avail >= min_keep);
+                    b.rejected_resources.retain(|(r, avail)| {
+                        let min_keep = if b.has_demo || b.removal_marks.contains(*r) {
+                            0.05
+                        } else {
+                            1.0
+                        };
+                        *avail >= min_keep
+                    });
+                }
+                if let Some(h) = self.hubs.iter_mut().find(|h| h.entity == *source) {
+                    for (res, avail) in h.rejected_resources.iter_mut() {
+                        if *res == *resource {
+                            *avail = (*avail - *amount).max(0.0);
+                        }
+                    }
+                    h.rejected_resources.retain(|(_, avail)| *avail >= 0.05);
+                    if *resource == ResourceKind::BatteryPack {
+                        h.battery_outgoing += *amount;
+                    }
+                }
+                if let Some(p) = self.piles.iter_mut().find(|p| p.entity == *source) {
+                    p.amount = (p.amount - *amount).max(0.0);
                 }
                 if *resource == ResourceKind::Metal {
                     if let Some(s) = self.sites.iter_mut().find(|s| s.entity == *source) {
@@ -323,7 +409,24 @@ impl WorldSnapshot {
                     if let Some(h) = self.hubs.iter_mut().find(|h| h.entity == *source) {
                         h.metal_outgoing += *amount;
                     }
+                } else if *resource == ResourceKind::BatteryPack
+                    && let Some(h) = self.hubs.iter_mut().find(|h| h.entity == *dest)
+                {
+                    h.battery_incoming += *amount + inv.amount(ResourceKind::BatteryPack);
+                    h.battery_free_space = (h.battery_free_space - *amount).max(0.0);
                 }
+            }
+            WorkerBehavior::PickupFromDrone { source_drone, .. } => {
+                self.claims.drone_removal.insert(*source_drone);
+            }
+            WorkerBehavior::FetchingBatteryForWorker { source, target } => {
+                self.claims.worker_battery.insert(*target);
+                if let Some(h) = self.hubs.iter_mut().find(|h| h.entity == *source) {
+                    h.battery_outgoing += 1.0;
+                }
+            }
+            WorkerBehavior::DeliveringBatteryToWorker(target) => {
+                self.claims.worker_battery.insert(*target);
             }
             WorkerBehavior::TransportDeliver {
                 dest,
@@ -339,6 +442,9 @@ impl WorldSnapshot {
                 }
                 if let Some(h) = self.hubs.iter_mut().find(|h| h.entity == *source) {
                     h.metal_outgoing += inv.free_space();
+                }
+                if let Some(p) = self.piles.iter_mut().find(|p| p.entity == *source) {
+                    p.amount = (p.amount - inv.free_space()).max(0.0);
                 }
             }
             WorkerBehavior::BuildingSite(site) => {
@@ -356,22 +462,65 @@ impl WorldSnapshot {
 
 /// Deferred cross-entity mutations applied cleanly after stepping all workers.
 pub enum DeferredEffect {
-    PowerUnit { target: Entity, amount: f32 },
-    RepairUnit { target: Entity, amount: f32 },
-    RepairBuilding { target: Entity, amount: f32 },
-    GiveAmmo { target: Entity, amount: f32 },
-    GiveBatteryPack { target: Entity },
-    ParkAt { station: Entity, worker: Entity },
-    UnparkFrom { station: Entity, worker: Entity },
-    AttachCarry { unit: Entity, hauler: Entity },
-    DropCarry { unit: Entity, pos: Vec2 },
-    DespawnDemolished { building: Entity },
+    PowerUnit {
+        target: Entity,
+        amount: f32,
+    },
+    RepairUnit {
+        target: Entity,
+        amount: f32,
+    },
+    RepairBuilding {
+        target: Entity,
+        amount: f32,
+    },
+    GiveAmmo {
+        target: Entity,
+        amount: f32,
+    },
+    GiveBatteryPack {
+        target: Entity,
+    },
+    ParkAt {
+        station: Entity,
+        worker: Entity,
+    },
+    UnparkFrom {
+        station: Entity,
+        worker: Entity,
+    },
+    AttachCarry {
+        unit: Entity,
+        hauler: Entity,
+    },
+    DropCarry {
+        unit: Entity,
+        pos: Vec2,
+    },
+    DespawnDemolished {
+        building: Entity,
+    },
+    GiveWorkerBatteryPack {
+        target: Entity,
+    },
+    TakeFromDrone {
+        source_drone: Entity,
+        worker: Entity,
+        resource: ResourceKind,
+        amount: f32,
+    },
+    JettisonResource {
+        cell: (i32, i32),
+        kind: ResourceKind,
+        amount: f32,
+    },
 }
 
 pub(crate) fn apply_in_flight_reservations(
     bldgs: &mut [BuildingSnap],
     hubs: &mut [HubSnap],
     sites: &mut [SiteSnap],
+    piles: &mut [PileSnap],
     in_flight_to_dest: &HashMap<(Entity, ResourceKind), f32>,
     in_flight_from_src: &HashMap<(Entity, ResourceKind), f32>,
 ) {
@@ -402,13 +551,19 @@ pub(crate) fn apply_in_flight_reservations(
         }
 
         // Deduct in-flight pickups from rejected_resources so multiple workers don't double-evacuate
-        let min_keep = if b.has_demo { 0.05 } else { 1.0 };
         for (res, avail) in b.rejected_resources.iter_mut() {
             if let Some(&amt) = in_flight_from_src.get(&(b.entity, *res)) {
                 *avail = (*avail - amt).max(0.0);
             }
         }
-        b.rejected_resources.retain(|(_, avail)| *avail >= min_keep);
+        b.rejected_resources.retain(|(r, avail)| {
+            let min_keep = if b.has_demo || b.removal_marks.contains(*r) {
+                0.05
+            } else {
+                1.0
+            };
+            *avail >= min_keep
+        });
 
         // Deduct in-flight pickups from producer outputs so multiple transports don't swarm one batch
         match b.kind {
@@ -419,7 +574,11 @@ pub(crate) fn apply_in_flight_reservations(
                 }
             }
             BuildingKind::RecyclingPlant => {
-                for res in [ResourceKind::ScrapMetal, ResourceKind::BatteryPack] {
+                for res in [
+                    ResourceKind::ScrapMetal,
+                    ResourceKind::BatteryPack,
+                    ResourceKind::LightAmmo,
+                ] {
                     if let Some(&amt) = in_flight_from_src.get(&(b.entity, res)) {
                         let slot = b.amount_mut(res);
                         *slot = (*slot - amt).max(0.0);
@@ -444,15 +603,29 @@ pub(crate) fn apply_in_flight_reservations(
     for h in hubs.iter_mut() {
         for (&(dest, res), &amt) in in_flight_to_dest {
             if dest == h.entity {
-                h.free_space = (h.free_space - amt).max(0.0);
-                if res == ResourceKind::Metal {
-                    h.metal_incoming += amt;
+                if res == ResourceKind::BatteryPack {
+                    h.battery_free_space = (h.battery_free_space - amt).max(0.0);
+                    h.battery_incoming += amt;
+                } else {
+                    h.free_space = (h.free_space - amt).max(0.0);
+                    if res == ResourceKind::Metal {
+                        h.metal_incoming += amt;
+                    }
                 }
             }
         }
         if let Some(&amt) = in_flight_from_src.get(&(h.entity, ResourceKind::Metal)) {
             h.metal_outgoing += amt;
         }
+        if let Some(&amt) = in_flight_from_src.get(&(h.entity, ResourceKind::BatteryPack)) {
+            h.battery_outgoing += amt;
+        }
+        for (res, avail) in h.rejected_resources.iter_mut() {
+            if let Some(&amt) = in_flight_from_src.get(&(h.entity, *res)) {
+                *avail = (*avail - amt).max(0.0);
+            }
+        }
+        h.rejected_resources.retain(|(_, avail)| *avail >= 0.05);
     }
 
     for s in sites.iter_mut() {
@@ -461,6 +634,12 @@ pub(crate) fn apply_in_flight_reservations(
         }
         if let Some(&amt) = in_flight_from_src.get(&(s.entity, ResourceKind::Metal)) {
             s.metal_outgoing += amt;
+        }
+    }
+
+    for p in piles.iter_mut() {
+        if let Some(&amt) = in_flight_from_src.get(&(p.entity, p.kind)) {
+            p.amount = (p.amount - amt).max(0.0);
         }
     }
 }
@@ -511,13 +690,14 @@ pub(crate) fn build_building_snap(
     let factory_output = factory_recipe.and_then(|r| r.output_resource());
 
     for &rk in &ResourceKind::ALL {
-        free_space_by[rk.index()] = if has_demo {
+        let marked = inv.is_marked_for_removal(rk);
+        free_space_by[rk.index()] = if has_demo || marked {
             0.0
         } else {
             inv.free_space_for(rk)
         };
         let amt = inv.amount(rk);
-        if has_demo {
+        if has_demo || marked {
             if amt > 0.05 {
                 rejected_resources.push((rk, amt));
             }
@@ -547,6 +727,8 @@ pub(crate) fn build_building_snap(
         free_space: if has_demo { 0.0 } else { inv.free_space() },
         free_space_by,
         accepts_mask: inv.effective_allowed_mask(),
+        removal_marks: inv.removal_marks,
+        serviced_by_transporter: false,
         rejected_resources,
         has_demo,
         demolition_refund_remaining,

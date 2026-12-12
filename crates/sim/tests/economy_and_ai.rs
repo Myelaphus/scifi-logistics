@@ -45,15 +45,18 @@ fn all_plugins_initialize_and_tick_without_ecs_conflicts() {
     }
 
     // Verify deployed Blue Hub does not auto-build anything when its queue is empty
+    // (players start with 1 generalist Worker Drone beside their Hub)
     let world = app.world_mut();
-    let blue_non_hub = world
+    let blue_non_hub: Vec<DroneKind> = world
         .query::<(&Faction, &Drone)>()
         .iter(world)
         .filter(|(f, d)| **f == Faction::Blue && d.kind != DroneKind::Hub)
-        .count();
+        .map(|(_, d)| d.kind)
+        .collect();
     assert_eq!(
-        blue_non_hub, 0,
-        "Blue Hub should not produce any drones unless queued from its menu"
+        blue_non_hub,
+        vec![DroneKind::Worker],
+        "Blue starts with 1 Worker Drone and Hub should not auto-build additional drones unless queued"
     );
 }
 
@@ -139,8 +142,8 @@ fn enemy_ai_bootstraps_economy_and_produces_light_combat_drones() {
         "Red AI should not over-build duplicate PowerPlants by 2:00 (got {pp_at_2m})"
     );
 
-    // Continue to 220s total game time
-    for _ in 0..1000 {
+    // Continue to 260s total game time (Hub now starts with 0 LightAmmo, so Red builds LightAmmo Factory + AmmoDepot first)
+    for _ in 0..1400 {
         app.update();
     }
 
@@ -199,13 +202,8 @@ fn enemy_ai_bootstraps_economy_and_produces_light_combat_drones() {
         }
     }
     assert!(
-        red_drones.get(&DroneKind::Harvester).copied().unwrap_or(0) >= 1,
-        "Red AI should build Harvester(s): {:?}",
-        red_drones
-    );
-    assert!(
-        red_drones.get(&DroneKind::Transport).copied().unwrap_or(0) >= 1,
-        "Red AI should build Transport(s): {:?}",
+        red_drones.get(&DroneKind::Worker).copied().unwrap_or(0) >= 2,
+        "Red AI should build generalist Worker Drone(s) from its Hub: {:?}",
         red_drones
     );
     let mut df_diag = Vec::new();
@@ -775,22 +773,31 @@ fn scrap_economy_harvester_recycling_smelter_and_light_combat_battery_requiremen
         "Harvester should mine ore much less efficiently than Miner (harvester={h_ore_collected:.2}, miner={m_ore_collected:.2})"
     );
 
-    // Despawn the gatherers before measuring exact RecyclingPlant conversion counts
-    app.world_mut().entity_mut(harvester_scrap).despawn();
-    app.world_mut().entity_mut(harvester_ore).despawn();
-    app.world_mut().entity_mut(miner_ore).despawn();
+    // Despawn all non-Hub Blue gatherers/workers before measuring exact RecyclingPlant conversion counts
+    let blue_non_hub: Vec<Entity> = app
+        .world_mut()
+        .query::<(Entity, &Faction, &Drone)>()
+        .iter(app.world())
+        .filter(|(_, f, d)| **f == Faction::Blue && d.kind != DroneKind::Hub)
+        .map(|(e, _, _)| e)
+        .collect();
+    for e in blue_non_hub {
+        app.world_mut().entity_mut(e).despawn();
+    }
 
-    // 2. Test RecyclingPlant probabilistic conversion: 100% ScrapMetal, 25% BatteryPack per scrap
+    // 2. Test RecyclingPlant probabilistic conversion: 100% ScrapMetal, 25% BatteryPack, 5% LightAmmo per scrap
     let mut total_scrap_metal = 0.0_f32;
     let mut total_battery_packs = 0.0_f32;
+    let mut total_light_ammo = 0.0_f32;
     for _batch in 0..8 {
-        // Feed 40 scrap each batch, drain outputs after processing (320 total scrap => 320 scrap metal, ~80 packs)
+        // Feed 40 scrap each batch, drain outputs after processing (320 total scrap => 320 scrap metal, ~80 packs, ~16 light ammo)
         {
             let mut inv = app.world_mut().entity_mut(rp);
             let mut inv = inv.get_mut::<Inventory>().unwrap();
             inv.take(ResourceKind::Scrap, 999.0);
             inv.take(ResourceKind::ScrapMetal, 999.0);
             inv.take(ResourceKind::BatteryPack, 999.0);
+            inv.take(ResourceKind::LightAmmo, 999.0);
             inv.add_unfiltered(ResourceKind::Scrap, 40.0);
         }
         for _ in 0..110 {
@@ -803,6 +810,7 @@ fn scrap_economy_harvester_recycling_smelter_and_light_combat_battery_requiremen
         );
         total_scrap_metal += inv.amount(ResourceKind::ScrapMetal);
         total_battery_packs += inv.amount(ResourceKind::BatteryPack);
+        total_light_ammo += inv.amount(ResourceKind::LightAmmo);
     }
     assert!(
         (total_scrap_metal - 320.0).abs() < 0.1,
@@ -818,6 +826,16 @@ fn scrap_economy_harvester_recycling_smelter_and_light_combat_battery_requiremen
         total_battery_packs >= lo && total_battery_packs <= hi,
         "RecyclingPlant should yield ~{:.0}% BatteryPacks per scrap over 320 trials (expected ~{expected_packs:.1}, got {total_battery_packs:.1})",
         cfg.buildings.recycling_plant.battery_pack_chance * 100.0
+    );
+    let expected_ammo = 320.0 * cfg.buildings.recycling_plant.light_ammo_chance;
+    let ammo_std = (expected_ammo * (1.0 - cfg.buildings.recycling_plant.light_ammo_chance))
+        .sqrt()
+        .max(2.0);
+    assert!(
+        total_light_ammo >= (expected_ammo - 5.0 * ammo_std).max(1.0)
+            && total_light_ammo <= expected_ammo + 5.0 * ammo_std,
+        "RecyclingPlant should yield ~{:.0}% LightAmmo per scrap over 320 trials (expected ~{expected_ammo:.1}, got {total_light_ammo:.1})",
+        cfg.buildings.recycling_plant.light_ammo_chance * 100.0
     );
 
     // 3. Test Smelter converting ScrapMetal -> Metal
@@ -928,8 +946,8 @@ fn enemy_ai_specializes_buildings_and_scales_without_caps() {
     ));
     app.update();
 
-    // Run 12 minutes of simulated game time (7200 steps @ 0.1s)
-    for _ in 0..7200 {
+    // Run 14 minutes of simulated game time (8400 steps @ 0.1s; accounts for Hub-only Worker & 0-LightAmmo bootstrap)
+    for _ in 0..8400 {
         app.update();
     }
 
@@ -979,10 +997,10 @@ fn enemy_ai_specializes_buildings_and_scales_without_caps() {
         .iter(world)
         .filter(|(f, d)| **f == Faction::Red && d.kind == DroneKind::LightCombat)
         .count();
-    let red_transports = world
+    let red_workers = world
         .query::<(&Faction, &Drone)>()
         .iter(world)
-        .filter(|(f, d)| **f == Faction::Red && d.kind == DroneKind::Transport)
+        .filter(|(f, d)| **f == Faction::Red && d.kind.is_worker_class())
         .count();
 
     assert!(
@@ -998,8 +1016,8 @@ fn enemy_ai_specializes_buildings_and_scales_without_caps() {
         "Red AI should scale past the old 4-Factory cap (got {red_factories})"
     );
     assert!(
-        red_transports > 6,
-        "Red AI should scale Transports past the old 6-Transport cap (got {red_transports})"
+        red_workers > 6,
+        "Red AI should scale its worker fleet past the old 6-unit cap (got {red_workers})"
     );
     assert!(
         red_lights >= 20,

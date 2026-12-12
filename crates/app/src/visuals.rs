@@ -62,6 +62,24 @@ pub struct VisualAssets {
     pub trench_mat: Handle<ColorMaterial>,
     pub transport_line_mat: Handle<ColorMaterial>,
     pub shrouded_red_mat: Handle<ColorMaterial>,
+    pub pile_mats: [Handle<ColorMaterial>; ResourceKind::COUNT],
+}
+
+/// Distinct visual color per `ResourceKind` for loose ground `ResourcePile`s.
+pub fn resource_pile_color(kind: ResourceKind) -> Color {
+    match kind {
+        ResourceKind::Ore => Color::srgb(0.84, 0.68, 0.26),
+        ResourceKind::Scrap => Color::srgb(0.82, 0.46, 0.24),
+        ResourceKind::ScrapMetal => Color::srgb(0.68, 0.56, 0.44),
+        ResourceKind::Metal => Color::srgb(0.76, 0.84, 0.92),
+        ResourceKind::ArmorPlate => Color::srgb(0.54, 0.72, 0.86),
+        ResourceKind::BatteryPack => Color::srgb(0.32, 0.92, 0.46),
+        ResourceKind::LightAmmo => Color::srgb(0.98, 0.82, 0.30),
+        ResourceKind::HeavyAmmo => Color::srgb(0.95, 0.64, 0.26),
+        ResourceKind::LightShell => Color::srgb(0.96, 0.50, 0.24),
+        ResourceKind::HeavyShell => Color::srgb(0.90, 0.36, 0.26),
+        ResourceKind::ExplodingShell => Color::srgb(1.0, 0.28, 0.28),
+    }
 }
 
 /// Marker for the world-space Fog of War overlay sprite.
@@ -87,6 +105,7 @@ impl Plugin for VisualsPlugin {
             .add_observer(on_construction_site_added)
             .add_observer(on_ore_deposit_added)
             .add_observer(on_scrap_heap_added)
+            .add_observer(on_resource_pile_added)
             .add_observer(on_match_entity_removed)
             .add_observer(on_match_reset_visuals)
             .add_systems(
@@ -130,6 +149,14 @@ fn init_visual_assets(
         trench_mat: materials.add(Color::srgb(0.36, 0.28, 0.19)),
         transport_line_mat: materials.add(Color::srgb(0.18, 0.24, 0.32)),
         shrouded_red_mat: materials.add(Color::srgba(0.55, 0.28, 0.28, 0.65)),
+        pile_mats: std::array::from_fn(|i| {
+            let base = resource_pile_color(ResourceKind::ALL[i]).to_srgba();
+            materials.add(Color::srgb(
+                base.red * 0.55,
+                base.green * 0.55,
+                base.blue * 0.55,
+            ))
+        }),
     };
     commands.insert_resource(assets);
 }
@@ -156,6 +183,7 @@ pub fn drone_mesh_and_mat(
 ) -> (Handle<Mesh>, Handle<ColorMaterial>) {
     match kind {
         DroneKind::Hub => (assets.rect.clone(), faction_material(assets, faction, 0)),
+        DroneKind::Worker => (assets.diamond.clone(), faction_material(assets, faction, 2)),
         DroneKind::Constructor => (assets.rect.clone(), faction_material(assets, faction, 1)),
         DroneKind::Harvester => (assets.hex.clone(), faction_material(assets, faction, 1)),
         DroneKind::Miner => (assets.diamond.clone(), faction_material(assets, faction, 1)),
@@ -271,6 +299,21 @@ fn on_scrap_heap_added(
         MeshMaterial2d(assets.scrap_mat.clone()),
         Visibility::Visible,
     ));
+}
+
+fn on_resource_pile_added(
+    trigger: On<Add<ResourcePile>>,
+    mut commands: Commands,
+    assets: Res<VisualAssets>,
+    piles_q: Query<&ResourcePile>,
+) {
+    if let Ok(pile) = piles_q.get(trigger.entity) {
+        commands.entity(trigger.entity).try_insert((
+            Mesh2d(assets.rect.clone()),
+            MeshMaterial2d(assets.pile_mats[pile.kind.index()].clone()),
+            Visibility::Visible,
+        ));
+    }
 }
 
 fn on_match_entity_removed(trigger: On<Remove<MatchEntity>>, mut control: ResMut<PlayerControl>) {
@@ -430,13 +473,34 @@ type FogOreQuery<'w, 's> = Query<
     'w,
     's,
     (&'static Transform, &'static mut Visibility),
-    (With<OreDeposit>, Without<ScrapHeap>, Without<Faction>),
+    (
+        With<OreDeposit>,
+        Without<ScrapHeap>,
+        Without<ResourcePile>,
+        Without<Faction>,
+    ),
 >;
 type FogScrapQuery<'w, 's> = Query<
     'w,
     's,
     (&'static Transform, &'static mut Visibility),
-    (With<ScrapHeap>, Without<OreDeposit>, Without<Faction>),
+    (
+        With<ScrapHeap>,
+        Without<OreDeposit>,
+        Without<ResourcePile>,
+        Without<Faction>,
+    ),
+>;
+type FogPileQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static Transform, &'static mut Visibility),
+    (
+        With<ResourcePile>,
+        Without<OreDeposit>,
+        Without<ScrapHeap>,
+        Without<Faction>,
+    ),
 >;
 type FogDroneQuery<'w, 's> = Query<
     'w,
@@ -452,6 +516,7 @@ type FogDroneQuery<'w, 's> = Query<
     (
         Without<OreDeposit>,
         Without<ScrapHeap>,
+        Without<ResourcePile>,
         Without<Building>,
         Without<ConstructionSite>,
     ),
@@ -470,6 +535,7 @@ type FogBuildingQuery<'w, 's> = Query<
     (
         Without<OreDeposit>,
         Without<ScrapHeap>,
+        Without<ResourcePile>,
         Without<Drone>,
         Without<ConstructionSite>,
     ),
@@ -486,21 +552,24 @@ type FogSiteQuery<'w, 's> = Query<
         With<ConstructionSite>,
         Without<OreDeposit>,
         Without<ScrapHeap>,
+        Without<ResourcePile>,
         Without<Drone>,
         Without<Building>,
     ),
 >;
 
+#[allow(clippy::too_many_arguments)]
 fn apply_fog_visibility(
     mut fog: ResMut<FogOfWar>,
     assets: Res<VisualAssets>,
     mut ore_q: FogOreQuery,
     mut scrap_q: FogScrapQuery,
+    mut pile_q: FogPileQuery,
     mut drone_q: FogDroneQuery,
     mut bldg_q: FogBuildingQuery,
     mut site_q: FogSiteQuery,
 ) {
-    // Ore deposits & Scrap heaps: hidden until revealed by Blue
+    // Ore deposits, Scrap heaps, and loose Resource piles: hidden until revealed by Blue
     for (tf, mut vis) in ore_q.iter_mut() {
         let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
         *vis = if revealed {
@@ -510,6 +579,14 @@ fn apply_fog_visibility(
         };
     }
     for (tf, mut vis) in scrap_q.iter_mut() {
+        let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
+        *vis = if revealed {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+    for (tf, mut vis) in pile_q.iter_mut() {
         let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
         *vis = if revealed {
             Visibility::Visible

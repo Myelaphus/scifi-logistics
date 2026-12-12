@@ -763,9 +763,67 @@ fn transport_line_multi_waypoint_drawing_cancel_and_exclusive_assignment() {
     let _ = completed_tile;
 }
 
+fn button_labels(app: &mut App) -> Vec<String> {
+    use bevy::picking::hover::Hovered;
+    let mut labels = Vec::new();
+    let btns: Vec<Entity> = app
+        .world_mut()
+        .query_filtered::<Entity, With<Hovered>>()
+        .iter(app.world())
+        .collect();
+    for b in btns {
+        if let Some(children) = app.world().entity(b).get::<Children>() {
+            for child in children.iter() {
+                if let Some(t) = app.world().entity(child).get::<Text>() {
+                    labels.push(t.0.clone());
+                }
+            }
+        }
+    }
+    labels
+}
+
+fn click_button(app: &mut App, label: &str) {
+    use bevy::picking::hover::Hovered;
+    let btn_e = {
+        let mut found = None;
+        let btns: Vec<Entity> = app
+            .world_mut()
+            .query_filtered::<Entity, With<Hovered>>()
+            .iter(app.world())
+            .collect();
+        for b in btns {
+            if let Some(children) = app.world().entity(b).get::<Children>() {
+                for child in children.iter() {
+                    if let Some(t) = app.world().entity(child).get::<Text>()
+                        && t.0 == label
+                    {
+                        found = Some(b);
+                    }
+                }
+            }
+        }
+        found.unwrap_or_else(|| panic!("Expected button with label '{label}'"))
+    };
+    app.world_mut().entity_mut(btn_e).insert(Hovered(true));
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Left);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear_just_pressed(MouseButton::Left);
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .release(MouseButton::Left);
+    if let Ok(mut ent) = app.world_mut().get_entity_mut(btn_e) {
+        ent.insert(Hovered(false));
+    }
+    app.update();
+}
+
 #[test]
 fn warehouse_whitelist_checkbox_defaults_empty_and_toggles_resource_buttons() {
-    use bevy::picking::hover::Hovered;
     use sim::map::spawn_completed_building;
     use sim::types::{BuildingKind, Faction, Inventory, ResourceKind};
 
@@ -785,63 +843,6 @@ fn warehouse_whitelist_checkbox_defaults_empty_and_toggles_resource_buttons() {
     app.world_mut().flush();
     app.world_mut().resource_mut::<PlayerControl>().selected = Some(wh);
     app.update();
-
-    let button_labels = |app: &mut App| -> Vec<String> {
-        let mut labels = Vec::new();
-        let btns: Vec<Entity> = app
-            .world_mut()
-            .query_filtered::<Entity, With<Hovered>>()
-            .iter(app.world())
-            .collect();
-        for b in btns {
-            if let Some(children) = app.world().entity(b).get::<Children>() {
-                for child in children.iter() {
-                    if let Some(t) = app.world().entity(child).get::<Text>() {
-                        labels.push(t.0.clone());
-                    }
-                }
-            }
-        }
-        labels
-    };
-
-    let click_button = |app: &mut App, label: &str| {
-        let btn_e = {
-            let mut found = None;
-            let btns: Vec<Entity> = app
-                .world_mut()
-                .query_filtered::<Entity, With<Hovered>>()
-                .iter(app.world())
-                .collect();
-            for b in btns {
-                if let Some(children) = app.world().entity(b).get::<Children>() {
-                    for child in children.iter() {
-                        if let Some(t) = app.world().entity(child).get::<Text>()
-                            && t.0 == label
-                        {
-                            found = Some(b);
-                        }
-                    }
-                }
-            }
-            found.unwrap_or_else(|| panic!("Expected button with label '{label}'"))
-        };
-        app.world_mut().entity_mut(btn_e).insert(Hovered(true));
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .press(MouseButton::Left);
-        app.update();
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .clear_just_pressed(MouseButton::Left);
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .release(MouseButton::Left);
-        if let Ok(mut ent) = app.world_mut().get_entity_mut(btn_e) {
-            ent.insert(Hovered(false));
-        }
-        app.update();
-    };
 
     // 1. By default, Whitelist is unchecked, resource buttons are hidden, and all resources are accepted
     let labels_off = button_labels(&mut app);
@@ -1042,4 +1043,212 @@ fn warehouse_whitelist_checkbox_defaults_empty_and_toggles_resource_buttons() {
         assert!(inv.accepts(ResourceKind::LightShell));
         assert!(!inv.accepts(ResourceKind::Metal));
     }
+}
+
+#[test]
+fn hub_worker_only_factory_three_drone_categories_worker_focus_and_removal_marks_ui() {
+    use sim::map::{spawn_completed_building, spawn_drone};
+    use sim::types::{FactoryRecipe, FactoryState, HubState, Inventory, ResourceKind, WorkerFocus};
+
+    let mut app = build_app_headless();
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+
+    // 1. Blue starts with 1 Worker Drone, and Hub has split Metal + BatteryPack bays and 0 LightAmmo
+    let blue_hub = app
+        .world_mut()
+        .query::<(Entity, &Faction, &Drone)>()
+        .iter(app.world())
+        .find(|(_, f, d)| **f == Faction::Blue && d.kind == DroneKind::Hub)
+        .map(|(e, _, _)| e)
+        .expect("Blue Hub should exist");
+    let starting_worker = app
+        .world_mut()
+        .query::<(Entity, &Faction, &Drone)>()
+        .iter(app.world())
+        .find(|(_, f, d)| **f == Faction::Blue && d.kind == DroneKind::Worker)
+        .map(|(e, _, _)| e)
+        .expect("Blue should start with 1 Worker Drone");
+
+    {
+        let hinv = app.world().entity(blue_hub).get::<Inventory>().unwrap();
+        assert!((hinv.amount(ResourceKind::Metal) - cfg.drones.hub.starting_metal).abs() < 0.01);
+        assert!(
+            (hinv.amount(ResourceKind::BatteryPack) - cfg.drones.hub.starting_battery_packs).abs()
+                < 0.01
+        );
+        assert!(hinv.amount(ResourceKind::LightAmmo) < 0.01);
+        assert!(
+            (hinv.dedicated_capacity(ResourceKind::BatteryPack)
+                - cfg.drones.hub.battery_pack_capacity)
+                .abs()
+                < 0.01
+        );
+    }
+
+    // Select Blue Hub -> only Worker Drone build button appears, plus Mark for Removal buttons
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(blue_hub);
+    app.update();
+    let hub_labels = button_labels(&mut app);
+    assert!(
+        hub_labels.iter().any(|l| l.starts_with("+ Worker Drone")),
+        "Hub menu should have + Worker Drone button, got {hub_labels:?}"
+    );
+    assert!(
+        !hub_labels.iter().any(|l| l.contains("Harvester")
+            || l.contains("Constructor")
+            || l.contains("Transport")),
+        "Hub menu must NOT list specialized workers, got {hub_labels:?}"
+    );
+    let worker_btn = hub_labels
+        .iter()
+        .find(|l| l.starts_with("+ Worker Drone"))
+        .unwrap()
+        .clone();
+    click_button(&mut app, &worker_btn);
+    assert_eq!(
+        app.world()
+            .entity(blue_hub)
+            .get::<HubState>()
+            .unwrap()
+            .build_queue
+            .front(),
+        Some(&DroneKind::Worker)
+    );
+
+    // Hub must NOT show Mark for Removal buttons
+    assert!(
+        !hub_labels.iter().any(|l| l.contains("Remove")),
+        "Hub menu must NOT expose Mark for Removal buttons, got {hub_labels:?}"
+    );
+
+    // 2. Select starting Worker Drone -> verify Harvest / Transport / Construction focus toggles
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(starting_worker);
+    app.update();
+    let w_labels = button_labels(&mut app);
+    assert!(w_labels.contains(&"Harvest".to_string()));
+    assert!(w_labels.contains(&"Transport".to_string()));
+    assert!(w_labels.contains(&"Construction".to_string()));
+    click_button(&mut app, "Harvest");
+    {
+        let focus = app
+            .world()
+            .entity(starting_worker)
+            .get::<WorkerFocus>()
+            .unwrap();
+        assert!(focus.harvest && !focus.transport && !focus.construction);
+        assert!(
+            focus.allows_harvest() && !focus.allows_transport() && !focus.allows_construction()
+        );
+    }
+
+    // 3. Factory menu has 3 Drone categories (Worker Drones, Support Drones, Combat Drones) + Ammo + Metals
+    let fac = {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Factory,
+            Vec2::new(-400.0, -300.0),
+        )
+    };
+    app.world_mut().flush();
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(fac);
+    app.update();
+    let all_texts: Vec<String> = app
+        .world_mut()
+        .query::<&Text>()
+        .iter(app.world())
+        .map(|t| t.0.clone())
+        .collect();
+    for cat in [
+        "Worker Drones:",
+        "Support Drones:",
+        "Combat Drones:",
+        "Ammo:",
+        "Metals:",
+    ] {
+        assert!(
+            all_texts.contains(&cat.to_string()),
+            "Factory menu should display category header '{cat}'"
+        );
+    }
+    let fac_labels = button_labels(&mut app);
+    let harv_btn = fac_labels
+        .iter()
+        .find(|l| l.starts_with("Harvester"))
+        .expect("Factory Worker Drones section should contain Harvester")
+        .clone();
+    click_button(&mut app, &harv_btn);
+    assert_eq!(
+        app.world()
+            .entity(fac)
+            .get::<FactoryState>()
+            .unwrap()
+            .selected,
+        Some(FactoryRecipe::Drone(DroneKind::Harvester))
+    );
+
+    // 4. Transport Drone inventory Mark for Removal button works via UI
+    let tr = {
+        let mut commands = app.world_mut().commands();
+        spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Transport,
+            Vec2::new(-300.0, -300.0),
+        )
+    };
+    app.world_mut().flush();
+    app.world_mut()
+        .get_mut::<Inventory>(tr)
+        .unwrap()
+        .add_unfiltered(ResourceKind::Ore, 15.0);
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(tr);
+    app.update();
+    let tr_labels = button_labels(&mut app);
+    assert!(
+        tr_labels.contains(&"Remove Ore".to_string()),
+        "Transport Drone carrying Ore should expose 'Remove Ore' button, got {tr_labels:?}"
+    );
+    click_button(&mut app, "Remove Ore");
+    assert!(
+        app.world()
+            .entity(tr)
+            .get::<Inventory>()
+            .unwrap()
+            .is_marked_for_removal(ResourceKind::Ore)
+    );
+
+    // 5. Jettisoned ResourcePile receives visual Mesh2d/Material via observer and renders selection info
+    let pile = {
+        let mut commands = app.world_mut().commands();
+        sim::map::spawn_resource_pile(&mut commands, &cfg, ResourceKind::Scrap, 20.0, (-8, 4))
+    };
+    app.world_mut().flush();
+    app.update();
+    assert!(
+        app.world().entity(pile).get::<Mesh2d>().is_some()
+            && app
+                .world()
+                .entity(pile)
+                .get::<MeshMaterial2d<ColorMaterial>>()
+                .is_some(),
+        "ResourcePile must receive visual mesh & material via On<Add<ResourcePile>> observer"
+    );
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(pile);
+    app.update();
+    let texts: Vec<String> = app
+        .world_mut()
+        .query::<&Text>()
+        .iter(app.world())
+        .map(|t| t.0.clone())
+        .collect();
+    assert!(
+        texts.contains(&"Resource Pile".to_string()),
+        "Selecting a ResourcePile should display 'Resource Pile' header"
+    );
 }

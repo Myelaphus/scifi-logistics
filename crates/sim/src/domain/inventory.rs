@@ -16,6 +16,9 @@ pub struct Inventory {
     /// Optional user/AI whitelist filter (`None` = whitelist off, accepts full `domain_mask`;
     /// `Some(mask)` = whitelist on, accepts `domain_mask.intersection(mask)`).
     pub allowed_mask: Option<ResourceMask>,
+    /// Resource types manually marked by the player for removal from this building or drone.
+    /// Blocks incoming deliveries of marked types and auto-clears once drained.
+    pub removal_marks: ResourceMask,
     /// For resource-producing buildings: input resource kinds sharing `input_cap` and separate `output_cap`.
     pub input_mask: ResourceMask,
     pub input_cap: Option<f32>,
@@ -32,6 +35,7 @@ impl Inventory {
             amounts: [0.0; ResourceKind::COUNT],
             domain_mask: ResourceMask::ALL,
             allowed_mask: None,
+            removal_marks: ResourceMask::EMPTY,
             input_mask: ResourceMask::EMPTY,
             input_cap: None,
             output_cap: None,
@@ -51,6 +55,7 @@ impl Inventory {
             amounts: [0.0; ResourceKind::COUNT],
             domain_mask: ResourceMask::ALL,
             allowed_mask: None,
+            removal_marks: ResourceMask::EMPTY,
             input_mask: ResourceMask::EMPTY,
             input_cap: None,
             output_cap: None,
@@ -74,6 +79,7 @@ impl Inventory {
             amounts: [0.0; ResourceKind::COUNT],
             domain_mask: ResourceMask::ALL,
             allowed_mask: None,
+            removal_marks: ResourceMask::EMPTY,
             input_mask: ResourceMask::from_slice(input_kinds),
             input_cap: Some(ic),
             output_cap: Some(oc),
@@ -263,6 +269,9 @@ impl Inventory {
             if *slot <= 0.001 {
                 *slot = 0.0;
             }
+            if *slot <= 0.05 {
+                self.removal_marks.remove(kind);
+            }
         }
         taken
     }
@@ -295,6 +304,40 @@ impl Inventory {
             mask.remove(kind);
         } else {
             mask.insert(kind);
+        }
+    }
+
+    #[inline]
+    pub fn is_marked_for_removal(&self, kind: ResourceKind) -> bool {
+        self.removal_marks.contains(kind)
+    }
+
+    #[inline]
+    pub fn has_any_removal_mark(&self) -> bool {
+        !self.removal_marks.is_empty()
+    }
+
+    pub fn toggle_removal_mark(&mut self, kind: ResourceKind) {
+        if self.removal_marks.contains(kind) {
+            self.removal_marks.remove(kind);
+        } else {
+            self.removal_marks.insert(kind);
+        }
+    }
+
+    pub fn clear_removal_mark(&mut self, kind: ResourceKind) {
+        self.removal_marks.remove(kind);
+    }
+
+    /// Clears removal marks for any resource whose stored quantity has been drained.
+    pub fn clear_empty_removal_marks(&mut self) {
+        if self.removal_marks.is_empty() {
+            return;
+        }
+        for &rk in &ResourceKind::ALL {
+            if self.removal_marks.contains(rk) && self.amount(rk) <= 0.05 {
+                self.removal_marks.remove(rk);
+            }
         }
     }
 

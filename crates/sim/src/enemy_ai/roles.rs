@@ -179,8 +179,28 @@ fn desired_support_drone(eval: &AiWorldEval, cfg: &GameConfig) -> Option<DroneKi
     let has_ammo_drop =
         eval.count_b(BuildingKind::AmmoDepot) > 0 || eval.count_b(BuildingKind::SupplyCache) > 0;
 
-    let target_recharge = (1 + (eval.heavies + eval.artys + eval.total_workers / 3) / 10)
-        .max(cfg.enemy_ai.target_recharge_drones.min(1));
+    // Upgrade economy with faster specialist Harvesters/Constructors/Miners once Factory #3 is online.
+    let target_harvesters = if eval.revealed_scrap_nodes.is_empty() {
+        0
+    } else {
+        (2 + eval.revealed_scrap_nodes.len() / 2).min(6)
+    };
+    let target_miners = if eval.revealed_ore_nodes.is_empty() {
+        0
+    } else {
+        (1 + eval.revealed_ore_nodes.len() / 2).min(4)
+    };
+    let target_constructors = 2 + eval.count_b(BuildingKind::Factory) / 4;
+
+    if eval.count_d(DroneKind::Harvester) < target_harvesters.min(2) {
+        return Some(DroneKind::Harvester);
+    }
+    if eval.count_d(DroneKind::Constructor) < 1 {
+        return Some(DroneKind::Constructor);
+    }
+
+    let target_recharge =
+        (1 + (eval.heavies + eval.artys) / 8).max(cfg.enemy_ai.target_recharge_drones.min(1));
     let target_supply = (1 + total_combat / 12).max(cfg.enemy_ai.target_supply_drones.min(1));
     let target_repair = (1 + total_combat / 18).max(cfg.enemy_ai.target_repair_drones.min(1));
     let target_haulers = (1 + total_combat / 25).max(cfg.enemy_ai.target_haulers);
@@ -196,6 +216,15 @@ fn desired_support_drone(eval: &AiWorldEval, cfg: &GameConfig) -> Option<DroneKi
     }
     if eval.count_d(DroneKind::Repair) < 1 {
         return Some(DroneKind::Repair);
+    }
+    if eval.count_d(DroneKind::Harvester) < target_harvesters {
+        return Some(DroneKind::Harvester);
+    }
+    if eval.count_d(DroneKind::Constructor) < target_constructors {
+        return Some(DroneKind::Constructor);
+    }
+    if eval.count_d(DroneKind::Miner) < target_miners {
+        return Some(DroneKind::Miner);
     }
     if eval.count_b(BuildingKind::RepairStation) > 0
         && eval.count_d(DroneKind::Hauler) < target_haulers

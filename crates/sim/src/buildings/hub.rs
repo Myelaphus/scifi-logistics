@@ -88,15 +88,20 @@ pub fn update_hub_vehicle_and_production(
                 }
                 let dstats = kind.stats(&cfg);
                 let build_time = dstats.build_time * hub_stats.hub_build_time_mult;
-                if inv.amount(ResourceKind::Metal) < dstats.metal_cost
-                    && hub.production_progress <= 0.0
-                {
+                let has_inputs = inv.amount(ResourceKind::Metal) >= dstats.metal_cost
+                    && inv.amount(ResourceKind::BatteryPack) >= dstats.battery_pack_cost;
+                if !has_inputs && hub.production_progress <= 0.0 {
                     continue;
                 }
                 hub.production_progress += dt;
                 if hub.production_progress >= build_time {
-                    if inv.amount(ResourceKind::Metal) >= dstats.metal_cost {
+                    if inv.amount(ResourceKind::Metal) >= dstats.metal_cost
+                        && inv.amount(ResourceKind::BatteryPack) >= dstats.battery_pack_cost
+                    {
                         inv.take(ResourceKind::Metal, dstats.metal_cost);
+                        if dstats.battery_pack_cost > 0.0 {
+                            inv.take(ResourceKind::BatteryPack, dstats.battery_pack_cost);
+                        }
                         hub.build_queue.pop_front();
                         hub.production_progress = 0.0;
                         let angle = rng.random_range(0.0..std::f32::consts::TAU);
