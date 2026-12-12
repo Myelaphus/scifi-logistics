@@ -151,7 +151,7 @@ fn pick_carried_delivery(
     None
 }
 
-fn find_best_delivery_dest(
+pub(crate) fn find_best_delivery_dest(
     faction: Faction,
     pos: Vec2,
     res: ResourceKind,
@@ -168,14 +168,16 @@ fn find_best_delivery_dest(
                 && not_excluded(h.entity)
                 && !h.is_paused
                 && h.queued_metal_needed > h.metal + 0.01
-                && h.free_space >= 1.0
+                && h.free_space >= 0.5
         }) {
             return Some(hub.entity);
         }
-        if let Some(site) = sites
-            .iter()
-            .find(|s| s.faction == faction && not_excluded(s.entity) && s.uncovered_metal() > 0.01)
-        {
+        if let Some(site) = sites.iter().find(|s| {
+            s.faction == faction
+                && !s.cancelled
+                && not_excluded(s.entity)
+                && s.uncovered_metal() > 0.01
+        }) {
             return Some(site.entity);
         }
     }
@@ -185,10 +187,11 @@ fn find_best_delivery_dest(
             .iter()
             .filter(|b| {
                 b.faction == faction
+                    && !b.has_demo
                     && not_excluded(b.entity)
                     && matches!(b.kind, BuildingKind::AmmoDepot | BuildingKind::SupplyCache)
                     && b.accepts(res)
-                    && b.free_space >= 1.0
+                    && b.free_space >= 0.5
             })
             .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
     {
@@ -200,10 +203,11 @@ fn find_best_delivery_dest(
             .iter()
             .filter(|b| {
                 b.faction == faction
+                    && !b.has_demo
                     && not_excluded(b.entity)
                     && b.kind == BuildingKind::Factory
                     && b.needs_armor_plates > 0.0
-                    && b.free_space_for(res) >= 1.0
+                    && b.free_space_for(res) >= 0.5
             })
             .min_by(|a, b| {
                 (a.is_paused as u8)
@@ -219,10 +223,11 @@ fn find_best_delivery_dest(
             .iter()
             .filter(|b| {
                 b.faction == faction
+                    && !b.has_demo
                     && not_excluded(b.entity)
                     && b.kind == BuildingKind::Factory
                     && b.needs_battery_packs > 0.0
-                    && b.free_space_for(res) >= 1.0
+                    && b.free_space_for(res) >= 0.5
             })
             .min_by(|a, b| {
                 (a.is_paused as u8)
@@ -236,10 +241,11 @@ fn find_best_delivery_dest(
             .iter()
             .filter(|b| {
                 b.faction == faction
+                    && !b.has_demo
                     && not_excluded(b.entity)
                     && b.kind == BuildingKind::SupplyCache
                     && b.accepts(res)
-                    && b.free_space >= 1.0
+                    && b.free_space >= 0.5
             })
             .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
         {
@@ -252,9 +258,10 @@ fn find_best_delivery_dest(
             .iter()
             .filter(|b| {
                 b.faction == faction
+                    && !b.has_demo
                     && not_excluded(b.entity)
                     && b.kind == BuildingKind::Smelter
-                    && b.free_space_for(res) >= 1.0
+                    && b.free_space_for(res) >= 0.5
             })
             .min_by(|a, b| {
                 (a.is_paused as u8)
@@ -270,9 +277,10 @@ fn find_best_delivery_dest(
             .iter()
             .filter(|b| {
                 b.faction == faction
+                    && !b.has_demo
                     && not_excluded(b.entity)
                     && b.kind == BuildingKind::RecyclingPlant
-                    && b.free_space_for(res) >= 1.0
+                    && b.free_space_for(res) >= 0.5
             })
             .min_by(|a, b| {
                 (a.is_paused as u8)
@@ -288,9 +296,10 @@ fn find_best_delivery_dest(
             .iter()
             .filter(|b| {
                 b.faction == faction
+                    && !b.has_demo
                     && not_excluded(b.entity)
                     && matches!(b.kind, BuildingKind::Factory | BuildingKind::RepairStation)
-                    && b.accepts_as_input(res, 1.0)
+                    && b.accepts_as_input(res, 0.5)
             })
             .min_by(|a, b| {
                 (a.is_paused as u8)
@@ -306,10 +315,11 @@ fn find_best_delivery_dest(
         .iter()
         .filter(|b| {
             b.faction == faction
+                && !b.has_demo
                 && not_excluded(b.entity)
                 && b.kind == BuildingKind::Warehouse
                 && b.accepts(res)
-                && b.free_space >= 1.0
+                && b.free_space >= 0.5
         })
         .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
     {
@@ -320,7 +330,7 @@ fn find_best_delivery_dest(
     if res == ResourceKind::Metal
         && let Some(h) = hubs
             .iter()
-            .find(|h| h.faction == faction && not_excluded(h.entity) && h.free_space >= 1.0)
+            .find(|h| h.faction == faction && not_excluded(h.entity) && h.free_space >= 0.5)
     {
         return Some(h.entity);
     }
@@ -332,7 +342,7 @@ fn find_best_delivery_dest(
 // Modular Supply / Demand Rules
 // =============================================================================
 
-fn dest_free_space(
+pub(crate) fn dest_free_space(
     dest: Entity,
     res: ResourceKind,
     bldgs: &[BuildingSnap],
@@ -346,7 +356,7 @@ fn dest_free_space(
         return h.free_space;
     }
     if res == ResourceKind::Metal
-        && let Some(s) = sites.iter().find(|s| s.entity == dest)
+        && let Some(s) = sites.iter().find(|s| s.entity == dest && !s.cancelled)
     {
         return s.uncovered_metal();
     }
@@ -457,7 +467,8 @@ fn evacuate_rejected_storage(
             && !b.rejected_resources.is_empty()
     }) {
         for &(res, avail) in &src.rejected_resources {
-            if avail < 1.0 {
+            let min_avail = if src.has_demo { 0.05 } else { 1.0 };
+            if avail < min_avail {
                 continue;
             }
             if let Some(dest) =
@@ -465,7 +476,8 @@ fn evacuate_rejected_storage(
             {
                 let space = dest_free_space(dest, res, bldgs, hubs, sites);
                 let amt = cap.min(avail).min(space);
-                if amt >= 0.5 {
+                let min_take = if src.has_demo { 0.05 } else { 0.5 };
+                if amt >= min_take {
                     return Some(WorkerBehavior::TransportPickup {
                         source: src.entity,
                         dest,

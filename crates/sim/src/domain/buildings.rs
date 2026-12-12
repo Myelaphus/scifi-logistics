@@ -137,12 +137,27 @@ pub struct ConstructionSite {
     pub work_done: f32,
     pub work_required: f32,
     pub rotation: f32,
+    /// When true, construction is cancelled and Constructors evacuate any delivered metal
+    /// before the site despawns.
+    pub cancelled: bool,
 }
 
 #[derive(Component, Clone, Debug)]
 pub struct DemolitionOrder {
     pub progress: f32,
     pub duration: f32,
+    /// Salvaged Metal already extracted into Constructor inventories during demolition.
+    pub refund_extracted: f32,
+}
+
+impl DemolitionOrder {
+    pub fn new(duration: f32) -> Self {
+        Self {
+            progress: 0.0,
+            duration,
+            refund_extracted: 0.0,
+        }
+    }
 }
 
 /// Manual pause toggle for production structures (Hub, Smelter, Factory).

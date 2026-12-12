@@ -192,8 +192,8 @@ pub(crate) fn sync_selection_panel(
                     s ^= 0xBEEF;
                 }
                 s
-            } else if let Ok((_, _, _, _, line_tile)) = site_q.get(e) {
-                2000 + line_tile.map(|t| t.line_id).unwrap_or(0)
+            } else if let Ok((_, _, _, s, line_tile)) = site_q.get(e) {
+                (2000 + line_tile.map(|t| t.line_id).unwrap_or(0)) ^ ((s.cancelled as u64) << 32)
             } else if let Ok((_, d, _, _, inv, c, _, assign, miner_assign)) = drone_q.get(e) {
                 let mut s = 3000 + d.kind as u64;
                 if d.kind == DroneKind::Supply {
@@ -597,10 +597,22 @@ pub(crate) fn sync_selection_panel(
             ));
         }
         if let Some(dm) = demo {
-            lines.push_str(&format!(
-                "\nDEMOLISHING: {:.0}%",
-                (dm.progress / dm.duration.max(0.1) * 100.0).min(100.0)
-            ));
+            let stored = inv.total();
+            if stored > 0.05 {
+                lines.push_str(&format!(
+                    "\nDEMOLITION QUEUED: Evacuating {:.1} stored resources...",
+                    stored
+                ));
+            } else {
+                let total_refund =
+                    bldg.kind.stats(&cfg).metal_cost * cfg.health.demolition_refund_fraction;
+                lines.push_str(&format!(
+                    "\nDEMOLISHING: {:.0}% (Salvage: {:.1}/{:.1} Metal)",
+                    (dm.progress / dm.duration.max(0.1) * 100.0).min(100.0),
+                    dm.refund_extracted,
+                    total_refund
+                ));
+            }
         }
         body.0 = lines;
 
@@ -785,21 +797,41 @@ pub(crate) fn sync_selection_panel(
 
     // Queued Construction Site
     if let Ok((_, _, _, site, line_tile)) = site_q.get(entity) {
-        header.0 = if let Some(lt) = line_tile {
+        header.0 = if site.cancelled {
+            if let Some(lt) = line_tile {
+                format!("Cancelling: Transport Line #{}", lt.line_id)
+            } else {
+                format!("Cancelling: {}", site.kind.label())
+            }
+        } else if let Some(lt) = line_tile {
             format!("Queued: Transport Line #{}", lt.line_id)
         } else {
             format!("Queued: {}", site.kind.label())
         };
-        body.0 = format!(
-            "Queue #: {}\nMetal: {:.0}/{:.0}\nBuild: {:.0}%",
-            site.queue_order + 1,
-            site.metal_delivered,
-            site.metal_required,
-            (site.work_done / site.work_required.max(0.1) * 100.0).min(100.0),
-        );
+        body.0 = if site.cancelled {
+            format!(
+                "Evacuating delivered Metal: {:.1} remaining\nConstructors will return materials to storage before removal.",
+                site.metal_delivered
+            )
+        } else {
+            format!(
+                "Queue #: {}\nMetal: {:.0}/{:.0}\nBuild: {:.0}%",
+                site.queue_order + 1,
+                site.metal_delivered,
+                site.metal_required,
+                (site.work_done / site.work_required.max(0.1) * 100.0).min(100.0),
+            )
+        };
         if needs_button_rebuild {
             commands.entity(actions_root).with_children(|a| {
-                spawn_styled_button(a, "Cancel Construction", UiAction::CancelConstruction, true);
+                if !site.cancelled {
+                    spawn_styled_button(
+                        a,
+                        "Cancel Construction",
+                        UiAction::CancelConstruction,
+                        true,
+                    );
+                }
                 if let Some(lt) = line_tile {
                     spawn_styled_button(
                         a,

@@ -508,6 +508,7 @@ pub fn spawn_construction_site_with_rotation(
                 work_done: 0.0,
                 work_required: stats.build_time,
                 rotation,
+                cancelled: false,
             },
             Health::new((stats.max_health * 0.25).max(30.0)),
             BodyRadius(half.x.max(half.y)),

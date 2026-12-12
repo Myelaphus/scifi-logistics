@@ -471,7 +471,7 @@ fn evaluate_red_world(
     let mut pending_power_demand = 0.0_f32;
     for (f, tf, site) in sites_q.iter() {
         occupied_boxes.push((tf.translation.truncate(), site.kind.half_extents(cfg)));
-        if *f == Faction::Red {
+        if *f == Faction::Red && !site.cancelled {
             red_queued_sites += 1;
             if site.kind == BuildingKind::PowerPlant {
                 pending_power_plants += 1;

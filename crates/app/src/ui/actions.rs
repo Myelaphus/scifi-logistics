@@ -31,7 +31,7 @@ type ActionSiteQuery<'w, 's> = Query<
         &'static Faction,
         &'static Transform,
         &'static BodyRadius,
-        &'static ConstructionSite,
+        &'static mut ConstructionSite,
         Option<&'static mut TransportLineTile>,
     ),
     Without<Building>,
@@ -384,17 +384,20 @@ pub(crate) fn process_pending_ui_actions(
             UiAction::DemolishTransportLine(line_id) => {
                 for (be, f, _, _, _, tile) in queries.bldgs_q.iter() {
                     if *f == Faction::Blue && tile.is_some_and(|t| t.line_id == line_id) {
-                        commands.entity(be).try_insert(DemolitionOrder {
-                            progress: 0.0,
-                            duration: state.cfg.health.demolition_time,
-                        });
+                        commands
+                            .entity(be)
+                            .try_insert(DemolitionOrder::new(state.cfg.health.demolition_time));
                     }
                 }
-                for (se, f, _, _, _, tile) in queries.sites_q.iter() {
+                for (se, f, _, _, mut site, tile) in queries.sites_q.iter_mut() {
                     if *f == Faction::Blue && tile.is_some_and(|t| t.line_id == line_id) {
-                        commands.entity(se).try_despawn();
-                        if state.control.selected == Some(se) {
-                            state.control.selected = None;
+                        if site.metal_delivered > 0.05 {
+                            site.cancelled = true;
+                        } else {
+                            commands.entity(se).try_despawn();
+                            if state.control.selected == Some(se) {
+                                state.control.selected = None;
+                            }
                         }
                     }
                 }
@@ -420,18 +423,21 @@ pub(crate) fn process_pending_ui_actions(
                 if let Some(sel) = state.control.selected
                     && queries.bldgs_q.get(sel).is_ok()
                 {
-                    commands.entity(sel).try_insert(DemolitionOrder {
-                        progress: 0.0,
-                        duration: state.cfg.health.demolition_time,
-                    });
+                    commands
+                        .entity(sel)
+                        .try_insert(DemolitionOrder::new(state.cfg.health.demolition_time));
                 }
             }
             UiAction::CancelConstruction => {
                 if let Some(sel) = state.control.selected
-                    && queries.sites_q.get(sel).is_ok()
+                    && let Ok((_, _, _, _, mut site, _)) = queries.sites_q.get_mut(sel)
                 {
-                    commands.entity(sel).try_despawn();
-                    state.control.selected = None;
+                    if site.metal_delivered > 0.05 {
+                        site.cancelled = true;
+                    } else {
+                        commands.entity(sel).try_despawn();
+                        state.control.selected = None;
+                    }
                 }
             }
         }

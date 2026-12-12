@@ -22,9 +22,12 @@ pub struct BuildingSnap {
     pub free_space_by: [f32; ResourceKind::COUNT],
     pub accepts_mask: ResourceMask,
     /// Resources currently stored in a storage building that are excluded by its whitelist filter,
-    /// or non-required leftover resources inside a Factory that should be relocated elsewhere.
+    /// non-required leftover resources inside a Factory, or any stored resource inside a building
+    /// queued for demolition that must be evacuated first.
     pub rejected_resources: Vec<(ResourceKind, f32)>,
     pub has_demo: bool,
+    /// Remaining salvaged Metal to extract from this building during demolition.
+    pub demolition_refund_remaining: f32,
     pub is_paused: bool,
     pub factory_recipe: Option<FactoryRecipe>,
     pub needs_metal: f32,
@@ -72,9 +75,18 @@ impl BuildingSnap {
         mask
     }
 
+    /// Total stored resources currently inside this building.
+    #[inline]
+    pub fn total_stored(&self) -> f32 {
+        self.amounts.iter().sum()
+    }
+
     /// True if this building actively consumes `kind` as a production or storage input
     /// and currently has at least `min_space` free input capacity.
     pub fn accepts_as_input(&self, kind: ResourceKind, min_space: f32) -> bool {
+        if self.has_demo {
+            return false;
+        }
         match self.kind {
             BuildingKind::Smelter => {
                 matches!(kind, ResourceKind::Ore | ResourceKind::ScrapMetal)
@@ -111,6 +123,9 @@ impl BuildingSnap {
     pub fn offers_as_output(&self, kind: ResourceKind, min_amount: f32) -> bool {
         if self.amount(kind) < min_amount {
             return false;
+        }
+        if self.has_demo {
+            return true;
         }
         match self.kind {
             BuildingKind::Smelter => kind == ResourceKind::Metal,
@@ -176,6 +191,9 @@ pub struct SiteSnap {
     pub pos: Vec2,
     pub half_extents: Vec2,
     pub queue_order: u64,
+    pub cancelled: bool,
+    pub metal_delivered: f32,
+    pub metal_outgoing: f32,
     pub metal_needed: f32,
     pub metal_incoming: f32,
 }
@@ -183,7 +201,20 @@ pub struct SiteSnap {
 impl SiteSnap {
     #[inline]
     pub fn uncovered_metal(&self) -> f32 {
-        (self.metal_needed - self.metal_incoming).max(0.0)
+        if self.cancelled {
+            0.0
+        } else {
+            (self.metal_needed - self.metal_incoming).max(0.0)
+        }
+    }
+
+    #[inline]
+    pub fn evacuable_metal(&self) -> f32 {
+        if self.cancelled {
+            (self.metal_delivered - self.metal_outgoing).max(0.0)
+        } else {
+            0.0
+        }
     }
 }
 
@@ -241,7 +272,8 @@ pub struct WorldSnapshot {
 }
 
 impl WorldSnapshot {
-    /// Returns `(pos, half_extents_or_radius, is_box)` for a building or deployed Hub.
+    /// Returns `(pos, half_extents_or_radius, is_box)` for a building, deployed Hub,
+    /// or cancelled construction site being evacuated.
     pub fn source_pos_and_shape(&self, entity: Entity) -> Option<(Vec2, Vec2, bool)> {
         self.bldgs
             .iter()
@@ -252,6 +284,12 @@ impl WorldSnapshot {
                     .iter()
                     .find(|h| h.entity == entity)
                     .map(|h| (h.pos, h.half_extents, true))
+            })
+            .or_else(|| {
+                self.sites
+                    .iter()
+                    .find(|s| s.entity == entity && s.cancelled)
+                    .map(|s| (s.pos, s.half_extents, true))
             })
     }
 
@@ -266,14 +304,18 @@ impl WorldSnapshot {
                 amount,
             } => {
                 if let Some(b) = self.bldgs.iter_mut().find(|b| b.entity == *source) {
+                    let min_keep = if b.has_demo { 0.05 } else { 1.0 };
                     for (res, avail) in b.rejected_resources.iter_mut() {
                         if *res == *resource {
                             *avail = (*avail - *amount).max(0.0);
                         }
                     }
-                    b.rejected_resources.retain(|(_, avail)| *avail >= 1.0);
+                    b.rejected_resources.retain(|(_, avail)| *avail >= min_keep);
                 }
                 if *resource == ResourceKind::Metal {
+                    if let Some(s) = self.sites.iter_mut().find(|s| s.entity == *source) {
+                        s.metal_outgoing += *amount;
+                    }
                     if let Some(s) = self.sites.iter_mut().find(|s| s.entity == *dest) {
                         s.metal_incoming += *amount + inv.amount(ResourceKind::Metal);
                     }
@@ -313,46 +355,16 @@ impl WorldSnapshot {
 
 /// Deferred cross-entity mutations applied cleanly after stepping all workers.
 pub enum DeferredEffect {
-    PowerUnit {
-        target: Entity,
-        amount: f32,
-    },
-    RepairUnit {
-        target: Entity,
-        amount: f32,
-    },
-    RepairBuilding {
-        target: Entity,
-        amount: f32,
-    },
-    GiveAmmo {
-        target: Entity,
-        amount: f32,
-    },
-    GiveBatteryPack {
-        target: Entity,
-    },
-    ParkAt {
-        station: Entity,
-        worker: Entity,
-    },
-    UnparkFrom {
-        station: Entity,
-        worker: Entity,
-    },
-    AttachCarry {
-        unit: Entity,
-        hauler: Entity,
-    },
-    DropCarry {
-        unit: Entity,
-        pos: Vec2,
-    },
-    DemolishTick {
-        building: Entity,
-        dt: f32,
-        faction: Faction,
-    },
+    PowerUnit { target: Entity, amount: f32 },
+    RepairUnit { target: Entity, amount: f32 },
+    RepairBuilding { target: Entity, amount: f32 },
+    GiveAmmo { target: Entity, amount: f32 },
+    GiveBatteryPack { target: Entity },
+    ParkAt { station: Entity, worker: Entity },
+    UnparkFrom { station: Entity, worker: Entity },
+    AttachCarry { unit: Entity, hauler: Entity },
+    DropCarry { unit: Entity, pos: Vec2 },
+    DespawnDemolished { building: Entity },
 }
 
 pub(crate) fn apply_in_flight_reservations(
@@ -388,13 +400,14 @@ pub(crate) fn apply_in_flight_reservations(
             }
         }
 
-        // Deduct in-flight pickups from rejected_resources so multiple transports don't double-evacuate
+        // Deduct in-flight pickups from rejected_resources so multiple workers don't double-evacuate
+        let min_keep = if b.has_demo { 0.05 } else { 1.0 };
         for (res, avail) in b.rejected_resources.iter_mut() {
             if let Some(&amt) = in_flight_from_src.get(&(b.entity, *res)) {
                 *avail = (*avail - amt).max(0.0);
             }
         }
-        b.rejected_resources.retain(|(_, avail)| *avail >= 1.0);
+        b.rejected_resources.retain(|(_, avail)| *avail >= min_keep);
 
         // Deduct in-flight pickups from producer outputs so multiple transports don't swarm one batch
         match b.kind {
@@ -445,6 +458,9 @@ pub(crate) fn apply_in_flight_reservations(
         if let Some(&amt) = in_flight_to_dest.get(&(s.entity, ResourceKind::Metal)) {
             s.metal_incoming += amt;
         }
+        if let Some(&amt) = in_flight_from_src.get(&(s.entity, ResourceKind::Metal)) {
+            s.metal_outgoing += amt;
+        }
     }
 }
 
@@ -458,7 +474,7 @@ pub(crate) fn build_building_snap(
     health: &Health,
     pstatus: &PowerStatus,
     inv: &Inventory,
-    has_demo: bool,
+    demo: Option<&DemolitionOrder>,
     is_paused: bool,
     factory_state: Option<&FactoryState>,
     parking_free: bool,
@@ -466,6 +482,12 @@ pub(crate) fn build_building_snap(
     cfg: &GameConfig,
 ) -> BuildingSnap {
     let stats = kind.stats(cfg);
+    let has_demo = demo.is_some();
+    let demolition_refund_remaining = demo
+        .map(|d| {
+            (stats.metal_cost * cfg.health.demolition_refund_fraction - d.refund_extracted).max(0.0)
+        })
+        .unwrap_or(0.0);
     let mut free_space_by = [0.0_f32; ResourceKind::COUNT];
     let mut rejected_resources = Vec::new();
     let is_storage = matches!(
@@ -488,9 +510,17 @@ pub(crate) fn build_building_snap(
     let factory_output = factory_recipe.and_then(|r| r.output_resource());
 
     for &rk in &ResourceKind::ALL {
-        free_space_by[rk.index()] = inv.free_space_for(rk);
+        free_space_by[rk.index()] = if has_demo {
+            0.0
+        } else {
+            inv.free_space_for(rk)
+        };
         let amt = inv.amount(rk);
-        if amt >= 1.0 {
+        if has_demo {
+            if amt > 0.05 {
+                rejected_resources.push((rk, amt));
+            }
+        } else if amt >= 1.0 {
             let rejected_storage = is_storage && !inv.accepts(rk);
             let rejected_factory = kind == BuildingKind::Factory
                 && !factory_required.contains(rk)
@@ -513,11 +543,12 @@ pub(crate) fn build_building_snap(
         max_health: health.max,
         power_eff: pstatus.efficiency,
         amounts: inv.amounts_array(),
-        free_space: inv.free_space(),
+        free_space: if has_demo { 0.0 } else { inv.free_space() },
         free_space_by,
         accepts_mask: inv.effective_allowed_mask(),
         rejected_resources,
         has_demo,
+        demolition_refund_remaining,
         is_paused,
         factory_recipe,
         needs_metal,

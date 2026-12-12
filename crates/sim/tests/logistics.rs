@@ -438,13 +438,20 @@ fn two_constructors_finishing_demolition_despawn_and_refund_once() {
     };
     app.world_mut().flush();
 
-    // Mark smelter almost done demolishing and assign both constructors directly to it
+    // Mark smelter almost done demolishing (with prior salvage already extracted)
+    // and assign both constructors directly to it.
     let demo_dur = cfg.health.demolition_time;
+    let total_refund =
+        BuildingKind::Smelter.stats(&cfg).metal_cost * cfg.health.demolition_refund_fraction;
+    let prior_progress = demo_dur - 0.05;
+    let prior_extracted = total_refund * (prior_progress / demo_dur);
+    let expected_remaining = total_refund - prior_extracted;
     app.world_mut()
         .entity_mut(smelter)
         .insert(sim::types::DemolitionOrder {
-            progress: demo_dur - 0.05,
+            progress: prior_progress,
             duration: demo_dur,
+            refund_extracted: prior_extracted,
         });
     for con in [c1, c2] {
         app.world_mut()
@@ -455,38 +462,61 @@ fn two_constructors_finishing_demolition_despawn_and_refund_once() {
     }
 
     // Measure total Blue warehouse metal before demolition
-    let metal_before: f32 = {
-        let mut q = app
-            .world_mut()
-            .query::<(&Faction, &sim::types::Building, &sim::types::Inventory)>();
-        q.iter(app.world())
-            .filter(|(f, b, _)| **f == Faction::Blue && b.kind == BuildingKind::Warehouse)
-            .map(|(_, _, inv)| inv.amount(sim::types::ResourceKind::Metal))
-            .sum()
-    };
+    let wh_metal_before = app
+        .world()
+        .entity(warehouse)
+        .get::<sim::types::Inventory>()
+        .unwrap()
+        .amount(sim::types::ResourceKind::Metal);
 
-    // Single tick where both constructors push DemolishTick on `smelter`
+    // Single tick where both constructors are demolishing `smelter` simultaneously
     app.update();
 
     assert!(
         app.world().get_entity(smelter).is_err(),
         "Demolished smelter should be despawned"
     );
-    let metal_after: f32 = {
-        let mut q = app
-            .world_mut()
-            .query::<(&Faction, &sim::types::Building, &sim::types::Inventory)>();
-        q.iter(app.world())
-            .filter(|(f, b, _)| **f == Faction::Blue && b.kind == BuildingKind::Warehouse)
-            .map(|(_, _, inv)| inv.amount(sim::types::ResourceKind::Metal))
-            .sum()
-    };
-    let expected_refund =
-        BuildingKind::Smelter.stats(&cfg).metal_cost * cfg.health.demolition_refund_fraction;
-    let gained = metal_after - metal_before;
+    // No magic teleport: Warehouse metal must NOT jump immediately; remaining salvage goes
+    // into Constructor inventories exactly once (not duplicated by the second constructor).
+    let wh_metal_immediately = app
+        .world()
+        .entity(warehouse)
+        .get::<sim::types::Inventory>()
+        .unwrap()
+        .amount(sim::types::ResourceKind::Metal);
     assert!(
-        (gained - expected_refund).abs() < 0.1,
-        "Demolition should refund exactly once ({expected_refund:.1}), got {gained:.1} (warehouse={warehouse:?})"
+        (wh_metal_immediately - wh_metal_before).abs() < 0.01,
+        "Demolition must not magically teleport metal to Warehouse (before={wh_metal_before:.2}, immediate={wh_metal_immediately:.2})"
+    );
+    let ctor_metal: f32 = [c1, c2]
+        .iter()
+        .map(|&e| {
+            app.world()
+                .entity(e)
+                .get::<sim::types::Inventory>()
+                .unwrap()
+                .amount(sim::types::ResourceKind::Metal)
+        })
+        .sum();
+    assert!(
+        (ctor_metal - expected_remaining).abs() < 0.05,
+        "Remaining salvage should enter Constructor inventories exactly once ({expected_remaining:.2}), got {ctor_metal:.2}"
+    );
+
+    // Let Constructors physically haul the salvaged Metal to the Warehouse
+    for _ in 0..30 {
+        app.update();
+    }
+    let wh_metal_after = app
+        .world()
+        .entity(warehouse)
+        .get::<sim::types::Inventory>()
+        .unwrap()
+        .amount(sim::types::ResourceKind::Metal);
+    let gained = wh_metal_after - wh_metal_before;
+    assert!(
+        (gained - expected_remaining).abs() < 0.05,
+        "Constructors should physically deposit exact salvaged metal ({expected_remaining:.2}), got {gained:.2} (warehouse={warehouse:?})"
     );
 }
 
@@ -1552,5 +1582,331 @@ fn deployed_hub_works_as_both_startpoint_and_endpoint_for_transport_lines() {
     assert!(
         west_metal < 50.0,
         "Hub as Transport Line endpoint should receive Metal from West Warehouse (west_metal={west_metal:.1})"
+    );
+}
+
+#[test]
+fn demolition_evacuates_stored_resources_before_salvaging_and_depositing_to_warehouse() {
+    use sim::types::{DemolitionOrder, Inventory, ResourceKind};
+
+    let mut app = common::build_sim_app();
+    app.set_error_handler(bevy::ecs::error::panic);
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let base = Vec2::new(-520.0, 240.0);
+
+    // Remove starting Blue drones so a single Constructor handles evacuation + demolition cleanly
+    let existing_blue_workers: Vec<Entity> = {
+        let mut q = app
+            .world_mut()
+            .query::<(Entity, &Faction, &sim::types::Drone)>();
+        q.iter(app.world())
+            .filter(|(_, f, d)| **f == Faction::Blue && d.kind != DroneKind::Hub)
+            .map(|(e, _, _)| e)
+            .collect()
+    };
+    for e in existing_blue_workers {
+        app.world_mut().entity_mut(e).despawn();
+    }
+
+    let (warehouse, smelter, ctor) = {
+        let mut commands = app.world_mut().commands();
+        let wh = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            base + Vec2::new(-120.0, 0.0),
+        );
+        let sm = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Smelter,
+            base,
+        );
+        let con = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Constructor,
+            base + Vec2::new(40.0, 0.0),
+        );
+        (wh, sm, con)
+    };
+    app.world_mut().flush();
+
+    // Load Smelter with both Ore and Metal before queueing demolition
+    {
+        let mut sm_inv = app.world_mut().get_mut::<Inventory>(smelter).unwrap();
+        sm_inv.add_unfiltered(ResourceKind::Ore, 20.0);
+        sm_inv.add_unfiltered(ResourceKind::Metal, 15.0);
+    }
+    app.world_mut()
+        .entity_mut(smelter)
+        .insert(DemolitionOrder::new(cfg.health.demolition_time));
+
+    let expected_refund =
+        BuildingKind::Smelter.stats(&cfg).metal_cost * cfg.health.demolition_refund_fraction;
+
+    // Step tick by tick and verify demolition NEVER advances while Smelter still holds resources,
+    // and that refunded Metal physically passes through the Constructor's inventory.
+    let mut saw_ctor_carrying_salvage = false;
+    for _ in 0..240 {
+        app.update();
+        if let Ok(sm_ref) = app.world().get_entity(smelter) {
+            let sm_inv = sm_ref.get::<Inventory>().unwrap();
+            let demo = sm_ref.get::<DemolitionOrder>().unwrap();
+            if sm_inv.total() > 0.05 {
+                assert!(
+                    demo.progress <= 0.001,
+                    "Demolition must not start while resources remain stored (stored={:.1}, progress={:.2})",
+                    sm_inv.total(),
+                    demo.progress
+                );
+            } else if demo.refund_extracted > 1.0 {
+                let c_metal = app
+                    .world()
+                    .entity(ctor)
+                    .get::<Inventory>()
+                    .unwrap()
+                    .amount(ResourceKind::Metal);
+                if c_metal > 1.0 {
+                    saw_ctor_carrying_salvage = true;
+                }
+            }
+        }
+    }
+
+    assert!(
+        saw_ctor_carrying_salvage,
+        "Salvaged Metal should enter the Constructor's inventory during demolition"
+    );
+    assert!(
+        app.world().get_entity(smelter).is_err(),
+        "Smelter should be fully demolished after evacuation and salvage"
+    );
+    let wh_inv = app.world().entity(warehouse).get::<Inventory>().unwrap();
+    assert!(
+        (wh_inv.amount(ResourceKind::Ore) - 20.0).abs() < 0.2,
+        "All 20 stored Ore should have been evacuated to Warehouse (got {:.2})",
+        wh_inv.amount(ResourceKind::Ore)
+    );
+    assert!(
+        (wh_inv.amount(ResourceKind::Metal) - (15.0 + expected_refund)).abs() < 0.2,
+        "Warehouse should hold evacuated 15 Metal + {:.1} salvaged Metal (got {:.2})",
+        expected_refund,
+        wh_inv.amount(ResourceKind::Metal)
+    );
+}
+
+#[test]
+fn demolition_pauses_to_deposit_when_constructor_inventory_fills_up() {
+    use sim::types::{DemolitionOrder, Inventory, ResourceKind};
+
+    let mut app = common::build_sim_app();
+    app.set_error_handler(bevy::ecs::error::panic);
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let base = Vec2::new(-520.0, -320.0);
+
+    let existing_blue_workers: Vec<Entity> = {
+        let mut q = app
+            .world_mut()
+            .query::<(Entity, &Faction, &sim::types::Drone)>();
+        q.iter(app.world())
+            .filter(|(_, f, d)| **f == Faction::Blue && d.kind != DroneKind::Hub)
+            .map(|(e, _, _)| e)
+            .collect()
+    };
+    for e in existing_blue_workers {
+        app.world_mut().entity_mut(e).despawn();
+    }
+
+    // Two Smelters -> 22.5 + 22.5 = 45.0 Metal total refund > Constructor capacity (35.0)
+    let (warehouse, sm1, sm2, ctor) = {
+        let mut commands = app.world_mut().commands();
+        let wh = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            base + Vec2::new(-160.0, 0.0),
+        );
+        let s1 = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Smelter,
+            base,
+        );
+        let s2 = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Smelter,
+            base + Vec2::new(120.0, 0.0),
+        );
+        let con = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Constructor,
+            base + Vec2::new(40.0, 60.0),
+        );
+        (wh, s1, s2, con)
+    };
+    app.world_mut().flush();
+
+    for sm in [sm1, sm2] {
+        app.world_mut()
+            .entity_mut(sm)
+            .insert(DemolitionOrder::new(cfg.health.demolition_time));
+    }
+
+    let expected_total =
+        2.0 * BuildingKind::Smelter.stats(&cfg).metal_cost * cfg.health.demolition_refund_fraction;
+    assert!(
+        expected_total > cfg.drones.constructor.storage_capacity,
+        "Test requires total salvage ({expected_total}) to exceed constructor capacity ({})",
+        cfg.drones.constructor.storage_capacity
+    );
+
+    let mut saw_mid_demo_deposit = false;
+    for _ in 0..300 {
+        app.update();
+        let sm2_alive = app.world().get_entity(sm2).is_ok();
+        let wh_metal = app
+            .world()
+            .entity(warehouse)
+            .get::<Inventory>()
+            .unwrap()
+            .amount(ResourceKind::Metal);
+        if sm2_alive && wh_metal >= 20.0 {
+            saw_mid_demo_deposit = true;
+        }
+    }
+
+    assert!(
+        saw_mid_demo_deposit,
+        "Constructor should pause mid-demolition to deposit at Warehouse when inventory fills up"
+    );
+    assert!(app.world().get_entity(sm1).is_err());
+    assert!(app.world().get_entity(sm2).is_err());
+    let wh_metal = app
+        .world()
+        .entity(warehouse)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::Metal);
+    let ctor_metal = app
+        .world()
+        .entity(ctor)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::Metal);
+    assert!(
+        (wh_metal - expected_total).abs() < 0.2 && ctor_metal < 0.1,
+        "All {expected_total:.1} salvaged Metal should be physically deposited in Warehouse (wh={wh_metal:.2}, ctor={ctor_metal:.2})"
+    );
+}
+
+#[test]
+fn cancelled_partial_construction_evacuates_delivered_metal_before_despawning() {
+    use sim::types::{ConstructionSite, Inventory, ResourceKind};
+
+    let mut app = common::build_sim_app();
+    app.set_error_handler(bevy::ecs::error::panic);
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let base = Vec2::new(-520.0, 360.0);
+
+    let existing_blue_workers: Vec<Entity> = {
+        let mut q = app
+            .world_mut()
+            .query::<(Entity, &Faction, &sim::types::Drone)>();
+        q.iter(app.world())
+            .filter(|(_, f, d)| **f == Faction::Blue && d.kind != DroneKind::Hub)
+            .map(|(e, _, _)| e)
+            .collect()
+    };
+    for e in existing_blue_workers {
+        app.world_mut().entity_mut(e).despawn();
+    }
+
+    let mut q_counter = sim::types::BuildQueueCounter::default();
+    let (warehouse, site, _ctor) = {
+        let mut commands = app.world_mut().commands();
+        let wh = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            base + Vec2::new(-120.0, 0.0),
+        );
+        let st = sim::map::spawn_construction_site(
+            &mut commands,
+            &cfg,
+            &mut q_counter,
+            Faction::Blue,
+            BuildingKind::Factory,
+            base,
+        );
+        let con = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Constructor,
+            base + Vec2::new(40.0, 0.0),
+        );
+        (wh, st, con)
+    };
+    app.world_mut().flush();
+
+    // Simulate partial construction with 25 Metal already delivered, then cancel it
+    {
+        let mut cs = app.world_mut().get_mut::<ConstructionSite>(site).unwrap();
+        cs.metal_delivered = 25.0;
+        cs.work_done = 1.0;
+        cs.cancelled = true;
+    }
+
+    // After 1 tick, site must still exist (not magically despawned while holding 25 Metal)
+    app.update();
+    assert!(
+        app.world().get_entity(site).is_ok(),
+        "Cancelled partial construction site must remain until its delivered Metal is evacuated"
+    );
+
+    // Step until Constructor evacuates all 25 Metal to Warehouse and site despawns
+    for _ in 0..120 {
+        app.update();
+    }
+
+    assert!(
+        app.world().get_entity(site).is_err(),
+        "Cancelled site should despawn once all delivered Metal is evacuated"
+    );
+    let wh_metal = app
+        .world()
+        .entity(warehouse)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::Metal);
+    assert!(
+        (wh_metal - 25.0).abs() < 0.2,
+        "Constructor should have evacuated all 25 Metal from cancelled site to Warehouse (got {wh_metal:.2})"
     );
 }

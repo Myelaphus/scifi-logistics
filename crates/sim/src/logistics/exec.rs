@@ -181,7 +181,12 @@ pub fn execute_worker_behavior(
 ) {
     match task.state.clone() {
         WorkerBehavior::FetchingMetalForBuild { source, site } => {
-            if !ctx.snap.sites.iter().any(|s| s.entity == site) {
+            if !ctx
+                .snap
+                .sites
+                .iter()
+                .any(|s| s.entity == site && !s.cancelled)
+            {
                 task.state = WorkerBehavior::Idle;
             } else if let Some((spos, shalf, is_box)) = ctx.snap.source_pos_and_shape(source) {
                 if !in_source_reach(*pos, spos, shalf, is_box, ctx.stats.body_radius) {
@@ -215,6 +220,10 @@ pub fn execute_worker_behavior(
         }
         WorkerBehavior::BuildingSite(site_e) => {
             if let Ok((_, _, stf, _sbr, mut site, _)) = sites_q.get_mut(site_e) {
+                if site.cancelled {
+                    task.state = WorkerBehavior::Idle;
+                    return;
+                }
                 let spos = stf.translation.truncate();
                 let shalf = site.kind.half_extents(ctx.cfg);
                 if box_signed_distance(*pos, spos, shalf) > ctx.stats.body_radius + 18.0 {
@@ -264,18 +273,21 @@ pub fn execute_worker_behavior(
             }
         }
         WorkerBehavior::Demolishing(bldg_e) => {
-            if let Some(b) = ctx
-                .snap
-                .bldgs
-                .iter()
-                .find(|b| b.entity == bldg_e && b.has_demo)
+            if let Ok((_, _, bldg, btf, _, bh, _, binv, Some(mut demo), _, _, _, _)) =
+                bldgs_q.get_mut(bldg_e)
             {
-                if box_signed_distance(*pos, b.pos, b.half_extents) > ctx.stats.body_radius + 18.0 {
+                if bh.is_destroyed() || binv.total() > 0.05 {
+                    task.state = WorkerBehavior::Idle;
+                    return;
+                }
+                let bpos = btf.translation.truncate();
+                let bhalf = bldg.kind.half_extents(ctx.cfg);
+                if box_signed_distance(*pos, bpos, bhalf) > ctx.stats.body_radius + 18.0 {
                     *pos = move_toward(
                         ctx.nav,
                         nav_path,
                         *pos,
-                        b.pos,
+                        bpos,
                         ctx.speed,
                         ctx.dt,
                         ctx.cfg,
@@ -283,11 +295,51 @@ pub fn execute_worker_behavior(
                     );
                     moved.moved = true;
                 } else {
-                    effects.push(DeferredEffect::DemolishTick {
-                        building: bldg_e,
-                        dt: ctx.dt,
-                        faction: ctx.faction,
-                    });
+                    let total_refund = bldg.kind.stats(ctx.cfg).metal_cost
+                        * ctx.cfg.health.demolition_refund_fraction;
+                    if demo.progress >= demo.duration - 0.0001
+                        && demo.refund_extracted >= total_refund - 0.01
+                    {
+                        task.state = WorkerBehavior::Idle;
+                        return;
+                    }
+                    let rem_refund = (total_refund - demo.refund_extracted).max(0.0);
+                    if rem_refund > 0.01 && inv.free_space() <= 0.05 {
+                        // Inventory full: deposit salvaged Metal at Warehouse/Hub before continuing.
+                        task.state = WorkerBehavior::Idle;
+                        return;
+                    }
+                    let rem_time = (demo.duration - demo.progress).max(0.0);
+                    let step_dt = if rem_refund > 0.001 && demo.duration > 0.001 {
+                        let rate = total_refund / demo.duration;
+                        let max_dt_by_space = inv.free_space() / rate.max(0.001);
+                        ctx.dt.min(rem_time).min(max_dt_by_space)
+                    } else {
+                        ctx.dt.min(rem_time)
+                    };
+                    demo.progress = (demo.progress + step_dt).min(demo.duration);
+                    let target_extracted = if demo.duration > 0.001 {
+                        total_refund * (demo.progress / demo.duration).clamp(0.0, 1.0)
+                    } else {
+                        total_refund
+                    };
+                    let want_extract = (target_extracted - demo.refund_extracted)
+                        .max(0.0)
+                        .min(inv.free_space());
+                    if want_extract > 0.0 {
+                        let added = inv.add_unfiltered(ResourceKind::Metal, want_extract);
+                        demo.refund_extracted += added;
+                    }
+                    let finished = demo.progress >= demo.duration - 0.0001
+                        && demo.refund_extracted >= total_refund - 0.01;
+                    if finished {
+                        effects.push(DeferredEffect::DespawnDemolished { building: bldg_e });
+                        task.state = WorkerBehavior::Idle;
+                    } else if (total_refund - demo.refund_extracted) > 0.01
+                        && inv.free_space() <= 0.05
+                    {
+                        task.state = WorkerBehavior::Idle;
+                    }
                 }
             } else {
                 task.state = WorkerBehavior::Idle;
@@ -486,9 +538,13 @@ fn exec_raw_deposit(
 ) {
     if inv.amount(res) <= 0.05 {
         task.state = WorkerBehavior::Idle;
-    } else if let Ok((_, _, dest_bldg, dtf, _, _, _, mut dinv, _, _, _, _, _)) =
+    } else if let Ok((_, _, dest_bldg, dtf, _, _, _, mut dinv, demo, _, _, _, _)) =
         bldgs_q.get_mut(dest_e)
     {
+        if demo.is_some() {
+            task.state = WorkerBehavior::Idle;
+            return;
+        }
         let dpos = dtf.translation.truncate();
         let dhalf = dest_bldg.kind.half_extents(ctx.cfg);
         if box_signed_distance(*pos, dpos, dhalf) > ctx.stats.body_radius + 18.0 {
@@ -532,7 +588,7 @@ fn exec_transport_pickup(
     task: &mut WorkerTask,
     moved: &mut MovementFlag,
     nav_path: &mut NavPath,
-    sites_q: &SiteQuery,
+    sites_q: &mut SiteQuery,
     bldgs_q: &mut BuildingQuery,
     hubs_q: &mut HubQuery,
 ) {
@@ -584,26 +640,30 @@ fn exec_transport_pickup(
         }
     }
 
-    let dest_live_space = if let Ok((_, _, dbldg, _, _, _, _, dinv, _, _, _, dfac, _)) =
+    let dest_live_space = if let Ok((_, _, dbldg, _, _, _, _, dinv, demo, _, _, dfac, _)) =
         bldgs_q.get(dest)
     {
-        let rejected_storage = matches!(
-            dbldg.kind,
-            BuildingKind::Warehouse | BuildingKind::AmmoDepot | BuildingKind::SupplyCache
-        ) && !dinv.accepts(resource);
-        let rejected_factory = dbldg.kind == BuildingKind::Factory
-            && !dfac
-                .and_then(|f| f.effective_recipe())
-                .is_some_and(|r| r.requires_input(resource, ctx.cfg));
-        if rejected_storage || rejected_factory {
+        if demo.is_some() {
             0.0
         } else {
-            dinv.free_space_for(resource)
+            let rejected_storage = matches!(
+                dbldg.kind,
+                BuildingKind::Warehouse | BuildingKind::AmmoDepot | BuildingKind::SupplyCache
+            ) && !dinv.accepts(resource);
+            let rejected_factory = dbldg.kind == BuildingKind::Factory
+                && !dfac
+                    .and_then(|f| f.effective_recipe())
+                    .is_some_and(|r| r.requires_input(resource, ctx.cfg));
+            if rejected_storage || rejected_factory {
+                0.0
+            } else {
+                dinv.free_space_for(resource)
+            }
         }
     } else if let Ok((_, _, _, _, _, hinv)) = hubs_q.get(dest) {
         hinv.free_space_for(resource)
     } else if let Ok((_, _, _, _, site, _)) = sites_q.get(dest) {
-        if resource == ResourceKind::Metal {
+        if resource == ResourceKind::Metal && !site.cancelled {
             (site.metal_required - site.metal_delivered - inv.amount(ResourceKind::Metal)).max(0.0)
         } else {
             0.0
@@ -623,7 +683,17 @@ fn exec_transport_pickup(
     }
 
     let step = remaining.min(ctx.xfer_budget);
-    let taken = take_from_source(source, resource, step, bldgs_q, hubs_q);
+    let taken = if let Ok((_, _, _, _, mut site, _)) = sites_q.get_mut(source) {
+        if site.cancelled && resource == ResourceKind::Metal {
+            let take = step.min(site.metal_delivered);
+            site.metal_delivered = (site.metal_delivered - take).max(0.0);
+            take
+        } else {
+            0.0
+        }
+    } else {
+        take_from_source(source, resource, step, bldgs_q, hubs_q)
+    };
     inv.add_unfiltered(resource, taken);
     let new_amount = (amount - taken).max(0.0);
     let done = new_amount <= 0.001
@@ -685,7 +755,11 @@ fn exec_transport_deliver(
         }
         *pos = dock_pos;
     }
-    if let Ok((_, _, bldg, dtf, _, _, _, mut dinv, _, _, _, dfac, _)) = bldgs_q.get_mut(dest) {
+    if let Ok((_, _, bldg, dtf, _, _, _, mut dinv, demo, _, _, dfac, _)) = bldgs_q.get_mut(dest) {
+        if demo.is_some() {
+            task.state = WorkerBehavior::Idle;
+            return;
+        }
         if bldg.kind == BuildingKind::Factory
             && !dfac
                 .and_then(|f| f.effective_recipe())
@@ -751,7 +825,7 @@ fn exec_transport_deliver(
             }
         }
     } else if let Ok((_, _, stf, _, mut site, _)) = sites_q.get_mut(dest) {
-        if resource != ResourceKind::Metal {
+        if resource != ResourceKind::Metal || site.cancelled {
             task.state = WorkerBehavior::Idle;
             return;
         }
@@ -1271,9 +1345,7 @@ fn exec_deliver_disabled(
 pub fn apply_deferred_effects(
     effects: Vec<DeferredEffect>,
     commands: &mut Commands,
-    cfg: &GameConfig,
     bldgs_q: &mut BuildingQuery,
-    hubs_q: &mut HubQuery,
     combat_q: &mut CombatQuery,
     workers_q: &mut WorkerQuery,
 ) {
@@ -1354,49 +1426,9 @@ pub fn apply_deferred_effects(
                     commands.entity(unit).try_remove::<CarriedBy>();
                 }
             }
-            DeferredEffect::DemolishTick {
-                building,
-                dt: ddt,
-                faction,
-            } => {
-                if demolished_buildings.contains(&building) {
-                    continue;
-                }
-                let mut finished_refund: Option<f32> = None;
-                if let Ok((_, _, bldg, _, _, h, _, _, Some(mut demo), _, _, _, _)) =
-                    bldgs_q.get_mut(building)
-                {
-                    if h.is_destroyed() {
-                        continue;
-                    }
-                    demo.progress += ddt;
-                    if demo.progress >= demo.duration {
-                        let cost = bldg.kind.stats(cfg).metal_cost;
-                        finished_refund = Some(cost * cfg.health.demolition_refund_fraction);
-                    }
-                }
-                if let Some(refund) = finished_refund {
-                    demolished_buildings.insert(building);
+            DeferredEffect::DespawnDemolished { building } => {
+                if demolished_buildings.insert(building) {
                     commands.entity(building).try_despawn();
-                    let mut rem = refund;
-                    for (be, bf, bb, _, _, bh, _, mut binv, _, _, _, _, _) in bldgs_q.iter_mut() {
-                        if be != building
-                            && !bh.is_destroyed()
-                            && !demolished_buildings.contains(&be)
-                            && *bf == faction
-                            && bb.kind == BuildingKind::Warehouse
-                            && rem > 0.01
-                        {
-                            rem -= binv.add(ResourceKind::Metal, rem);
-                        }
-                    }
-                    if rem > 0.01 {
-                        for (_, hf, _, hstate, _, mut hinv) in hubs_q.iter_mut() {
-                            if *hf == faction && hstate.mode == HubMode::Building {
-                                rem -= hinv.add_unfiltered(ResourceKind::Metal, rem);
-                            }
-                        }
-                    }
                 }
             }
         }

@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use crate::config::GameConfig;
 use crate::fog::FogOfWar;
 use crate::logistics::snapshot::{BuildingSnap, HubSnap, OreSnap, ScrapSnap, SiteSnap, UnitSnap};
+use crate::logistics::transport::{dest_free_space, find_best_delivery_dest};
 use crate::types::*;
 
 /// Picks the preferred recharge destination for a unit: always prefers the nearest
@@ -75,6 +76,33 @@ pub fn find_metal_source(
     best.map(|(e, _)| e)
 }
 
+/// Nearest valid storage dropoff for a Constructor's salvaged/leftover Metal:
+/// prefers accepting Warehouses (not queued for demolition), falling back to a deployed Hub.
+fn find_constructor_metal_dropoff(
+    faction: Faction,
+    pos: Vec2,
+    bldgs: &[BuildingSnap],
+    hubs: &[HubSnap],
+) -> Option<Entity> {
+    if let Some(wh) = bldgs
+        .iter()
+        .filter(|b| {
+            b.faction == faction
+                && !b.has_demo
+                && b.kind == BuildingKind::Warehouse
+                && b.accepts(ResourceKind::Metal)
+                && b.free_space >= 0.5
+        })
+        .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+    {
+        return Some(wh.entity);
+    }
+    hubs.iter()
+        .filter(|h| h.faction == faction && h.free_space >= 0.5)
+        .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+        .map(|h| h.entity)
+}
+
 pub fn pick_constructor_job(
     faction: Faction,
     pos: Vec2,
@@ -84,12 +112,116 @@ pub fn pick_constructor_job(
     sites: &[SiteSnap],
     claimed_repair: &mut HashSet<Entity>,
 ) -> Option<WorkerBehavior> {
-    // 1. Demolition orders first (Constructor-only)
-    if let Some(b) = bldgs
+    // 0. Deliver any carried non-Metal resources first (e.g., evacuated from a demolishing structure)
+    for &res in &ResourceKind::ALL {
+        if res == ResourceKind::Metal || inv.amount(res) <= 0.05 {
+            continue;
+        }
+        if let Some(dest) = find_best_delivery_dest(faction, pos, res, bldgs, hubs, sites, None) {
+            return Some(WorkerBehavior::TransportDeliver {
+                dest,
+                resource: res,
+            });
+        }
+    }
+
+    // 1. Evacuate delivered Metal from cancelled partial constructions before they despawn
+    let mut cancelled_sites: Vec<&SiteSnap> = sites
+        .iter()
+        .filter(|s| s.faction == faction && s.cancelled && s.evacuable_metal() > 0.05)
+        .collect();
+    cancelled_sites.sort_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
+    for site in cancelled_sites {
+        if inv.free_space() <= 0.5 {
+            if inv.amount(ResourceKind::Metal) > 0.05
+                && let Some(dest) = find_constructor_metal_dropoff(faction, pos, bldgs, hubs)
+            {
+                return Some(WorkerBehavior::TransportDeliver {
+                    dest,
+                    resource: ResourceKind::Metal,
+                });
+            }
+            break;
+        }
+        if let Some(dest) = find_best_delivery_dest(
+            faction,
+            pos,
+            ResourceKind::Metal,
+            bldgs,
+            hubs,
+            sites,
+            Some(site.entity),
+        ) {
+            let space = dest_free_space(dest, ResourceKind::Metal, bldgs, hubs, sites);
+            let amt = inv.free_space().min(site.evacuable_metal()).min(space);
+            if amt > 0.05 {
+                return Some(WorkerBehavior::TransportPickup {
+                    source: site.entity,
+                    dest,
+                    resource: ResourceKind::Metal,
+                    amount: amt,
+                });
+            }
+        }
+    }
+
+    // 2. Demolition orders (Constructor-only): evacuate any stored resources first,
+    //    then salvage building metal into Constructor inventory (depositing at Warehouse when full).
+    let mut demo_bldgs: Vec<&BuildingSnap> = bldgs
         .iter()
         .filter(|b| b.faction == faction && b.has_demo)
-        .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
-    {
+        .collect();
+    demo_bldgs.sort_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
+    for b in demo_bldgs {
+        if b.total_stored() > 0.05 {
+            // Building still has stored materials: must evacuate them before demolishing.
+            if inv.free_space() <= 0.5 {
+                if inv.amount(ResourceKind::Metal) > 0.05
+                    && let Some(dest) = find_constructor_metal_dropoff(faction, pos, bldgs, hubs)
+                {
+                    return Some(WorkerBehavior::TransportDeliver {
+                        dest,
+                        resource: ResourceKind::Metal,
+                    });
+                }
+                continue;
+            }
+            for &(res, avail) in &b.rejected_resources {
+                if avail <= 0.05 {
+                    continue;
+                }
+                if let Some(dest) =
+                    find_best_delivery_dest(faction, pos, res, bldgs, hubs, sites, Some(b.entity))
+                {
+                    let space = dest_free_space(dest, res, bldgs, hubs, sites);
+                    let amt = inv.free_space().min(avail).min(space);
+                    if amt > 0.05 {
+                        return Some(WorkerBehavior::TransportPickup {
+                            source: b.entity,
+                            dest,
+                            resource: res,
+                            amount: amt,
+                        });
+                    }
+                }
+            }
+            // Stored resources remain (in-flight evacuation or waiting for storage space): do not demolish yet.
+            continue;
+        }
+
+        // Building is empty: ready to demolish. If inventory is full and demolition yields Metal,
+        // deposit carried Metal at a Warehouse (or Hub) first.
+        if b.demolition_refund_remaining > 0.01 && inv.free_space() <= 0.5 {
+            if inv.amount(ResourceKind::Metal) > 0.05
+                && let Some(dest) = find_constructor_metal_dropoff(faction, pos, bldgs, hubs)
+            {
+                return Some(WorkerBehavior::TransportDeliver {
+                    dest,
+                    resource: ResourceKind::Metal,
+                });
+            }
+            continue;
+        }
         return Some(WorkerBehavior::Demolishing(b.entity));
     }
 
@@ -107,8 +239,8 @@ pub fn pick_constructor_job(
         })
     };
 
-    // 2. Strict FIFO order for queued construction sites
-    if let Some(site) = sites.iter().find(|s| s.faction == faction) {
+    // 3. Strict FIFO order for active (non-cancelled) queued construction sites
+    if let Some(site) = sites.iter().find(|s| s.faction == faction && !s.cancelled) {
         if site.metal_needed > 0.01 {
             if inv.amount(ResourceKind::Metal) > 0.1 || site.uncovered_metal() <= 0.01 {
                 return Some(WorkerBehavior::BuildingSite(site.entity));
@@ -124,7 +256,7 @@ pub fn pick_constructor_job(
         return Some(WorkerBehavior::BuildingSite(site.entity));
     }
 
-    // 3. Repair damaged friendly buildings (Constructor-only; excluding trenches & demolition targets)
+    // 4. Repair damaged friendly buildings (Constructor-only; excluding trenches & demolition targets)
     if let Some(b) = bldgs
         .iter()
         .filter(|b| {
@@ -146,6 +278,16 @@ pub fn pick_constructor_job(
         return Some(WorkerBehavior::RepairingTarget(b.entity));
     }
 
+    // 5. Otherwise idle while holding salvaged/leftover Metal: deposit at Warehouse (or Hub)
+    if inv.amount(ResourceKind::Metal) > 0.05
+        && let Some(dest) = find_constructor_metal_dropoff(faction, pos, bldgs, hubs)
+    {
+        return Some(WorkerBehavior::TransportDeliver {
+            dest,
+            resource: ResourceKind::Metal,
+        });
+    }
+
     None
 }
 
@@ -159,7 +301,10 @@ fn find_raw_dropoff(
     bldgs
         .iter()
         .filter(|b| {
-            b.faction == faction && b.kind == processor_kind && b.free_space_for(res) >= 1.0
+            b.faction == faction
+                && !b.has_demo
+                && b.kind == processor_kind
+                && b.free_space_for(res) >= 1.0
         })
         .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
         .or_else(|| {
@@ -167,6 +312,7 @@ fn find_raw_dropoff(
                 .iter()
                 .filter(|b| {
                     b.faction == faction
+                        && !b.has_demo
                         && b.kind == BuildingKind::Warehouse
                         && b.accepts(res)
                         && b.free_space_for(res) >= 1.0

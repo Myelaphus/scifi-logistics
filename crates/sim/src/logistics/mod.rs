@@ -467,9 +467,7 @@ fn run_worker_logistics(
     apply_deferred_effects(
         effects,
         &mut commands,
-        &cfg,
         &mut bldgs_q,
-        &mut hubs_q,
         &mut combat_q,
         &mut workers_q,
     );
@@ -521,7 +519,7 @@ fn capture_world_snapshot(
             &h,
             ps,
             &inv,
-            demo.is_some(),
+            demo.as_deref(),
             paused.is_some_and(|p| p.0),
             factory_state,
             parking_free,
@@ -560,7 +558,8 @@ fn capture_world_snapshot(
     let mut sites: Vec<SiteSnap> = sites_q
         .iter()
         .map(|(e, f, tf, _br, site, line_tile)| {
-            if site.kind == BuildingKind::TransportLine
+            if !site.cancelled
+                && site.kind == BuildingKind::TransportLine
                 && let Some(tile) = line_tile
             {
                 pending_line_ids.insert((*f, tile.line_id));
@@ -572,7 +571,14 @@ fn capture_world_snapshot(
                 pos: tf.translation.truncate(),
                 half_extents: site.kind.half_extents(cfg),
                 queue_order: site.queue_order,
-                metal_needed: (site.metal_required - site.metal_delivered).max(0.0),
+                cancelled: site.cancelled,
+                metal_delivered: site.metal_delivered,
+                metal_outgoing: 0.0,
+                metal_needed: if site.cancelled {
+                    0.0
+                } else {
+                    (site.metal_required - site.metal_delivered).max(0.0)
+                },
                 metal_incoming: 0.0,
             }
         })

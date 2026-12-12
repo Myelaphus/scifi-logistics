@@ -164,8 +164,26 @@ fn draw_world_overlays(
         gizmos.rect_2d(
             Isometry2d::from_translation(pos),
             size,
-            Color::srgba(0.95, 0.95, 0.95, 0.55),
+            if site.cancelled {
+                Color::srgba(1.0, 0.35, 0.22, 0.85)
+            } else {
+                Color::srgba(0.95, 0.95, 0.95, 0.55)
+            },
         );
+        if site.cancelled {
+            let sx = half.x * 0.72;
+            let sy = half.y * 0.72;
+            gizmos.line_2d(
+                pos + Vec2::new(-sx, -sy),
+                pos + Vec2::new(sx, sy),
+                Color::srgb(1.0, 0.35, 0.2),
+            );
+            gizmos.line_2d(
+                pos + Vec2::new(-sx, sy),
+                pos + Vec2::new(sx, -sy),
+                Color::srgb(1.0, 0.35, 0.2),
+            );
+        }
         let bar_w = (half.x * 1.6).max(24.0);
         let metal_frac = (site.metal_delivered / site.metal_required.max(1.0)).clamp(0.0, 1.0);
         let work_frac = (site.work_done / site.work_required.max(0.1)).clamp(0.0, 1.0);

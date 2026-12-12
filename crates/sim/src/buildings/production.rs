@@ -21,6 +21,7 @@ type SmelterQuery<'w, 's> = Query<
         &'static mut Inventory,
         &'static mut SmelterState,
     ),
+    Without<DemolitionOrder>,
 >;
 
 type RecyclingQuery<'w, 's> = Query<
@@ -34,6 +35,7 @@ type RecyclingQuery<'w, 's> = Query<
         &'static mut Inventory,
         &'static mut RecyclingPlantState,
     ),
+    Without<DemolitionOrder>,
 >;
 
 type FactoryQuery<'w, 's> = Query<
@@ -49,6 +51,7 @@ type FactoryQuery<'w, 's> = Query<
         &'static mut Inventory,
         &'static mut FactoryState,
     ),
+    Without<DemolitionOrder>,
 >;
 
 pub fn update_smelters(

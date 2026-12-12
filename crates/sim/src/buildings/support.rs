@@ -53,7 +53,7 @@ type RepairStationQuery<'w, 's> = Query<
         &'static PowerStatus,
         &'static mut Inventory,
     ),
-    Without<Drone>,
+    (Without<Drone>, Without<DemolitionOrder>),
 >;
 
 type RepairDroneQuery<'w, 's> = Query<
@@ -202,6 +202,12 @@ pub fn complete_finished_constructions(
 ) {
     for (entity, faction, tf, health, site, line_tile) in sites_q.iter() {
         if health.is_destroyed() {
+            continue;
+        }
+        if site.cancelled {
+            if site.metal_delivered <= 0.05 {
+                commands.entity(entity).try_despawn();
+            }
             continue;
         }
         if site.work_done >= site.work_required

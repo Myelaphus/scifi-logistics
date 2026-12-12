@@ -47,6 +47,7 @@ fn mk_bldg(
         accepts_mask,
         rejected_resources: Vec::new(),
         has_demo: false,
+        demolition_refund_remaining: 0.0,
         is_paused,
         factory_recipe: if kind == BuildingKind::Factory {
             Some(FactoryRecipe::Drone(DroneKind::LightCombat))
@@ -175,6 +176,9 @@ fn warehouse_evicts_excluded_resources_and_constructor_falls_back_to_smelter() {
         pos: Vec2::ZERO,
         half_extents: Vec2::splat(40.0),
         queue_order: 0,
+        cancelled: false,
+        metal_delivered: 0.0,
+        metal_outgoing: 0.0,
         metal_needed: 25.0,
         metal_incoming: 0.0,
     };
@@ -827,6 +831,9 @@ fn transport_delivers_metal_to_queued_construction_sites_in_fifo_order() {
         pos: Vec2::new(120.0, 0.0),
         half_extents: Vec2::splat(40.0),
         queue_order: 0,
+        cancelled: false,
+        metal_delivered: 0.0,
+        metal_outgoing: 0.0,
         metal_needed: 35.0,
         metal_incoming: 0.0,
     };
@@ -837,6 +844,9 @@ fn transport_delivers_metal_to_queued_construction_sites_in_fifo_order() {
         pos: Vec2::new(220.0, 0.0),
         half_extents: Vec2::splat(40.0),
         queue_order: 1,
+        cancelled: false,
+        metal_delivered: 0.0,
+        metal_outgoing: 0.0,
         metal_needed: 25.0,
         metal_incoming: 0.0,
     };
