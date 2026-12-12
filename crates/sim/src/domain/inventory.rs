@@ -3,8 +3,9 @@ use bevy::prelude::*;
 use crate::domain::health::sanitize_non_neg;
 use crate::domain::resources::{ResourceKind, ResourceMask};
 
-/// Stack-allocated, zero-heap-allocation resource inventory with optional whitelist filter
-/// and optional split input/output capacity for production buildings.
+/// Stack-allocated, zero-heap-allocation resource inventory with optional whitelist filter,
+/// optional split input/output capacity for production buildings, and optional per-resource
+/// dedicated storage bays.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct Inventory {
     pub capacity: f32,
@@ -15,6 +16,9 @@ pub struct Inventory {
     pub input_mask: ResourceMask,
     pub input_cap: Option<f32>,
     pub output_cap: Option<f32>,
+    /// Optional per-resource dedicated storage capacities. Resources with a positive entry
+    /// occupy their own isolated bay and never compete with general cargo space.
+    dedicated_caps: [f32; ResourceKind::COUNT],
 }
 
 impl Inventory {
@@ -26,6 +30,25 @@ impl Inventory {
             input_mask: ResourceMask::EMPTY,
             input_cap: None,
             output_cap: None,
+            dedicated_caps: [0.0; ResourceKind::COUNT],
+        }
+    }
+
+    pub fn new_with_dedicated(general_cap: f32, dedicated: &[(ResourceKind, f32)]) -> Self {
+        let mut dedicated_caps = [0.0; ResourceKind::COUNT];
+        for &(kind, cap) in dedicated {
+            dedicated_caps[kind.index()] = sanitize_non_neg(cap);
+        }
+        let ded_total: f32 = dedicated_caps.iter().copied().sum();
+        let gc = sanitize_non_neg(general_cap);
+        Self {
+            capacity: gc + ded_total,
+            amounts: [0.0; ResourceKind::COUNT],
+            allowed_mask: None,
+            input_mask: ResourceMask::EMPTY,
+            input_cap: None,
+            output_cap: None,
+            dedicated_caps,
         }
     }
 
@@ -47,6 +70,7 @@ impl Inventory {
             input_mask: ResourceMask::from_slice(input_kinds),
             input_cap: Some(ic),
             output_cap: Some(oc),
+            dedicated_caps: [0.0; ResourceKind::COUNT],
         }
     }
 
@@ -96,17 +120,55 @@ impl Inventory {
         sanitize_non_neg(self.amounts[kind.index()])
     }
 
+    #[inline]
+    pub fn dedicated_capacity(&self, kind: ResourceKind) -> f32 {
+        sanitize_non_neg(self.dedicated_caps[kind.index()])
+    }
+
+    #[inline]
+    pub fn has_dedicated_storage(&self) -> bool {
+        self.dedicated_caps.iter().any(|&c| c > 0.0)
+    }
+
+    pub fn dedicated_total_capacity(&self) -> f32 {
+        let mut sum = 0.0_f32;
+        for &c in &self.dedicated_caps {
+            if c > 0.0 {
+                sum += c;
+            }
+        }
+        sanitize_non_neg(sum)
+    }
+
+    pub fn general_capacity(&self) -> f32 {
+        sanitize_non_neg(self.capacity - self.dedicated_total_capacity())
+    }
+
+    pub fn general_used(&self) -> f32 {
+        let mut sum = 0.0_f32;
+        for k in ResourceKind::ALL {
+            if self.dedicated_caps[k.index()] <= 0.0 {
+                sum += self.amount(k);
+            }
+        }
+        sanitize_non_neg(sum)
+    }
+
+    pub fn general_free_space(&self) -> f32 {
+        sanitize_non_neg(self.general_capacity() - self.general_used())
+    }
+
     pub fn input_used(&self) -> f32 {
         if self.input_cap.is_some() {
             let mut sum = 0.0_f32;
             for k in ResourceKind::ALL {
-                if self.input_mask.contains(k) {
+                if self.dedicated_caps[k.index()] <= 0.0 && self.input_mask.contains(k) {
                     sum += self.amount(k);
                 }
             }
             sanitize_non_neg(sum)
         } else {
-            self.total()
+            self.general_used()
         }
     }
 
@@ -114,7 +176,7 @@ impl Inventory {
         if self.input_cap.is_some() {
             let mut sum = 0.0_f32;
             for k in ResourceKind::ALL {
-                if !self.input_mask.contains(k) {
+                if self.dedicated_caps[k.index()] <= 0.0 && !self.input_mask.contains(k) {
                     sum += self.amount(k);
                 }
             }
@@ -125,15 +187,18 @@ impl Inventory {
     }
 
     pub fn free_space_for(&self, kind: ResourceKind) -> f32 {
-        if let Some(icap) = self.input_cap {
+        let dcap = self.dedicated_capacity(kind);
+        if dcap > 0.0 {
+            sanitize_non_neg(dcap - self.amount(kind))
+        } else if let Some(icap) = self.input_cap {
             if self.input_mask.contains(kind) {
                 sanitize_non_neg(icap - self.input_used())
             } else {
-                let ocap = self.output_cap.unwrap_or(self.capacity);
+                let ocap = self.output_cap.unwrap_or(self.general_capacity());
                 sanitize_non_neg(ocap - self.output_used())
             }
         } else {
-            self.free_space()
+            self.general_free_space()
         }
     }
 

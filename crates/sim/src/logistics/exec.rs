@@ -554,13 +554,18 @@ fn exec_transport_pickup(
         return;
     }
 
-    let dest_live_space = if let Ok((_, _, dbldg, _, _, _, _, dinv, _, _, _, _)) = bldgs_q.get(dest)
+    let dest_live_space = if let Ok((_, _, dbldg, _, _, _, _, dinv, _, _, _, dfac)) =
+        bldgs_q.get(dest)
     {
-        if matches!(
+        let rejected_storage = matches!(
             dbldg.kind,
             BuildingKind::Warehouse | BuildingKind::AmmoDepot | BuildingKind::SupplyCache
-        ) && !dinv.accepts(resource)
-        {
+        ) && !dinv.accepts(resource);
+        let rejected_factory = dbldg.kind == BuildingKind::Factory
+            && !dfac
+                .and_then(|f| f.effective_recipe())
+                .is_some_and(|r| r.requires_input(resource, ctx.cfg));
+        if rejected_storage || rejected_factory {
             0.0
         } else {
             dinv.free_space_for(resource)
@@ -628,7 +633,15 @@ fn exec_transport_deliver(
     let carry = inv.amount(resource);
     if carry <= 0.001 {
         task.state = WorkerBehavior::Idle;
-    } else if let Ok((_, _, bldg, dtf, _, _, _, mut dinv, _, _, _, _)) = bldgs_q.get_mut(dest) {
+    } else if let Ok((_, _, bldg, dtf, _, _, _, mut dinv, _, _, _, dfac)) = bldgs_q.get_mut(dest) {
+        if bldg.kind == BuildingKind::Factory
+            && !dfac
+                .and_then(|f| f.effective_recipe())
+                .is_some_and(|r| r.requires_input(resource, ctx.cfg))
+        {
+            task.state = WorkerBehavior::Idle;
+            return;
+        }
         let dpos = dtf.translation.truncate();
         let dhalf = bldg.kind.half_extents(ctx.cfg);
         if box_signed_distance(*pos, dpos, dhalf) > ctx.stats.body_radius + 18.0 {
@@ -882,7 +895,22 @@ fn exec_refill_supply(
     bldgs_q: &mut BuildingQuery,
     hubs_q: &mut HubQuery,
 ) {
-    if inv.free_space() <= 0.5 {
+    let pack_space = if inv.accepts(ResourceKind::BatteryPack) {
+        inv.free_space_for(ResourceKind::BatteryPack)
+    } else {
+        0.0
+    };
+    let allowed_ammo: Vec<ResourceKind> = ResourceKind::ACTIVE_AMMO_TYPES
+        .iter()
+        .copied()
+        .filter(|ak| inv.accepts(*ak))
+        .collect();
+    let ammo_space = if allowed_ammo.is_empty() {
+        0.0
+    } else {
+        inv.general_free_space()
+    };
+    if pack_space <= 0.01 && ammo_space <= 0.5 {
         task.state = WorkerBehavior::Idle;
         return;
     }
@@ -907,13 +935,16 @@ fn exec_refill_supply(
 
     let mut budget = ctx.xfer_budget;
     let mut total_taken = 0.0_f32;
-    if inv.accepts(ResourceKind::BatteryPack) {
-        let pack_cap = 12.0_f32.min(inv.capacity * 0.25);
-        let cur_packs = inv.amount(ResourceKind::BatteryPack);
-        let want_packs = (pack_cap - cur_packs)
-            .max(0.0)
-            .min(inv.free_space())
-            .min(budget);
+    if pack_space > 0.01 {
+        let want_packs = if inv.dedicated_capacity(ResourceKind::BatteryPack) > 0.0 {
+            pack_space.min(budget)
+        } else {
+            let fallback_cap = 12.0_f32.min(inv.capacity * 0.25);
+            (fallback_cap - inv.amount(ResourceKind::BatteryPack))
+                .max(0.0)
+                .min(pack_space)
+                .min(budget)
+        };
         if want_packs > 0.001 {
             let taken = take_from_source(
                 src_e,
@@ -929,17 +960,8 @@ fn exec_refill_supply(
             }
         }
     }
-    let allowed_ammo: Vec<ResourceKind> = ResourceKind::ACTIVE_AMMO_TYPES
-        .iter()
-        .copied()
-        .filter(|ak| inv.accepts(*ak))
-        .collect();
     if !allowed_ammo.is_empty() && budget > 0.001 {
-        let ammo_cap = if inv.accepts(ResourceKind::BatteryPack) {
-            (inv.capacity - 12.0_f32.min(inv.capacity * 0.25)).max(1.0)
-        } else {
-            inv.capacity
-        };
+        let ammo_cap = inv.general_capacity();
         let target_per_type = ammo_cap / allowed_ammo.len() as f32;
         for &ak in &allowed_ammo {
             if budget <= 0.001 {
@@ -947,7 +969,7 @@ fn exec_refill_supply(
             }
             let want = (target_per_type - inv.amount(ak))
                 .max(0.0)
-                .min(inv.free_space())
+                .min(inv.free_space_for(ak))
                 .min(budget);
             if want > 0.01 {
                 let taken = take_from_source(src_e, ak, want, bldgs_q, hubs_q);
@@ -959,7 +981,7 @@ fn exec_refill_supply(
             }
         }
         for &ak in &allowed_ammo {
-            let want = inv.free_space().min(budget);
+            let want = inv.free_space_for(ak).min(budget);
             if want <= 0.01 {
                 break;
             }
@@ -971,7 +993,17 @@ fn exec_refill_supply(
             }
         }
     }
-    if inv.free_space() <= 0.5 || total_taken <= 0.001 {
+    let rem_pack_space = if inv.accepts(ResourceKind::BatteryPack) {
+        inv.free_space_for(ResourceKind::BatteryPack)
+    } else {
+        0.0
+    };
+    let rem_ammo_space = if allowed_ammo.is_empty() {
+        0.0
+    } else {
+        inv.general_free_space()
+    };
+    if (rem_pack_space <= 0.01 && rem_ammo_space <= 0.5) || total_taken <= 0.001 {
         task.state = WorkerBehavior::Idle;
     }
 }

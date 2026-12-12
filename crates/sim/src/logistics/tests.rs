@@ -5,7 +5,7 @@ use crate::config::GameConfig;
 use crate::fog::{FogCellState, FogOfWar};
 use crate::logistics::dispatch::{
     pick_constructor_job, pick_hauler_job, pick_miner_job, pick_preferred_charger,
-    pick_recharge_job, pick_repair_job,
+    pick_recharge_job, pick_repair_job, pick_supply_job,
 };
 use crate::logistics::snapshot::{BuildingSnap, HubSnap, OreSnap, SiteSnap, UnitSnap};
 use crate::logistics::transport::pick_transport_job;
@@ -52,6 +52,11 @@ fn mk_bldg(
             Some(FactoryRecipe::Drone(DroneKind::LightCombat))
         } else {
             None
+        },
+        needs_metal: if kind == BuildingKind::Factory {
+            24.0
+        } else {
+            0.0
         },
         needs_armor_plates: 0.0,
         needs_battery_packs: 0.0,
@@ -797,4 +802,175 @@ fn transport_delivers_metal_to_queued_construction_sites_in_fifo_order() {
             ..
         }) if dest == site2.entity && (amount - 25.0).abs() < 0.01
     ));
+}
+
+#[test]
+fn supply_drone_picks_battery_source_even_when_ammo_bay_is_full() {
+    let mut inv = Inventory::new_with_dedicated(120.0, &[(ResourceKind::BatteryPack, 12.0)]);
+    inv.set_allowed_slice(&ResourceKind::ACTIVE_SUPPLY_TYPES);
+    assert_eq!(inv.add(ResourceKind::LightAmmo, 120.0), 120.0);
+
+    let mut depot = mk_bldg(301, BuildingKind::AmmoDepot, 0.0, 200.0, false);
+    depot.pos = Vec2::new(40.0, 0.0);
+    depot.accepts_mask.insert(ResourceKind::LightAmmo);
+    *depot.amount_mut(ResourceKind::LightAmmo) = 200.0;
+
+    let mut wh = mk_bldg(302, BuildingKind::Warehouse, 0.0, 200.0, false);
+    wh.pos = Vec2::new(160.0, 0.0);
+    *wh.amount_mut(ResourceKind::BatteryPack) = 10.0;
+
+    let mut claimed = HashSet::new();
+    let job = pick_supply_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &inv,
+        &[depot.clone(), wh.clone()],
+        &[],
+        &[],
+        &mut claimed,
+    );
+    assert!(
+        matches!(job, Some(WorkerBehavior::RefillingSupply(e)) if e == wh.entity),
+        "With full ammo bay and empty dedicated battery bay, Supply Drone must pick BatteryPack source instead of AmmoDepot, got {:?}",
+        job
+    );
+
+    // Once dedicated BatteryPack bay is also full, Supply Drone should not loop back to refill
+    assert_eq!(inv.add(ResourceKind::BatteryPack, 12.0), 12.0);
+    let job_full = pick_supply_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &inv,
+        &[depot, wh],
+        &[],
+        &[],
+        &mut claimed,
+    );
+    assert!(
+        job_full.is_none(),
+        "Fully stocked Supply Drone should not pick a refill job, got {:?}",
+        job_full
+    );
+}
+
+#[test]
+fn factory_inputs_depend_only_on_current_recipe_and_evacuate_unused_resources() {
+    let empty_inv = Inventory::new(45.0);
+
+    // 1. Idle Factory must not accept or request Metal (even when Warehouse has plenty)
+    let mut idle_fac = mk_bldg(310, BuildingKind::Factory, 0.0, 140.0, false);
+    idle_fac.factory_recipe = None;
+    idle_fac.needs_metal = 0.0;
+    idle_fac.needs_armor_plates = 0.0;
+    idle_fac.needs_battery_packs = 0.0;
+
+    let mut wh = mk_bldg(311, BuildingKind::Warehouse, 200.0, 100.0, false);
+    *wh.amount_mut(ResourceKind::BatteryPack) = 10.0;
+    *wh.amount_mut(ResourceKind::ArmorPlate) = 10.0;
+
+    assert!(!idle_fac.accepts_as_input(ResourceKind::Metal, 1.0));
+    assert!(!idle_fac.accepts_as_input(ResourceKind::BatteryPack, 1.0));
+    assert!(!idle_fac.accepts_as_input(ResourceKind::ArmorPlate, 1.0));
+
+    let job_idle_auto = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        &[wh.clone(), idle_fac.clone()],
+        &[],
+        &[],
+        None,
+    );
+    assert!(
+        job_idle_auto.is_none(),
+        "Idle Factory must not emit Metal or component input requests, got {:?}",
+        job_idle_auto
+    );
+
+    let job_idle_assigned = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        &[wh.clone(), idle_fac.clone()],
+        &[],
+        &[],
+        Some(TransportAssignment {
+            building: idle_fac.entity,
+            focus: TransportFocus::Input,
+        }),
+    );
+    assert!(
+        job_idle_assigned.is_none(),
+        "Input-assigned Transport must not feed an Idle Factory, got {:?}",
+        job_idle_assigned
+    );
+
+    // 2. Factory producing LightAmmo with leftover BatteryPacks evacuates them to a LightCombat Factory or Warehouse
+    let mut ammo_fac = mk_bldg(312, BuildingKind::Factory, 60.0, 80.0, false);
+    ammo_fac.factory_recipe = Some(FactoryRecipe::Ammo(ResourceKind::LightAmmo));
+    ammo_fac.needs_metal = 5.0;
+    ammo_fac.needs_armor_plates = 0.0;
+    ammo_fac.needs_battery_packs = 0.0;
+    *ammo_fac.amount_mut(ResourceKind::BatteryPack) = 6.0;
+    ammo_fac
+        .rejected_resources
+        .push((ResourceKind::BatteryPack, 6.0));
+
+    assert!(ammo_fac.accepts_as_input(ResourceKind::Metal, 1.0));
+    assert!(!ammo_fac.accepts_as_input(ResourceKind::BatteryPack, 1.0));
+    assert!(!ammo_fac.accepts_as_input(ResourceKind::ArmorPlate, 1.0));
+    assert!(ammo_fac.offers_as_output(ResourceKind::BatteryPack, 1.0));
+    assert!(!ammo_fac.offers_as_output(ResourceKind::Metal, 1.0));
+
+    let job_evac_wh = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        &[wh.clone(), ammo_fac.clone()],
+        &[],
+        &[],
+        None,
+    );
+    assert!(
+        matches!(
+            job_evac_wh,
+            Some(WorkerBehavior::TransportPickup {
+                source,
+                dest,
+                resource: ResourceKind::BatteryPack,
+                ..
+            }) if source == ammo_fac.entity && dest == wh.entity
+        ),
+        "LightAmmo Factory should evacuate leftover BatteryPacks to Warehouse, got {:?}",
+        job_evac_wh
+    );
+
+    // If a LightCombat Factory is present, leftover BatteryPacks route directly to it
+    let mut lc_fac = mk_bldg(313, BuildingKind::Factory, 60.0, 80.0, false);
+    lc_fac.factory_recipe = Some(FactoryRecipe::Drone(DroneKind::LightCombat));
+    lc_fac.needs_metal = 24.0;
+    lc_fac.needs_battery_packs = 1.0;
+
+    let job_evac_lc = pick_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        &[wh, ammo_fac.clone(), lc_fac.clone()],
+        &[],
+        &[],
+        None,
+    );
+    assert!(
+        matches!(
+            job_evac_lc,
+            Some(WorkerBehavior::TransportPickup {
+                source,
+                dest,
+                resource: ResourceKind::BatteryPack,
+                ..
+            }) if source == ammo_fac.entity && dest == lc_fac.entity
+        ),
+        "LightAmmo Factory should evacuate leftover BatteryPacks directly to LightCombat Factory, got {:?}",
+        job_evac_lc
+    );
 }

@@ -445,6 +445,8 @@ vision_radius = 190.0
 metal_cost = 45.0
 build_time = 6.5
 storage_capacity = 120.0
+# Dedicated storage capacity reserved exclusively for Battery Packs (independent of ammo cargo)
+battery_pack_capacity = 12.0
 body_radius = 18.0
 service_radius = 65.0
 # Ammo units/sec transferred to friendly combat units (and 1 Battery Pack -> full power for Light Combat)

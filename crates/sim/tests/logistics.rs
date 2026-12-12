@@ -841,3 +841,258 @@ fn transport_delivers_metal_to_queued_construction_site_and_constructor_builds_i
         "Constructor should complete the pre-supplied SupplyCache site without fetching any Metal"
     );
 }
+
+#[test]
+fn supply_drone_has_dedicated_battery_pack_storage_isolated_from_ammo() {
+    use sim::types::{Inventory, ResourceKind};
+
+    let mut app = common::build_sim_app();
+    app.set_error_handler(bevy::ecs::error::panic);
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let base = Vec2::new(-1800.0, -1400.0);
+
+    let (depot, wh, supply) = {
+        let mut commands = app.world_mut().commands();
+        let ad = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::AmmoDepot,
+            base,
+        );
+        let wh = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            base + Vec2::new(140.0, 0.0),
+        );
+        let sd = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Supply,
+            base + Vec2::new(50.0, 0.0),
+        );
+        (ad, wh, sd)
+    };
+    app.world_mut().flush();
+
+    // Verify Supply Drone spawns with dedicated BatteryPack storage separate from ammo cargo
+    {
+        let inv = app.world().entity(supply).get::<Inventory>().unwrap();
+        assert_eq!(inv.general_capacity(), cfg.drones.supply.storage_capacity);
+        assert_eq!(
+            inv.dedicated_capacity(ResourceKind::BatteryPack),
+            cfg.drones.supply.battery_pack_capacity
+        );
+    }
+
+    // Stock AmmoDepot with only LightAmmo and Warehouse with only BatteryPacks
+    {
+        let mut e = app.world_mut().entity_mut(depot);
+        e.get_mut::<Inventory>()
+            .unwrap()
+            .add(ResourceKind::LightAmmo, 250.0);
+    }
+    {
+        let mut e = app.world_mut().entity_mut(wh);
+        e.get_mut::<Inventory>()
+            .unwrap()
+            .add(ResourceKind::BatteryPack, 25.0);
+    }
+
+    // Run ~16 seconds so Supply Drone fills its full ammo bay at AmmoDepot AND then fills
+    // its dedicated BatteryPack bay at Warehouse without ammo blocking battery packs.
+    for _ in 0..160 {
+        app.update();
+    }
+
+    let inv = app.world().entity(supply).get::<Inventory>().unwrap();
+    let ammo = inv.amount(ResourceKind::LightAmmo);
+    let packs = inv.amount(ResourceKind::BatteryPack);
+    assert!(
+        ammo >= cfg.drones.supply.storage_capacity - 0.5,
+        "Supply Drone should fill its full ammo cargo ({:.0}), got {ammo:.1}",
+        cfg.drones.supply.storage_capacity
+    );
+    assert!(
+        packs >= cfg.drones.supply.battery_pack_capacity - 0.05,
+        "Supply Drone should fill its dedicated BatteryPack bay ({:.0}) even with full ammo, got {packs:.1}",
+        cfg.drones.supply.battery_pack_capacity
+    );
+}
+
+#[test]
+fn factory_evacuates_unused_resources_and_only_requests_current_recipe_inputs() {
+    use sim::types::{
+        FactoryRecipe, FactoryState, Inventory, ResourceKind, WorkerBehavior, WorkerTask,
+    };
+
+    let mut app = common::build_sim_app();
+    app.set_error_handler(bevy::ecs::error::panic);
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let base = Vec2::new(-1400.0, 1400.0);
+
+    // 1. LightAmmo Factory with leftover BatteryPacks -> Transport moves BatteryPacks to Warehouse
+    let (ammo_fac, idle_fac, wh, transport) = {
+        let mut commands = app.world_mut().commands();
+        let af = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Factory,
+            base,
+        );
+        let idf = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Factory,
+            base + Vec2::new(240.0, 0.0),
+        );
+        let wh = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            base + Vec2::new(120.0, 120.0),
+        );
+        let tr = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Transport,
+            base + Vec2::new(60.0, 60.0),
+        );
+        (af, idf, wh, tr)
+    };
+    app.world_mut().flush();
+
+    {
+        let mut fe = app.world_mut().entity_mut(ammo_fac);
+        let mut fs = fe.get_mut::<FactoryState>().unwrap();
+        fs.selected = Some(FactoryRecipe::Ammo(ResourceKind::LightAmmo));
+        fs.active = Some(FactoryRecipe::Ammo(ResourceKind::LightAmmo));
+        let mut inv = fe.get_mut::<Inventory>().unwrap();
+        inv.add_unfiltered(ResourceKind::Metal, 60.0);
+        inv.add_unfiltered(ResourceKind::BatteryPack, 6.0);
+    }
+    {
+        let mut fe = app.world_mut().entity_mut(idle_fac);
+        let mut fs = fe.get_mut::<FactoryState>().unwrap();
+        fs.selected = None;
+        fs.active = None;
+    }
+    {
+        let mut we = app.world_mut().entity_mut(wh);
+        let mut inv = we.get_mut::<Inventory>().unwrap();
+        inv.add_unfiltered(ResourceKind::Metal, 100.0);
+        inv.add_unfiltered(ResourceKind::ArmorPlate, 10.0);
+    }
+
+    // Tick ~12 seconds: leftover BatteryPacks leave ammo_fac for wh, and idle_fac receives nothing
+    for _ in 0..120 {
+        app.update();
+    }
+
+    let ammo_fac_packs = app
+        .world()
+        .entity(ammo_fac)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::BatteryPack);
+    let wh_packs = app
+        .world()
+        .entity(wh)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::BatteryPack);
+    assert!(
+        ammo_fac_packs < 0.1,
+        "LightAmmo Factory should have its unused BatteryPacks picked up (remaining={ammo_fac_packs:.1})"
+    );
+    assert!(
+        wh_packs >= 5.9,
+        "Unused BatteryPacks from LightAmmo Factory should be moved to Warehouse (wh_packs={wh_packs:.1})"
+    );
+
+    let idle_total = app
+        .world()
+        .entity(idle_fac)
+        .get::<Inventory>()
+        .unwrap()
+        .total();
+    assert!(
+        idle_total < 0.1,
+        "Idle Factory must not receive Metal, ArmorPlates, or BatteryPacks (got total={idle_total:.1})"
+    );
+
+    // 2. Leftover Metal inside an Idle Factory is also picked up and moved to Warehouse
+    {
+        let mut fe = app.world_mut().entity_mut(idle_fac);
+        fe.get_mut::<Inventory>()
+            .unwrap()
+            .add_unfiltered(ResourceKind::Metal, 30.0);
+    }
+    for _ in 0..120 {
+        app.update();
+    }
+    let idle_metal_after = app
+        .world()
+        .entity(idle_fac)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::Metal);
+    assert!(
+        idle_metal_after < 0.1,
+        "Idle Factory should evacuate leftover Metal (remaining={idle_metal_after:.1})"
+    );
+
+    // 3. In-flight delivery of BatteryPacks to a Factory switched to LightAmmo must abort and reroute to Warehouse
+    {
+        let mut te = app.world_mut().entity_mut(transport);
+        let mut tinv = te.get_mut::<Inventory>().unwrap();
+        for &rk in &ResourceKind::ALL {
+            tinv.take(rk, 999.0);
+        }
+        tinv.add_unfiltered(ResourceKind::BatteryPack, 3.0);
+        te.get_mut::<WorkerTask>().unwrap().state = WorkerBehavior::TransportDeliver {
+            dest: ammo_fac,
+            resource: ResourceKind::BatteryPack,
+        };
+    }
+    for _ in 0..120 {
+        app.update();
+    }
+    let ammo_fac_packs_after = app
+        .world()
+        .entity(ammo_fac)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::BatteryPack);
+    let wh_packs_after = app
+        .world()
+        .entity(wh)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::BatteryPack);
+    assert!(
+        ammo_fac_packs_after < 0.1,
+        "In-flight BatteryPack delivery to LightAmmo Factory must abort (got {ammo_fac_packs_after:.1})"
+    );
+    assert!(
+        wh_packs_after >= 8.9,
+        "Aborted BatteryPacks should reroute to Warehouse (got {wh_packs_after:.1})"
+    );
+}

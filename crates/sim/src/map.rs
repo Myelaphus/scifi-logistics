@@ -183,7 +183,20 @@ pub fn spawn_drone(
         3.0
     };
 
-    let mut inv = Inventory::new(stats.storage_capacity);
+    let mut inv = if kind == DroneKind::Supply {
+        let mut supply_inv = if stats.battery_pack_capacity > 0.0 {
+            Inventory::new_with_dedicated(
+                stats.storage_capacity,
+                &[(ResourceKind::BatteryPack, stats.battery_pack_capacity)],
+            )
+        } else {
+            Inventory::new(stats.storage_capacity)
+        };
+        supply_inv.set_allowed_slice(&ResourceKind::ACTIVE_SUPPLY_TYPES);
+        supply_inv
+    } else {
+        Inventory::new(stats.storage_capacity)
+    };
     if kind == DroneKind::Hub {
         inv.add_unfiltered(ResourceKind::Metal, stats.starting_metal);
         inv.add_unfiltered(ResourceKind::LightAmmo, stats.starting_light_ammo);

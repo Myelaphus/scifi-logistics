@@ -476,19 +476,62 @@ pub fn pick_supply_job(
                 && u.power_frac < 0.55
         });
 
-    if inv.free_space() >= 15.0 || (light_needs_battery && inv.free_space() >= 1.0) {
-        let wants_packs =
-            inv.accepts(ResourceKind::BatteryPack) && inv.amount(ResourceKind::BatteryPack) < 8.0;
+    let pack_cap = inv.dedicated_capacity(ResourceKind::BatteryPack);
+    let pack_free = inv.free_space_for(ResourceKind::BatteryPack);
+    let wants_packs = inv.accepts(ResourceKind::BatteryPack)
+        && pack_free >= 1.0
+        && if light_needs_battery {
+            true
+        } else if pack_cap > 0.0 {
+            pack_free >= (pack_cap / 3.0).max(1.0) || inv.amount(ResourceKind::BatteryPack) < 1.0
+        } else {
+            inv.amount(ResourceKind::BatteryPack) < 8.0
+        };
 
+    let ammo_free = inv.general_free_space();
+    let ammo_threshold = 15.0_f32.min(inv.general_capacity() * 0.5).max(1.0);
+    let wants_ammo = ammo_free >= ammo_threshold
+        && ResourceKind::ACTIVE_AMMO_TYPES
+            .iter()
+            .any(|&ak| inv.accepts(ak));
+
+    if light_needs_battery && wants_packs {
+        let pack_src = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && matches!(
+                        b.kind,
+                        BuildingKind::SupplyCache
+                            | BuildingKind::AmmoDepot
+                            | BuildingKind::Warehouse
+                            | BuildingKind::RecyclingPlant
+                    )
+                    && b.amount(ResourceKind::BatteryPack) >= 1.0
+            })
+            .min_by(|a, b| {
+                let a_cache = matches!(a.kind, BuildingKind::SupplyCache) as u8;
+                let b_cache = matches!(b.kind, BuildingKind::SupplyCache) as u8;
+                b_cache
+                    .cmp(&a_cache)
+                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            });
+        if let Some(src) = pack_src {
+            return Some(WorkerBehavior::RefillingSupply(src.entity));
+        }
+    }
+
+    if wants_packs || wants_ammo {
         let depot = bldgs
             .iter()
             .filter(|b| {
                 b.faction == faction
                     && matches!(b.kind, BuildingKind::SupplyCache | BuildingKind::AmmoDepot)
                     && ((wants_packs && b.amount(ResourceKind::BatteryPack) >= 1.0)
-                        || ResourceKind::AMMO_TYPES
-                            .iter()
-                            .any(|&ak| b.amount(ak) >= 5.0 && inv.accepts(ak)))
+                        || (wants_ammo
+                            && ResourceKind::ACTIVE_AMMO_TYPES
+                                .iter()
+                                .any(|&ak| b.amount(ak) >= 5.0 && inv.accepts(ak))))
             })
             .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
         if let Some(d) = depot {
@@ -514,9 +557,11 @@ pub fn pick_supply_job(
 
         let hub = hubs.iter().find(|h| {
             h.faction == faction
-                && ResourceKind::AMMO_TYPES
-                    .iter()
-                    .any(|&ak| h.amount(ak) >= 5.0 && inv.accepts(ak))
+                && ((wants_packs && h.amount(ResourceKind::BatteryPack) >= 1.0)
+                    || (wants_ammo
+                        && ResourceKind::ACTIVE_AMMO_TYPES
+                            .iter()
+                            .any(|&ak| h.amount(ak) >= 5.0 && inv.accepts(ak))))
         });
         if let Some(h) = hub {
             return Some(WorkerBehavior::RefillingSupply(h.entity));

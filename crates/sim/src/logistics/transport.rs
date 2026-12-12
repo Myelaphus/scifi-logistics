@@ -44,8 +44,8 @@ pub fn pick_transport_job(
         return Some(job);
     }
 
-    // 2.2 Evacuate excluded resources from filtered Warehouses / Ammo Depots / Supply Caches
-    if let Some(job) = evacuate_rejected_storage(faction, pos, cap, bldgs, hubs, None) {
+    // 2.2 Evacuate excluded resources from filtered storage buildings and non-required resources from Factories
+    if let Some(job) = evacuate_rejected_storage(faction, pos, cap, bldgs, hubs, sites, None) {
         return Some(job);
     }
 
@@ -353,7 +353,7 @@ fn find_best_delivery_dest(
                 b.faction == faction
                     && not_excluded(b.entity)
                     && matches!(b.kind, BuildingKind::Factory | BuildingKind::RepairStation)
-                    && b.free_space_for(res) >= 1.0
+                    && b.accepts_as_input(res, 1.0)
             })
             .min_by(|a, b| {
                 (a.is_paused as u8)
@@ -547,10 +547,13 @@ fn pick_scoped_transfer(
             BuildingKind::RecyclingPlant => {
                 unload_recycling_outputs(faction, pos, cap, bldgs, 1.0, Some(target))
             }
-            BuildingKind::Factory => unload_factory_ammo(faction, pos, cap, bldgs, Some(target))
-                .or_else(|| unload_factory_armor_plates(faction, pos, cap, bldgs, Some(target))),
+            BuildingKind::Factory => {
+                evacuate_rejected_storage(faction, pos, cap, bldgs, hubs, sites, Some(target))
+                    .or_else(|| unload_factory_ammo(faction, pos, cap, bldgs, Some(target)))
+                    .or_else(|| unload_factory_armor_plates(faction, pos, cap, bldgs, Some(target)))
+            }
             BuildingKind::Warehouse | BuildingKind::AmmoDepot | BuildingKind::SupplyCache => {
-                evacuate_rejected_storage(faction, pos, cap, bldgs, hubs, Some(target))
+                evacuate_rejected_storage(faction, pos, cap, bldgs, hubs, sites, Some(target))
                     .or_else(|| push_from_storage(faction, pos, cap, bldgs, hubs, sites, bldg))
             }
             _ => None,
@@ -664,7 +667,7 @@ fn dest_free_space(
     0.0
 }
 
-/// Finds the best Metal supply source (Warehouse -> Smelter -> Hub surplus).
+/// Finds the best Metal supply source (Idle Factory -> Warehouse -> Smelter -> Hub surplus).
 fn find_metal_supply_for(
     faction: Faction,
     pos: Vec2,
@@ -672,6 +675,20 @@ fn find_metal_supply_for(
     hubs: &[HubSnap],
     exclude: Option<Entity>,
 ) -> Option<(Entity, f32)> {
+    let idle_fac = bldgs
+        .iter()
+        .filter(|b| {
+            b.faction == faction
+                && exclude != Some(b.entity)
+                && b.kind == BuildingKind::Factory
+                && b.offers_as_output(ResourceKind::Metal, 1.0)
+        })
+        .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+        .map(|b| (b.entity, b.amount(ResourceKind::Metal)));
+    if idle_fac.is_some() {
+        return idle_fac;
+    }
+
     let wh = bldgs
         .iter()
         .filter(|b| {
@@ -745,6 +762,7 @@ fn evacuate_rejected_storage(
     cap: f32,
     bldgs: &[BuildingSnap],
     hubs: &[HubSnap],
+    sites: &[SiteSnap],
     only_source: Option<Entity>,
 ) -> Option<WorkerBehavior> {
     for src in bldgs.iter().filter(|b| {
@@ -757,9 +775,9 @@ fn evacuate_rejected_storage(
                 continue;
             }
             if let Some(dest) =
-                find_best_delivery_dest(faction, pos, res, bldgs, hubs, &[], Some(src.entity))
+                find_best_delivery_dest(faction, pos, res, bldgs, hubs, sites, Some(src.entity))
             {
-                let space = dest_free_space(dest, res, bldgs, hubs, &[]);
+                let space = dest_free_space(dest, res, bldgs, hubs, sites);
                 let amt = cap.min(avail).min(space);
                 if amt >= 0.5 {
                     return Some(WorkerBehavior::TransportPickup {
@@ -810,25 +828,20 @@ fn feed_factory_battery_packs(
         .filter(|b| {
             b.faction == faction
                 && b.entity != fac.entity
+                && b.offers_as_output(res, 1.0)
                 && matches!(
                     b.kind,
-                    BuildingKind::RecyclingPlant | BuildingKind::Warehouse
+                    BuildingKind::Factory | BuildingKind::RecyclingPlant | BuildingKind::Warehouse
                 )
-                && b.amount(res) >= 1.0
         })
         .min_by(|a, b| {
-            let a_prio = if a.kind == BuildingKind::RecyclingPlant {
-                0
-            } else {
-                1
+            let prio = |kind: BuildingKind| match kind {
+                BuildingKind::Factory => 0,
+                BuildingKind::RecyclingPlant => 1,
+                _ => 2,
             };
-            let b_prio = if b.kind == BuildingKind::RecyclingPlant {
-                0
-            } else {
-                1
-            };
-            a_prio
-                .cmp(&b_prio)
+            prio(a.kind)
+                .cmp(&prio(b.kind))
                 .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
         })?;
 
@@ -934,7 +947,9 @@ fn feed_metal_consumers(
             let cur = b.amount(res);
             let crit_ok = !critical_only || cur < 35.0;
             let cap_ok = match b.kind {
-                BuildingKind::Factory => cur < 100.0 && b.free_space_for(res) >= 10.0,
+                BuildingKind::Factory => {
+                    b.needs_metal > 0.0 && cur < 100.0 && b.free_space_for(res) >= 10.0
+                }
                 BuildingKind::RepairStation => cur < 60.0 && b.free_space_for(res) >= 10.0,
                 _ => false,
             };
@@ -1257,10 +1272,10 @@ fn unload_factory_ammo(
             && b.kind == BuildingKind::Factory
     }) {
         for &ak in &ResourceKind::AMMO_TYPES {
-            let avail = fac.amount(ak);
-            if avail < 1.0 {
+            if !fac.offers_as_output(ak, 1.0) {
                 continue;
             }
+            let avail = fac.amount(ak);
             let dest = bldgs
                 .iter()
                 .filter(|b| {

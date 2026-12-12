@@ -3,7 +3,7 @@ use std::collections::HashSet;
 
 use crate::config::{BuildingStats, GameConfig};
 use crate::domain::drones::DroneKind;
-use crate::domain::resources::ResourceKind;
+use crate::domain::resources::{ResourceKind, ResourceMask};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum BuildingKind {
@@ -187,18 +187,55 @@ impl FactoryRecipe {
         }
     }
 
+    pub fn metal_input_needed(self, cfg: &GameConfig) -> f32 {
+        match self {
+            FactoryRecipe::Drone(dk) => dk.stats(cfg).metal_cost,
+            FactoryRecipe::Ammo(_) => cfg.buildings.factory.metal_per_batch,
+            FactoryRecipe::ArmorPlate => cfg.buildings.factory.armor_plate_metal_per_batch,
+        }
+    }
+
     pub fn armor_plate_input_needed(self, cfg: &GameConfig) -> f32 {
         match self {
             FactoryRecipe::Drone(dk) => dk.stats(cfg).armor_plate_cost,
-            _ => 0.0,
+            FactoryRecipe::Ammo(_) | FactoryRecipe::ArmorPlate => 0.0,
         }
     }
 
     pub fn battery_pack_input_needed(self, cfg: &GameConfig) -> f32 {
         match self {
             FactoryRecipe::Drone(dk) => dk.stats(cfg).battery_pack_cost,
-            _ => 0.0,
+            FactoryRecipe::Ammo(_) | FactoryRecipe::ArmorPlate => 0.0,
         }
+    }
+
+    /// Resource produced into the Factory's inventory by this recipe (`None` for Drones, which spawn in-world).
+    pub fn output_resource(self) -> Option<ResourceKind> {
+        match self {
+            FactoryRecipe::Drone(_) => None,
+            FactoryRecipe::Ammo(rk) => Some(rk),
+            FactoryRecipe::ArmorPlate => Some(ResourceKind::ArmorPlate),
+        }
+    }
+
+    /// Bitmask of all resources required as inputs by this recipe.
+    pub fn required_inputs(self, cfg: &GameConfig) -> ResourceMask {
+        let mut mask = ResourceMask::EMPTY;
+        if self.metal_input_needed(cfg) > 0.0 {
+            mask.insert(ResourceKind::Metal);
+        }
+        if self.armor_plate_input_needed(cfg) > 0.0 {
+            mask.insert(ResourceKind::ArmorPlate);
+        }
+        if self.battery_pack_input_needed(cfg) > 0.0 {
+            mask.insert(ResourceKind::BatteryPack);
+        }
+        mask
+    }
+
+    /// True if `kind` is consumed as an input by this recipe.
+    pub fn requires_input(self, kind: ResourceKind, cfg: &GameConfig) -> bool {
+        self.required_inputs(cfg).contains(kind)
     }
 }
 
@@ -227,9 +264,9 @@ impl FactoryState {
         }
     }
 
-    /// The recipe this Factory is effectively working toward (selected if any, else active).
+    /// The recipe this Factory is currently set to produce (`None` when Idle).
     pub fn effective_recipe(&self) -> Option<FactoryRecipe> {
-        self.selected.or(self.active)
+        self.selected
     }
 }
 

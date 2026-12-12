@@ -81,7 +81,7 @@ fn setup_camera_and_ground(
 }
 
 fn camera_pan_and_zoom(
-    time: Res<Time>,
+    time: Res<Time<Real>>,
     cfg: Res<GameConfig>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,

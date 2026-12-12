@@ -39,4 +39,4 @@ destroyed get converted into scrap on the map
 haulers can bring enemy disabled drones to recycle plant
     harvesters or soemthing else turns them into scrap
 
-supply drones should have dedicated storage for battery packs
+combat front advancement controls

@@ -120,7 +120,18 @@ pub fn update_factories(
     let fstats = &cfg.buildings.factory;
 
     for (faction, bldg, tf, health, power, paused, mut inv, mut state) in q.iter_mut() {
-        if bldg.kind != BuildingKind::Factory || paused.0 {
+        if bldg.kind != BuildingKind::Factory {
+            continue;
+        }
+        // Switching to Idle has zero downtime even while paused or unpowered.
+        if state.selected.is_none() {
+            state.active = None;
+            state.switching_to = None;
+            state.switch_timer = 0.0;
+            state.progress = 0.0;
+            continue;
+        }
+        if paused.0 {
             continue;
         }
         let mult = building_prod_mult(health, power, &cfg);

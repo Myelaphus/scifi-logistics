@@ -64,7 +64,7 @@ type PanelDroneQuery<'w, 's> = Query<
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_selection_panel(
     mut commands: Commands,
-    time: Res<Time>,
+    time: Res<Time<Real>>,
     cfg: Res<GameConfig>,
     control: Res<PlayerControl>,
     territory: Res<TerritoryState>,
@@ -380,11 +380,27 @@ pub(crate) fn sync_selection_panel(
         if let (Some(in_cap), Some(out_cap)) = (inv.input_cap, inv.output_cap) {
             let in_used = inv.input_used();
             let out_used = inv.output_used();
-            let in_label = inv
-                .input_kinds_iter()
-                .map(|k| k.label())
-                .collect::<Vec<_>>()
-                .join("/");
+            let fac_req = if bldg.kind == BuildingKind::Factory {
+                Some(
+                    fac.and_then(|f| f.effective_recipe())
+                        .map(|r| r.required_inputs(&cfg))
+                        .unwrap_or(ResourceMask::EMPTY),
+                )
+            } else {
+                None
+            };
+            let in_label = if let Some(req) = fac_req {
+                if req.is_empty() {
+                    "None".to_string()
+                } else {
+                    req.iter().map(|k| k.label()).collect::<Vec<_>>().join("/")
+                }
+            } else {
+                inv.input_kinds_iter()
+                    .map(|k| k.label())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            };
             lines.push_str(&format!(
                 "\nInput ({}): {:.0}/{:.0} | Output/Sec: {:.0}/{:.0}",
                 in_label, in_used, in_cap, out_used, out_cap,
@@ -418,7 +434,12 @@ pub(crate) fn sync_selection_panel(
                 lines.push_str("\nOutput FULL (production paused)");
             }
             for &rk in &ResourceKind::ALL {
-                if inv.input_kind_count() == 1 && inv.is_input_kind(rk) {
+                let single_displayed_input = if let Some(req) = fac_req {
+                    req.count() == 1 && req.contains(rk)
+                } else {
+                    inv.input_kind_count() == 1 && inv.is_input_kind(rk)
+                };
+                if single_displayed_input {
                     continue;
                 }
                 let amt = inv.amount(rk);
@@ -741,11 +762,39 @@ pub(crate) fn sync_selection_panel(
             ));
         }
         if inv.capacity > 0.0 && combat.is_none() {
-            lines.push_str(&format!("\nCargo: {:.0}/{:.0}", inv.total(), inv.capacity));
-            for &rk in &ResourceKind::ALL {
-                let amt = inv.amount(rk);
-                if amt > 0.1 {
-                    lines.push_str(&format!(" | {}: {:.0}", rk.label(), amt));
+            if inv.has_dedicated_storage() {
+                lines.push_str(&format!(
+                    "\nCargo: {:.0}/{:.0}",
+                    inv.general_used(),
+                    inv.general_capacity()
+                ));
+                for &rk in &ResourceKind::ALL {
+                    if inv.dedicated_capacity(rk) > 0.0 {
+                        continue;
+                    }
+                    let amt = inv.amount(rk);
+                    if amt > 0.1 {
+                        lines.push_str(&format!(" | {}: {:.0}", rk.label(), amt));
+                    }
+                }
+                for &rk in &ResourceKind::ALL {
+                    let cap = inv.dedicated_capacity(rk);
+                    if cap > 0.0 {
+                        lines.push_str(&format!(
+                            "\n{}: {:.0}/{:.0}",
+                            rk.label(),
+                            inv.amount(rk),
+                            cap
+                        ));
+                    }
+                }
+            } else {
+                lines.push_str(&format!("\nCargo: {:.0}/{:.0}", inv.total(), inv.capacity));
+                for &rk in &ResourceKind::ALL {
+                    let amt = inv.amount(rk);
+                    if amt > 0.1 {
+                        lines.push_str(&format!(" | {}: {:.0}", rk.label(), amt));
+                    }
                 }
             }
         }

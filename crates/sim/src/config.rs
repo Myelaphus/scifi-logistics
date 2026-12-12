@@ -221,6 +221,8 @@ pub struct DroneStats {
     pub battery_pack_cost: f32,
     pub build_time: f32,
     pub storage_capacity: f32,
+    #[serde(default)]
+    pub battery_pack_capacity: f32,
     pub body_radius: f32,
     #[serde(default)]
     pub starting_metal: f32,
@@ -341,6 +343,10 @@ mod tests {
             cfg.drones.light_combat.battery_pack_cost >= 1.0,
             "Light Combat drones must require Battery Packs"
         );
+        assert!(
+            cfg.drones.supply.battery_pack_capacity >= 1.0,
+            "Supply Drones must have dedicated Battery Pack storage capacity"
+        );
         assert!(DroneKind::LightCombat.uses_battery_packs());
         assert!(!DroneKind::HeavyCombat.uses_battery_packs());
         assert!(
@@ -418,5 +424,28 @@ mod tests {
         assert_eq!(smelter_inv.free_space_for(ResourceKind::Metal), 60.0);
         assert_eq!(smelter_inv.add_unfiltered(ResourceKind::Metal, 80.0), 60.0);
         assert_eq!(smelter_inv.free_space_for(ResourceKind::Metal), 0.0);
+
+        // Dedicated storage compartment isolates BatteryPack space from general ammo cargo
+        let mut supply_inv =
+            Inventory::new_with_dedicated(120.0, &[(ResourceKind::BatteryPack, 12.0)]);
+        supply_inv.set_allowed_slice(&ResourceKind::ACTIVE_SUPPLY_TYPES);
+        assert_eq!(supply_inv.general_capacity(), 120.0);
+        assert_eq!(
+            supply_inv.dedicated_capacity(ResourceKind::BatteryPack),
+            12.0
+        );
+        assert_eq!(supply_inv.capacity, 132.0);
+        assert_eq!(supply_inv.add(ResourceKind::LightAmmo, 200.0), 120.0);
+        assert_eq!(supply_inv.general_free_space(), 0.0);
+        assert_eq!(supply_inv.free_space_for(ResourceKind::BatteryPack), 12.0);
+        assert_eq!(supply_inv.add(ResourceKind::BatteryPack, 50.0), 12.0);
+        assert_eq!(supply_inv.free_space_for(ResourceKind::BatteryPack), 0.0);
+        assert_eq!(supply_inv.total(), 132.0);
+        assert_eq!(supply_inv.take(ResourceKind::BatteryPack, 5.0), 5.0);
+        assert_eq!(supply_inv.free_space_for(ResourceKind::BatteryPack), 5.0);
+        assert_eq!(supply_inv.free_space_for(ResourceKind::LightAmmo), 0.0);
+        assert_eq!(supply_inv.take(ResourceKind::LightAmmo, 20.0), 20.0);
+        assert_eq!(supply_inv.free_space_for(ResourceKind::LightAmmo), 20.0);
+        assert_eq!(supply_inv.free_space_for(ResourceKind::BatteryPack), 5.0);
     }
 }

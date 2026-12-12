@@ -21,11 +21,13 @@ pub struct BuildingSnap {
     pub free_space: f32,
     pub free_space_by: [f32; ResourceKind::COUNT],
     pub accepts_mask: ResourceMask,
-    /// Resources currently stored in a storage building that are excluded by its whitelist filter.
+    /// Resources currently stored in a storage building that are excluded by its whitelist filter,
+    /// or non-required leftover resources inside a Factory that should be relocated elsewhere.
     pub rejected_resources: Vec<(ResourceKind, f32)>,
     pub has_demo: bool,
     pub is_paused: bool,
     pub factory_recipe: Option<FactoryRecipe>,
+    pub needs_metal: f32,
     pub needs_armor_plates: f32,
     pub needs_battery_packs: f32,
     pub parking_free: bool,
@@ -53,6 +55,23 @@ impl BuildingSnap {
         self.accepts_mask.contains(kind)
     }
 
+    /// Bitmask of resources required as inputs by this Factory's current recipe
+    /// (empty when idle or not a Factory).
+    #[inline]
+    pub fn factory_required_inputs(&self) -> ResourceMask {
+        let mut mask = ResourceMask::EMPTY;
+        if self.needs_metal > 0.0 {
+            mask.insert(ResourceKind::Metal);
+        }
+        if self.needs_armor_plates > 0.0 {
+            mask.insert(ResourceKind::ArmorPlate);
+        }
+        if self.needs_battery_packs > 0.0 {
+            mask.insert(ResourceKind::BatteryPack);
+        }
+        mask
+    }
+
     /// True if this building actively consumes `kind` as a production or storage input
     /// and currently has at least `min_space` free input capacity.
     pub fn accepts_as_input(&self, kind: ResourceKind, min_space: f32) -> bool {
@@ -64,16 +83,10 @@ impl BuildingSnap {
             BuildingKind::RecyclingPlant => {
                 kind == ResourceKind::Scrap && self.free_space_for(kind) >= min_space
             }
-            BuildingKind::Factory => match kind {
-                ResourceKind::Metal => self.free_space_for(kind) >= min_space,
-                ResourceKind::ArmorPlate => {
-                    self.needs_armor_plates > 0.0 && self.free_space_for(kind) >= min_space
-                }
-                ResourceKind::BatteryPack => {
-                    self.needs_battery_packs > 0.0 && self.free_space_for(kind) >= min_space
-                }
-                _ => false,
-            },
+            BuildingKind::Factory => {
+                self.factory_required_inputs().contains(kind)
+                    && self.free_space_for(kind) >= min_space
+            }
             BuildingKind::RepairStation => {
                 kind == ResourceKind::Metal && self.free_space_for(kind) >= min_space
             }
@@ -103,16 +116,7 @@ impl BuildingSnap {
             BuildingKind::RecyclingPlant => {
                 matches!(kind, ResourceKind::ScrapMetal | ResourceKind::BatteryPack)
             }
-            BuildingKind::Factory => {
-                if kind.is_ammo() {
-                    true
-                } else if kind == ResourceKind::ArmorPlate {
-                    // Never steal Armor Plates back from a Factory consuming them for Heavy Combat
-                    self.needs_armor_plates <= 0.0
-                } else {
-                    false
-                }
-            }
+            BuildingKind::Factory => !self.factory_required_inputs().contains(kind),
             BuildingKind::Warehouse | BuildingKind::AmmoDepot | BuildingKind::SupplyCache => true,
             BuildingKind::PowerPlant
             | BuildingKind::RechargeStation
@@ -247,14 +251,24 @@ impl WorldSnapshot {
             WorkerBehavior::TransportPickup {
                 source,
                 dest,
-                resource: ResourceKind::Metal,
+                resource,
                 amount,
             } => {
-                if let Some(s) = self.sites.iter_mut().find(|s| s.entity == *dest) {
-                    s.metal_incoming += *amount + inv.amount(ResourceKind::Metal);
+                if let Some(b) = self.bldgs.iter_mut().find(|b| b.entity == *source) {
+                    for (res, avail) in b.rejected_resources.iter_mut() {
+                        if *res == *resource {
+                            *avail = (*avail - *amount).max(0.0);
+                        }
+                    }
+                    b.rejected_resources.retain(|(_, avail)| *avail >= 1.0);
                 }
-                if let Some(h) = self.hubs.iter_mut().find(|h| h.entity == *source) {
-                    h.metal_outgoing += *amount;
+                if *resource == ResourceKind::Metal {
+                    if let Some(s) = self.sites.iter_mut().find(|s| s.entity == *dest) {
+                        s.metal_incoming += *amount + inv.amount(ResourceKind::Metal);
+                    }
+                    if let Some(h) = self.hubs.iter_mut().find(|h| h.entity == *source) {
+                        h.metal_outgoing += *amount;
+                    }
                 }
             }
             WorkerBehavior::TransportDeliver {
@@ -363,6 +377,14 @@ pub(crate) fn apply_in_flight_reservations(
             }
         }
 
+        // Deduct in-flight pickups from rejected_resources so multiple transports don't double-evacuate
+        for (res, avail) in b.rejected_resources.iter_mut() {
+            if let Some(&amt) = in_flight_from_src.get(&(b.entity, *res)) {
+                *avail = (*avail - amt).max(0.0);
+            }
+        }
+        b.rejected_resources.retain(|(_, avail)| *avail >= 1.0);
+
         // Deduct in-flight pickups from producer outputs so multiple transports don't swarm one batch
         match b.kind {
             BuildingKind::Smelter => {
@@ -380,18 +402,14 @@ pub(crate) fn apply_in_flight_reservations(
                 }
             }
             BuildingKind::Factory => {
-                for &ak in &ResourceKind::AMMO_TYPES {
-                    if let Some(&amt) = in_flight_from_src.get(&(b.entity, ak)) {
-                        let slot = b.amount_mut(ak);
+                let req = b.factory_required_inputs();
+                for &rk in &ResourceKind::ALL {
+                    if !req.contains(rk)
+                        && let Some(&amt) = in_flight_from_src.get(&(b.entity, rk))
+                    {
+                        let slot = b.amount_mut(rk);
                         *slot = (*slot - amt).max(0.0);
                     }
-                }
-                if b.needs_armor_plates <= 0.0
-                    && let Some(&amt) =
-                        in_flight_from_src.get(&(b.entity, ResourceKind::ArmorPlate))
-                {
-                    let slot = b.amount_mut(ResourceKind::ArmorPlate);
-                    *slot = (*slot - amt).max(0.0);
                 }
             }
             _ => {}
@@ -443,22 +461,34 @@ pub(crate) fn build_building_snap(
         kind,
         BuildingKind::Warehouse | BuildingKind::AmmoDepot | BuildingKind::SupplyCache
     );
-    for &rk in &ResourceKind::ALL {
-        free_space_by[rk.index()] = inv.free_space_for(rk);
-        if is_storage && !inv.accepts(rk) {
-            let amt = inv.amount(rk);
-            if amt >= 1.0 {
-                rejected_resources.push((rk, amt));
-            }
-        }
-    }
     let factory_recipe = factory_state.and_then(|fs| fs.effective_recipe());
+    let needs_metal = factory_recipe
+        .map(|r| r.metal_input_needed(cfg))
+        .unwrap_or(0.0);
     let needs_armor_plates = factory_recipe
         .map(|r| r.armor_plate_input_needed(cfg))
         .unwrap_or(0.0);
     let needs_battery_packs = factory_recipe
         .map(|r| r.battery_pack_input_needed(cfg))
         .unwrap_or(0.0);
+    let factory_required = factory_recipe
+        .map(|r| r.required_inputs(cfg))
+        .unwrap_or(ResourceMask::EMPTY);
+    let factory_output = factory_recipe.and_then(|r| r.output_resource());
+
+    for &rk in &ResourceKind::ALL {
+        free_space_by[rk.index()] = inv.free_space_for(rk);
+        let amt = inv.amount(rk);
+        if amt >= 1.0 {
+            let rejected_storage = is_storage && !inv.accepts(rk);
+            let rejected_factory = kind == BuildingKind::Factory
+                && !factory_required.contains(rk)
+                && factory_output != Some(rk);
+            if rejected_storage || rejected_factory {
+                rejected_resources.push((rk, amt));
+            }
+        }
+    }
 
     BuildingSnap {
         entity,
@@ -479,6 +509,7 @@ pub(crate) fn build_building_snap(
         has_demo,
         is_paused,
         factory_recipe,
+        needs_metal,
         needs_armor_plates,
         needs_battery_packs,
         parking_free,

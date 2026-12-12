@@ -180,6 +180,12 @@ pub(crate) fn process_pending_ui_actions(
                     && let Ok(mut fac) = queries.factory_q.get_mut(sel)
                 {
                     fac.selected = opt;
+                    if opt.is_none() {
+                        fac.active = None;
+                        fac.switching_to = None;
+                        fac.switch_timer = 0.0;
+                        fac.progress = 0.0;
+                    }
                 }
             }
             UiAction::ToggleBuildingPause => {

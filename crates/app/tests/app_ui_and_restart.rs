@@ -283,3 +283,74 @@ fn play_again_restart_rebuilds_world_size_and_config_settings() {
         "Both starting scrap heaps should use updated starting_scrap_amount"
     );
 }
+
+#[test]
+fn camera_pan_and_zoom_continue_working_while_paused() {
+    use bevy::input::mouse::MouseScrollUnit;
+
+    let mut app = build_app_headless();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(50),
+    ));
+    app.update();
+
+    // Pause the simulation so Time<Virtual> advances by 0
+    app.world_mut().resource_mut::<SimSpeed>().paused = true;
+    app.update();
+    assert!(
+        app.world().resource::<Time<Virtual>>().is_paused(),
+        "Virtual time should be paused when SimSpeed.paused is true"
+    );
+
+    let (start_pos, start_scale) = {
+        let mut q = app
+            .world_mut()
+            .query_filtered::<(&Transform, &Projection), With<Camera2d>>();
+        let (tf, proj) = q.single(app.world()).expect("Camera2d should exist");
+        let scale = match proj {
+            Projection::Orthographic(o) => o.scale,
+            _ => panic!("Expected orthographic projection"),
+        };
+        (tf.translation.truncate(), scale)
+    };
+
+    // Hold D + W to pan and emit a scroll wheel tick to zoom in while paused
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyD);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyW);
+    app.world_mut().write_message(MouseWheel {
+        unit: MouseScrollUnit::Line,
+        x: 0.0,
+        y: 2.0,
+        window: Entity::PLACEHOLDER,
+        phase: bevy::input::touch::TouchPhase::Moved,
+    });
+
+    for _ in 0..5 {
+        app.update();
+    }
+
+    let (end_pos, end_scale) = {
+        let mut q = app
+            .world_mut()
+            .query_filtered::<(&Transform, &Projection), With<Camera2d>>();
+        let (tf, proj) = q.single(app.world()).expect("Camera2d should exist");
+        let scale = match proj {
+            Projection::Orthographic(o) => o.scale,
+            _ => panic!("Expected orthographic projection"),
+        };
+        (tf.translation.truncate(), scale)
+    };
+
+    assert!(
+        end_pos.x > start_pos.x + 10.0 && end_pos.y > start_pos.y + 10.0,
+        "Camera should pan while paused (start={start_pos:?}, end={end_pos:?})"
+    );
+    assert!(
+        end_scale < start_scale - 0.05,
+        "Camera should zoom smoothly while paused (start={start_scale:.3}, end={end_scale:.3})"
+    );
+}
