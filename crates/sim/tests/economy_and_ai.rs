@@ -827,3 +827,92 @@ fn scrap_economy_harvester_recycling_smelter_and_light_combat_battery_requiremen
             < 1000.0
     );
 }
+
+#[test]
+fn enemy_ai_specializes_buildings_and_scales_without_caps() {
+    use sim::types::{Building, Inventory, ResourceKind};
+
+    let mut app = common::build_sim_app();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
+    app.update();
+
+    // Run 12 minutes of simulated game time (7200 steps @ 0.1s)
+    for _ in 0..7200 {
+        app.update();
+    }
+
+    let world = app.world_mut();
+
+    // 1. Red Warehouses exclude raw Ore/Scrap/ScrapMetal so storage never clogs
+    let mut red_warehouses = 0usize;
+    let mut red_depots = 0usize;
+    let mut red_factories = 0usize;
+    for (f, b, inv) in world
+        .query::<(&Faction, &Building, &Inventory)>()
+        .iter(world)
+    {
+        if *f != Faction::Red {
+            continue;
+        }
+        match b.kind {
+            BuildingKind::Warehouse => {
+                red_warehouses += 1;
+                assert!(
+                    !inv.accepts(ResourceKind::Ore)
+                        && !inv.accepts(ResourceKind::Scrap)
+                        && !inv.accepts(ResourceKind::ScrapMetal),
+                    "Red Warehouses must exclude raw Ore/Scrap/ScrapMetal"
+                );
+            }
+            BuildingKind::AmmoDepot => {
+                red_depots += 1;
+                let accepted_ammo = ResourceKind::AMMO_TYPES
+                    .iter()
+                    .filter(|&&ak| inv.accepts(ak))
+                    .count();
+                assert_eq!(
+                    accepted_ammo, 1,
+                    "Each Red AmmoDepot should be specialized to exactly 1 ammo type (got {accepted_ammo})"
+                );
+            }
+            BuildingKind::Factory => {
+                red_factories += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let red_lights = world
+        .query::<(&Faction, &Drone)>()
+        .iter(world)
+        .filter(|(f, d)| **f == Faction::Red && d.kind == DroneKind::LightCombat)
+        .count();
+    let red_transports = world
+        .query::<(&Faction, &Drone)>()
+        .iter(world)
+        .filter(|(f, d)| **f == Faction::Red && d.kind == DroneKind::Transport)
+        .count();
+
+    assert!(
+        red_warehouses >= 2,
+        "Red AI should build specialized Metal + Components Warehouses (got {red_warehouses})"
+    );
+    assert!(
+        red_depots >= 2,
+        "Red AI should build dedicated AmmoDepots per ammo type (got {red_depots})"
+    );
+    assert!(
+        red_factories > 4,
+        "Red AI should scale past the old 4-Factory cap (got {red_factories})"
+    );
+    assert!(
+        red_transports > 6,
+        "Red AI should scale Transports past the old 6-Transport cap (got {red_transports})"
+    );
+    assert!(
+        red_lights >= 20,
+        "Red AI should sustain strong LightCombat production without deadlocking (got {red_lights})"
+    );
+}

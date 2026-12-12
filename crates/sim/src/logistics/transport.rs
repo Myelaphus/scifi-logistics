@@ -60,8 +60,11 @@ pub fn pick_transport_job(
         return Some(job);
     }
 
-    // 2.4 Urgent producer output unload when nearly full
+    // 2.4 Urgent producer output unload when nearly full (including Ammo Factories so depots never starve)
     if let Some(job) = unload_smelter_metal(faction, pos, cap, bldgs, 45.0, None) {
+        return Some(job);
+    }
+    if let Some(job) = unload_factory_ammo(faction, pos, cap, bldgs, 20.0, true, None) {
         return Some(job);
     }
     if let Some(job) = unload_recycling_outputs(faction, pos, cap, bldgs, 25.0, None) {
@@ -98,7 +101,7 @@ pub fn pick_transport_job(
     }
 
     // 2.9 Unload Factory Ammo & ArmorPlate outputs
-    if let Some(job) = unload_factory_ammo(faction, pos, cap, bldgs, None) {
+    if let Some(job) = unload_factory_ammo(faction, pos, cap, bldgs, 1.0, false, None) {
         return Some(job);
     }
     if let Some(job) = unload_factory_armor_plates(faction, pos, cap, bldgs, None) {
@@ -549,7 +552,9 @@ fn pick_scoped_transfer(
             }
             BuildingKind::Factory => {
                 evacuate_rejected_storage(faction, pos, cap, bldgs, hubs, sites, Some(target))
-                    .or_else(|| unload_factory_ammo(faction, pos, cap, bldgs, Some(target)))
+                    .or_else(|| {
+                        unload_factory_ammo(faction, pos, cap, bldgs, 1.0, false, Some(target))
+                    })
                     .or_else(|| unload_factory_armor_plates(faction, pos, cap, bldgs, Some(target)))
             }
             BuildingKind::Warehouse | BuildingKind::AmmoDepot | BuildingKind::SupplyCache => {
@@ -945,7 +950,12 @@ fn feed_metal_consumers(
         .iter()
         .filter(|b| {
             let cur = b.amount(res);
-            let crit_ok = !critical_only || cur < 35.0;
+            let crit_threshold = if b.kind == BuildingKind::Factory {
+                b.needs_metal.max(35.0)
+            } else {
+                35.0
+            };
+            let crit_ok = !critical_only || cur < crit_threshold;
             let cap_ok = match b.kind {
                 BuildingKind::Factory => {
                     b.needs_metal > 0.0 && cur < 100.0 && b.free_space_for(res) >= 10.0
@@ -1264,6 +1274,8 @@ fn unload_factory_ammo(
     pos: Vec2,
     cap: f32,
     bldgs: &[BuildingSnap],
+    min_ammo: f32,
+    urgent_only: bool,
     only_source: Option<Entity>,
 ) -> Option<WorkerBehavior> {
     for fac in bldgs.iter().filter(|b| {
@@ -1272,7 +1284,7 @@ fn unload_factory_ammo(
             && b.kind == BuildingKind::Factory
     }) {
         for &ak in &ResourceKind::AMMO_TYPES {
-            if !fac.offers_as_output(ak, 1.0) {
+            if !fac.offers_as_output(ak, min_ammo) {
                 continue;
             }
             let avail = fac.amount(ak);
@@ -1286,17 +1298,28 @@ fn unload_factory_ammo(
                 })
                 .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
                 .or_else(|| {
-                    bldgs
-                        .iter()
-                        .filter(|b| {
-                            b.faction == faction
-                                && b.kind == BuildingKind::Warehouse
-                                && b.accepts(ak)
-                                && b.free_space >= 1.0
-                        })
-                        .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+                    if urgent_only && avail < 50.0 {
+                        None
+                    } else {
+                        bldgs
+                            .iter()
+                            .filter(|b| {
+                                b.faction == faction
+                                    && b.kind == BuildingKind::Warehouse
+                                    && b.accepts(ak)
+                                    && b.free_space >= 1.0
+                            })
+                            .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+                    }
                 });
             if let Some(d) = dest {
+                if urgent_only
+                    && avail < 50.0
+                    && matches!(d.kind, BuildingKind::AmmoDepot | BuildingKind::SupplyCache)
+                    && d.amount(ak) >= 80.0
+                {
+                    continue;
+                }
                 let amt = cap.min(avail).min(d.free_space);
                 if amt >= 1.0 {
                     return Some(WorkerBehavior::TransportPickup {

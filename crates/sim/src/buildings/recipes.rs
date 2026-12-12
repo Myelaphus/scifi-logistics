@@ -132,7 +132,7 @@ impl<'a> ProductionRecipe<'a> {
         let mut completed = 0u32;
         while *progress >= dur {
             if !self.can_run(inv) {
-                *progress = progress.min(dur);
+                *progress = 0.0;
                 break;
             }
             *progress -= dur;
@@ -154,6 +154,9 @@ impl<'a> ProductionRecipe<'a> {
                 }
             }
             completed += 1;
+        }
+        if completed > 0 && !self.can_run(inv) {
+            *progress = 0.0;
         }
         completed
     }
