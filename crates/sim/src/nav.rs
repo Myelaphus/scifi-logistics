@@ -858,8 +858,11 @@ fn update_nav_grid(
     let mut circle_obstacles: Vec<(Vec2, f32)> = Vec::new();
     let mut box_obstacles: Vec<(Vec2, Vec2)> = Vec::new();
     for (bldg, tf, br, half_opt) in bldgs_q.iter() {
-        // Trenches are passable/occupiable, not solid walls
-        if bldg.kind != BuildingKind::Trench {
+        // Trenches and Transport Lines are passable ground structures, not solid walls
+        if !matches!(
+            bldg.kind,
+            BuildingKind::Trench | BuildingKind::TransportLine
+        ) {
             if let Some(half) = half_opt {
                 box_obstacles.push((tf.translation.truncate(), half.0));
             } else {
@@ -918,6 +921,7 @@ type CollisionDroneQuery<'w, 's> = Query<
         Option<&'static HubState>,
         Option<&'static WorkerTask>,
         Option<&'static CarriedBy>,
+        Option<&'static TransportAssignment>,
     ),
     Without<Building>,
 >;
@@ -934,7 +938,10 @@ fn resolve_collisions(
     let mut solid_circles: Vec<(Vec2, f32)> = Vec::new();
     let mut solid_boxes: Vec<(Vec2, Vec2)> = Vec::new();
     for (bldg, tf, br, half_opt) in bldgs_q.iter() {
-        if bldg.kind != BuildingKind::Trench {
+        if !matches!(
+            bldg.kind,
+            BuildingKind::Trench | BuildingKind::TransportLine
+        ) {
             if let Some(half) = half_opt {
                 solid_boxes.push((tf.translation.truncate(), half.0));
             } else {
@@ -949,10 +956,13 @@ fn resolve_collisions(
         radius: f32,
         inv_mass: f32,
         is_moving: bool,
+        rail_locked: bool,
     }
 
     let mut mobiles: Vec<MobileUnit> = Vec::new();
-    for (entity, drone, tf, br, health, power, mflag, hub, worker, carried) in drones_q.iter() {
+    for (entity, drone, tf, br, health, power, mflag, hub, worker, carried, transport_assign) in
+        drones_q.iter()
+    {
         if carried.is_some() || health.is_destroyed() {
             continue;
         }
@@ -961,9 +971,16 @@ fn resolve_collisions(
             solid_circles.push((pos, br.0));
             continue;
         }
+        let rail_locked = drone.kind == DroneKind::Transport
+            && transport_assign.is_some()
+            && !health.is_disabled(&cfg.health)
+            && !power.is_offline();
+        // Rail-locked Transport Drones cannot be pushed off their Transport Line (`inv_mass = 0.0`).
         // Offline/disabled/parked units resist being shoved heavily, but yield a tiny bit
         // so live drones can never permanently wedge in a doorway.
-        let inv_mass = if health.is_disabled(&cfg.health)
+        let inv_mass = if rail_locked {
+            0.0
+        } else if health.is_disabled(&cfg.health)
             || worker.is_some_and(|w| matches!(w.state, WorkerBehavior::Parked(_)))
         {
             0.03
@@ -978,6 +995,7 @@ fn resolve_collisions(
             radius: br.0,
             inv_mass,
             is_moving: mflag.moved || mflag.last_moved,
+            rail_locked,
         });
     }
 
@@ -1037,7 +1055,7 @@ fn resolve_collisions(
                                     mobiles[i].pos += right_slide * (slide_mag * ratio_i);
                                     mobiles[j].pos -= right_slide * (slide_mag * ratio_j);
                                 }
-                            } else {
+                            } else if !mobiles[i].rail_locked && !mobiles[j].rail_locked {
                                 mobiles[i].pos -= dir * (overlap * 0.5);
                                 mobiles[j].pos += dir * (overlap * 0.5);
                             }
@@ -1049,6 +1067,9 @@ fn resolve_collisions(
 
         // Hard projection out of all solid buildings (boxes) & deployed Hubs (circles)
         for u in &mut mobiles {
+            if u.rail_locked {
+                continue;
+            }
             for &(bpos, brad) in &solid_circles {
                 let min_dist = u.radius + brad + 1.5;
                 let delta = u.pos - bpos;
@@ -1088,7 +1109,7 @@ fn resolve_collisions(
     }
 
     for u in mobiles {
-        if let Ok((_, _, mut tf, _, _, _, _, _, _, _)) = drones_q.get_mut(u.entity) {
+        if let Ok((_, _, mut tf, _, _, _, _, _, _, _, _)) = drones_q.get_mut(u.entity) {
             tf.translation.x = u.pos.x;
             tf.translation.y = u.pos.y;
         }

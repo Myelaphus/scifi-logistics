@@ -1,8 +1,10 @@
 use bevy::prelude::*;
+use std::collections::{HashMap, HashSet};
 
 use sim::config::GameConfig;
 use sim::fog::FogOfWar;
 use sim::map::{
+    build_grid_to_world, build_transport_line_cells, compute_transport_line_segment,
     compute_trench_line, is_trench_cell_blocked, overlaps_box_footprint, snap_building_to_grid,
     snap_to_build_grid, world_to_build_grid,
 };
@@ -35,6 +37,20 @@ type RenderBuildingQuery<'w, 's> = Query<
         Option<&'static TrenchState>,
         Option<&'static ProductionPaused>,
         Option<&'static FactoryState>,
+        Option<&'static TransportLineTile>,
+    ),
+>;
+
+type RenderSiteQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Faction,
+        &'static Transform,
+        &'static BodyRadius,
+        &'static ConstructionSite,
+        Option<&'static TransportLineTile>,
     ),
 >;
 
@@ -67,7 +83,7 @@ fn draw_world_overlays(
     control: Res<PlayerControl>,
     ores_q: Query<(Entity, &Transform, &OreDeposit)>,
     scraps_q: Query<(Entity, &Transform, &ScrapHeap)>,
-    sites_q: Query<(Entity, &Faction, &Transform, &BodyRadius, &ConstructionSite)>,
+    sites_q: RenderSiteQuery,
     bldgs_q: RenderBuildingQuery,
     drones_q: RenderDroneQuery,
     proj_q: Query<(&Transform, &Projectile)>,
@@ -138,7 +154,7 @@ fn draw_world_overlays(
     }
 
     // 4. Construction sites (progress & metal bars + grid-matched rectangle outline)
-    for (entity, faction, tf, _br, site) in sites_q.iter() {
+    for (entity, faction, tf, _br, site, _) in sites_q.iter() {
         let pos = tf.translation.truncate();
         if *faction == Faction::Red && !fog.is_visible(Faction::Blue, pos) {
             continue;
@@ -177,6 +193,9 @@ fn draw_world_overlays(
     }
 
     // 5. Completed buildings: type emblems, bars, power deficit, selection radius
+    type LineTrackMap = HashMap<(Faction, u64), Vec<(usize, Vec2, f32)>>;
+    let mut line_tracks: LineTrackMap = HashMap::new();
+    let mut selected_line_id: Option<u64> = None;
     for (
         entity,
         faction,
@@ -189,6 +208,7 @@ fn draw_world_overlays(
         trench,
         prod_paused,
         factory_state,
+        line_tile,
     ) in bldgs_q.iter()
     {
         let pos = tf.translation.truncate();
@@ -199,9 +219,21 @@ fn draw_world_overlays(
         let half = bldg.kind.half_extents(&cfg);
         let r = half.x.min(half.y);
         let selected = control.selected == Some(entity);
+        if let Some(lt) = line_tile {
+            line_tracks
+                .entry((*faction, lt.line_id))
+                .or_default()
+                .push((lt.order, pos, pstatus.efficiency));
+            if selected && *faction == Faction::Blue {
+                selected_line_id = Some(lt.line_id);
+            }
+        }
 
         // Crisp border matching the exact grid footprint occupied by this building
-        if bldg.kind != BuildingKind::Trench {
+        if !matches!(
+            bldg.kind,
+            BuildingKind::Trench | BuildingKind::TransportLine
+        ) {
             gizmos.rect_2d(
                 Isometry2d::from_translation(pos),
                 (half * 2.0 - Vec2::splat(4.0)).max(Vec2::splat(6.0)),
@@ -383,6 +415,19 @@ fn draw_world_overlays(
                     gizmos.rect_2d(iso, Vec2::new(r * 2.05, r * 1.05), faction.accent_color());
                 }
             }
+            BuildingKind::TransportLine => {
+                let col = if pstatus.efficiency > 0.05 {
+                    Color::srgba(0.32, 0.82, 0.98, 0.70)
+                } else {
+                    Color::srgba(0.85, 0.42, 0.22, 0.65)
+                };
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(pos),
+                    Vec2::splat(r * 1.65),
+                    col.with_alpha(0.35),
+                );
+                gizmos.circle_2d(Isometry2d::from_translation(pos), r * 0.20, col);
+            }
         }
 
         // Power shortage outline
@@ -449,6 +494,70 @@ fn draw_world_overlays(
                     Color::srgb(1.0, 0.95, 0.3),
                 );
             }
+        }
+    }
+
+    // 5b. Continuous Transport Line rail overlays (connecting consecutive tiles per line_id)
+    let assigned_blue_lines: HashSet<u64> = drones_q
+        .iter()
+        .filter_map(|(_, f, _, _, _, _, _, _, _, _, _, a, _)| {
+            (*f == Faction::Blue)
+                .then_some(a)
+                .flatten()
+                .map(|x| x.line_id)
+        })
+        .collect();
+    let selected_drone_line_id: Option<u64> = control.selected.and_then(|sel| {
+        drones_q
+            .get(sel)
+            .ok()
+            .and_then(|(_, _, _, _, _, _, _, _, _, _, _, a, _)| a.map(|x| x.line_id))
+    });
+    let max_rail_step = cfg.map.build_grid_size * 1.25;
+    for ((faction, line_id), mut pts) in line_tracks {
+        pts.sort_by_key(|(ord, _, _)| *ord);
+        let eff = pts.iter().map(|(_, _, e)| *e).fold(0.0_f32, f32::max);
+        let is_highlighted = faction == Faction::Blue
+            && (selected_line_id == Some(line_id) || selected_drone_line_id == Some(line_id));
+        let rail_col = if is_highlighted {
+            Color::srgba(1.0, 0.95, 0.32, 0.95)
+        } else if control.assigning_transport.is_some() && faction == Faction::Blue {
+            if assigned_blue_lines.contains(&line_id) {
+                Color::srgba(1.0, 0.32, 0.25, 0.75)
+            } else {
+                Color::srgba(0.35, 0.98, 0.58, 0.95)
+            }
+        } else if eff > 0.05 {
+            Color::srgba(0.35, 0.88, 1.0, 0.85)
+        } else {
+            Color::srgba(0.90, 0.40, 0.20, 0.75)
+        };
+        for pair in pts.windows(2) {
+            let a = pair[0].1;
+            let b = pair[1].1;
+            if a.distance(b) <= max_rail_step {
+                let dir = (b - a).normalize_or_zero();
+                let perp = Vec2::new(-dir.y, dir.x);
+                let rail_off = perp * 4.5;
+                gizmos.line_2d(a + rail_off, b + rail_off, rail_col);
+                gizmos.line_2d(a - rail_off, b - rail_off, rail_col);
+                // Directional chevron pointing Start -> End
+                let mid = (a + b) * 0.5;
+                let tip = mid + dir * 5.0;
+                let back = mid - dir * 3.0;
+                gizmos.line_2d(back + perp * 4.5, tip, rail_col);
+                gizmos.line_2d(back - perp * 4.5, tip, rail_col);
+            }
+        }
+        if let Some(&(_, first, _)) = pts.first() {
+            gizmos.rect_2d(
+                Isometry2d::from_translation(first),
+                Vec2::splat(8.0),
+                rail_col,
+            );
+        }
+        if let Some(&(_, last, _)) = pts.last() {
+            gizmos.circle_2d(Isometry2d::from_translation(last), 6.0, rail_col);
         }
     }
 
@@ -591,26 +700,21 @@ fn draw_world_overlays(
                 Color::srgb(1.0, 0.95, 0.3),
             );
             if let Some(asgn) = assign {
-                let target_pos = bldgs_q
-                    .get(asgn.building)
-                    .ok()
-                    .map(|(_, _, _, btf, br, ..)| (btf.translation.truncate(), br.0))
-                    .or_else(|| {
-                        drones_q
-                            .get(asgn.building)
-                            .ok()
-                            .map(|(_, _, _, htf, hbr, ..)| (htf.translation.truncate(), hbr.0))
+                let nearest_tile = bldgs_q
+                    .iter()
+                    .filter_map(|(_, bf, _, btf, .., lt)| {
+                        (*bf == Faction::Blue && lt.is_some_and(|t| t.line_id == asgn.line_id))
+                            .then_some(btf.translation.truncate())
                     })
-                    .or_else(|| {
-                        sites_q
-                            .get(asgn.building)
-                            .ok()
-                            .map(|(_, _, stf, sbr, _)| (stf.translation.truncate(), sbr.0))
-                    });
-                if let Some((tpos, trad)) = target_pos {
+                    .chain(sites_q.iter().filter_map(|(_, sf, stf, _, _, lt)| {
+                        (*sf == Faction::Blue && lt.is_some_and(|t| t.line_id == asgn.line_id))
+                            .then_some(stf.translation.truncate())
+                    }))
+                    .min_by(|a, b| pos.distance(*a).total_cmp(&pos.distance(*b)));
+                if let Some(tpos) = nearest_tile {
                     let link_col = Color::srgba(0.35, 0.95, 1.0, 0.85);
                     gizmos.line_2d(pos, tpos, link_col);
-                    gizmos.circle_2d(Isometry2d::from_translation(tpos), trad + 8.0, link_col);
+                    gizmos.circle_2d(Isometry2d::from_translation(tpos), 14.0, link_col);
                 }
             }
             if let Some(ma) = miner_assign {
@@ -713,7 +817,7 @@ fn draw_world_overlays(
                         None
                     }
                 }))
-                .chain(sites_q.iter().filter_map(|(_, _, tf, br, s)| {
+                .chain(sites_q.iter().filter_map(|(_, _, tf, br, s, _)| {
                     if s.kind != BuildingKind::Trench {
                         Some((tf.translation.truncate(), br.0))
                     } else {
@@ -739,7 +843,7 @@ fn draw_world_overlays(
                         None
                     }
                 })
-                .chain(sites_q.iter().filter_map(|(_, _, tf, _, s)| {
+                .chain(sites_q.iter().filter_map(|(_, _, tf, _, s, _)| {
                     if s.kind == BuildingKind::Trench {
                         Some(tf.translation.truncate())
                     } else {
@@ -786,6 +890,107 @@ fn draw_world_overlays(
                     gizmos.line_2d(p + Vec2::new(-s, s), p + Vec2::new(s, -s), col);
                 }
             }
+        } else if kind == BuildingKind::TransportLine {
+            let half = kind.half_extents(&cfg);
+            let circle_obstacles: Vec<(Vec2, f32)> =
+                ores_q
+                    .iter()
+                    .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+                    .chain(
+                        scraps_q.iter().map(|(_, tf, _)| {
+                            (tf.translation.truncate(), cfg.map.scrap_heap_radius)
+                        }),
+                    )
+                    .chain(drones_q.iter().filter_map(
+                        |(_, _, _, tf, br, _, _, hs, _, _, _, _, _)| {
+                            hs.filter(|h| h.mode == HubMode::Building)
+                                .map(|_| (tf.translation.truncate(), br.0))
+                        },
+                    ))
+                    .collect();
+            let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
+                .iter()
+                .map(|(_, _, b, tf, ..)| (tf.translation.truncate(), b.kind.half_extents(&cfg)))
+                .chain(sites_q.iter().map(|(_, _, tf, _, s, _)| {
+                    (tf.translation.truncate(), s.kind.half_extents(&cfg))
+                }))
+                .collect();
+            let is_blocked = |cell: (i32, i32)| -> bool {
+                let p = build_grid_to_world(cell.0, cell.1, &cfg);
+                overlaps_box_footprint(
+                    p,
+                    half,
+                    circle_obstacles.iter().copied(),
+                    box_obstacles.iter().copied(),
+                )
+            };
+
+            let cursor_cell = (cgx, cgy);
+            let locked_cells = build_transport_line_cells(&control.transport_line_points, None);
+            let live_cells = if let Some(&last) = control.transport_line_points.last() {
+                compute_transport_line_segment(last, cursor_cell)
+            } else {
+                vec![cursor_cell]
+            };
+
+            // Draw locked tiles + centerline
+            for (idx, &cell) in locked_cells.iter().enumerate() {
+                let p = build_grid_to_world(cell.0, cell.1, &cfg);
+                let col = if is_blocked(cell) {
+                    Color::srgba(1.0, 0.25, 0.22, 0.95)
+                } else {
+                    Color::srgba(0.32, 0.95, 0.85, 0.95)
+                };
+                gizmos.rect_2d(Isometry2d::from_translation(p), Vec2::splat(g - 4.0), col);
+                if idx > 0 {
+                    let prev_p =
+                        build_grid_to_world(locked_cells[idx - 1].0, locked_cells[idx - 1].1, &cfg);
+                    gizmos.line_2d(prev_p, p, col);
+                    let dir = (p - prev_p).normalize_or_zero();
+                    let perp = Vec2::new(-dir.y, dir.x);
+                    let mid = (prev_p + p) * 0.5;
+                    gizmos.line_2d(mid - dir * 3.0 + perp * 4.5, mid + dir * 5.0, col);
+                    gizmos.line_2d(mid - dir * 3.0 - perp * 4.5, mid + dir * 5.0, col);
+                }
+            }
+            if let Some(&term) = control.transport_line_points.last() {
+                let tp = build_grid_to_world(term.0, term.1, &cfg);
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(tp),
+                    g * 0.38,
+                    Color::srgba(1.0, 0.95, 0.35, 0.95),
+                );
+            }
+
+            // Draw live mouse-preview segment from terminus to cursor
+            let mut prev_live = control
+                .transport_line_points
+                .last()
+                .map(|&(x, y)| build_grid_to_world(x, y, &cfg));
+            for cell in live_cells {
+                let p = build_grid_to_world(cell.0, cell.1, &cfg);
+                let blocked = is_blocked(cell);
+                let col = if blocked {
+                    Color::srgba(1.0, 0.25, 0.22, 0.95)
+                } else {
+                    Color::srgba(0.45, 0.95, 0.55, 0.80)
+                };
+                gizmos.rect_2d(Isometry2d::from_translation(p), Vec2::splat(g - 4.0), col);
+                if let Some(pp) = prev_live {
+                    gizmos.line_2d(pp, p, col);
+                    let dir = (p - pp).normalize_or_zero();
+                    let perp = Vec2::new(-dir.y, dir.x);
+                    let mid = (pp + p) * 0.5;
+                    gizmos.line_2d(mid - dir * 3.0 + perp * 4.5, mid + dir * 5.0, col);
+                    gizmos.line_2d(mid - dir * 3.0 - perp * 4.5, mid + dir * 5.0, col);
+                }
+                if blocked {
+                    let s = g * 0.32;
+                    gizmos.line_2d(p + Vec2::new(-s, -s), p + Vec2::new(s, s), col);
+                    gizmos.line_2d(p + Vec2::new(-s, s), p + Vec2::new(s, -s), col);
+                }
+                prev_live = Some(p);
+            }
         } else {
             let stats = kind.stats(&cfg);
             let bpos = snap_building_to_grid(raw_cpos, kind, &cfg);
@@ -808,7 +1013,7 @@ fn draw_world_overlays(
             let box_obstacles = bldgs_q
                 .iter()
                 .map(|(_, _, b, tf, ..)| (tf.translation.truncate(), b.kind.half_extents(&cfg)))
-                .chain(sites_q.iter().map(|(_, _, tf, _, s)| {
+                .chain(sites_q.iter().map(|(_, _, tf, _, s, _)| {
                     (tf.translation.truncate(), s.kind.half_extents(&cfg))
                 }));
             let blocked = overlaps_box_footprint(bpos, half, circle_obstacles, box_obstacles);

@@ -327,6 +327,21 @@ direct_cover_reduction = 0.75
 # Fraction of indirect/explosive damage blocked while entrenched
 indirect_cover_reduction = 0.20
 
+[buildings.transport_line]
+metal_cost = 4.0
+build_time = 0.8
+max_health = 100.0
+storage_capacity = 0.0
+power_draw = 1.5
+grid_w = 1
+grid_h = 1
+radius = 20.0
+vision_radius = 90.0
+service_radius = 0.0
+production_time = 0.0
+# Power/sec delivered by the electrified track to its snapped Transport Drone
+recharge_rate = 25.0
+
 # ==============================================================================
 # Drones (Workers & Combat)
 # ==============================================================================

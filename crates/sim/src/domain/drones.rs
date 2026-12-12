@@ -134,36 +134,11 @@ impl DroneKind {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TransportFocus {
-    Input,
-    Output,
-    Both,
-}
-
-impl TransportFocus {
-    pub fn label(self) -> &'static str {
-        match self {
-            TransportFocus::Input => "Input",
-            TransportFocus::Output => "Output",
-            TransportFocus::Both => "Both",
-        }
-    }
-
-    pub fn includes_input(self) -> bool {
-        matches!(self, TransportFocus::Input | TransportFocus::Both)
-    }
-
-    pub fn includes_output(self) -> bool {
-        matches!(self, TransportFocus::Output | TransportFocus::Both)
-    }
-}
-
-/// Optional manual assignment pinning a Transport Drone exclusively to one building.
-#[derive(Component, Clone, Copy, Debug)]
+/// Manual assignment binding a Transport Drone exclusively to one Transport Line.
+/// Only one Transport Drone may be assigned to a given `line_id` at a time.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransportAssignment {
-    pub building: Entity,
-    pub focus: TransportFocus,
+    pub line_id: u64,
 }
 
 /// Optional manual assignment pinning a Miner Drone to a specific OreDeposit.

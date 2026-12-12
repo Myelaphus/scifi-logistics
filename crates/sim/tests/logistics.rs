@@ -1177,3 +1177,230 @@ fn assigned_miner_advances_to_next_tile_in_same_patch_when_first_tile_depletes()
         "MinerAssignment should auto-advance to tile 2 in the same patch"
     );
 }
+
+#[test]
+fn transport_line_snaps_charges_blocks_pushing_and_delivers_directed_warehouse_to_warehouse() {
+    use sim::logistics::lines::project_onto_line;
+    use sim::map::{
+        build_grid_to_world, build_transport_line_cells, spawn_completed_building,
+        spawn_completed_transport_line_tile, spawn_drone,
+    };
+    use sim::types::{Inventory, Power, PowerStatus, ResourceKind, TransportAssignment};
+
+    let mut app = common::build_sim_app();
+    app.set_error_handler(bevy::ecs::error::panic);
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(50),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let grid = cfg.map.build_grid_size;
+
+    // Build a directed L-shaped 1x1 Transport Line (line_id = 7) far from starting entities:
+    // Start (-10, 12) -> (-5, 12) -> End (-5, 15) (9 tiles total)
+    let waypoints = [(-10, 12), (-5, 12), (-5, 15)];
+    let cells = build_transport_line_cells(&waypoints, None);
+    assert_eq!(cells.len(), 9);
+    let tile_world_pts: Vec<Vec2> = cells
+        .iter()
+        .map(|&(gx, gy)| build_grid_to_world(gx, gy, &cfg))
+        .collect();
+
+    // Source Warehouse (2x2) flush west of start tile (-10, 12)
+    let wh_src_pos = Vec2::new(-11.0 * grid, 13.0 * grid);
+    // Destination Warehouse (2x2) flush north of end tile (-5, 15)
+    let wh_dst_pos = Vec2::new(-5.0 * grid, 17.0 * grid);
+    // PowerPlant (2x2) near ONLY the start end of the line (electrifies whole line via conduction)
+    let plant_pos = Vec2::new(-11.0 * grid, 9.0 * grid);
+
+    let (wh_src, wh_dst, line_tiles, t1, t2, heavy) = {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::PowerPlant,
+            plant_pos,
+        );
+        let wh_src = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            wh_src_pos,
+        );
+        let wh_dst = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            wh_dst_pos,
+        );
+        let mut tiles = Vec::new();
+        for (order, &cell) in cells.iter().enumerate() {
+            tiles.push(spawn_completed_transport_line_tile(
+                &mut commands,
+                &cfg,
+                Faction::Blue,
+                7,
+                order,
+                cell,
+            ));
+        }
+        // Assigned transporter starts on tile 2 with low power (20%)
+        let t1 = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Transport,
+            tile_world_pts[2],
+        );
+        commands
+            .entity(t1)
+            .insert(TransportAssignment { line_id: 7 });
+
+        // Second transporter also attempts to claim the same line_id = 7 -> must be stripped (max 1/line)
+        let t2 = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Transport,
+            tile_world_pts[4] + Vec2::new(0.0, 50.0),
+        );
+        commands
+            .entity(t2)
+            .insert(TransportAssignment { line_id: 7 });
+
+        // Heavy Combat drone colliding right into t1 -> must NOT push t1 off the rail!
+        let heavy = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::HeavyCombat,
+            tile_world_pts[2] + Vec2::new(0.0, 5.0),
+        );
+        (wh_src, wh_dst, tiles, t1, t2, heavy)
+    };
+    app.world_mut().flush();
+
+    // Seed Source Warehouse with Metal + Ore; filter Dest Warehouse to ONLY accept Metal,
+    // and place BatteryPacks in Dest Warehouse (must NEVER move backward to Source!)
+    {
+        let mut src_inv = app.world_mut().get_mut::<Inventory>(wh_src).unwrap();
+        src_inv.add_unfiltered(ResourceKind::Metal, 40.0);
+        src_inv.add_unfiltered(ResourceKind::Ore, 40.0);
+    }
+    {
+        let mut dst_inv = app.world_mut().get_mut::<Inventory>(wh_dst).unwrap();
+        // Accept Metal & BatteryPack (reject Ore), and seed BatteryPacks in Dest Warehouse:
+        // BatteryPacks must NEVER flow backward End -> Start along the directed line!
+        dst_inv.set_allowed_slice(&[ResourceKind::Metal, ResourceKind::BatteryPack]);
+        dst_inv.add_unfiltered(ResourceKind::BatteryPack, 10.0);
+    }
+    // Drain t1's power down to 20% so we can verify the electrified rail charges it without leaving
+    let initial_power = {
+        let mut p = app.world_mut().get_mut::<Power>(t1).unwrap();
+        p.current = p.max * 0.20;
+        p.current
+    };
+
+    // Run 12 seconds of sim (240 ticks @ 50ms) and verify rail locking on EVERY tick
+    for tick in 0..240 {
+        app.update();
+        let pos1 = app
+            .world()
+            .entity(t1)
+            .get::<Transform>()
+            .unwrap()
+            .translation
+            .truncate();
+        let (_, _, dist_from_rail) = project_onto_line(&tile_world_pts, pos1, grid);
+        assert!(
+            dist_from_rail <= 1.0,
+            "Tick {tick}: rail-bound Transport Drone drifted off the line (dist={dist_from_rail:.2}, pos={pos1:?})"
+        );
+        if tick == 0 {
+            let hpos = app
+                .world()
+                .entity(heavy)
+                .get::<Transform>()
+                .unwrap()
+                .translation
+                .truncate();
+            assert!(
+                hpos.distance(pos1) > 10.0,
+                "Heavy drone should be pushed aside by rail-locked Transport Drone"
+            );
+        }
+    }
+
+    // 1. Every tile of the line conducted power cleanly
+    for &te in &line_tiles {
+        let eff = app
+            .world()
+            .entity(te)
+            .get::<PowerStatus>()
+            .unwrap()
+            .efficiency;
+        assert!(
+            eff >= 0.99,
+            "Electrified Transport Line tile should conduct 100% power across the whole line (got {eff:.2})"
+        );
+    }
+
+    // 2. Strict 1-transporter-per-line exclusivity: only one of (t1, t2) kept line_id = 7
+    let assigned_count = [t1, t2]
+        .iter()
+        .filter(|&&e| {
+            app.world()
+                .entity(e)
+                .get::<TransportAssignment>()
+                .is_some_and(|a| a.line_id == 7)
+        })
+        .count();
+    assert_eq!(
+        assigned_count, 1,
+        "Only one Transport Drone may remain assigned to a Transport Line at a time"
+    );
+
+    // 3. Electrified rail charged t1 well above initial 20% while it worked on the line
+    let final_power = app.world().entity(t1).get::<Power>().unwrap().current;
+    assert!(
+        final_power > initial_power + 40.0,
+        "Powered Transport Line should recharge its snapped Transport Drone ({initial_power:.1} -> {final_power:.1})"
+    );
+
+    // 4. Directed Warehouse -> Warehouse flow:
+    //    - Metal moved Source -> Dest (requested/accepted by Dest)
+    //    - Ore stayed in Source (rejected by Dest filter)
+    //    - BatteryPack stayed in Dest (never flows backward End -> Start!)
+    let (src_metal, src_ore, src_bat) = {
+        let inv = app.world().entity(wh_src).get::<Inventory>().unwrap();
+        (
+            inv.amount(ResourceKind::Metal),
+            inv.amount(ResourceKind::Ore),
+            inv.amount(ResourceKind::BatteryPack),
+        )
+    };
+    let (dst_metal, dst_ore, dst_bat) = {
+        let inv = app.world().entity(wh_dst).get::<Inventory>().unwrap();
+        (
+            inv.amount(ResourceKind::Metal),
+            inv.amount(ResourceKind::Ore),
+            inv.amount(ResourceKind::BatteryPack),
+        )
+    };
+    assert!(
+        dst_metal >= 35.0 && src_metal <= 5.0,
+        "Metal should transfer strictly from Start Warehouse to End Warehouse (src={src_metal:.1}, dst={dst_metal:.1})"
+    );
+    assert!(
+        (src_ore - 40.0).abs() < 0.1 && dst_ore < 0.1,
+        "Filtered-out Ore should NOT transfer into Dest Warehouse (src_ore={src_ore:.1}, dst_ore={dst_ore:.1})"
+    );
+    assert!(
+        src_bat < 0.1 && (dst_bat - 10.0).abs() < 0.1,
+        "BatteryPacks in End Warehouse must NOT flow backward to Start Warehouse (src_bat={src_bat:.1}, dst_bat={dst_bat:.1})"
+    );
+}

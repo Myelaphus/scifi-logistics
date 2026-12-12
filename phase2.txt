@@ -40,3 +40,7 @@ haulers can bring enemy disabled drones to recycle plant
     harvesters or soemthing else turns them into scrap
 
 combat front advancement controls
+
+
+be able to rotate building before queuing?
+buildings have 1 tile 'road' perimeter?

@@ -182,12 +182,25 @@ pub fn update_repair_stations(
     }
 }
 
+type FinishedSiteQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Faction,
+        &'static Transform,
+        &'static Health,
+        &'static ConstructionSite,
+        Option<&'static TransportLineTile>,
+    ),
+>;
+
 pub fn complete_finished_constructions(
     mut commands: Commands,
     cfg: Res<GameConfig>,
-    sites_q: Query<(Entity, &Faction, &Transform, &Health, &ConstructionSite)>,
+    sites_q: FinishedSiteQuery,
 ) {
-    for (entity, faction, tf, health, site) in sites_q.iter() {
+    for (entity, faction, tf, health, site, line_tile) in sites_q.iter() {
         if health.is_destroyed() {
             continue;
         }
@@ -197,8 +210,19 @@ pub fn complete_finished_constructions(
             let pos = tf.translation.truncate();
             let kind = site.kind;
             let rot = site.rotation;
+            let tile_copy = line_tile.copied();
             commands.entity(entity).try_despawn();
-            spawn_completed_building_with_rotation(&mut commands, &cfg, *faction, kind, pos, rot);
+            let completed = spawn_completed_building_with_rotation(
+                &mut commands,
+                &cfg,
+                *faction,
+                kind,
+                pos,
+                rot,
+            );
+            if let Some(tile) = tile_copy {
+                commands.entity(completed).try_insert(tile);
+            }
         }
     }
 }

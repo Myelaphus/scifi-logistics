@@ -23,6 +23,34 @@ pub(crate) struct UiWorldState<'w> {
     menu_tracker: ResMut<'w, RightMenuUiTracker>,
 }
 
+type ActionSiteQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Faction,
+        &'static Transform,
+        &'static BodyRadius,
+        &'static ConstructionSite,
+        Option<&'static mut TransportLineTile>,
+    ),
+    Without<Building>,
+>;
+
+type ActionBuildingQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Faction,
+        &'static Transform,
+        &'static BodyRadius,
+        &'static Building,
+        Option<&'static mut TransportLineTile>,
+    ),
+    Without<ConstructionSite>,
+>;
+
 #[derive(SystemParam)]
 pub(crate) struct UiEntityQueries<'w, 's> {
     hubs_q: Query<
@@ -42,18 +70,10 @@ pub(crate) struct UiEntityQueries<'w, 's> {
     park_q: Query<'w, 's, &'static mut ParkingStationState>,
     combat_q: Query<'w, 's, &'static mut CombatUnit>,
     paused_q: Query<'w, 's, &'static mut ProductionPaused>,
-    assign_q: Query<'w, 's, &'static mut TransportAssignment>,
+    assign_q: Query<'w, 's, (Entity, &'static Faction, &'static TransportAssignment)>,
     worker_q: Query<'w, 's, &'static mut WorkerTask>,
-    sites_q: Query<
-        'w,
-        's,
-        (
-            &'static Transform,
-            &'static BodyRadius,
-            &'static ConstructionSite,
-        ),
-    >,
-    bldgs_q: Query<'w, 's, (&'static Transform, &'static BodyRadius, &'static Building)>,
+    sites_q: ActionSiteQuery<'w, 's>,
+    bldgs_q: ActionBuildingQuery<'w, 's>,
 }
 
 pub(crate) fn process_pending_ui_actions(
@@ -85,11 +105,13 @@ pub(crate) fn process_pending_ui_actions(
                 state.control.assigning_transport = None;
                 state.control.assigning_miner = None;
                 state.control.trench_start = None;
+                state.control.transport_line_points.clear();
                 state.control.placing = Some(kind);
             }
             UiAction::CancelPlacement => {
                 state.control.placing = None;
                 state.control.trench_start = None;
+                state.control.transport_line_points.clear();
                 state.control.assigning_transport = None;
                 state.control.assigning_miner = None;
             }
@@ -134,13 +156,13 @@ pub(crate) fn process_pending_ui_actions(
                                 queries
                                     .bldgs_q
                                     .iter()
-                                    .map(|(tf, br, _)| (tf.translation.truncate(), br.0)),
+                                    .map(|(_, _, tf, br, _, _)| (tf.translation.truncate(), br.0)),
                             )
                             .chain(
                                 queries
                                     .sites_q
                                     .iter()
-                                    .map(|(tf, br, _)| (tf.translation.truncate(), br.0)),
+                                    .map(|(_, _, tf, br, _, _)| (tf.translation.truncate(), br.0)),
                             )
                             .chain(other_hubs);
                         let blocked = overlaps_any_obstacle(
@@ -254,16 +276,37 @@ pub(crate) fn process_pending_ui_actions(
             UiAction::StartAssignTransport => {
                 if let Some(sel) = state.control.selected {
                     state.control.placing = None;
+                    state.control.trench_start = None;
+                    state.control.transport_line_points.clear();
                     state.control.assigning_miner = None;
                     state.control.assigning_transport = Some(sel);
                 }
             }
-            UiAction::SetTransportFocus(focus) => {
+            UiAction::ClearTransportAssignment => {
                 if let Some(sel) = state.control.selected {
-                    if let Ok(mut a) = queries.assign_q.get_mut(sel) {
-                        a.focus = focus;
+                    if let Ok(mut wt) = queries.worker_q.get_mut(sel) {
+                        commands.entity(sel).try_remove::<TransportAssignment>();
+                        if matches!(
+                            wt.state,
+                            WorkerBehavior::TransportPickup { .. }
+                                | WorkerBehavior::TransportDeliver { .. }
+                        ) {
+                            wt.state = WorkerBehavior::Idle;
+                        }
                     }
-                    if let Ok(mut wt) = queries.worker_q.get_mut(sel)
+                    state.control.assigning_transport = None;
+                }
+            }
+            UiAction::UnassignTransportLine(line_id) => {
+                let assigned_drones: Vec<Entity> = queries
+                    .assign_q
+                    .iter()
+                    .filter(|(_, f, a)| **f == Faction::Blue && a.line_id == line_id)
+                    .map(|(e, _, _)| e)
+                    .collect();
+                for de in assigned_drones {
+                    commands.entity(de).try_remove::<TransportAssignment>();
+                    if let Ok(mut wt) = queries.worker_q.get_mut(de)
                         && matches!(
                             wt.state,
                             WorkerBehavior::TransportPickup { .. }
@@ -274,17 +317,82 @@ pub(crate) fn process_pending_ui_actions(
                     }
                 }
             }
-            UiAction::ClearTransportAssignment => {
-                if let Some(sel) = state.control.selected {
-                    if queries.worker_q.get(sel).is_ok() {
-                        commands.entity(sel).try_remove::<TransportAssignment>();
+            UiAction::ReverseTransportLine(line_id) => {
+                let mut max_order = 0usize;
+                let mut found = false;
+                for (_, f, _, _, _, tile) in queries.bldgs_q.iter() {
+                    if *f == Faction::Blue
+                        && let Some(t) = tile
+                        && t.line_id == line_id
+                    {
+                        max_order = max_order.max(t.order);
+                        found = true;
                     }
-                    state.control.assigning_transport = None;
+                }
+                for (_, f, _, _, _, tile) in queries.sites_q.iter() {
+                    if *f == Faction::Blue
+                        && let Some(t) = tile
+                        && t.line_id == line_id
+                    {
+                        max_order = max_order.max(t.order);
+                        found = true;
+                    }
+                }
+                if found {
+                    for (_, f, _, _, _, tile) in queries.bldgs_q.iter_mut() {
+                        if *f == Faction::Blue
+                            && let Some(mut t) = tile
+                            && t.line_id == line_id
+                        {
+                            t.order = max_order.saturating_sub(t.order);
+                        }
+                    }
+                    for (_, f, _, _, _, tile) in queries.sites_q.iter_mut() {
+                        if *f == Faction::Blue
+                            && let Some(mut t) = tile
+                            && t.line_id == line_id
+                        {
+                            t.order = max_order.saturating_sub(t.order);
+                        }
+                    }
+                    let assigned_drones: Vec<Entity> = queries
+                        .assign_q
+                        .iter()
+                        .filter(|(_, f, a)| **f == Faction::Blue && a.line_id == line_id)
+                        .map(|(e, _, _)| e)
+                        .collect();
+                    for de in assigned_drones {
+                        if let Ok(mut wt) = queries.worker_q.get_mut(de)
+                            && matches!(wt.state, WorkerBehavior::TransportPickup { .. })
+                        {
+                            wt.state = WorkerBehavior::Idle;
+                        }
+                    }
+                }
+            }
+            UiAction::DemolishTransportLine(line_id) => {
+                for (be, f, _, _, _, tile) in queries.bldgs_q.iter() {
+                    if *f == Faction::Blue && tile.is_some_and(|t| t.line_id == line_id) {
+                        commands.entity(be).try_insert(DemolitionOrder {
+                            progress: 0.0,
+                            duration: state.cfg.health.demolition_time,
+                        });
+                    }
+                }
+                for (se, f, _, _, _, tile) in queries.sites_q.iter() {
+                    if *f == Faction::Blue && tile.is_some_and(|t| t.line_id == line_id) {
+                        commands.entity(se).try_despawn();
+                        if state.control.selected == Some(se) {
+                            state.control.selected = None;
+                        }
+                    }
                 }
             }
             UiAction::StartAssignMiner => {
                 if let Some(sel) = state.control.selected {
                     state.control.placing = None;
+                    state.control.trench_start = None;
+                    state.control.transport_line_points.clear();
                     state.control.assigning_transport = None;
                     state.control.assigning_miner = Some(sel);
                 }

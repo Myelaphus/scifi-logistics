@@ -2,6 +2,7 @@ use bevy::prelude::*;
 use std::collections::HashSet;
 
 use crate::config::{DroneStats, GameConfig};
+use crate::logistics::lines::{TransportLineSnap, move_along_line};
 use crate::logistics::snapshot::{DeferredEffect, WorldSnapshot};
 use crate::nav::{NavGrid, NavPath, steer_with_nav};
 use crate::types::*;
@@ -27,6 +28,7 @@ pub type SiteQuery<'w, 's> = Query<
         &'static Transform,
         &'static BodyRadius,
         &'static mut ConstructionSite,
+        Option<&'static TransportLineTile>,
     ),
     Without<Drone>,
 >;
@@ -46,6 +48,7 @@ pub type BuildingQuery<'w, 's> = Query<
         Option<&'static mut ParkingStationState>,
         Option<&'static ProductionPaused>,
         Option<&'static FactoryState>,
+        Option<&'static TransportLineTile>,
     ),
     Without<Drone>,
 >;
@@ -115,6 +118,7 @@ pub struct WorkerExecCtx<'a> {
     pub cfg: &'a GameConfig,
     pub nav: &'a NavGrid,
     pub snap: &'a WorldSnapshot,
+    pub assigned_line: Option<&'a TransportLineSnap>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -146,7 +150,7 @@ fn take_from_source(
     bldgs_q: &mut BuildingQuery,
     hubs_q: &mut HubQuery,
 ) -> f32 {
-    if let Ok((_, _, _, _, _, _, _, mut inv, _, _, _, _)) = bldgs_q.get_mut(entity) {
+    if let Ok((_, _, _, _, _, _, _, mut inv, _, _, _, _, _)) = bldgs_q.get_mut(entity) {
         return inv.take(kind, amount);
     }
     if let Ok((_, _, _, _, _, mut inv)) = hubs_q.get_mut(entity) {
@@ -209,7 +213,7 @@ pub fn execute_worker_behavior(
             }
         }
         WorkerBehavior::BuildingSite(site_e) => {
-            if let Ok((_, _, stf, _sbr, mut site)) = sites_q.get_mut(site_e) {
+            if let Ok((_, _, stf, _sbr, mut site, _)) = sites_q.get_mut(site_e) {
                 let spos = stf.translation.truncate();
                 let shalf = site.kind.half_extents(ctx.cfg);
                 if box_signed_distance(*pos, spos, shalf) > ctx.stats.body_radius + 18.0 {
@@ -481,7 +485,7 @@ fn exec_raw_deposit(
 ) {
     if inv.amount(res) <= 0.05 {
         task.state = WorkerBehavior::Idle;
-    } else if let Ok((_, _, dest_bldg, dtf, _, _, _, mut dinv, _, _, _, _)) =
+    } else if let Ok((_, _, dest_bldg, dtf, _, _, _, mut dinv, _, _, _, _, _)) =
         bldgs_q.get_mut(dest_e)
     {
         let dpos = dtf.translation.truncate();
@@ -535,26 +539,51 @@ fn exec_transport_pickup(
         task.state = WorkerBehavior::Idle;
         return;
     }
-    let Some((spos, shalf, is_box)) = ctx.snap.source_pos_and_shape(source) else {
-        task.state = WorkerBehavior::Idle;
-        return;
-    };
-    if !in_source_reach(*pos, spos, shalf, is_box, ctx.stats.body_radius) {
-        *pos = move_toward(
-            ctx.nav,
-            nav_path,
-            *pos,
-            spos,
-            ctx.speed,
-            ctx.dt,
-            ctx.cfg,
-            ctx.stats.body_radius,
-        );
-        moved.moved = true;
-        return;
+    if let Some(line) = ctx.assigned_line {
+        let Some((dock_idx, dock_pos)) = line.dock_pos(source) else {
+            task.state = WorkerBehavior::Idle;
+            return;
+        };
+        if !line.is_downstream(source, dest) {
+            task.state = WorkerBehavior::Idle;
+            return;
+        }
+        if pos.distance(dock_pos) > 6.0 {
+            let (next_pos, did_move) = move_along_line(
+                &line.tiles,
+                *pos,
+                dock_idx,
+                ctx.speed,
+                ctx.dt,
+                ctx.cfg.map.build_grid_size,
+            );
+            *pos = next_pos;
+            moved.moved = did_move;
+            return;
+        }
+        *pos = dock_pos;
+    } else {
+        let Some((spos, shalf, is_box)) = ctx.snap.source_pos_and_shape(source) else {
+            task.state = WorkerBehavior::Idle;
+            return;
+        };
+        if !in_source_reach(*pos, spos, shalf, is_box, ctx.stats.body_radius) {
+            *pos = move_toward(
+                ctx.nav,
+                nav_path,
+                *pos,
+                spos,
+                ctx.speed,
+                ctx.dt,
+                ctx.cfg,
+                ctx.stats.body_radius,
+            );
+            moved.moved = true;
+            return;
+        }
     }
 
-    let dest_live_space = if let Ok((_, _, dbldg, _, _, _, _, dinv, _, _, _, dfac)) =
+    let dest_live_space = if let Ok((_, _, dbldg, _, _, _, _, dinv, _, _, _, dfac, _)) =
         bldgs_q.get(dest)
     {
         let rejected_storage = matches!(
@@ -572,7 +601,7 @@ fn exec_transport_pickup(
         }
     } else if let Ok((_, _, _, _, _, hinv)) = hubs_q.get(dest) {
         hinv.free_space_for(resource)
-    } else if let Ok((_, _, _, _, site)) = sites_q.get(dest) {
+    } else if let Ok((_, _, _, _, site, _)) = sites_q.get(dest) {
         if resource == ResourceKind::Metal {
             (site.metal_required - site.metal_delivered - inv.amount(ResourceKind::Metal)).max(0.0)
         } else {
@@ -633,7 +662,29 @@ fn exec_transport_deliver(
     let carry = inv.amount(resource);
     if carry <= 0.001 {
         task.state = WorkerBehavior::Idle;
-    } else if let Ok((_, _, bldg, dtf, _, _, _, mut dinv, _, _, _, dfac)) = bldgs_q.get_mut(dest) {
+        return;
+    }
+    if let Some(line) = ctx.assigned_line {
+        let Some((dock_idx, dock_pos)) = line.dock_pos(dest) else {
+            task.state = WorkerBehavior::Idle;
+            return;
+        };
+        if pos.distance(dock_pos) > 6.0 {
+            let (next_pos, did_move) = move_along_line(
+                &line.tiles,
+                *pos,
+                dock_idx,
+                ctx.speed,
+                ctx.dt,
+                ctx.cfg.map.build_grid_size,
+            );
+            *pos = next_pos;
+            moved.moved = did_move;
+            return;
+        }
+        *pos = dock_pos;
+    }
+    if let Ok((_, _, bldg, dtf, _, _, _, mut dinv, _, _, _, dfac, _)) = bldgs_q.get_mut(dest) {
         if bldg.kind == BuildingKind::Factory
             && !dfac
                 .and_then(|f| f.effective_recipe())
@@ -644,7 +695,9 @@ fn exec_transport_deliver(
         }
         let dpos = dtf.translation.truncate();
         let dhalf = bldg.kind.half_extents(ctx.cfg);
-        if box_signed_distance(*pos, dpos, dhalf) > ctx.stats.body_radius + 18.0 {
+        if ctx.assigned_line.is_none()
+            && box_signed_distance(*pos, dpos, dhalf) > ctx.stats.body_radius + 18.0
+        {
             *pos = move_toward(
                 ctx.nav,
                 nav_path,
@@ -674,7 +727,7 @@ fn exec_transport_deliver(
     } else if let Ok((_, _, htf, _, _, mut hinv)) = hubs_q.get_mut(dest) {
         let dpos = htf.translation.truncate();
         let hrad = ctx.cfg.drones.hub.body_radius;
-        if pos.distance(dpos) > hrad + ctx.stats.body_radius + 16.0 {
+        if ctx.assigned_line.is_none() && pos.distance(dpos) > hrad + ctx.stats.body_radius + 16.0 {
             *pos = move_toward(
                 ctx.nav,
                 nav_path,
@@ -694,7 +747,7 @@ fn exec_transport_deliver(
                 task.state = WorkerBehavior::Idle;
             }
         }
-    } else if let Ok((_, _, stf, _, mut site)) = sites_q.get_mut(dest) {
+    } else if let Ok((_, _, stf, _, mut site, _)) = sites_q.get_mut(dest) {
         if resource != ResourceKind::Metal {
             task.state = WorkerBehavior::Idle;
             return;
@@ -706,7 +759,9 @@ fn exec_transport_deliver(
         }
         let dpos = stf.translation.truncate();
         let dhalf = site.kind.half_extents(ctx.cfg);
-        if box_signed_distance(*pos, dpos, dhalf) > ctx.stats.body_radius + 18.0 {
+        if ctx.assigned_line.is_none()
+            && box_signed_distance(*pos, dpos, dhalf) > ctx.stats.body_radius + 18.0
+        {
             *pos = move_toward(
                 ctx.nav,
                 nav_path,
@@ -722,7 +777,7 @@ fn exec_transport_deliver(
             let step = carry.min(need).min(ctx.xfer_budget);
             let delivered = inv.take(ResourceKind::Metal, step);
             site.metal_delivered += delivered;
-            if inv.amount(ResourceKind::Metal) <= 0.001
+            if inv.amount(resource) <= 0.001
                 || (site.metal_required - site.metal_delivered) <= 0.001
                 || delivered <= 0.001
             {
@@ -1241,7 +1296,7 @@ pub fn apply_deferred_effects(
                 }
             }
             DeferredEffect::RepairBuilding { target, amount } => {
-                if let Ok((_, _, _, _, _, mut h, _, _, _, _, _, _)) = bldgs_q.get_mut(target) {
+                if let Ok((_, _, _, _, _, mut h, _, _, _, _, _, _, _)) = bldgs_q.get_mut(target) {
                     h.current = (h.current + amount).min(h.max);
                 }
             }
@@ -1259,14 +1314,16 @@ pub fn apply_deferred_effects(
                 }
             }
             DeferredEffect::ParkAt { station, worker } => {
-                if let Ok((_, _, _, _, _, _, _, _, _, Some(mut p), _, _)) = bldgs_q.get_mut(station)
+                if let Ok((_, _, _, _, _, _, _, _, _, Some(mut p), _, _, _)) =
+                    bldgs_q.get_mut(station)
                     && !p.parked.contains(&worker)
                 {
                     p.parked.push(worker);
                 }
             }
             DeferredEffect::UnparkFrom { station, worker } => {
-                if let Ok((_, _, _, _, _, _, _, _, _, Some(mut p), _, _)) = bldgs_q.get_mut(station)
+                if let Ok((_, _, _, _, _, _, _, _, _, Some(mut p), _, _, _)) =
+                    bldgs_q.get_mut(station)
                 {
                     p.parked.retain(|&e| e != worker);
                 }
@@ -1303,7 +1360,7 @@ pub fn apply_deferred_effects(
                     continue;
                 }
                 let mut finished_refund: Option<f32> = None;
-                if let Ok((_, _, bldg, _, _, h, _, _, Some(mut demo), _, _, _)) =
+                if let Ok((_, _, bldg, _, _, h, _, _, Some(mut demo), _, _, _, _)) =
                     bldgs_q.get_mut(building)
                 {
                     if h.is_destroyed() {
@@ -1319,7 +1376,7 @@ pub fn apply_deferred_effects(
                     demolished_buildings.insert(building);
                     commands.entity(building).try_despawn();
                     let mut rem = refund;
-                    for (be, bf, bb, _, _, bh, _, mut binv, _, _, _, _) in bldgs_q.iter_mut() {
+                    for (be, bf, bb, _, _, bh, _, mut binv, _, _, _, _, _) in bldgs_q.iter_mut() {
                         if be != building
                             && !bh.is_destroyed()
                             && !demolished_buildings.contains(&be)

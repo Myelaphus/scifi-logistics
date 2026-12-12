@@ -394,7 +394,7 @@ pub(crate) fn update_top_hud_text(
     };
     let fog_tag = if fog.debug_reveal_all { "LIFTED" } else { "ON" };
     let place_tag = if control.assigning_transport.is_some() {
-        " | ASSIGN TRANSPORT: Click a friendly building (Esc/RMB cancel)".to_string()
+        " | ASSIGN TRANSPORT: Click an unassigned Transport Line (Esc/RMB cancel)".to_string()
     } else if control.assigning_miner.is_some() {
         " | ASSIGN GATHERER: Click a revealed Resource Node (Esc/RMB cancel)".to_string()
     } else if control.placing == Some(BuildingKind::Trench) {
@@ -402,6 +402,13 @@ pub(crate) fn update_top_hud_text(
             " | TRENCH: Move to extend, LMB finalize, RMB cancel".to_string()
         } else {
             " | TRENCH: LMB start, RMB/Esc cancel".to_string()
+        }
+    } else if control.placing == Some(BuildingKind::TransportLine) {
+        if control.transport_line_points.is_empty() {
+            " | TRANSPORT LINE: LMB start, RMB/Esc cancel".to_string()
+        } else {
+            " | TRANSPORT LINE: LMB lock waypoint, LMB terminus or Enter to build, RMB cancel"
+                .to_string()
         }
     } else {
         control

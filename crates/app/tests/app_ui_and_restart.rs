@@ -566,3 +566,199 @@ fn bottom_taskbar_opens_right_side_buildings_and_army_menus() {
         .display;
     assert_eq!(panel_display_after, Display::None);
 }
+
+#[test]
+fn transport_line_multi_waypoint_drawing_cancel_and_exclusive_assignment() {
+    use sim::map::{build_grid_to_world, spawn_drone};
+    use sim::types::{ConstructionSite, TransportAssignment, TransportLineTile};
+
+    let mut app = build_app_headless();
+    app.update();
+    let cfg = app.world().resource::<GameConfig>().clone();
+
+    let click_world = |app: &mut App, cell: (i32, i32), button: MouseButton| {
+        let pos = build_grid_to_world(cell.0, cell.1, &cfg);
+        {
+            let mut ctrl = app.world_mut().resource_mut::<PlayerControl>();
+            ctrl.pointer_over_ui = false;
+            ctrl.cursor_world = Some(pos);
+        }
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(button);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear_just_pressed(button);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(button);
+    };
+
+    // 1. Start drawing a multi-waypoint Transport Line, then right-click -> cancels build completely
+    app.world_mut().resource_mut::<PlayerControl>().placing = Some(BuildingKind::TransportLine);
+    click_world(&mut app, (-10, 10), MouseButton::Left); // start
+    click_world(&mut app, (-7, 10), MouseButton::Left); // lock corner 1
+    assert_eq!(
+        app.world()
+            .resource::<PlayerControl>()
+            .transport_line_points,
+        vec![(-10, 10), (-7, 10)]
+    );
+    click_world(&mut app, (-7, 12), MouseButton::Right); // cancel at any point
+    assert_eq!(app.world().resource::<PlayerControl>().placing, None);
+    assert!(
+        app.world()
+            .resource::<PlayerControl>()
+            .transport_line_points
+            .is_empty()
+    );
+    let sites_after_cancel = app
+        .world_mut()
+        .query::<&ConstructionSite>()
+        .iter(app.world())
+        .filter(|s| s.kind == BuildingKind::TransportLine)
+        .count();
+    assert_eq!(sites_after_cancel, 0);
+
+    // 2. Draw L-shaped path (-10,10) -> (-8,10) -> (-8,12) and left-click terminus (-8,12) to queue
+    app.world_mut().resource_mut::<PlayerControl>().placing = Some(BuildingKind::TransportLine);
+    click_world(&mut app, (-10, 10), MouseButton::Left);
+    click_world(&mut app, (-8, 10), MouseButton::Left);
+    click_world(&mut app, (-8, 12), MouseButton::Left);
+    click_world(&mut app, (-8, 12), MouseButton::Left); // click terminus -> queues line #1!
+    assert_eq!(app.world().resource::<PlayerControl>().placing, None);
+
+    let line1_sites: Vec<(u64, usize)> = app
+        .world_mut()
+        .query::<(&ConstructionSite, &TransportLineTile)>()
+        .iter(app.world())
+        .filter(|(s, _)| s.kind == BuildingKind::TransportLine)
+        .map(|(_, t)| (t.line_id, t.order))
+        .collect();
+    assert_eq!(line1_sites.len(), 5, "L-path should queue 5 1x1 tiles");
+    assert!(line1_sites.iter().all(|&(lid, _)| lid == 1));
+
+    // 3. Draw a second line (-5,10) -> (-5,12) and press Enter to queue line #2
+    app.world_mut().resource_mut::<PlayerControl>().placing = Some(BuildingKind::TransportLine);
+    click_world(&mut app, (-5, 10), MouseButton::Left);
+    click_world(&mut app, (-5, 12), MouseButton::Left);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Enter);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .clear_just_pressed(KeyCode::Enter);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .release(KeyCode::Enter);
+
+    let line2_count = app
+        .world_mut()
+        .query::<&TransportLineTile>()
+        .iter(app.world())
+        .filter(|t| t.line_id == 2)
+        .count();
+    assert_eq!(line2_count, 3, "Enter should queue 3 tiles for line #2");
+
+    // 4. Assign Transporter 1 to line #1 -> succeeds; Transporter 2 clicking same line #1 -> blocked (max 1/line)
+    let (d1, d2) = {
+        let mut commands = app.world_mut().commands();
+        let d1 = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Transport,
+            build_grid_to_world(-11, 10, &cfg),
+        );
+        let d2 = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Transport,
+            build_grid_to_world(-11, 11, &cfg),
+        );
+        (d1, d2)
+    };
+    app.world_mut().flush();
+
+    app.world_mut()
+        .resource_mut::<PlayerControl>()
+        .assigning_transport = Some(d1);
+    click_world(&mut app, (-10, 10), MouseButton::Left);
+    assert_eq!(
+        app.world().entity(d1).get::<TransportAssignment>(),
+        Some(&TransportAssignment { line_id: 1 })
+    );
+    assert_eq!(
+        app.world().resource::<PlayerControl>().assigning_transport,
+        None
+    );
+
+    // Attempt to assign d2 to already-occupied line #1 -> rejected!
+    app.world_mut()
+        .resource_mut::<PlayerControl>()
+        .assigning_transport = Some(d2);
+    click_world(&mut app, (-10, 10), MouseButton::Left);
+    assert_eq!(
+        app.world().entity(d2).get::<TransportAssignment>(),
+        None,
+        "Second Transport Drone must not be assigned to an already-occupied Transport Line"
+    );
+
+    // Assigning d2 to unoccupied line #2 succeeds!
+    click_world(&mut app, (-5, 10), MouseButton::Left);
+    assert_eq!(
+        app.world().entity(d2).get::<TransportAssignment>(),
+        Some(&TransportAssignment { line_id: 2 })
+    );
+
+    // 5. Clicking a Transporter sitting directly on top of a completed Transport Line tile
+    //    must select the Transporter (not the underlying rail tile), while clicking an empty
+    //    tile selects the Transport Line tile.
+    let (completed_tile, empty_tile) = {
+        let mut commands = app.world_mut().commands();
+        let t_a = sim::map::spawn_completed_transport_line_tile(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            9,
+            0,
+            (2, 10),
+        );
+        let t_b = sim::map::spawn_completed_transport_line_tile(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            9,
+            1,
+            (3, 10),
+        );
+        (t_a, t_b)
+    };
+    app.world_mut().flush();
+    let tile_a_pos = build_grid_to_world(2, 10, &cfg);
+    app.world_mut()
+        .get_mut::<Transform>(d1)
+        .unwrap()
+        .translation = tile_a_pos.extend(2.0);
+    app.world_mut().resource_mut::<PlayerControl>().selected = None;
+
+    // Click right on tile (2, 10) where d1 is sitting -> selects d1!
+    click_world(&mut app, (2, 10), MouseButton::Left);
+    assert_eq!(
+        app.world().resource::<PlayerControl>().selected,
+        Some(d1),
+        "Clicking a Transporter sitting on a Transport Line must select the Transporter"
+    );
+
+    // Click on empty tile (3, 10) -> selects the Transport Line tile!
+    click_world(&mut app, (3, 10), MouseButton::Left);
+    assert_eq!(
+        app.world().resource::<PlayerControl>().selected,
+        Some(empty_tile),
+        "Clicking an unoccupied Transport Line tile should select the Transport Line"
+    );
+    let _ = completed_tile;
+}

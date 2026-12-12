@@ -1,5 +1,6 @@
 pub mod dispatch;
 pub mod exec;
+pub mod lines;
 pub mod snapshot;
 pub mod transport;
 
@@ -19,6 +20,9 @@ use crate::logistics::dispatch::{
 use crate::logistics::exec::{
     BuildingQuery, CombatQuery, HubQuery, OreQuery, ScrapQuery, SiteQuery, WorkerExecCtx,
     WorkerQuery, apply_deferred_effects, execute_worker_behavior, move_toward,
+};
+use crate::logistics::lines::{
+    build_transport_line_snaps, pick_line_transport_job, project_onto_line,
 };
 use crate::logistics::snapshot::{
     BuildingSnap, ClaimSets, DeferredEffect, HubSnap, OreSnap, ScrapSnap, SiteSnap, UnitSnap,
@@ -114,6 +118,7 @@ fn run_worker_logistics(
 
     let mut effects: Vec<DeferredEffect> = Vec::new();
     let mut picked_up_this_tick: HashSet<Entity> = HashSet::new();
+    let mut claimed_lines: HashSet<(Faction, u64)> = HashSet::new();
 
     // 2. Step each worker drone
     for (
@@ -168,7 +173,44 @@ fn run_worker_logistics(
                 1.0
             };
 
-        // Dynamic return-to-base power threshold
+        // Validate Transport Line assignment (max 1 transporter per line; clear if line is completely gone)
+        let mut active_line_id: Option<u64> = None;
+        let mut waiting_for_line_build = false;
+        if kind == DroneKind::Transport
+            && let Some(asgn) = transport_assign
+        {
+            let key = (faction, asgn.line_id);
+            let line_exists = snap.lines.contains_key(&key);
+            let line_pending = snap.pending_line_ids.contains(&key);
+            if (!line_exists && !line_pending) || !claimed_lines.insert(key) {
+                commands
+                    .entity(w_entity)
+                    .try_remove::<TransportAssignment>();
+            } else if line_exists {
+                active_line_id = Some(asgn.line_id);
+            } else {
+                waiting_for_line_build = true;
+            }
+        }
+
+        // Handle rail-bound Transport Drone snapping & electrified-rail charging suppression
+        let mut snapped_to_line = false;
+        let mut on_powered_line = false;
+        if let Some(lid) = active_line_id
+            && let Some(line) = snap.lines.get(&(faction, lid))
+        {
+            let (proj_pt, _, dist) = project_onto_line(&line.tiles, pos, cfg.map.build_grid_size);
+            if dist <= 14.0 {
+                pos = proj_pt;
+                snapped_to_line = true;
+                on_powered_line = line.power_eff > 0.05;
+                if matches!(task.state, WorkerBehavior::SeekingRecharge(_)) && on_powered_line {
+                    task.state = WorkerBehavior::Idle;
+                }
+            }
+        }
+
+        // Dynamic return-to-base power threshold (suppressed while snapped to an electrified rail)
         let base_thresh = if matches!(kind, DroneKind::Recharge | DroneKind::Repair) {
             cfg.power
                 .worker_recharge_threshold
@@ -193,7 +235,8 @@ fn run_worker_logistics(
                     * cfg.power.return_power_safety_margin
             })
             .unwrap_or(0.0);
-        let needs_recharge = power.current <= (power.max * base_thresh).max(return_cost);
+        let needs_recharge =
+            !on_powered_line && power.current <= (power.max * base_thresh).max(return_cost);
 
         if needs_recharge
             && !matches!(
@@ -264,27 +307,76 @@ fn run_worker_logistics(
             }
         }
 
+        // Wait calmly if assigned to a Transport Line whose tiles are still under construction
+        if waiting_for_line_build {
+            if !matches!(task.state, WorkerBehavior::Idle) {
+                task.state = WorkerBehavior::Idle;
+            }
+            tf.translation.x = pos.x;
+            tf.translation.y = pos.y;
+            continue;
+        }
+
+        // Approach & snap to assigned Transport Line before taking/executing rail deliveries
+        if let Some(lid) = active_line_id
+            && !snapped_to_line
+            && let Some(line) = snap.lines.get(&(faction, lid))
+        {
+            if let Some(st) = task.parked_at.take() {
+                effects.push(DeferredEffect::UnparkFrom {
+                    station: st,
+                    worker: w_entity,
+                });
+            }
+            if !matches!(task.state, WorkerBehavior::Idle) {
+                task.state = WorkerBehavior::Idle;
+            }
+            let (proj_pt, _, _) = project_onto_line(&line.tiles, pos, cfg.map.build_grid_size);
+            pos = move_toward(
+                &nav,
+                &mut nav_path,
+                pos,
+                proj_pt,
+                speed,
+                dt,
+                &cfg,
+                stats.body_radius,
+            );
+            moved.moved = true;
+            if pos.distance(proj_pt) <= 14.0 {
+                pos = proj_pt;
+            }
+            tf.translation.x = pos.x;
+            tf.translation.y = pos.y;
+            continue;
+        }
+
         // Job dispatch for idle / parked workers
         if matches!(
             task.state,
             WorkerBehavior::Idle | WorkerBehavior::Parked(_) | WorkerBehavior::MovingToPark(_)
         ) {
-            let new_job = dispatch_job_for_worker(
-                &mut commands,
-                w_entity,
-                faction,
-                kind,
-                pos,
-                speed,
-                stats.move_power_drain,
-                &power,
-                &inv,
-                transport_assign.copied(),
-                miner_assign.copied(),
-                &cfg,
-                &fog,
-                &mut snap,
-            );
+            let new_job = if let Some(lid) = active_line_id {
+                snap.lines
+                    .get(&(faction, lid))
+                    .and_then(|line| pick_line_transport_job(faction, pos, &inv, line, &snap, &cfg))
+            } else {
+                dispatch_job_for_worker(
+                    &mut commands,
+                    w_entity,
+                    faction,
+                    kind,
+                    pos,
+                    speed,
+                    stats.move_power_drain,
+                    &power,
+                    &inv,
+                    miner_assign.copied(),
+                    &cfg,
+                    &fog,
+                    &mut snap,
+                )
+            };
             if let Some(job) = new_job {
                 if let Some(st) = task.parked_at.take() {
                     effects.push(DeferredEffect::UnparkFrom {
@@ -294,6 +386,11 @@ fn run_worker_logistics(
                 }
                 snap.record_new_booking(&job, &inv);
                 task.state = job;
+            } else if active_line_id.is_some() {
+                // Stay snapped on the Transport Line when idle (never wander off to park)
+                tf.translation.x = pos.x;
+                tf.translation.y = pos.y;
+                continue;
             } else {
                 step_idle_parking(
                     w_entity,
@@ -318,6 +415,7 @@ fn run_worker_logistics(
         }
 
         // Execute active behavior
+        let assigned_line = active_line_id.and_then(|lid| snap.lines.get(&(faction, lid)));
         let ctx = WorkerExecCtx {
             entity: w_entity,
             faction,
@@ -329,6 +427,7 @@ fn run_worker_logistics(
             cfg: &cfg,
             nav: &nav,
             snap: &snap,
+            assigned_line,
         };
         execute_worker_behavior(
             &ctx,
@@ -376,9 +475,23 @@ fn capture_world_snapshot(
     workers_q: &WorkerQuery,
 ) -> WorldSnapshot {
     let mut bldgs: Vec<BuildingSnap> = Vec::new();
-    for (e, f, b, tf, br, h, ps, inv, demo, park, paused, factory_state) in bldgs_q.iter_mut() {
+    let mut raw_line_tiles: Vec<(Faction, u64, usize, Vec2, f32)> = Vec::new();
+    for (e, f, b, tf, br, h, ps, inv, demo, park, paused, factory_state, line_tile) in
+        bldgs_q.iter_mut()
+    {
         if h.is_destroyed() {
             continue;
+        }
+        if b.kind == BuildingKind::TransportLine
+            && let Some(tile) = line_tile
+        {
+            raw_line_tiles.push((
+                *f,
+                tile.line_id,
+                tile.order,
+                tf.translation.truncate(),
+                ps.efficiency,
+            ));
         }
         let stats = b.kind.stats(cfg);
         let (parking_free, parking_allowed) = if let Some(mut p) = park {
@@ -429,15 +542,25 @@ fn capture_world_snapshot(
         }
     }
 
+    let mut pending_line_ids: HashSet<(Faction, u64)> = HashSet::new();
     let mut sites: Vec<SiteSnap> = sites_q
         .iter()
-        .map(|(e, f, tf, _br, site)| SiteSnap {
-            entity: e,
-            faction: *f,
-            pos: tf.translation.truncate(),
-            queue_order: site.queue_order,
-            metal_needed: (site.metal_required - site.metal_delivered).max(0.0),
-            metal_incoming: 0.0,
+        .map(|(e, f, tf, _br, site, line_tile)| {
+            if site.kind == BuildingKind::TransportLine
+                && let Some(tile) = line_tile
+            {
+                pending_line_ids.insert((*f, tile.line_id));
+            }
+            SiteSnap {
+                entity: e,
+                faction: *f,
+                kind: site.kind,
+                pos: tf.translation.truncate(),
+                half_extents: site.kind.half_extents(cfg),
+                queue_order: site.queue_order,
+                metal_needed: (site.metal_required - site.metal_delivered).max(0.0),
+                metal_incoming: 0.0,
+            }
         })
         .collect();
     sites.sort_by_key(|s| s.queue_order);
@@ -564,10 +687,14 @@ fn capture_world_snapshot(
         &in_flight_from_src,
     );
 
+    let lines = build_transport_line_snaps(&raw_line_tiles, &bldgs, &hubs, &sites, cfg);
+
     WorldSnapshot {
         bldgs,
         hubs,
         sites,
+        lines,
+        pending_line_ids,
         ores,
         scraps,
         node_patches,
@@ -587,7 +714,6 @@ fn dispatch_job_for_worker(
     move_power_drain: f32,
     power: &Power,
     inv: &Inventory,
-    transport_assign: Option<TransportAssignment>,
     miner_assign: Option<MinerAssignment>,
     cfg: &GameConfig,
     fog: &FogOfWar,
@@ -700,37 +826,7 @@ fn dispatch_job_for_worker(
             )
         }
         DroneKind::Transport => {
-            let valid_assign = transport_assign.and_then(|a| {
-                let exists = snap
-                    .bldgs
-                    .iter()
-                    .any(|b| b.entity == a.building && b.faction == faction)
-                    || snap
-                        .hubs
-                        .iter()
-                        .any(|h| h.entity == a.building && h.faction == faction)
-                    || snap
-                        .sites
-                        .iter()
-                        .any(|s| s.entity == a.building && s.faction == faction);
-                if exists {
-                    Some(a)
-                } else {
-                    commands
-                        .entity(w_entity)
-                        .try_remove::<TransportAssignment>();
-                    None
-                }
-            });
-            pick_transport_job(
-                faction,
-                pos,
-                inv,
-                &snap.bldgs,
-                &snap.hubs,
-                &snap.sites,
-                valid_assign,
-            )
+            pick_transport_job(faction, pos, inv, &snap.bldgs, &snap.hubs, &snap.sites)
         }
         DroneKind::Recharge => pick_recharge_job(
             faction,

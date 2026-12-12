@@ -102,7 +102,8 @@ impl BuildingSnap {
             BuildingKind::PowerPlant
             | BuildingKind::RechargeStation
             | BuildingKind::ParkingStation
-            | BuildingKind::Trench => false,
+            | BuildingKind::Trench
+            | BuildingKind::TransportLine => false,
         }
     }
 
@@ -122,7 +123,8 @@ impl BuildingSnap {
             | BuildingKind::RechargeStation
             | BuildingKind::RepairStation
             | BuildingKind::ParkingStation
-            | BuildingKind::Trench => false,
+            | BuildingKind::Trench
+            | BuildingKind::TransportLine => false,
         }
     }
 }
@@ -169,7 +171,9 @@ impl HubSnap {
 pub struct SiteSnap {
     pub entity: Entity,
     pub faction: Faction,
+    pub kind: BuildingKind,
     pub pos: Vec2,
+    pub half_extents: Vec2,
     pub queue_order: u64,
     pub metal_needed: f32,
     pub metal_incoming: f32,
@@ -225,6 +229,8 @@ pub struct WorldSnapshot {
     pub bldgs: Vec<BuildingSnap>,
     pub hubs: Vec<HubSnap>,
     pub sites: Vec<SiteSnap>,
+    pub lines: HashMap<(Faction, u64), crate::logistics::lines::TransportLineSnap>,
+    pub pending_line_ids: HashSet<(Faction, u64)>,
     pub ores: Vec<OreSnap>,
     pub scraps: Vec<ScrapSnap>,
     /// Maps every OreDeposit/ScrapHeap entity (including depleted tiles) to `(is_scrap, patch_id)`.

@@ -47,7 +47,9 @@ pub struct PlayerControl {
     pub open_menu: Option<RightMenu>,
     /// Start point (snapped to build grid) while drawing a custom trench line.
     pub trench_start: Option<Vec2>,
-    /// If Some(transport_entity), the next left-click on a friendly building assigns that transport.
+    /// Locked grid waypoints while drawing a multi-segment Transport Line.
+    pub transport_line_points: Vec<(i32, i32)>,
+    /// If Some(transport_entity), the next left-click on a friendly Transport Line assigns that transport.
     pub assigning_transport: Option<Entity>,
     /// If Some(miner_entity), the next left-click on a revealed ore deposit assigns that miner.
     pub assigning_miner: Option<Entity>,

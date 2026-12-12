@@ -18,10 +18,11 @@ pub enum BuildingKind {
     RecyclingPlant,
     Trench,
     SupplyCache,
+    TransportLine,
 }
 
 impl BuildingKind {
-    pub const ALL: [BuildingKind; 11] = [
+    pub const ALL: [BuildingKind; 12] = [
         BuildingKind::Warehouse,
         BuildingKind::Smelter,
         BuildingKind::Factory,
@@ -33,6 +34,7 @@ impl BuildingKind {
         BuildingKind::RecyclingPlant,
         BuildingKind::Trench,
         BuildingKind::SupplyCache,
+        BuildingKind::TransportLine,
     ];
 
     pub fn label(self) -> &'static str {
@@ -48,6 +50,7 @@ impl BuildingKind {
             BuildingKind::ParkingStation => "Parking Station",
             BuildingKind::RecyclingPlant => "Recycling Plant",
             BuildingKind::Trench => "Trench",
+            BuildingKind::TransportLine => "Transport Line",
         }
     }
 
@@ -64,6 +67,7 @@ impl BuildingKind {
             BuildingKind::ParkingStation => "PK",
             BuildingKind::RecyclingPlant => "RY",
             BuildingKind::Trench => "TR",
+            BuildingKind::TransportLine => "TL",
         }
     }
 
@@ -92,6 +96,7 @@ impl BuildingKind {
             BuildingKind::AmmoDepot => &cfg.buildings.ammo_depot,
             BuildingKind::ParkingStation => &cfg.buildings.parking_station,
             BuildingKind::Trench => &cfg.buildings.trench,
+            BuildingKind::TransportLine => &cfg.buildings.transport_line,
         }
     }
 
@@ -321,4 +326,26 @@ impl ParkingStationState {
 #[derive(Component, Clone, Debug, Default)]
 pub struct TrenchState {
     pub occupants: Vec<Entity>,
+}
+
+/// Identifies a single 1x1 tile belonging to a continuous Transport Line (`line_id`).
+/// Present on both queued `ConstructionSite`s and completed `BuildingKind::TransportLine` tiles.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransportLineTile {
+    pub line_id: u64,
+    pub order: usize,
+    pub cell: (i32, i32),
+}
+
+/// Deterministic counter assigning unique IDs (`>= 1`) to each queued Transport Line.
+#[derive(Resource, Default)]
+pub struct TransportLineCounter {
+    pub next_id: u64,
+}
+
+impl TransportLineCounter {
+    pub fn next_line_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
 }

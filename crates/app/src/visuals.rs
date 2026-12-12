@@ -60,6 +60,7 @@ pub struct VisualAssets {
     pub ghost_blue_mat: Handle<ColorMaterial>,
     pub ghost_red_mat: Handle<ColorMaterial>,
     pub trench_mat: Handle<ColorMaterial>,
+    pub transport_line_mat: Handle<ColorMaterial>,
     pub shrouded_red_mat: Handle<ColorMaterial>,
 }
 
@@ -127,6 +128,7 @@ fn init_visual_assets(
         ghost_blue_mat: materials.add(Color::srgba(0.25, 0.58, 0.96, 0.45)),
         ghost_red_mat: materials.add(Color::srgba(0.92, 0.30, 0.28, 0.45)),
         trench_mat: materials.add(Color::srgb(0.36, 0.28, 0.19)),
+        transport_line_mat: materials.add(Color::srgb(0.18, 0.24, 0.32)),
         shrouded_red_mat: materials.add(Color::srgba(0.55, 0.28, 0.28, 0.65)),
     };
     commands.insert_resource(assets);
@@ -178,6 +180,7 @@ pub fn building_mesh_and_mat(
 ) -> (Handle<Mesh>, Handle<ColorMaterial>) {
     match kind {
         BuildingKind::Trench => (assets.trench_rect.clone(), assets.trench_mat.clone()),
+        BuildingKind::TransportLine => (assets.rect.clone(), assets.transport_line_mat.clone()),
         BuildingKind::PowerPlant | BuildingKind::RechargeStation | BuildingKind::ParkingStation => {
             (assets.rect.clone(), faction_material(assets, faction, 1))
         }
@@ -294,6 +297,7 @@ fn on_match_reset_visuals(
     control.selected = None;
     control.placing = None;
     control.trench_start = None;
+    control.transport_line_points.clear();
     control.assigning_transport = None;
     control.assigning_miner = None;
 

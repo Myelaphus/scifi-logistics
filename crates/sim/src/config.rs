@@ -207,6 +207,7 @@ pub struct BuildingsConfig {
     pub ammo_depot: BuildingStats,
     pub parking_station: BuildingStats,
     pub trench: BuildingStats,
+    pub transport_line: BuildingStats,
 }
 
 #[derive(Deserialize, Clone, Debug)]

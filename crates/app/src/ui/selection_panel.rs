@@ -1,7 +1,9 @@
 use bevy::prelude::*;
 
 use sim::config::GameConfig;
-use sim::map::{compute_trench_line, overlaps_any_obstacle};
+use sim::map::{
+    build_transport_line_cells, compute_trench_line, overlaps_any_obstacle, world_to_build_grid,
+};
 use sim::types::*;
 
 use crate::PlayerControl;
@@ -30,6 +32,7 @@ type PanelBuildingQuery<'w, 's> = Query<
     'w,
     's,
     (
+        &'static Faction,
         &'static Transform,
         &'static BodyRadius,
         &'static Building,
@@ -41,6 +44,19 @@ type PanelBuildingQuery<'w, 's> = Query<
         Option<&'static DemolitionOrder>,
         Option<&'static TrenchState>,
         Option<&'static ProductionPaused>,
+        Option<&'static TransportLineTile>,
+    ),
+>;
+
+type PanelSiteQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Transform,
+        &'static BodyRadius,
+        &'static ConstructionSite,
+        Option<&'static TransportLineTile>,
     ),
 >;
 
@@ -48,6 +64,7 @@ type PanelDroneQuery<'w, 's> = Query<
     'w,
     's,
     (
+        &'static Faction,
         &'static Drone,
         &'static Health,
         &'static Power,
@@ -74,7 +91,7 @@ pub(crate) fn sync_selection_panel(
     ores_q: Query<(&Transform, &OreDeposit)>,
     scraps_q: Query<(&Transform, &ScrapHeap)>,
     bldg_q: PanelBuildingQuery,
-    site_q: Query<(&Transform, &BodyRadius, &ConstructionSite)>,
+    site_q: PanelSiteQuery,
     drone_q: PanelDroneQuery,
 ) {
     let Ok(mut header) = header_q.single_mut() else {
@@ -102,12 +119,14 @@ pub(crate) fn sync_selection_panel(
             .chain(
                 bldg_q
                     .iter()
-                    .map(|(tf, br, _, _, _, _, _, _, _, _, _)| (tf.translation.truncate(), br.0)),
+                    .map(|(_, tf, br, _, _, _, _, _, _, _, _, _, _)| {
+                        (tf.translation.truncate(), br.0)
+                    }),
             )
             .chain(
                 site_q
                     .iter()
-                    .map(|(tf, br, _)| (tf.translation.truncate(), br.0)),
+                    .map(|(_, tf, br, _, _)| (tf.translation.truncate(), br.0)),
             )
             .chain(hub_q.iter().filter_map(|(he, tf, br, _, _, _, hs, _)| {
                 if he != sel_e && hs.mode == HubMode::Building {
@@ -129,8 +148,16 @@ pub(crate) fn sync_selection_panel(
                     + (hs.build_queue.len() as u64) * 3
                     + (blocked as u64) * 997
                     + (hp.0 as u64) * 4099
-            } else if let Ok((_, _, b, _, _, inv, fac, park, demo, _, bp)) = bldg_q.get(e) {
+            } else if let Ok((_, _, _, b, _, _, inv, fac, park, demo, _, bp, line_tile)) =
+                bldg_q.get(e)
+            {
                 let mut s = 1000 + b.kind as u64;
+                if let Some(lt) = line_tile {
+                    let has_drone = drone_q.iter().any(|(df, _, _, _, _, _, _, a, _)| {
+                        *df == Faction::Blue && a.is_some_and(|asgn| asgn.line_id == lt.line_id)
+                    });
+                    s = s.wrapping_mul(31) ^ (lt.line_id << 1) ^ (has_drone as u64);
+                }
                 if let Some(f) = fac {
                     let recipe_code: u64 = match f.selected {
                         None => 0,
@@ -164,9 +191,9 @@ pub(crate) fn sync_selection_panel(
                     s ^= 0xBEEF;
                 }
                 s
-            } else if site_q.get(e).is_ok() {
-                2000
-            } else if let Ok((d, _, _, inv, c, _, assign, miner_assign)) = drone_q.get(e) {
+            } else if let Ok((_, _, _, _, line_tile)) = site_q.get(e) {
+                2000 + line_tile.map(|t| t.line_id).unwrap_or(0)
+            } else if let Ok((_, d, _, _, inv, c, _, assign, miner_assign)) = drone_q.get(e) {
                 let mut s = 3000 + d.kind as u64;
                 if d.kind == DroneKind::Supply {
                     let mask = ResourceKind::ACTIVE_SUPPLY_TYPES
@@ -179,7 +206,7 @@ pub(crate) fn sync_selection_panel(
                     s = s.wrapping_mul(31) ^ (cu.continuous_fire as u64);
                 }
                 if let Some(a) = assign {
-                    s = s.wrapping_mul(31) ^ (a.building.to_bits() ^ ((a.focus as u64) << 40));
+                    s = s.wrapping_mul(31) ^ (a.line_id.wrapping_add(1) << 16);
                 }
                 if let Some(ma) = miner_assign {
                     s = s.wrapping_mul(31) ^ ma.ore_deposit.to_bits();
@@ -229,6 +256,23 @@ pub(crate) fn sync_selection_panel(
                     );
                 } else {
                     body.0 = "Left-click to start trench on grid.\nMove cursor to extend, then left-click to finalize.\nRight-click or Esc to cancel.".into();
+                }
+            } else if kind == BuildingKind::TransportLine {
+                if control.transport_line_points.is_empty() {
+                    body.0 = format!(
+                        "Cost: {:.0} Metal / tile (powered rail)\nLeft-click to set start tile.\nRight-click or Esc to cancel.",
+                        cfg.buildings.transport_line.metal_cost
+                    );
+                } else {
+                    let preview_end = control.cursor_world.map(|w| world_to_build_grid(w, &cfg));
+                    let cells =
+                        build_transport_line_cells(&control.transport_line_points, preview_end);
+                    let cost = cells.len() as f32 * cfg.buildings.transport_line.metal_cost;
+                    body.0 = format!(
+                        "Drawing path: {} tiles ({:.0}m total)\nLMB elsewhere: lock waypoint | LMB terminus or Enter: build\nRight-click at any point to cancel.",
+                        cells.len(),
+                        cost
+                    );
                 }
             } else {
                 body.0 = format!(
@@ -333,10 +377,25 @@ pub(crate) fn sync_selection_panel(
     }
 
     // Completed Building
-    if let Ok((_, _, bldg, health, pstatus, inv, fac, park, demo, trench, prod_paused)) =
-        bldg_q.get(entity)
+    if let Ok((
+        _,
+        _,
+        _,
+        bldg,
+        health,
+        pstatus,
+        inv,
+        fac,
+        park,
+        demo,
+        trench,
+        prod_paused,
+        line_tile,
+    )) = bldg_q.get(entity)
     {
-        header.0 = if prod_paused.is_some_and(|p| p.0) {
+        header.0 = if let Some(lt) = line_tile {
+            format!("Transport Line #{}", lt.line_id)
+        } else if prod_paused.is_some_and(|p| p.0) {
             format!("{} [PAUSED]", bldg.kind.label())
         } else {
             bldg.kind.label().to_string()
@@ -503,6 +562,39 @@ pub(crate) fn sync_selection_panel(
                 cfg.buildings.trench.max_occupancy
             ));
         }
+        let assigned_line_drone = line_tile.is_some_and(|lt| {
+            drone_q.iter().any(|(df, _, _, _, _, _, _, a, _)| {
+                *df == Faction::Blue && a.is_some_and(|asgn| asgn.line_id == lt.line_id)
+            })
+        });
+        if let Some(lt) = line_tile {
+            let built_cnt = bldg_q
+                .iter()
+                .filter(|(bf, _, _, _, _, _, _, _, _, _, _, _, bt)| {
+                    **bf == Faction::Blue && bt.is_some_and(|t| t.line_id == lt.line_id)
+                })
+                .count();
+            let queued_cnt = site_q
+                .iter()
+                .filter(|(sf, _, _, _, st)| {
+                    **sf == Faction::Blue && st.is_some_and(|t| t.line_id == lt.line_id)
+                })
+                .count();
+            lines.push_str(&format!(
+                "\nTiles: {} built{} | Flow: Start -> End\nTransporter: {}",
+                built_cnt,
+                if queued_cnt > 0 {
+                    format!(" (+{} queued)", queued_cnt)
+                } else {
+                    String::new()
+                },
+                if assigned_line_drone {
+                    "Assigned (1/1)"
+                } else {
+                    "None (0/1)"
+                }
+            ));
+        }
         if let Some(dm) = demo {
             lines.push_str(&format!(
                 "\nDEMOLISHING: {:.0}%",
@@ -655,8 +747,35 @@ pub(crate) fn sync_selection_panel(
                         );
                     }
                 }
+                if let Some(lt) = line_tile {
+                    spawn_styled_button(
+                        a,
+                        "Reverse Direction",
+                        UiAction::ReverseTransportLine(lt.line_id),
+                        false,
+                    );
+                    if assigned_line_drone {
+                        spawn_styled_button(
+                            a,
+                            "Unassign Transport",
+                            UiAction::UnassignTransportLine(lt.line_id),
+                            false,
+                        );
+                    }
+                    spawn_styled_button(
+                        a,
+                        "Demolish Whole Line",
+                        UiAction::DemolishTransportLine(lt.line_id),
+                        false,
+                    );
+                }
                 if demo.is_none() {
-                    spawn_styled_button(a, "Queue Demolition", UiAction::QueueDemolition, false);
+                    let lbl = if line_tile.is_some() {
+                        "Demolish Tile"
+                    } else {
+                        "Queue Demolition"
+                    };
+                    spawn_styled_button(a, lbl, UiAction::QueueDemolition, false);
                 }
             });
         }
@@ -664,8 +783,12 @@ pub(crate) fn sync_selection_panel(
     }
 
     // Queued Construction Site
-    if let Ok((_, _, site)) = site_q.get(entity) {
-        header.0 = format!("Queued: {}", site.kind.label());
+    if let Ok((_, _, _, site, line_tile)) = site_q.get(entity) {
+        header.0 = if let Some(lt) = line_tile {
+            format!("Queued: Transport Line #{}", lt.line_id)
+        } else {
+            format!("Queued: {}", site.kind.label())
+        };
         body.0 = format!(
             "Queue #: {}\nMetal: {:.0}/{:.0}\nBuild: {:.0}%",
             site.queue_order + 1,
@@ -676,6 +799,14 @@ pub(crate) fn sync_selection_panel(
         if needs_button_rebuild {
             commands.entity(actions_root).with_children(|a| {
                 spawn_styled_button(a, "Cancel Construction", UiAction::CancelConstruction, true);
+                if let Some(lt) = line_tile {
+                    spawn_styled_button(
+                        a,
+                        "Cancel Whole Line",
+                        UiAction::DemolishTransportLine(lt.line_id),
+                        false,
+                    );
+                }
             });
         }
         return;
@@ -737,7 +868,7 @@ pub(crate) fn sync_selection_panel(
     }
 
     // Other Drone (Ammo Drone, Artillery, Combat, Workers)
-    if let Ok((drone, health, power, inv, combat, worker, assign, miner_assign)) =
+    if let Ok((_, drone, health, power, inv, combat, worker, assign, miner_assign)) =
         drone_q.get(entity)
     {
         header.0 = drone.kind.label().to_string();
@@ -805,20 +936,7 @@ pub(crate) fn sync_selection_panel(
         }
         if drone.kind == DroneKind::Transport {
             if let Some(a) = assign {
-                let target_name = if let Ok((_, _, b, ..)) = bldg_q.get(a.building) {
-                    b.kind.label().to_string()
-                } else if hub_q.get(a.building).is_ok() {
-                    "Hub Drone".to_string()
-                } else if let Ok((_, _, site)) = site_q.get(a.building) {
-                    format!("Queued: {}", site.kind.label())
-                } else {
-                    "Unknown".to_string()
-                };
-                lines.push_str(&format!(
-                    "\nAssigned: {} ({})",
-                    target_name,
-                    a.focus.label()
-                ));
+                lines.push_str(&format!("\nAssigned: Transport Line #{}", a.line_id));
             } else {
                 lines.push_str("\nAssigned: Auto (All Jobs)");
             }
@@ -854,24 +972,12 @@ pub(crate) fn sync_selection_panel(
                 if drone.kind == DroneKind::Transport {
                     let picking = control.assigning_transport == Some(entity);
                     let lbl = if picking {
-                        "Click Building..."
+                        "Click Transport Line..."
                     } else {
-                        "Assign Building"
+                        "Assign Line"
                     };
                     spawn_styled_button(a, lbl, UiAction::StartAssignTransport, picking);
-                    if let Some(asgn) = assign {
-                        for focus in [
-                            TransportFocus::Input,
-                            TransportFocus::Output,
-                            TransportFocus::Both,
-                        ] {
-                            spawn_styled_button(
-                                a,
-                                focus.label(),
-                                UiAction::SetTransportFocus(focus),
-                                asgn.focus == focus,
-                            );
-                        }
+                    if assign.is_some() {
                         spawn_styled_button(
                             a,
                             "Clear Assignment",

@@ -37,17 +37,24 @@ fn on_match_reset_power(_trigger: On<MatchResetWorld>, mut summary: ResMut<Power
     *summary = PowerSummary::default();
 }
 
+type PowerBuildingQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Faction,
+        &'static Building,
+        &'static Transform,
+        &'static Health,
+        &'static mut PowerStatus,
+        Option<&'static TransportLineTile>,
+    ),
+>;
+
 fn update_building_power_network(
     cfg: Res<GameConfig>,
     mut summary: ResMut<PowerSummary>,
-    mut bldgs_q: Query<(
-        Entity,
-        &Faction,
-        &Building,
-        &Transform,
-        &Health,
-        &mut PowerStatus,
-    )>,
+    mut bldgs_q: PowerBuildingQuery,
 ) {
     // Collect power plants per faction
     struct PlantInfo {
@@ -59,14 +66,14 @@ fn update_building_power_network(
     }
 
     let mut plants: Vec<PlantInfo> = Vec::new();
-    let mut consumers: Vec<(Entity, Faction, Vec2, f32)> = Vec::new();
+    let mut consumers: Vec<(Entity, Faction, Vec2, f32, Option<u64>)> = Vec::new();
 
     summary.blue_supply = 0.0;
     summary.blue_demand = 0.0;
     summary.red_supply = 0.0;
     summary.red_demand = 0.0;
 
-    for (entity, faction, building, tf, health, mut status) in bldgs_q.iter_mut() {
+    for (entity, faction, building, tf, health, mut status, line_tile) in bldgs_q.iter_mut() {
         let stats = building.kind.stats(&cfg);
         if building.kind == BuildingKind::PowerPlant {
             let dmg_mult = if health.tier(&cfg.health) == DamageTier::Heavy {
@@ -99,7 +106,23 @@ fn update_building_power_network(
                 *faction,
                 tf.translation.truncate(),
                 stats.power_draw,
+                line_tile.map(|t| t.line_id),
             ));
+        }
+    }
+
+    // Electrified Transport Lines conduct power across all connected tiles of the same `line_id`
+    // whenever any tile of that line lies inside a friendly Power Plant's coverage radius.
+    let mut line_covering_plants: HashMap<(Faction, u64), Vec<usize>> = HashMap::new();
+    for &(_, faction, pos, _, line_id_opt) in &consumers {
+        let Some(line_id) = line_id_opt else {
+            continue;
+        };
+        let entry = line_covering_plants.entry((faction, line_id)).or_default();
+        for (idx, p) in plants.iter().enumerate() {
+            if p.faction == faction && p.pos.distance(pos) <= p.radius && !entry.contains(&idx) {
+                entry.push(idx);
+            }
         }
     }
 
@@ -112,13 +135,21 @@ fn update_building_power_network(
     }
 
     let mut allocs: Vec<ConsumerAlloc> = Vec::with_capacity(consumers.len());
-    for (entity, faction, pos, draw) in &consumers {
-        let mut indices = Vec::new();
-        for (idx, p) in plants.iter().enumerate() {
-            if p.faction == *faction && p.pos.distance(*pos) <= p.radius {
-                indices.push(idx);
+    for (entity, faction, pos, draw, line_id_opt) in &consumers {
+        let indices: Vec<usize> = if let Some(line_id) = line_id_opt {
+            line_covering_plants
+                .get(&(*faction, *line_id))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            let mut v = Vec::new();
+            for (idx, p) in plants.iter().enumerate() {
+                if p.faction == *faction && p.pos.distance(*pos) <= p.radius {
+                    v.push(idx);
+                }
             }
-        }
+            v
+        };
         let shares = if indices.is_empty() {
             Vec::new()
         } else {
@@ -235,7 +266,7 @@ fn update_building_power_network(
     }
 
     // Assign efficiency to every power-requiring building
-    for (entity, _, building, _, _, mut status) in bldgs_q.iter_mut() {
+    for (entity, _, building, _, _, mut status, _) in bldgs_q.iter_mut() {
         if !building.kind.requires_power() {
             status.efficiency = 1.0;
             continue;
@@ -243,6 +274,19 @@ fn update_building_power_network(
         status.efficiency = eff_map.get(&entity).copied().unwrap_or(0.0);
     }
 }
+
+type RechargeStationQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Building,
+        &'static Transform,
+        &'static PowerStatus,
+        &'static Health,
+        Option<&'static TransportLineTile>,
+    ),
+>;
 
 type RechargeDroneQuery<'w, 's> = Query<
     'w,
@@ -254,21 +298,24 @@ type RechargeDroneQuery<'w, 's> = Query<
         &'static Transform,
         &'static mut Power,
         Option<&'static HubState>,
+        Option<&'static TransportAssignment>,
     ),
 >;
 
 fn run_station_and_hub_recharging(
     time: Res<Time>,
     cfg: Res<GameConfig>,
-    stations_q: Query<(&Faction, &Building, &Transform, &PowerStatus, &Health)>,
+    stations_q: RechargeStationQuery,
     mut drones_q: RechargeDroneQuery,
 ) {
     let dt = time.delta_secs();
 
     // Collect active recharge sources: (faction, pos, radius, rate, max_targets)
     let mut sources: Vec<(Faction, Vec2, f32, f32, usize)> = Vec::new();
+    // Collect electrified Transport Lines: (faction, line_id) -> (max_efficiency, tile_positions)
+    let mut electrified_lines: HashMap<(Faction, u64), (f32, Vec<Vec2>)> = HashMap::new();
 
-    for (faction, bldg, tf, pstatus, health) in stations_q.iter() {
+    for (faction, bldg, tf, pstatus, health, line_tile) in stations_q.iter() {
         if bldg.kind == BuildingKind::RechargeStation && pstatus.efficiency > 0.0 {
             let stats = bldg.kind.stats(&cfg);
             let dmg_mult = if health.tier(&cfg.health) == DamageTier::Heavy {
@@ -283,11 +330,20 @@ fn run_station_and_hub_recharging(
                 stats.recharge_rate * pstatus.efficiency * dmg_mult,
                 stats.max_simultaneous_drones.max(1),
             ));
+        } else if bldg.kind == BuildingKind::TransportLine
+            && let Some(tile) = line_tile
+            && pstatus.efficiency > 0.05
+        {
+            let entry = electrified_lines
+                .entry((*faction, tile.line_id))
+                .or_insert_with(|| (0.0, Vec::new()));
+            entry.0 = entry.0.max(pstatus.efficiency);
+            entry.1.push(tf.translation.truncate());
         }
     }
 
     // Deployed Hubs also recharge 1 unit in radius (design.txt L54)
-    for (_, faction, drone, tf, _, hub) in drones_q.iter() {
+    for (_, faction, drone, tf, _, hub, _) in drones_q.iter() {
         if drone.kind == DroneKind::Hub
             && let Some(h) = hub
             && h.mode == HubMode::Building
@@ -305,7 +361,7 @@ fn run_station_and_hub_recharging(
     // For each source, find lowest-power non-hub drones in radius and charge them
     for (src_faction, src_pos, radius, rate, max_targets) in sources {
         let mut candidates: Vec<(Entity, f32)> = Vec::new();
-        for (entity, faction, drone, tf, power, _) in drones_q.iter() {
+        for (entity, faction, drone, tf, power, _, _) in drones_q.iter() {
             if *faction != src_faction
                 || drone.kind == DroneKind::Hub
                 || drone.kind.uses_battery_packs()
@@ -321,8 +377,29 @@ fn run_station_and_hub_recharging(
         }
         candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
         for (target, _) in candidates.into_iter().take(max_targets) {
-            if let Ok((_, _, _, _, mut power, _)) = drones_q.get_mut(target) {
+            if let Ok((_, _, _, _, mut power, _, _)) = drones_q.get_mut(target) {
                 power.current = (power.current + rate * dt).min(power.max);
+            }
+        }
+    }
+
+    // Electrified Transport Lines continuously keep their snapped Transport Drone charged
+    if !electrified_lines.is_empty() {
+        let snap_dist = cfg.map.build_grid_size * 0.85;
+        let rail_rate = cfg.buildings.transport_line.recharge_rate.max(0.0);
+        for (_, faction, drone, tf, mut power, _, assign) in drones_q.iter_mut() {
+            if drone.kind != DroneKind::Transport {
+                continue;
+            }
+            let Some(asgn) = assign else {
+                continue;
+            };
+            let Some((eff, tile_pts)) = electrified_lines.get(&(*faction, asgn.line_id)) else {
+                continue;
+            };
+            let dpos = tf.translation.truncate();
+            if tile_pts.iter().any(|&tp| tp.distance(dpos) <= snap_dist) {
+                power.current = (power.current + rail_rate * *eff * dt).min(power.max);
             }
         }
     }

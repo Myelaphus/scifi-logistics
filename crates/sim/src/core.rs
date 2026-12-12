@@ -7,7 +7,7 @@ use rand::rngs::StdRng;
 
 use crate::config::GameConfig;
 use crate::map::MatchEntity;
-use crate::types::{BuildQueueCounter, Faction, MatchOutcome, SimSpeed};
+use crate::types::{BuildQueueCounter, Faction, MatchOutcome, SimSpeed, TransportLineCounter};
 
 /// Default fixed simulation tick rate (20 Hz = 50ms per tick).
 pub const FIXED_SIM_HZ: f64 = 20.0;
@@ -109,6 +109,7 @@ impl Plugin for CoreSimPlugin {
         app.init_state::<MatchState>()
             .init_resource::<SimRng>()
             .init_resource::<BuildQueueCounter>()
+            .init_resource::<TransportLineCounter>()
             .init_resource::<MatchOutcome>()
             .init_resource::<SimSpeed>()
             .init_resource::<MatchRestartRequest>()
@@ -193,6 +194,7 @@ fn process_match_restart_request(
     mut req: ResMut<MatchRestartRequest>,
     mut cfg: ResMut<GameConfig>,
     mut queue_counter: ResMut<BuildQueueCounter>,
+    mut line_counter: ResMut<TransportLineCounter>,
     mut outcome: ResMut<MatchOutcome>,
     mut next_state: ResMut<NextState<MatchState>>,
     mut sim: ResMut<SimSpeed>,
@@ -224,6 +226,7 @@ fn process_match_restart_request(
     }
 
     queue_counter.next_order = 0;
+    line_counter.next_id = 0;
     *outcome = MatchOutcome::Playing;
     next_state.set(MatchState::Playing);
     sim.paused = false;

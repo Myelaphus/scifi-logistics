@@ -99,7 +99,6 @@ fn transport_prioritizes_hub_with_queued_deficit_and_deprioritizes_paused_buildi
         &[wh.clone(), paused_df.clone(), active_df.clone()],
         std::slice::from_ref(&hub_needing),
         &[],
-        None,
     );
     assert!(matches!(
         job,
@@ -116,7 +115,6 @@ fn transport_prioritizes_hub_with_queued_deficit_and_deprioritizes_paused_buildi
         &[wh.clone(), paused_df.clone(), active_df.clone()],
         std::slice::from_ref(&hub_idle),
         &[],
-        None,
     );
     assert!(matches!(
         job2,
@@ -132,7 +130,6 @@ fn transport_prioritizes_hub_with_queued_deficit_and_deprioritizes_paused_buildi
         &[wh, paused_df],
         std::slice::from_ref(&hub_idle),
         &[],
-        None,
     );
     assert!(matches!(
         job3,
@@ -156,7 +153,6 @@ fn warehouse_evicts_excluded_resources_and_constructor_falls_back_to_smelter() {
         &[wh1.clone(), depot],
         &[],
         &[],
-        None,
     );
     assert!(matches!(
         job,
@@ -174,7 +170,9 @@ fn warehouse_evicts_excluded_resources_and_constructor_falls_back_to_smelter() {
     let site = SiteSnap {
         entity: Entity::from_raw_u32(14).unwrap(),
         faction: Faction::Blue,
+        kind: BuildingKind::Warehouse,
         pos: Vec2::ZERO,
+        half_extents: Vec2::splat(40.0),
         queue_order: 0,
         metal_needed: 25.0,
         metal_incoming: 0.0,
@@ -213,7 +211,6 @@ fn transport_with_leftover_undeliverable_ammo_still_hauls_metal_to_drone_factory
         &[wh, full_depot, df],
         &[],
         &[],
-        None,
     );
     assert!(matches!(
         job,
@@ -228,77 +225,232 @@ fn transport_with_leftover_undeliverable_ammo_still_hauls_metal_to_drone_factory
 }
 
 #[test]
-fn assigned_transport_respects_building_and_input_output_focus_strictly() {
+fn transport_line_moves_requested_resources_strictly_start_to_end_including_warehouses() {
+    use crate::logistics::lines::{build_transport_line_snaps, pick_line_transport_job};
+    use crate::logistics::snapshot::{ClaimSets, WorldSnapshot};
+    use std::collections::HashMap;
+
+    let cfg = GameConfig::load_from_disk();
     let empty_inv = Inventory::new(45.0);
-    let mut wh = mk_bldg(30, BuildingKind::Warehouse, 100.0, 150.0, false);
-    *wh.amount_mut(ResourceKind::Ore) = 80.0;
-    let mut smelter = mk_bldg(31, BuildingKind::Smelter, 30.0, 30.0, false);
-    *smelter.amount_mut(ResourceKind::Ore) = 10.0;
-    smelter.free_space_by[ResourceKind::Ore.index()] = 50.0;
-    let df = mk_bldg(32, BuildingKind::Factory, 0.0, 160.0, false);
 
-    // 1. Input only
-    let job_in = pick_transport_job(
-        Faction::Blue,
-        Vec2::ZERO,
-        &empty_inv,
-        &[wh.clone(), smelter.clone(), df.clone()],
-        &[],
-        &[],
-        Some(TransportAssignment {
-            building: smelter.entity,
-            focus: TransportFocus::Input,
-        }),
-    );
-    assert!(matches!(
-        job_in,
-        Some(WorkerBehavior::TransportPickup {
-            source,
-            dest,
-            resource: ResourceKind::Ore,
-            ..
-        }) if source == wh.entity && dest == smelter.entity
-    ));
+    // Directed 3-tile line from Start (0,0) -> (1,0) -> End (2,0) (x = 20, 60, 100, y = 20)
+    let tiles = [
+        (Faction::Blue, 1u64, 0usize, Vec2::new(20.0, 20.0), 1.0),
+        (Faction::Blue, 1u64, 1usize, Vec2::new(60.0, 20.0), 1.0),
+        (Faction::Blue, 1u64, 2usize, Vec2::new(100.0, 20.0), 1.0),
+    ];
 
-    // 2. Output only
-    let job_out = pick_transport_job(
-        Faction::Blue,
-        Vec2::ZERO,
-        &empty_inv,
-        &[wh.clone(), smelter.clone(), df.clone()],
-        &[],
-        &[],
-        Some(TransportAssignment {
-            building: smelter.entity,
-            focus: TransportFocus::Output,
-        }),
-    );
-    assert!(matches!(
-        job_out,
-        Some(WorkerBehavior::TransportPickup {
-            source,
-            dest,
-            resource: ResourceKind::Metal,
-            ..
-        }) if source == smelter.entity && dest == wh.entity
-    ));
+    // Warehouse A touching start tile 0 on the west (x = -40, y = 20) with Metal & Ore
+    let mut wh_start = mk_bldg(30, BuildingKind::Warehouse, 60.0, 100.0, false);
+    wh_start.pos = Vec2::new(-40.0, 20.0);
+    wh_start.half_extents = Vec2::splat(40.0);
+    *wh_start.amount_mut(ResourceKind::Ore) = 80.0;
 
-    // 3. Output only with 0 Metal -> None
-    let mut empty_smelter = smelter.clone();
-    *empty_smelter.amount_mut(ResourceKind::Metal) = 0.0;
-    let job_none = pick_transport_job(
+    // Warehouse B touching end tile 2 on the east (x = 160, y = 20), filtered to ONLY accept Metal
+    let mut wh_end = mk_bldg(31, BuildingKind::Warehouse, 0.0, 200.0, false);
+    wh_end.pos = Vec2::new(160.0, 20.0);
+    wh_end.half_extents = Vec2::splat(40.0);
+    wh_end.accepts_mask = ResourceMask::EMPTY;
+    wh_end.accepts_mask.insert(ResourceKind::Metal);
+    *wh_end.amount_mut(ResourceKind::BatteryPack) = 15.0; // must NOT flow backward to wh_start!
+
+    // Disconnected Factory far away -> must be ignored
+    let mut far_df = mk_bldg(32, BuildingKind::Factory, 0.0, 160.0, false);
+    far_df.pos = Vec2::new(500.0, 500.0);
+    far_df.half_extents = Vec2::splat(40.0);
+
+    let bldgs = vec![wh_start.clone(), wh_end.clone(), far_df];
+    let lines = build_transport_line_snaps(&tiles, &bldgs, &[], &[], &cfg);
+    let line = lines
+        .get(&(Faction::Blue, 1))
+        .expect("line should exist")
+        .clone();
+    assert!(line.is_downstream(wh_start.entity, wh_end.entity));
+    assert!(!line.is_downstream(wh_end.entity, wh_start.entity));
+    assert!(!line.is_connected(Entity::from_raw_u32(32).unwrap()));
+
+    let snap = WorldSnapshot {
+        bldgs,
+        hubs: Vec::new(),
+        sites: Vec::new(),
+        lines: lines.clone(),
+        pending_line_ids: HashSet::new(),
+        ores: Vec::new(),
+        scraps: Vec::new(),
+        node_patches: HashMap::new(),
+        units: Vec::new(),
+        claims: ClaimSets::default(),
+    };
+
+    // 1. Start -> End: moves Metal from Warehouse A -> Warehouse B (respecting B's filter)
+    let job_fwd = pick_line_transport_job(
         Faction::Blue,
-        Vec2::ZERO,
+        Vec2::new(60.0, 20.0),
         &empty_inv,
-        &[wh, empty_smelter, df],
-        &[],
-        &[],
-        Some(TransportAssignment {
-            building: smelter.entity,
-            focus: TransportFocus::Output,
-        }),
+        &line,
+        &snap,
+        &cfg,
     );
-    assert!(job_none.is_none());
+    assert!(
+        matches!(
+            job_fwd,
+            Some(WorkerBehavior::TransportPickup {
+                source,
+                dest,
+                resource: ResourceKind::Metal,
+                ..
+            }) if source == wh_start.entity && dest == wh_end.entity
+        ),
+        "Expected Start -> End Metal transfer between Warehouses, got {:?}",
+        job_fwd
+    );
+
+    // 2. When Warehouse A has no Metal left (only Ore, which B rejects) and Warehouse B has BatteryPacks
+    //    (which A accepts), NOTHING moves backward End -> Start!
+    let mut wh_start_no_metal = wh_start.clone();
+    *wh_start_no_metal.amount_mut(ResourceKind::Metal) = 0.0;
+    let snap2 = WorldSnapshot {
+        bldgs: vec![wh_start_no_metal, wh_end],
+        hubs: Vec::new(),
+        sites: Vec::new(),
+        lines,
+        pending_line_ids: HashSet::new(),
+        ores: Vec::new(),
+        scraps: Vec::new(),
+        node_patches: HashMap::new(),
+        units: Vec::new(),
+        claims: ClaimSets::default(),
+    };
+    let job_rev = pick_line_transport_job(
+        Faction::Blue,
+        Vec2::new(60.0, 20.0),
+        &empty_inv,
+        &line,
+        &snap2,
+        &cfg,
+    );
+    assert!(
+        job_rev.is_none(),
+        "Directed Transport Line must NEVER haul upstream (End -> Start) or send filtered-out Ore, got {:?}",
+        job_rev
+    );
+}
+
+#[test]
+fn flush_adjacent_warehouses_connected_by_short_bridge_and_u_loop_transfer_right_to_left() {
+    use crate::logistics::lines::{build_transport_line_snaps, pick_line_transport_job};
+    use crate::logistics::snapshot::{ClaimSets, WorldSnapshot};
+    use std::collections::HashMap;
+
+    let cfg = GameConfig::load_from_disk();
+    let g = cfg.map.build_grid_size; // 40.0
+    let empty_inv = Inventory::new(45.0);
+
+    // Two flush-adjacent 2x2 Warehouses sharing the vertical grid edge x = 0:
+    // Left WH: x in [-2g, 0], y in [-g, g] -> center (-g, 0)
+    // Right WH: x in [0, 2g], y in [-g, g] -> center (+g, 0)
+    let mut left_wh = mk_bldg(40, BuildingKind::Warehouse, 0.0, 300.0, false);
+    left_wh.pos = Vec2::new(-g, 0.0);
+    left_wh.half_extents = Vec2::splat(g);
+    left_wh.accepts_mask = ResourceMask::EMPTY;
+    left_wh.accepts_mask.insert(ResourceKind::Metal);
+
+    let mut right_wh = mk_bldg(41, BuildingKind::Warehouse, 300.0, 0.0, false);
+    right_wh.pos = Vec2::new(g, 0.0);
+    right_wh.half_extents = Vec2::splat(g);
+    right_wh.accepts_mask = ResourceMask::EMPTY;
+    right_wh.accepts_mask.insert(ResourceKind::Metal);
+
+    // Top 2-tile bridge right -> left: cell (0, 1) -> (-1, 1)
+    let top_tiles = [
+        (
+            Faction::Blue,
+            1u64,
+            0usize,
+            Vec2::new(0.5 * g, 1.5 * g),
+            1.0,
+        ),
+        (
+            Faction::Blue,
+            1u64,
+            1usize,
+            Vec2::new(-0.5 * g, 1.5 * g),
+            1.0,
+        ),
+    ];
+    // Bottom 4-tile U-loop right -> left: (0,-2) -> (0,-3) -> (-1,-3) -> (-1,-2)
+    let bot_tiles = [
+        (
+            Faction::Blue,
+            2u64,
+            0usize,
+            Vec2::new(0.5 * g, -1.5 * g),
+            1.0,
+        ),
+        (
+            Faction::Blue,
+            2u64,
+            1usize,
+            Vec2::new(0.5 * g, -2.5 * g),
+            1.0,
+        ),
+        (
+            Faction::Blue,
+            2u64,
+            2usize,
+            Vec2::new(-0.5 * g, -2.5 * g),
+            1.0,
+        ),
+        (
+            Faction::Blue,
+            2u64,
+            3usize,
+            Vec2::new(-0.5 * g, -1.5 * g),
+            1.0,
+        ),
+    ];
+
+    let all_tiles: Vec<_> = top_tiles.into_iter().chain(bot_tiles).collect();
+    let bldgs = vec![left_wh.clone(), right_wh.clone()];
+    let lines = build_transport_line_snaps(&all_tiles, &bldgs, &[], &[], &cfg);
+    let snap = WorldSnapshot {
+        bldgs,
+        hubs: Vec::new(),
+        sites: Vec::new(),
+        lines: lines.clone(),
+        pending_line_ids: HashSet::new(),
+        ores: Vec::new(),
+        scraps: Vec::new(),
+        node_patches: HashMap::new(),
+        units: Vec::new(),
+        claims: ClaimSets::default(),
+    };
+
+    for (line_id, probe_pos) in [
+        (1u64, Vec2::new(-0.5 * g, 1.5 * g)),
+        (2u64, Vec2::new(0.5 * g, -1.5 * g)),
+    ] {
+        let line = lines.get(&(Faction::Blue, line_id)).unwrap();
+        assert!(
+            line.is_downstream(right_wh.entity, left_wh.entity),
+            "Line #{line_id}: right_wh should be strictly upstream of left_wh (conns={:?})",
+            line.connections
+        );
+        let job = pick_line_transport_job(Faction::Blue, probe_pos, &empty_inv, line, &snap, &cfg);
+        assert!(
+            matches!(
+                job,
+                Some(WorkerBehavior::TransportPickup {
+                    source,
+                    dest,
+                    resource: ResourceKind::Metal,
+                    ..
+                }) if source == right_wh.entity && dest == left_wh.entity
+            ),
+            "Line #{line_id} should haul Metal from right_wh to left_wh, got {:?}",
+            job
+        );
+    }
 }
 
 #[test]
@@ -323,7 +475,6 @@ fn transport_pulls_metal_directly_from_smelter_when_warehouses_full_of_ore() {
         &[wh, smelter.clone(), df.clone()],
         &[],
         &[],
-        None,
     );
     assert!(
         matches!(
@@ -623,7 +774,6 @@ fn transport_delivers_armor_plates_to_heavy_factory_without_stealing_back() {
         &[plate_maker.clone(), heavy_maker.clone(), wh.clone()],
         &[],
         &[],
-        None,
     );
     assert!(
         matches!(
@@ -648,7 +798,6 @@ fn transport_delivers_armor_plates_to_heavy_factory_without_stealing_back() {
         &[plate_maker, heavy_maker.clone(), wh],
         &[],
         &[],
-        None,
     );
     assert!(
         !matches!(
@@ -673,7 +822,9 @@ fn transport_delivers_metal_to_queued_construction_sites_in_fifo_order() {
     let site1 = SiteSnap {
         entity: Entity::from_raw_u32(203).unwrap(),
         faction: Faction::Blue,
+        kind: BuildingKind::Warehouse,
         pos: Vec2::new(120.0, 0.0),
+        half_extents: Vec2::splat(40.0),
         queue_order: 0,
         metal_needed: 35.0,
         metal_incoming: 0.0,
@@ -681,7 +832,9 @@ fn transport_delivers_metal_to_queued_construction_sites_in_fifo_order() {
     let site2 = SiteSnap {
         entity: Entity::from_raw_u32(204).unwrap(),
         faction: Faction::Blue,
+        kind: BuildingKind::Warehouse,
         pos: Vec2::new(220.0, 0.0),
+        half_extents: Vec2::splat(40.0),
         queue_order: 1,
         metal_needed: 25.0,
         metal_incoming: 0.0,
@@ -695,7 +848,6 @@ fn transport_delivers_metal_to_queued_construction_sites_in_fifo_order() {
         &[wh.clone(), starved_fac],
         &[],
         &[site1.clone(), site2.clone()],
-        None,
     );
     assert!(matches!(
         job_crit,
@@ -714,7 +866,6 @@ fn transport_delivers_metal_to_queued_construction_sites_in_fifo_order() {
         &[wh.clone(), buffered_fac.clone()],
         &[],
         &[site1.clone(), site2.clone()],
-        None,
     );
     assert!(matches!(
         job1,
@@ -736,7 +887,6 @@ fn transport_delivers_metal_to_queued_construction_sites_in_fifo_order() {
         &[wh.clone(), buffered_fac],
         &[],
         &[site1_covered.clone(), site2.clone()],
-        None,
     );
     assert!(matches!(
         job2,
@@ -770,7 +920,6 @@ fn transport_delivers_metal_to_queued_construction_sites_in_fifo_order() {
         &[],
         std::slice::from_ref(&hub),
         std::slice::from_ref(&site1),
-        None,
     );
     assert!(matches!(
         job_hub,
@@ -780,29 +929,6 @@ fn transport_delivers_metal_to_queued_construction_sites_in_fifo_order() {
             resource: ResourceKind::Metal,
             amount,
         }) if source == hub.entity && dest == site1.entity && (amount - 30.0).abs() < 0.01
-    ));
-
-    // 5. Transport assigned directly to site2 pulls Metal specifically for site2
-    let job_asgn = pick_transport_job(
-        Faction::Blue,
-        Vec2::ZERO,
-        &empty_inv,
-        std::slice::from_ref(&wh),
-        &[],
-        &[site1, site2.clone()],
-        Some(TransportAssignment {
-            building: site2.entity,
-            focus: TransportFocus::Both,
-        }),
-    );
-    assert!(matches!(
-        job_asgn,
-        Some(WorkerBehavior::TransportPickup {
-            dest,
-            resource: ResourceKind::Metal,
-            amount,
-            ..
-        }) if dest == site2.entity && (amount - 25.0).abs() < 0.01
     ));
 }
 
@@ -881,30 +1007,11 @@ fn factory_inputs_depend_only_on_current_recipe_and_evacuate_unused_resources() 
         &[wh.clone(), idle_fac.clone()],
         &[],
         &[],
-        None,
     );
     assert!(
         job_idle_auto.is_none(),
         "Idle Factory must not emit Metal or component input requests, got {:?}",
         job_idle_auto
-    );
-
-    let job_idle_assigned = pick_transport_job(
-        Faction::Blue,
-        Vec2::ZERO,
-        &empty_inv,
-        &[wh.clone(), idle_fac.clone()],
-        &[],
-        &[],
-        Some(TransportAssignment {
-            building: idle_fac.entity,
-            focus: TransportFocus::Input,
-        }),
-    );
-    assert!(
-        job_idle_assigned.is_none(),
-        "Input-assigned Transport must not feed an Idle Factory, got {:?}",
-        job_idle_assigned
     );
 
     // 2. Factory producing LightAmmo with leftover BatteryPacks evacuates them to a LightCombat Factory or Warehouse
@@ -931,7 +1038,6 @@ fn factory_inputs_depend_only_on_current_recipe_and_evacuate_unused_resources() 
         &[wh.clone(), ammo_fac.clone()],
         &[],
         &[],
-        None,
     );
     assert!(
         matches!(
@@ -960,7 +1066,6 @@ fn factory_inputs_depend_only_on_current_recipe_and_evacuate_unused_resources() 
         &[wh, ammo_fac.clone(), lc_fac.clone()],
         &[],
         &[],
-        None,
     );
     assert!(
         matches!(

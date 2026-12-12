@@ -504,6 +504,58 @@ pub fn spawn_construction_site_with_rotation(
         .id()
 }
 
+pub fn spawn_transport_line_site(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    queue_counter: &mut BuildQueueCounter,
+    faction: Faction,
+    line_id: u64,
+    order: usize,
+    cell: (i32, i32),
+) -> Entity {
+    let pos = build_grid_to_world(cell.0, cell.1, cfg);
+    let e = spawn_construction_site_with_rotation(
+        commands,
+        cfg,
+        queue_counter,
+        faction,
+        BuildingKind::TransportLine,
+        pos,
+        0.0,
+    );
+    commands.entity(e).try_insert(TransportLineTile {
+        line_id,
+        order,
+        cell,
+    });
+    e
+}
+
+pub fn spawn_completed_transport_line_tile(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    faction: Faction,
+    line_id: u64,
+    order: usize,
+    cell: (i32, i32),
+) -> Entity {
+    let pos = build_grid_to_world(cell.0, cell.1, cfg);
+    let e = spawn_completed_building_with_rotation(
+        commands,
+        cfg,
+        faction,
+        BuildingKind::TransportLine,
+        pos,
+        0.0,
+    );
+    commands.entity(e).try_insert(TransportLineTile {
+        line_id,
+        order,
+        cell,
+    });
+    e
+}
+
 pub fn spawn_completed_building(
     commands: &mut Commands,
     cfg: &GameConfig,
@@ -524,10 +576,10 @@ pub fn spawn_completed_building_with_rotation(
 ) -> Entity {
     let stats = kind.stats(cfg);
     let half = kind.half_extents(cfg);
-    let z = if kind == BuildingKind::Trench {
-        1.0
-    } else {
-        2.0
+    let z = match kind {
+        BuildingKind::Trench => 1.0,
+        BuildingKind::TransportLine => 1.1,
+        _ => 2.0,
     };
     let scale = if kind == BuildingKind::Trench {
         Vec3::splat(stats.radius)
@@ -719,6 +771,70 @@ pub fn compute_trench_line(start: Vec2, end: Vec2, cfg: &GameConfig) -> Vec<(Vec
         if e2 <= dx {
             err += dx;
             y0 += sy;
+        }
+    }
+    cells
+}
+
+/// Computes an orthogonal 4-connected grid segment from `from` to `to` (excluding `from`,
+/// including `to`), moving along the longer axis first for clean 90-degree corners.
+pub fn compute_transport_line_segment(from: (i32, i32), to: (i32, i32)) -> Vec<(i32, i32)> {
+    let mut out = Vec::new();
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let mut x = from.0;
+    let mut y = from.1;
+    let sx = dx.signum();
+    let sy = dy.signum();
+    if dx.abs() >= dy.abs() {
+        while x != to.0 {
+            x += sx;
+            out.push((x, y));
+        }
+        while y != to.1 {
+            y += sy;
+            out.push((x, y));
+        }
+    } else {
+        while y != to.1 {
+            y += sy;
+            out.push((x, y));
+        }
+        while x != to.0 {
+            x += sx;
+            out.push((x, y));
+        }
+    }
+    out
+}
+
+/// Expands a sequence of locked grid waypoints (plus an optional live cursor terminus)
+/// into a deduplicated, ordered list of 1x1 grid cells for a Transport Line.
+pub fn build_transport_line_cells(
+    waypoints: &[(i32, i32)],
+    preview_end: Option<(i32, i32)>,
+) -> Vec<(i32, i32)> {
+    if waypoints.is_empty() {
+        return preview_end.into_iter().collect();
+    }
+    let mut cells: Vec<(i32, i32)> = Vec::new();
+    let mut seen: HashSet<(i32, i32)> = HashSet::new();
+    let mut push_unique = |c: (i32, i32)| {
+        if seen.insert(c) {
+            cells.push(c);
+        }
+    };
+    push_unique(waypoints[0]);
+    for pair in waypoints.windows(2) {
+        for c in compute_transport_line_segment(pair[0], pair[1]) {
+            push_unique(c);
+        }
+    }
+    if let Some(end) = preview_end
+        && let Some(&last) = waypoints.last()
+    {
+        for c in compute_transport_line_segment(last, end) {
+            push_unique(c);
         }
     }
     cells

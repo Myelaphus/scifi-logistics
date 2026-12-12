@@ -3,8 +3,10 @@ use bevy::prelude::*;
 use sim::config::GameConfig;
 use sim::fog::FogOfWar;
 use sim::map::{
+    build_grid_to_world, build_transport_line_cells, compute_transport_line_segment,
     compute_trench_line, is_trench_cell_blocked, overlaps_box_footprint, snap_building_to_grid,
     snap_to_build_grid, spawn_construction_site, spawn_construction_site_with_rotation,
+    spawn_transport_line_site, world_to_build_grid,
 };
 use sim::types::*;
 
@@ -18,11 +20,13 @@ pub(crate) fn handle_hotkeys(
     if keys.just_pressed(KeyCode::Escape) {
         if control.placing.is_some()
             || control.trench_start.is_some()
+            || !control.transport_line_points.is_empty()
             || control.assigning_transport.is_some()
             || control.assigning_miner.is_some()
         {
             control.placing = None;
             control.trench_start = None;
+            control.transport_line_points.clear();
             control.assigning_transport = None;
             control.assigning_miner = None;
         } else {
@@ -68,11 +72,13 @@ pub(crate) fn handle_hotkeys(
         (KeyCode::Digit9, BuildingKind::RecyclingPlant),
         (KeyCode::Digit0, BuildingKind::Trench),
         (KeyCode::Minus, BuildingKind::SupplyCache),
+        (KeyCode::Equal, BuildingKind::TransportLine),
     ];
     for (kc, kind) in build_keys {
         if keys.just_pressed(kc) {
             control.placing = Some(kind);
             control.trench_start = None;
+            control.transport_line_points.clear();
             control.assigning_transport = None;
             control.assigning_miner = None;
         }
@@ -89,8 +95,35 @@ type InputDroneQuery<'w, 's> = Query<
         &'static Transform,
         &'static BodyRadius,
         Option<&'static mut WorkerTask>,
+        Option<&'static TransportAssignment>,
     ),
     (With<Drone>, Without<HubState>),
+>;
+
+type InputBuildingQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Faction,
+        &'static Building,
+        &'static Transform,
+        &'static BodyRadius,
+        Option<&'static TransportLineTile>,
+    ),
+>;
+
+type InputSiteQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Faction,
+        &'static ConstructionSite,
+        &'static Transform,
+        &'static BodyRadius,
+        Option<&'static TransportLineTile>,
+    ),
 >;
 
 #[allow(clippy::too_many_arguments)]
@@ -102,13 +135,140 @@ pub(crate) fn handle_world_mouse_input(
     fog: Res<FogOfWar>,
     mut control: ResMut<PlayerControl>,
     mut queue_counter: ResMut<BuildQueueCounter>,
+    mut line_counter: ResMut<TransportLineCounter>,
     mut hubs_q: Query<(Entity, &Faction, &Transform, &BodyRadius, &mut HubState), With<Drone>>,
-    bldgs_q: Query<(Entity, &Faction, &Building, &Transform, &BodyRadius)>,
-    sites_q: Query<(Entity, &Faction, &ConstructionSite, &Transform, &BodyRadius)>,
+    bldgs_q: InputBuildingQuery,
+    sites_q: InputSiteQuery,
     mut drones_q: InputDroneQuery,
     ores_q: Query<(Entity, &Transform, &BodyRadius), With<OreDeposit>>,
     scraps_q: Query<(Entity, &Transform, &BodyRadius), With<ScrapHeap>>,
 ) {
+    // Interactive multi-waypoint Transport Line drawing controls:
+    // - Left-click once: designate start tile
+    // - Move mouse: previews orthogonal 1x1 path
+    // - Left-click elsewhere: locks in path to that cell and continues drawing
+    // - Left-click on terminus OR hit Enter: queues the entire line for construction
+    // - Right-click at any point: cancels the build
+    if control.placing == Some(BuildingKind::TransportLine) {
+        if mouse.just_pressed(MouseButton::Right) {
+            control.transport_line_points.clear();
+            control.placing = None;
+            return;
+        }
+
+        let half = BuildingKind::TransportLine.half_extents(&cfg);
+        let circle_obstacles: Vec<(Vec2, f32)> = ores_q
+            .iter()
+            .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+            .chain(
+                scraps_q
+                    .iter()
+                    .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+            )
+            .chain(hubs_q.iter().filter_map(|(_, _, tf, br, hs)| {
+                if hs.mode == HubMode::Building {
+                    Some((tf.translation.truncate(), br.0))
+                } else {
+                    None
+                }
+            }))
+            .collect();
+        let box_obstacles: Vec<(Vec2, Vec2)> =
+            bldgs_q
+                .iter()
+                .map(|(_, _, b, tf, _, _)| (tf.translation.truncate(), b.kind.half_extents(&cfg)))
+                .chain(sites_q.iter().map(|(_, _, s, tf, _, _)| {
+                    (tf.translation.truncate(), s.kind.half_extents(&cfg))
+                }))
+                .collect();
+
+        let is_cell_blocked = |cell: (i32, i32)| -> bool {
+            let pos = build_grid_to_world(cell.0, cell.1, &cfg);
+            overlaps_box_footprint(
+                pos,
+                half,
+                circle_obstacles.iter().copied(),
+                box_obstacles.iter().copied(),
+            )
+        };
+
+        let finalize_line = |points: &[(i32, i32)],
+                             control: &mut PlayerControl,
+                             commands: &mut Commands,
+                             queue_counter: &mut BuildQueueCounter,
+                             line_counter: &mut TransportLineCounter| {
+            let cells: Vec<(i32, i32)> = build_transport_line_cells(points, None)
+                .into_iter()
+                .filter(|&c| !is_cell_blocked(c))
+                .collect();
+            if !cells.is_empty() {
+                let line_id = line_counter.next_line_id();
+                for (order, cell) in cells.into_iter().enumerate() {
+                    spawn_transport_line_site(
+                        commands,
+                        &cfg,
+                        queue_counter,
+                        Faction::Blue,
+                        line_id,
+                        order,
+                        cell,
+                    );
+                }
+            }
+            control.transport_line_points.clear();
+            let keep_placing =
+                keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+            if !keep_placing {
+                control.placing = None;
+            }
+        };
+
+        if (keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter))
+            && !control.transport_line_points.is_empty()
+        {
+            let pts = control.transport_line_points.clone();
+            finalize_line(
+                &pts,
+                &mut control,
+                &mut commands,
+                &mut queue_counter,
+                &mut line_counter,
+            );
+            return;
+        }
+
+        if control.pointer_over_ui {
+            return;
+        }
+        let Some(wpos) = control.cursor_world else {
+            return;
+        };
+
+        if mouse.just_pressed(MouseButton::Left) {
+            let clicked_cell = world_to_build_grid(wpos, &cfg);
+            if control.transport_line_points.is_empty() {
+                if !is_cell_blocked(clicked_cell) {
+                    control.transport_line_points.push(clicked_cell);
+                }
+            } else if control.transport_line_points.last() == Some(&clicked_cell) {
+                let pts = control.transport_line_points.clone();
+                finalize_line(
+                    &pts,
+                    &mut control,
+                    &mut commands,
+                    &mut queue_counter,
+                    &mut line_counter,
+                );
+            } else if let Some(&last) = control.transport_line_points.last() {
+                let seg = compute_transport_line_segment(last, clicked_cell);
+                if !seg.is_empty() && seg.iter().all(|&c| !is_cell_blocked(c)) {
+                    control.transport_line_points.push(clicked_cell);
+                }
+            }
+        }
+        return;
+    }
+
     if control.pointer_over_ui {
         return;
     }
@@ -140,14 +300,14 @@ pub(crate) fn handle_world_mouse_input(
                         .chain(scraps_q.iter().map(|(_, tf, _)| {
                             (tf.translation.truncate(), cfg.map.scrap_heap_radius)
                         }))
-                        .chain(bldgs_q.iter().filter_map(|(_, _, b, tf, br)| {
+                        .chain(bldgs_q.iter().filter_map(|(_, _, b, tf, br, _)| {
                             if b.kind != BuildingKind::Trench {
                                 Some((tf.translation.truncate(), br.0))
                             } else {
                                 None
                             }
                         }))
-                        .chain(sites_q.iter().filter_map(|(_, _, s, tf, br)| {
+                        .chain(sites_q.iter().filter_map(|(_, _, s, tf, br, _)| {
                             if s.kind != BuildingKind::Trench {
                                 Some((tf.translation.truncate(), br.0))
                             } else {
@@ -165,14 +325,14 @@ pub(crate) fn handle_world_mouse_input(
 
                 let mut existing_trenches: Vec<Vec2> = bldgs_q
                     .iter()
-                    .filter_map(|(_, _, b, tf, _)| {
+                    .filter_map(|(_, _, b, tf, _, _)| {
                         if b.kind == BuildingKind::Trench {
                             Some(tf.translation.truncate())
                         } else {
                             None
                         }
                     })
-                    .chain(sites_q.iter().filter_map(|(_, _, s, tf, _)| {
+                    .chain(sites_q.iter().filter_map(|(_, _, s, tf, _, _)| {
                         if s.kind == BuildingKind::Trench {
                             Some(tf.translation.truncate())
                         } else {
@@ -236,56 +396,52 @@ pub(crate) fn handle_world_mouse_input(
         return;
     }
 
-    // Left click: assign transport, place grid-snapped structure, OR select Blue entity
+    // Left click: assign transport to line, place grid-snapped structure, OR select Blue entity
     if mouse.just_pressed(MouseButton::Left) {
         if let Some(transport_e) = control.assigning_transport {
-            // Find clicked Blue building, queued construction site, or deployed Blue Hub
-            let mut best_target: Option<(Entity, f32)> = None;
-            for (e, f, b, tf, br) in bldgs_q.iter() {
-                if *f == Faction::Blue {
+            // Find clicked Blue Transport Line tile (completed or queued construction site)
+            let mut best_line: Option<(u64, f32)> = None;
+            for (_, f, b, tf, _, tile_opt) in bldgs_q.iter() {
+                if *f == Faction::Blue
+                    && b.kind == BuildingKind::TransportLine
+                    && let Some(tile) = tile_opt
+                {
                     let bpos = tf.translation.truncate();
-                    let d = if b.kind == BuildingKind::Trench {
-                        bpos.distance(wpos) - br.0
-                    } else {
-                        box_signed_distance(wpos, bpos, b.kind.half_extents(&cfg))
-                    };
-                    if d <= 12.0 && best_target.is_none_or(|best| d < best.1) {
-                        best_target = Some((e, d));
+                    let d = box_signed_distance(wpos, bpos, b.kind.half_extents(&cfg));
+                    if d <= 12.0 && best_line.is_none_or(|best| d < best.1) {
+                        best_line = Some((tile.line_id, d));
                     }
                 }
             }
-            for (e, f, site, tf, br) in sites_q.iter() {
-                if *f == Faction::Blue {
+            for (_, f, site, tf, _, tile_opt) in sites_q.iter() {
+                if *f == Faction::Blue
+                    && site.kind == BuildingKind::TransportLine
+                    && let Some(tile) = tile_opt
+                {
                     let spos = tf.translation.truncate();
-                    let d = if site.kind == BuildingKind::Trench {
-                        spos.distance(wpos) - br.0
-                    } else {
-                        box_signed_distance(wpos, spos, site.kind.half_extents(&cfg))
-                    };
-                    if d <= 12.0 && best_target.is_none_or(|best| d < best.1) {
-                        best_target = Some((e, d));
+                    let d = box_signed_distance(wpos, spos, site.kind.half_extents(&cfg));
+                    if d <= 12.0 && best_line.is_none_or(|best| d < best.1) {
+                        best_line = Some((tile.line_id, d));
                     }
                 }
             }
-            for (e, f, tf, br, hs) in hubs_q.iter() {
-                if *f == Faction::Blue && hs.mode == HubMode::Building {
-                    let d = tf.translation.truncate().distance(wpos) - br.0;
-                    if d <= 12.0 && best_target.is_none_or(|best| d < best.1) {
-                        best_target = Some((e, d));
+            if let Some((line_id, _)) = best_line {
+                // Enforce strict 1-transporter-per-line exclusivity
+                let already_taken = drones_q.iter().any(|(de, f, _, _, _, _, assign)| {
+                    de != transport_e
+                        && *f == Faction::Blue
+                        && assign.is_some_and(|a| a.line_id == line_id)
+                });
+                if !already_taken {
+                    if let Ok((_, _, _, _, _, Some(mut wt), _)) = drones_q.get_mut(transport_e) {
+                        commands
+                            .entity(transport_e)
+                            .try_insert(TransportAssignment { line_id });
+                        wt.state = WorkerBehavior::Idle;
+                        control.selected = Some(transport_e);
                     }
+                    control.assigning_transport = None;
                 }
-            }
-            if let Some((target_bldg, _)) = best_target {
-                if drones_q.get(transport_e).is_ok() {
-                    commands
-                        .entity(transport_e)
-                        .try_insert(TransportAssignment {
-                            building: target_bldg,
-                            focus: TransportFocus::Both,
-                        });
-                    control.selected = Some(transport_e);
-                }
-                control.assigning_transport = None;
             }
             return;
         }
@@ -316,7 +472,7 @@ pub(crate) fn handle_world_mouse_input(
                 }
             }
             if let Some((target_node, _)) = best_node {
-                if let Ok((_, _, _, _, _, Some(mut wt))) = drones_q.get_mut(miner_e) {
+                if let Ok((_, _, _, _, _, Some(mut wt), _)) = drones_q.get_mut(miner_e) {
                     commands.entity(miner_e).try_insert(MinerAssignment {
                         ore_deposit: target_node,
                     });
@@ -353,8 +509,8 @@ pub(crate) fn handle_world_mouse_input(
                 }));
             let box_obstacles = bldgs_q
                 .iter()
-                .map(|(_, _, b, tf, _)| (tf.translation.truncate(), b.kind.half_extents(&cfg)))
-                .chain(sites_q.iter().map(|(_, _, s, tf, _)| {
+                .map(|(_, _, b, tf, _, _)| (tf.translation.truncate(), b.kind.half_extents(&cfg)))
+                .chain(sites_q.iter().map(|(_, _, s, tf, _, _)| {
                     (tf.translation.truncate(), s.kind.half_extents(&cfg))
                 }));
             let blocked = overlaps_box_footprint(snapped, half, circle_obstacles, box_obstacles);
@@ -377,62 +533,82 @@ pub(crate) fn handle_world_mouse_input(
             return;
         }
 
-        // Find nearest clickable Blue entity under cursor
-        let mut best: Option<(Entity, f32)> = None;
-        for (e, f, b, tf, _) in bldgs_q.iter() {
+        // Find nearest clickable Blue entity under cursor.
+        // Drones (tier 0) take click priority over solid structures/nodes (tier 1) and
+        // ground tracks/trenches (tier 2) so units riding on Transport Lines or inside
+        // Trenches are always cleanly clickable.
+        let mut best: Option<(Entity, u8, f32)> = None;
+        let mut consider_ranked = |e: Entity, tier: u8, d: f32| {
+            if best.is_none_or(|(_, bt, bd)| tier < bt || (tier == bt && d < bd)) {
+                best = Some((e, tier, d));
+            }
+        };
+
+        for (e, f, b, tf, _, _) in bldgs_q.iter() {
             if *f == Faction::Blue {
                 let pos = tf.translation.truncate();
                 let half = b.kind.half_extents(&cfg);
                 if box_signed_distance(wpos, pos, half) <= 8.0 {
-                    let d = pos.distance(wpos);
-                    if best.is_none_or(|b| d < b.1) {
-                        best = Some((e, d));
-                    }
+                    let tier =
+                        if matches!(b.kind, BuildingKind::TransportLine | BuildingKind::Trench) {
+                            2
+                        } else {
+                            1
+                        };
+                    consider_ranked(e, tier, pos.distance(wpos));
                 }
             }
         }
-        for (e, f, s, tf, _) in sites_q.iter() {
+        for (e, f, s, tf, _, _) in sites_q.iter() {
             if *f == Faction::Blue {
                 let pos = tf.translation.truncate();
                 let half = s.kind.half_extents(&cfg);
                 if box_signed_distance(wpos, pos, half) <= 8.0 {
-                    let d = pos.distance(wpos);
-                    if best.is_none_or(|b| d < b.1) {
-                        best = Some((e, d));
-                    }
+                    let tier =
+                        if matches!(s.kind, BuildingKind::TransportLine | BuildingKind::Trench) {
+                            2
+                        } else {
+                            1
+                        };
+                    consider_ranked(e, tier, pos.distance(wpos));
                 }
             }
         }
-        let mut consider = |e: Entity, pos: Vec2, r: f32| {
-            let d = pos.distance(wpos);
-            if d <= r + 10.0 && best.is_none_or(|b| d < b.1) {
-                best = Some((e, d));
-            }
-        };
-
         for (e, f, tf, br, _) in hubs_q.iter() {
             if *f == Faction::Blue {
-                consider(e, tf.translation.truncate(), br.0);
+                let d = tf.translation.truncate().distance(wpos);
+                if d <= br.0 + 10.0 {
+                    consider_ranked(e, 0, d);
+                }
             }
         }
-        for (e, f, _, tf, br, _) in drones_q.iter() {
+        for (e, f, _, tf, br, _, _) in drones_q.iter() {
             if *f == Faction::Blue {
-                consider(e, tf.translation.truncate(), br.0);
+                let d = tf.translation.truncate().distance(wpos);
+                if d <= br.0 + 10.0 {
+                    consider_ranked(e, 0, d);
+                }
             }
         }
         for (e, tf, br) in ores_q.iter() {
             let pos = tf.translation.truncate();
             if fog.is_revealed(Faction::Blue, pos) {
-                consider(e, pos, br.0);
+                let d = pos.distance(wpos);
+                if d <= br.0 + 10.0 {
+                    consider_ranked(e, 1, d);
+                }
             }
         }
         for (e, tf, br) in scraps_q.iter() {
             let pos = tf.translation.truncate();
             if fog.is_revealed(Faction::Blue, pos) {
-                consider(e, pos, br.0);
+                let d = pos.distance(wpos);
+                if d <= br.0 + 10.0 {
+                    consider_ranked(e, 1, d);
+                }
             }
         }
 
-        control.selected = best.map(|(e, _)| e);
+        control.selected = best.map(|(e, _, _)| e);
     }
 }
