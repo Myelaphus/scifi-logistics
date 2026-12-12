@@ -96,7 +96,7 @@ impl Default for NavPath {
 }
 
 /// 2D signed-clearance navigation grid used for radius-aware A* pathfinding
-/// around solid buildings, deployed Hubs, and immobile (offline/disabled/parked) drones.
+/// around solid buildings, deployed Hubs, active water bodies, and immobile drones.
 #[derive(Resource)]
 pub struct NavGrid {
     pub cols: usize,
@@ -110,6 +110,14 @@ pub struct NavGrid {
     pub obstacles: Vec<(Vec2, f32)>,
     /// Exact solid axis-aligned box obstacles `(center, half_extents)` for rectangular buildings.
     pub box_obstacles: Vec<(Vec2, Vec2)>,
+    /// Fast flat build-grid occupancy map of active water tiles (`O(1)` lookup).
+    pub build_grid_size: f32,
+    pub water_half_cols: i32,
+    pub water_half_rows: i32,
+    pub water_cols: usize,
+    pub water_rows: usize,
+    pub water_cells: Vec<bool>,
+    pub water_tile_count: usize,
     pub version: u64,
     pub refresh_timer: f32,
     scratch: Mutex<AStarScratch>,
@@ -121,6 +129,11 @@ impl NavGrid {
         let cols = (cfg.map.width / cell_size).ceil() as usize;
         let rows = (cfg.map.height / cell_size).ceil() as usize;
         let total = cols * rows;
+        let g = cfg.map.build_grid_size.max(8.0);
+        let water_half_cols = ((cfg.map.width * 0.5) / g).ceil() as i32 + 1;
+        let water_half_rows = ((cfg.map.height * 0.5) / g).ceil() as i32 + 1;
+        let water_cols = (water_half_cols * 2) as usize;
+        let water_rows = (water_half_rows * 2) as usize;
         Self {
             cols,
             rows,
@@ -130,10 +143,70 @@ impl NavGrid {
             clearance: vec![999.0; total],
             obstacles: Vec::new(),
             box_obstacles: Vec::new(),
+            build_grid_size: g,
+            water_half_cols,
+            water_half_rows,
+            water_cols,
+            water_rows,
+            water_cells: vec![false; water_cols * water_rows],
+            water_tile_count: 0,
             version: 1,
             refresh_timer: 999.0,
             scratch: Mutex::new(AStarScratch::new(total)),
         }
+    }
+
+    /// True if build-grid cell `(gx, gy)` is currently submerged under active water.
+    #[inline]
+    pub fn is_water_cell(&self, gx: i32, gy: i32) -> bool {
+        if self.water_tile_count == 0 {
+            return false;
+        }
+        let ux = gx + self.water_half_cols;
+        let uy = gy + self.water_half_rows;
+        if ux < 0 || uy < 0 || ux >= self.water_cols as i32 || uy >= self.water_rows as i32 {
+            return false;
+        }
+        self.water_cells[uy as usize * self.water_cols + ux as usize]
+    }
+
+    /// True if world position `pos` lies inside an active water tile.
+    #[inline]
+    pub fn is_water_at(&self, pos: Vec2) -> bool {
+        if self.water_tile_count == 0 {
+            return false;
+        }
+        let gx = (pos.x / self.build_grid_size).floor() as i32;
+        let gy = (pos.y / self.build_grid_size).floor() as i32;
+        self.is_water_cell(gx, gy)
+    }
+
+    /// Exact signed distance from `pos` to the nearest active water tile within `search_cells`
+    /// build-grid cells (negative inside water).
+    #[inline]
+    pub fn water_clearance(&self, pos: Vec2, search_cells: i32) -> f32 {
+        if self.water_tile_count == 0 {
+            return 999.0;
+        }
+        let g = self.build_grid_size;
+        let half = Vec2::splat(g * 0.5);
+        let gx = (pos.x / g).floor() as i32;
+        let gy = (pos.y / g).floor() as i32;
+        let mut min_c = 999.0_f32;
+        for dy in -search_cells..=search_cells {
+            for dx in -search_cells..=search_cells {
+                let cx = gx + dx;
+                let cy = gy + dy;
+                if self.is_water_cell(cx, cy) {
+                    let center = Vec2::new((cx as f32 + 0.5) * g, (cy as f32 + 0.5) * g);
+                    let c = box_signed_distance(pos, center, half);
+                    if c < min_c {
+                        min_c = c;
+                    }
+                }
+            }
+        }
+        min_c
     }
 
     pub fn world_to_cell(&self, pos: Vec2) -> (usize, usize) {
@@ -167,10 +240,20 @@ impl NavGrid {
     }
 
     pub fn rebuild_from_shapes(&mut self, circles: &[(Vec2, f32)], boxes: &[(Vec2, Vec2)]) {
+        self.rebuild_from_shapes_and_water(circles, boxes, &[]);
+    }
+
+    pub fn rebuild_from_shapes_and_water(
+        &mut self,
+        circles: &[(Vec2, f32)],
+        boxes: &[(Vec2, Vec2)],
+        water_grid_cells: &[(i32, i32)],
+    ) {
         let mut next = vec![999.0_f32; self.cols * self.rows];
+        let mut next_water = vec![false; self.water_cols * self.water_rows];
         let hw = self.map_width * 0.5;
         let hh = self.map_height * 0.5;
-        // Max drone body radius (~36 for Hub) + margin
+        // Max drone body radius (~40 for Hub) + margin
         let max_influence = 44.0;
 
         for &(center, radius) in circles {
@@ -200,7 +283,7 @@ impl NavGrid {
             }
         }
 
-        for &(center, half) in boxes {
+        let stamp_box = |center: Vec2, half: Vec2, next: &mut [f32]| {
             let reach_x = half.x + max_influence;
             let reach_y = half.y + max_influence;
             let min_cx = (((center.x - reach_x + hw) / self.cell_size).floor() as isize)
@@ -223,24 +306,44 @@ impl NavGrid {
                     }
                 }
             }
+        };
+
+        for &(center, half) in boxes {
+            stamp_box(center, half, &mut next);
+        }
+
+        let g = self.build_grid_size;
+        let water_half = Vec2::splat(g * 0.5);
+        for &(gx, gy) in water_grid_cells {
+            let ux = gx + self.water_half_cols;
+            let uy = gy + self.water_half_rows;
+            if ux >= 0 && uy >= 0 && ux < self.water_cols as i32 && uy < self.water_rows as i32 {
+                next_water[uy as usize * self.water_cols + ux as usize] = true;
+            }
+            let center = Vec2::new((gx as f32 + 0.5) * g, (gy as f32 + 0.5) * g);
+            stamp_box(center, water_half, &mut next);
         }
 
         // Detect meaningful occupancy change to bump version
         let changed = self.obstacles.len() != circles.len()
             || self.box_obstacles.len() != boxes.len()
+            || self.water_tile_count != water_grid_cells.len()
+            || self.water_cells != next_water
             || next
                 .iter()
                 .zip(self.clearance.iter())
                 .any(|(a, b)| (*a - *b).abs() > 3.0);
         self.obstacles = circles.to_vec();
         self.box_obstacles = boxes.to_vec();
+        self.water_cells = next_water;
+        self.water_tile_count = water_grid_cells.len();
         if changed {
             self.clearance = next;
             self.version = self.version.wrapping_add(1);
         }
     }
 
-    /// Exact signed distance from `pos` to the nearest solid obstacle surface (negative inside).
+    /// Exact signed distance from `pos` to the nearest solid obstacle or water surface (negative inside).
     pub fn exact_clearance(&self, pos: Vec2) -> f32 {
         let mut min_c = 999.0_f32;
         for &(center, radius) in &self.obstacles {
@@ -253,6 +356,12 @@ impl NavGrid {
             let c = box_signed_distance(pos, center, half);
             if c < min_c {
                 min_c = c;
+            }
+        }
+        if self.water_tile_count > 0 {
+            let wc = self.water_clearance(pos, 2);
+            if wc < min_c {
+                min_c = wc;
             }
         }
         min_c
@@ -306,6 +415,23 @@ impl NavGrid {
                         }
                         return false;
                     }
+                }
+            }
+        }
+        if self.water_tile_count > 0 {
+            let ab_len = ab_len_sq.sqrt();
+            let steps = (ab_len / 12.0).ceil().clamp(2.0, 256.0) as usize;
+            let r_cells = ((pad / self.build_grid_size).ceil() as i32).clamp(1, 2);
+            let start_d = self.water_clearance(from, r_cells);
+            for i in 1..=steps {
+                let t = i as f32 / steps as f32;
+                let p = from + ab * t;
+                let d = self.water_clearance(p, r_cells);
+                if d < pad {
+                    if i == 1 && d > start_d + 0.25 {
+                        continue;
+                    }
+                    return false;
                 }
             }
         }
@@ -393,7 +519,7 @@ impl NavGrid {
         }
         let (cx, cy) = self.world_to_cell(target);
         // Search outward rings for the nearest passable cell to `target`
-        for ring in 0..=16isize {
+        for ring in 0..=32isize {
             let mut best: Option<(Vec2, f32)> = None;
             for dy in -ring..=ring {
                 for dx in -ring..=ring {
@@ -435,7 +561,7 @@ impl NavGrid {
         if self.is_passable(cx, cy, body_radius) {
             return Some((cx, cy));
         }
-        for ring in 1..=12isize {
+        for ring in 1..=24isize {
             let mut best: Option<((usize, usize), f32)> = None;
             for dy in -ring..=ring {
                 for dx in -ring..=ring {
@@ -843,15 +969,20 @@ type NavGridDroneQuery<'w, 's> = Query<
     With<Drone>,
 >;
 
-fn update_nav_grid(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_nav_grid(
     time: Res<Time>,
     cfg: Res<GameConfig>,
     mut nav: ResMut<NavGrid>,
     bldgs_q: Query<(&Building, &Transform, &BodyRadius, Option<&BodyHalfExtents>)>,
     drones_q: NavGridDroneQuery,
+    waters_q: Query<&WaterTile>,
+    added_water: Query<(), Added<WaterTile>>,
+    mut removed_water: RemovedComponents<WaterTile>,
 ) {
+    let water_changed = !added_water.is_empty() || removed_water.read().next().is_some();
     nav.refresh_timer += time.delta_secs();
-    if nav.refresh_timer < 0.20 {
+    if !water_changed && nav.refresh_timer < 0.20 {
         return;
     }
     nav.refresh_timer = 0.0;
@@ -889,7 +1020,12 @@ fn update_nav_grid(
             circle_obstacles.push((tf.translation.truncate(), br.0));
         }
     }
-    nav.rebuild_from_shapes(&circle_obstacles, &box_obstacles);
+    let water_cells: Vec<(i32, i32)> = waters_q
+        .iter()
+        .filter(|w| w.remaining > WATER_DRY_EPS)
+        .map(|w| w.cell)
+        .collect();
+    nav.rebuild_from_shapes_and_water(&circle_obstacles, &box_obstacles, &water_cells);
 }
 
 fn size_weight(size: SizeClass) -> f32 {
@@ -932,10 +1068,11 @@ type CollisionDroneQuery<'w, 's> = Query<
     Without<Building>,
 >;
 
-/// Resolves unit-vs-unit and unit-vs-building collisions so units never drive through
-/// buildings or other units.
+/// Resolves unit-vs-unit, unit-vs-building, and ground-unit-vs-water collisions so units never
+/// drive through buildings, other units, or impassable bodies of water.
 fn resolve_collisions(
     cfg: Res<GameConfig>,
+    nav: Res<NavGrid>,
     mut buckets: Local<HashMap<(i32, i32), Vec<usize>>>,
     bldgs_q: CollisionBuildingQuery,
     mut drones_q: CollisionDroneQuery,
@@ -963,6 +1100,7 @@ fn resolve_collisions(
         inv_mass: f32,
         is_moving: bool,
         rail_locked: bool,
+        is_ground: bool,
     }
 
     let mut mobiles: Vec<MobileUnit> = Vec::new();
@@ -1000,6 +1138,7 @@ fn resolve_collisions(
             inv_mass,
             is_moving: mflag.moved || mflag.last_moved,
             rail_locked,
+            is_ground: drone.kind.is_ground_unit(),
         });
     }
 
@@ -1106,6 +1245,37 @@ fn resolve_collisions(
                     }
                 } else if dist_sq < min_dist * min_dist {
                     u.pos = closest + (delta / dist_sq.sqrt()) * min_dist;
+                }
+            }
+            if u.is_ground && nav.water_tile_count > 0 {
+                let g = nav.build_grid_size;
+                let whalf = Vec2::splat(g * 0.5);
+                let r_cells = (((u.radius + 2.0) / g).ceil() as i32).clamp(1, 2);
+                let gx = (u.pos.x / g).floor() as i32;
+                let gy = (u.pos.y / g).floor() as i32;
+                let min_dist = u.radius + 1.5;
+                let mut deeply_submerged = false;
+                for dy in -r_cells..=r_cells {
+                    for dx in -r_cells..=r_cells {
+                        let cx = gx + dx;
+                        let cy = gy + dy;
+                        if !nav.is_water_cell(cx, cy) {
+                            continue;
+                        }
+                        let wpos = Vec2::new((cx as f32 + 0.5) * g, (cy as f32 + 0.5) * g);
+                        let clamped = (u.pos - wpos).clamp(-whalf, whalf);
+                        let closest = wpos + clamped;
+                        let delta = u.pos - closest;
+                        let dist_sq = delta.length_squared();
+                        if dist_sq <= 0.0001 {
+                            deeply_submerged = true;
+                        } else if dist_sq < min_dist * min_dist {
+                            u.pos = closest + (delta / dist_sq.sqrt()) * min_dist;
+                        }
+                    }
+                }
+                if deeply_submerged {
+                    u.pos = nav.nearest_clear_point(u.pos, u.radius, None);
                 }
             }
             u.pos = clamp_to_map(u.pos, &cfg, u.radius + 4.0);

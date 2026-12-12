@@ -516,6 +516,7 @@ fn run_worker_logistics(
                     worker_focus.copied().unwrap_or_default(),
                     &cfg,
                     &fog,
+                    &nav,
                     &mut snap,
                 )
             };
@@ -1038,6 +1039,7 @@ fn dispatch_job_for_worker(
     worker_focus: WorkerFocus,
     cfg: &GameConfig,
     fog: &FogOfWar,
+    nav: &NavGrid,
     snap: &mut WorldSnapshot,
 ) -> Option<WorkerBehavior> {
     // Free-roaming drones self-drop (or jettison onto an unoccupied adjacent tile) any items
@@ -1056,6 +1058,7 @@ fn dispatch_job_for_worker(
         &snap.scraps,
         &snap.forests,
         &snap.piles,
+        nav,
         cfg,
     ) {
         return Some(job);

@@ -199,6 +199,8 @@ pub(crate) struct PanelWorldNodes<'w, 's> {
     ores_q: Query<'w, 's, (&'static Transform, &'static OreDeposit)>,
     scraps_q: Query<'w, 's, (&'static Transform, &'static ScrapHeap)>,
     forests_q: Query<'w, 's, (&'static Transform, &'static ForestTile)>,
+    waters_q: Query<'w, 's, (&'static Transform, &'static WaterTile)>,
+    water_bodies: Res<'w, WaterBodies>,
     piles_q: Query<'w, 's, &'static ResourcePile>,
 }
 
@@ -251,6 +253,7 @@ pub(crate) fn sync_selection_panel(
                     .filter(|(_, f)| f.remaining > 0.05)
                     .map(|(tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
             );
+        let water_half = Vec2::splat(cfg.map.build_grid_size * 0.5);
         let box_obstacles = bldg_q
             .iter()
             .map(|(_, tf, _, b, _, _, _, _, _, _, _, _, _)| {
@@ -260,6 +263,13 @@ pub(crate) fn sync_selection_panel(
                 site_q
                     .iter()
                     .map(|(_, tf, _, s, _)| (tf.translation.truncate(), s.kind.half_extents(&cfg))),
+            )
+            .chain(
+                nodes
+                    .waters_q
+                    .iter()
+                    .filter(|(_, w)| w.remaining > WATER_DRY_EPS)
+                    .map(|(tf, _)| (tf.translation.truncate(), water_half)),
             )
             .chain(hub_q.iter().filter_map(|(he, tf, _, _, _, _, hs, _)| {
                 if he != sel_e && hs.mode == HubMode::Building {
@@ -369,6 +379,8 @@ pub(crate) fn sync_selection_panel(
                 4000
             } else if nodes.forests_q.get(e).is_ok() {
                 4200
+            } else if nodes.waters_q.get(e).is_ok() {
+                4300
             } else if nodes.piles_q.get(e).is_ok() {
                 4500
             } else {
@@ -1141,6 +1153,30 @@ pub(crate) fn sync_selection_panel(
                 ));
             }
         }
+        body.0 = lines;
+        return;
+    }
+
+    // Water Tile / Water Body
+    if let Ok((_, water)) = nodes.waters_q.get(entity) {
+        let tile_rem = sanitize_non_neg(water.remaining);
+        header.0 = format!("Water Body #{}", water.body_id);
+        let mut lines = String::new();
+        if let Some(wb) = nodes.water_bodies.get(water.body_id) {
+            let body_rem = sanitize_non_neg(wb.remaining);
+            let pct = wb.fill_fraction() * 100.0;
+            lines.push_str(&format!(
+                "Body Water: {:.0}/{:.0} ({:.0}%)\nSurface Area: {}/{} tiles",
+                body_rem, wb.max_water, pct, wb.active_tiles, wb.initial_tiles
+            ));
+        }
+        if !lines.is_empty() {
+            lines.push('\n');
+        }
+        lines.push_str(&format!(
+            "Tile Volume: {:.0}/{:.0}\nTerrain: Impassable to ground units",
+            tile_rem, water.max_water
+        ));
         body.0 = lines;
         return;
     }

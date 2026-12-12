@@ -6,6 +6,7 @@ use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimRng};
 use crate::nav::NavPath;
 use crate::types::*;
+use crate::water::{generate_water_body_cells, spawn_water_body};
 
 /// Marker for entities that belong to a match (cleaned up on match reset).
 #[derive(Component)]
@@ -26,8 +27,13 @@ pub fn effective_start_x_offset(cfg: &GameConfig) -> f32 {
         .min((cfg.map.width * 0.5 - 120.0).max(120.0))
 }
 
-fn setup_match(mut commands: Commands, cfg: Res<GameConfig>, mut sim_rng: ResMut<SimRng>) {
-    spawn_initial_match_entities(&mut commands, &cfg, &mut sim_rng);
+fn setup_match(
+    mut commands: Commands,
+    cfg: Res<GameConfig>,
+    mut sim_rng: ResMut<SimRng>,
+    mut water_bodies: ResMut<WaterBodies>,
+) {
+    spawn_initial_match_entities(&mut commands, &cfg, &mut sim_rng, &mut water_bodies);
 }
 
 fn on_match_reset_map(
@@ -35,15 +41,18 @@ fn on_match_reset_map(
     mut commands: Commands,
     cfg: Res<GameConfig>,
     mut sim_rng: ResMut<SimRng>,
+    mut water_bodies: ResMut<WaterBodies>,
 ) {
-    spawn_initial_match_entities(&mut commands, &cfg, &mut sim_rng);
+    spawn_initial_match_entities(&mut commands, &cfg, &mut sim_rng, &mut water_bodies);
 }
 
 pub fn spawn_initial_match_entities(
     commands: &mut Commands,
     cfg: &GameConfig,
     sim_rng: &mut SimRng,
+    water_bodies: &mut WaterBodies,
 ) {
+    water_bodies.reset();
     let rng = &mut sim_rng.rng;
 
     let start_x = effective_start_x_offset(cfg);
@@ -131,12 +140,144 @@ pub fn spawn_initial_match_entities(
         }
     }
 
+    // Guaranteed comparatively small starting lake within each Hub's initial vision radius
+    // (placed on the opposite side of the Hub from the starting scrap patch)
+    let start_water_min_t = cfg.map.starting_water_tiles_min.max(4);
+    let start_water_max_t = cfg.map.starting_water_tiles_max.max(start_water_min_t);
+    let starting_water_tiles = rng.random_range(start_water_min_t..=start_water_max_t);
+    let start_water_hub_clear =
+        (cfg.drones.hub.body_radius + cfg.map.build_grid_size * 2.5).max(140.0);
+    let start_water_keep_clear = [
+        (blue_start, start_water_hub_clear),
+        (red_start, start_water_hub_clear),
+    ];
+
+    for (center, angle_bias) in [
+        (blue_start, -1.05_f32),
+        (red_start, std::f32::consts::PI + 1.05),
+    ] {
+        let mid_dist = (cfg.map.starting_water_min_dist + cfg.map.starting_water_max_dist) * 0.5;
+        let mut anchor_cell = world_to_build_grid(
+            clamp_to_map(center + Vec2::from_angle(angle_bias) * mid_dist, cfg, 160.0),
+            cfg,
+        );
+        for _ in 0..32 {
+            let dist =
+                rng.random_range(cfg.map.starting_water_min_dist..=cfg.map.starting_water_max_dist);
+            let angle = angle_bias + rng.random_range(-0.45..=0.45);
+            let raw = clamp_to_map(center + Vec2::from_angle(angle) * dist, cfg, 160.0);
+            let cell = world_to_build_grid(raw, cfg);
+            let snapped = build_grid_to_world(cell.0, cell.1, cfg);
+            let sd = snapped.distance(center);
+            if sd >= cfg.map.starting_water_min_dist
+                && sd <= cfg.map.starting_water_max_dist
+                && !occupied_cells.contains(&cell)
+            {
+                anchor_cell = cell;
+                break;
+            }
+        }
+        let cells = generate_water_body_cells(
+            anchor_cell,
+            starting_water_tiles,
+            &occupied_cells,
+            &start_water_keep_clear,
+            cfg,
+            rng,
+        );
+        if !cells.is_empty() {
+            let anchor_pos = build_grid_to_world(anchor_cell.0, anchor_cell.1, cfg);
+            patch_centers.push(anchor_pos);
+            reserve_patch_cells_with_margin(&cells, 1, &mut occupied_cells);
+            spawn_water_body(
+                commands,
+                cfg,
+                water_bodies,
+                &cells,
+                cfg.map.starting_water_per_tile,
+            );
+        }
+    }
+
     // Semi-random ore deposit patches (placed in mirror-ish pairs for fair layout)
+    let half_w = cfg.map.width * 0.5 - 160.0;
+    let half_h = cfg.map.height * 0.5 - 160.0;
+
+    // Procedurally generated bodies of water (mirrored pairs; terrain obstacles placed
+    // before scattered patches so lakes form clean, cohesive basins with navigable corridors)
+    let water_pairs = cfg.map.water_bodies;
+    let water_min_t = cfg.map.water_tiles_min.max(4);
+    let water_max_t = cfg.map.water_tiles_max.max(water_min_t);
+    let water_hub_keep_clear = [(blue_start, 460.0), (red_start, 460.0)];
+    let water_half_w = (cfg.map.width * 0.5 - 320.0).max(160.0);
+    let water_half_h = (cfg.map.height * 0.5 - 320.0).max(160.0);
+    for _ in 0..water_pairs {
+        let tile_count = rng.random_range(water_min_t..=water_max_t);
+        for _attempt in 0..36 {
+            let x = rng.random_range(-water_half_w * 0.85..=-180.0);
+            let y = rng.random_range(-water_half_h * 0.88..=water_half_h * 0.88);
+            let c1 = world_to_build_grid(Vec2::new(x, y), cfg);
+            let p1 = build_grid_to_world(c1.0, c1.1, cfg);
+            let raw2 = clamp_to_map(
+                Vec2::new(
+                    -x + rng.random_range(-100.0..=100.0),
+                    -y + rng.random_range(-100.0..=100.0),
+                ),
+                cfg,
+                320.0,
+            );
+            let c2 = world_to_build_grid(raw2, cfg);
+            let p2 = build_grid_to_world(c2.0, c2.1, cfg);
+
+            let too_close = patch_centers
+                .iter()
+                .any(|p| p.distance(p1) < 420.0 || p.distance(p2) < 420.0)
+                || p1.distance(p2) < 440.0
+                || p1.distance(blue_start) < 520.0
+                || p2.distance(red_start) < 520.0
+                || occupied_cells.contains(&c1)
+                || occupied_cells.contains(&c2);
+            if !too_close {
+                let cells1 = generate_water_body_cells(
+                    c1,
+                    tile_count,
+                    &occupied_cells,
+                    &water_hub_keep_clear,
+                    cfg,
+                    rng,
+                );
+                if cells1.len() < (water_min_t / 2).max(4) {
+                    continue;
+                }
+                let mut temp_occ = occupied_cells.clone();
+                reserve_patch_cells_with_margin(&cells1, 2, &mut temp_occ);
+
+                let cells2 = generate_water_body_cells(
+                    c2,
+                    tile_count,
+                    &temp_occ,
+                    &water_hub_keep_clear,
+                    cfg,
+                    rng,
+                );
+                if cells2.len() < (water_min_t / 2).max(4) {
+                    continue;
+                }
+                reserve_patch_cells_with_margin(&cells1, 2, &mut occupied_cells);
+                reserve_patch_cells_with_margin(&cells2, 2, &mut occupied_cells);
+
+                patch_centers.push(p1);
+                patch_centers.push(p2);
+                spawn_water_body(commands, cfg, water_bodies, &cells1, cfg.map.water_per_tile);
+                spawn_water_body(commands, cfg, water_bodies, &cells2, cfg.map.water_per_tile);
+                break;
+            }
+        }
+    }
+
     let ore_pairs = cfg.map.extra_ore_deposits / 2;
     let ore_min_t = cfg.map.extra_ore_tiles_min.max(1);
     let ore_max_t = cfg.map.extra_ore_tiles_max.max(ore_min_t);
-    let half_w = cfg.map.width * 0.5 - 160.0;
-    let half_h = cfg.map.height * 0.5 - 160.0;
     let extra_hub_keep_clear = [(blue_start, 260.0), (red_start, 260.0)];
 
     for _ in 0..ore_pairs {
@@ -345,9 +486,17 @@ pub fn spawn_initial_match_entities(
 }
 
 fn reserve_patch_cells(cells: &[(i32, i32)], occupied: &mut HashSet<(i32, i32)>) {
+    reserve_patch_cells_with_margin(cells, 1, occupied);
+}
+
+fn reserve_patch_cells_with_margin(
+    cells: &[(i32, i32)],
+    margin: i32,
+    occupied: &mut HashSet<(i32, i32)>,
+) {
     for &(cx, cy) in cells {
-        for dx in -1..=1 {
-            for dy in -1..=1 {
+        for dx in -margin..=margin {
+            for dy in -margin..=margin {
                 occupied.insert((cx + dx, cy + dy));
             }
         }

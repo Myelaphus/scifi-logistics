@@ -1280,6 +1280,70 @@ fn hub_worker_only_factory_three_drone_categories_worker_focus_and_removal_marks
         forest_texts.contains(&"Forest".to_string()),
         "Selecting a ForestTile should display 'Forest' header"
     );
+
+    // 7. Procedural WaterTiles receive visual mesh/material via observer, block placement on water,
+    //    display 'Water Body #...' when selected, and update depth shading as water drains
+    let (water_e, water_body_id, water_cell) = app
+        .world_mut()
+        .query::<(Entity, &sim::types::WaterTile)>()
+        .iter(app.world())
+        .next()
+        .map(|(e, w)| (e, w.body_id, w.cell))
+        .expect("Procedural WaterTiles should exist on match startup");
+    assert!(
+        app.world().entity(water_e).get::<Mesh2d>().is_some()
+            && app
+                .world()
+                .entity(water_e)
+                .get::<MeshMaterial2d<ColorMaterial>>()
+                .is_some(),
+        "WaterTile must receive visual mesh & material via On<Add<WaterTile>> observer"
+    );
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(water_e);
+    app.update();
+    let water_texts: Vec<String> = app
+        .world_mut()
+        .query::<&Text>()
+        .iter(app.world())
+        .map(|t| t.0.clone())
+        .collect();
+    assert!(
+        water_texts.contains(&format!("Water Body #{water_body_id}")),
+        "Selecting a WaterTile should display 'Water Body #{water_body_id}' header"
+    );
+
+    // Trying to place a SupplyCache directly on an active water cell is blocked
+    let before_sites = app
+        .world_mut()
+        .query::<&sim::types::ConstructionSite>()
+        .iter(app.world())
+        .count();
+    let water_pos = sim::map::build_grid_to_world(water_cell.0, water_cell.1, &cfg);
+    app.world_mut().resource_mut::<PlayerControl>().placing = Some(BuildingKind::SupplyCache);
+    app.world_mut().resource_mut::<PlayerControl>().cursor_world = Some(water_pos);
+    app.world_mut()
+        .resource_mut::<PlayerControl>()
+        .pointer_over_ui = false;
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Left);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear_just_pressed(MouseButton::Left);
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .release(MouseButton::Left);
+    app.update();
+    let after_sites = app
+        .world_mut()
+        .query::<&sim::types::ConstructionSite>()
+        .iter(app.world())
+        .count();
+    assert_eq!(
+        before_sites, after_sites,
+        "Placing a building directly onto an active WaterTile must be blocked"
+    );
 }
 
 #[test]

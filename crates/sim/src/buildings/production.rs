@@ -6,6 +6,7 @@ use crate::buildings::recipes::{ProductionRecipe, RecipeInput, RecipeOutput};
 use crate::config::GameConfig;
 use crate::core::SimRng;
 use crate::map::{clamp_to_map, spawn_drone};
+use crate::nav::NavGrid;
 use crate::types::*;
 
 const SMELTER_INPUTS: [ResourceKind; 2] = [ResourceKind::ScrapMetal, ResourceKind::Ore];
@@ -117,6 +118,7 @@ pub fn update_factories(
     mut commands: Commands,
     time: Res<Time>,
     cfg: Res<GameConfig>,
+    nav: Res<NavGrid>,
     mut sim_rng: ResMut<SimRng>,
     mut q: FactoryQuery,
 ) {
@@ -198,7 +200,10 @@ pub fn update_factories(
                     let angle = sim_rng.rng.random_range(0.0..std::f32::consts::TAU);
                     let offset =
                         Vec2::from_angle(angle) * (fstats.radius + dstats.body_radius + 8.0);
-                    let spawn_pos = clamp_to_map(tf.translation.truncate() + offset, &cfg, 20.0);
+                    let fpos = tf.translation.truncate();
+                    let raw_spawn = clamp_to_map(fpos + offset, &cfg, 20.0);
+                    let spawn_pos =
+                        nav.nearest_clear_point(raw_spawn, dstats.body_radius, Some(fpos));
                     spawn_drone(&mut commands, &cfg, *faction, kind, spawn_pos);
                 }
             }

@@ -24,6 +24,7 @@ struct EnemyAiNodes<'w, 's> {
     ore_q: Query<'w, 's, (&'static Transform, &'static OreDeposit)>,
     scrap_q: Query<'w, 's, (&'static Transform, &'static ScrapHeap)>,
     forest_q: Query<'w, 's, (&'static Transform, &'static ForestTile)>,
+    water_q: Query<'w, 's, (&'static Transform, &'static WaterTile)>,
 }
 
 #[derive(Resource, Default)]
@@ -129,11 +130,21 @@ fn run_enemy_ai(
         hub_metal += inv.amount(ResourceKind::Metal);
 
         if hstate.mode == HubMode::Vehicle {
+            let water_half = Vec2::splat(cfg.map.build_grid_size * 0.5);
             let on_node = overlaps_ore_deposit(
                 pos,
                 cfg.drones.hub.body_radius,
                 node_radius,
                 all_node_positions.iter().copied(),
+            ) || crate::map::overlaps_box_footprint(
+                pos,
+                hub_half_extents(&cfg),
+                [],
+                nodes
+                    .water_q
+                    .iter()
+                    .filter(|(_, w)| w.remaining > WATER_DRY_EPS)
+                    .map(|(wtf, _)| (wtf.translation.truncate(), water_half)),
             );
             let nearest_node = nodes
                 .scrap_q
@@ -371,6 +382,12 @@ fn evaluate_red_world(
     let mut built_factories = 0usize;
     let mut built_warehouses = 0usize;
     let mut occupied_boxes = vec![(hub_pos, hub_half_extents(cfg))];
+    let water_half = Vec2::splat(cfg.map.build_grid_size * 0.5);
+    for (wtf, w) in nodes.water_q.iter() {
+        if w.remaining > WATER_DRY_EPS {
+            occupied_boxes.push((wtf.translation.truncate(), water_half));
+        }
+    }
     let mut occupied_circles = Vec::new();
     for &np in all_node_positions {
         occupied_circles.push((np, node_radius + 14.0));

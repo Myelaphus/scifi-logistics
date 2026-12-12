@@ -5,6 +5,7 @@ pub mod geometry;
 pub mod health;
 pub mod inventory;
 pub mod resources;
+pub mod water;
 
 pub use buildings::*;
 pub use drones::*;
@@ -13,3 +14,4 @@ pub use geometry::*;
 pub use health::*;
 pub use inventory::*;
 pub use resources::*;
+pub use water::*;

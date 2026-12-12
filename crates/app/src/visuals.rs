@@ -58,6 +58,9 @@ pub struct VisualAssets {
     pub ore_mat: Handle<ColorMaterial>,
     pub scrap_mat: Handle<ColorMaterial>,
     pub forest_mat: Handle<ColorMaterial>,
+    pub water_shallow_mat: Handle<ColorMaterial>,
+    pub water_mid_mat: Handle<ColorMaterial>,
+    pub water_deep_mat: Handle<ColorMaterial>,
     pub ghost_blue_mat: Handle<ColorMaterial>,
     pub ghost_red_mat: Handle<ColorMaterial>,
     pub trench_mat: Handle<ColorMaterial>,
@@ -108,6 +111,7 @@ impl Plugin for VisualsPlugin {
             .add_observer(on_ore_deposit_added)
             .add_observer(on_scrap_heap_added)
             .add_observer(on_forest_tile_added)
+            .add_observer(on_water_tile_added)
             .add_observer(on_resource_pile_added)
             .add_observer(on_match_entity_removed)
             .add_observer(on_match_reset_visuals)
@@ -116,6 +120,7 @@ impl Plugin for VisualsPlugin {
                 (
                     toggle_fog_hotkey,
                     sync_fog_overlay_image,
+                    sync_water_tile_materials,
                     apply_fog_visibility,
                 )
                     .chain(),
@@ -148,6 +153,9 @@ fn init_visual_assets(
         ore_mat: materials.add(Color::srgb(0.45, 0.36, 0.20)),
         scrap_mat: materials.add(Color::srgb(0.38, 0.32, 0.30)),
         forest_mat: materials.add(Color::srgb(0.14, 0.32, 0.14)),
+        water_shallow_mat: materials.add(Color::srgb(0.22, 0.54, 0.78)),
+        water_mid_mat: materials.add(Color::srgb(0.13, 0.38, 0.68)),
+        water_deep_mat: materials.add(Color::srgb(0.08, 0.25, 0.52)),
         ghost_blue_mat: materials.add(Color::srgba(0.25, 0.58, 0.96, 0.45)),
         ghost_red_mat: materials.add(Color::srgba(0.92, 0.30, 0.28, 0.45)),
         trench_mat: materials.add(Color::srgb(0.36, 0.28, 0.19)),
@@ -315,6 +323,45 @@ fn on_forest_tile_added(
         MeshMaterial2d(assets.forest_mat.clone()),
         Visibility::Visible,
     ));
+}
+
+fn water_material_for_depth(assets: &VisualAssets, depth_fraction: f32) -> Handle<ColorMaterial> {
+    if depth_fraction >= 0.62 {
+        assets.water_deep_mat.clone()
+    } else if depth_fraction >= 0.30 {
+        assets.water_mid_mat.clone()
+    } else {
+        assets.water_shallow_mat.clone()
+    }
+}
+
+fn on_water_tile_added(
+    trigger: On<Add<WaterTile>>,
+    mut commands: Commands,
+    assets: Res<VisualAssets>,
+    q: Query<&WaterTile>,
+) {
+    let depth = q
+        .get(trigger.entity)
+        .map(|w| w.depth_fraction)
+        .unwrap_or(0.5);
+    commands.entity(trigger.entity).try_insert((
+        Mesh2d(assets.rect.clone()),
+        MeshMaterial2d(water_material_for_depth(&assets, depth)),
+        Visibility::Visible,
+    ));
+}
+
+fn sync_water_tile_materials(
+    assets: Res<VisualAssets>,
+    mut q: Query<(&WaterTile, &mut MeshMaterial2d<ColorMaterial>), Changed<WaterTile>>,
+) {
+    for (tile, mut mat) in q.iter_mut() {
+        let desired = water_material_for_depth(&assets, tile.depth_fraction);
+        if mat.0 != desired {
+            mat.0 = desired;
+        }
+    }
 }
 
 fn on_resource_pile_added(
@@ -494,6 +541,7 @@ type FogOreQuery<'w, 's> = Query<
         With<OreDeposit>,
         Without<ScrapHeap>,
         Without<ForestTile>,
+        Without<WaterTile>,
         Without<ResourcePile>,
         Without<Faction>,
     ),
@@ -506,6 +554,7 @@ type FogScrapQuery<'w, 's> = Query<
         With<ScrapHeap>,
         Without<OreDeposit>,
         Without<ForestTile>,
+        Without<WaterTile>,
         Without<ResourcePile>,
         Without<Faction>,
     ),
@@ -518,6 +567,20 @@ type FogForestQuery<'w, 's> = Query<
         With<ForestTile>,
         Without<OreDeposit>,
         Without<ScrapHeap>,
+        Without<WaterTile>,
+        Without<ResourcePile>,
+        Without<Faction>,
+    ),
+>;
+type FogWaterQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static Transform, &'static mut Visibility),
+    (
+        With<WaterTile>,
+        Without<OreDeposit>,
+        Without<ScrapHeap>,
+        Without<ForestTile>,
         Without<ResourcePile>,
         Without<Faction>,
     ),
@@ -531,6 +594,7 @@ type FogPileQuery<'w, 's> = Query<
         Without<OreDeposit>,
         Without<ScrapHeap>,
         Without<ForestTile>,
+        Without<WaterTile>,
         Without<Faction>,
     ),
 >;
@@ -549,6 +613,7 @@ type FogDroneQuery<'w, 's> = Query<
         Without<OreDeposit>,
         Without<ScrapHeap>,
         Without<ForestTile>,
+        Without<WaterTile>,
         Without<ResourcePile>,
         Without<Building>,
         Without<ConstructionSite>,
@@ -569,6 +634,7 @@ type FogBuildingQuery<'w, 's> = Query<
         Without<OreDeposit>,
         Without<ScrapHeap>,
         Without<ForestTile>,
+        Without<WaterTile>,
         Without<ResourcePile>,
         Without<Drone>,
         Without<ConstructionSite>,
@@ -587,6 +653,7 @@ type FogSiteQuery<'w, 's> = Query<
         Without<OreDeposit>,
         Without<ScrapHeap>,
         Without<ForestTile>,
+        Without<WaterTile>,
         Without<ResourcePile>,
         Without<Drone>,
         Without<Building>,
@@ -600,12 +667,13 @@ fn apply_fog_visibility(
     mut ore_q: FogOreQuery,
     mut scrap_q: FogScrapQuery,
     mut forest_q: FogForestQuery,
+    mut water_q: FogWaterQuery,
     mut pile_q: FogPileQuery,
     mut drone_q: FogDroneQuery,
     mut bldg_q: FogBuildingQuery,
     mut site_q: FogSiteQuery,
 ) {
-    // Ore deposits, Scrap heaps, Forest tiles, and loose Resource piles: hidden until revealed by Blue
+    // Ore deposits, Scrap heaps, Forest tiles, Water tiles, and loose Resource piles: hidden until revealed by Blue
     for (tf, mut vis) in ore_q.iter_mut() {
         let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
         *vis = if revealed {
@@ -623,6 +691,14 @@ fn apply_fog_visibility(
         };
     }
     for (tf, mut vis) in forest_q.iter_mut() {
+        let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
+        *vis = if revealed {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+    for (tf, mut vis) in water_q.iter_mut() {
         let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
         *vis = if revealed {
             Visibility::Visible

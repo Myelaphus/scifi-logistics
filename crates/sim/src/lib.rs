@@ -11,6 +11,7 @@ pub mod nav;
 pub mod power;
 pub mod spatial;
 pub mod territory;
+pub mod water;
 
 /// Backward-compatible re-export of `domain`.
 pub mod types {
@@ -30,6 +31,7 @@ use crate::nav::NavPlugin;
 use crate::power::PowerPlugin;
 use crate::spatial::SpatialPlugin;
 use crate::territory::TerritoryPlugin;
+use crate::water::WaterPlugin;
 
 /// Pure headless simulation plugin bundle (zero rendering, UI, or windowing dependencies).
 pub struct SimPlugins;
@@ -39,6 +41,7 @@ impl Plugin for SimPlugins {
         app.add_plugins((
             CoreSimPlugin,
             MapPlugin,
+            WaterPlugin,
             SpatialPlugin,
             NavPlugin,
             FogPlugin,

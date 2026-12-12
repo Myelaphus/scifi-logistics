@@ -124,6 +124,25 @@ impl DroneKind {
         self.is_worker_class() || self == DroneKind::LightCombat
     }
 
+    /// True if this drone is a ground unit (cannot traverse active water tiles).
+    pub fn is_ground_unit(self) -> bool {
+        match self {
+            DroneKind::Hub
+            | DroneKind::Worker
+            | DroneKind::Constructor
+            | DroneKind::Harvester
+            | DroneKind::Miner
+            | DroneKind::Transport
+            | DroneKind::Recharge
+            | DroneKind::Repair
+            | DroneKind::Supply
+            | DroneKind::Hauler
+            | DroneKind::LightCombat
+            | DroneKind::HeavyCombat
+            | DroneKind::Artillery => true,
+        }
+    }
+
     pub fn is_combat(self) -> bool {
         matches!(
             self,

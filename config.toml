@@ -46,6 +46,21 @@ forest_tiles_max = 96
 forest_tile_wood = 200.0
 # Visual & harvesting interaction radius of each forest tile (fits inside build_grid_size)
 forest_tile_radius = 18.0
+# Guaranteed starting small lake distance range from each player's Hub
+starting_water_min_dist = 200.0
+starting_water_max_dist = 310.0
+# Number of grid tiles in each starting small lake (randomized min..=max; smaller than scattered lakes)
+starting_water_tiles_min = 12
+starting_water_tiles_max = 24
+# Average water volume per tile in each starting small lake
+starting_water_per_tile = 500.0
+# Number of procedurally generated bodies of water scattered across the map (mirrored pairs)
+water_bodies = 3
+# Number of grid tiles in each water body (randomized min..=max)
+water_tiles_min = 100
+water_tiles_max = 520
+# Average water volume per tile when a water body is completely full
+water_per_tile = 500.0
 # Grid cell size in world units for grid-based building & trench placement
 build_grid_size = 40.0
 

@@ -107,8 +107,10 @@ pub fn update_hub_vehicle_and_production(
                         let angle = rng.random_range(0.0..std::f32::consts::TAU);
                         let offset = Vec2::from_angle(angle)
                             * (hub_stats.body_radius + dstats.body_radius + 10.0);
+                        let hpos = tf.translation.truncate();
+                        let raw_spawn = clamp_to_map(hpos + offset, &cfg, 20.0);
                         let spawn_pos =
-                            clamp_to_map(tf.translation.truncate() + offset, &cfg, 20.0);
+                            nav.nearest_clear_point(raw_spawn, dstats.body_radius, Some(hpos));
                         spawn_drone(&mut commands, &cfg, *faction, kind, spawn_pos);
                     } else {
                         hub.production_progress = build_time;

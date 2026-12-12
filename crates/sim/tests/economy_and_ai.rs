@@ -661,6 +661,19 @@ fn scrap_economy_harvester_recycling_smelter_and_light_combat_battery_requiremen
     let cfg = app.world().resource::<GameConfig>().clone();
     let base = Vec2::new(-1800.0, 1200.0);
 
+    // Keep the synthetic test arena clear of any randomly generated lakes
+    let nearby_water: Vec<Entity> = app
+        .world_mut()
+        .query_filtered::<(Entity, &Transform), With<sim::types::WaterTile>>()
+        .iter(app.world())
+        .filter(|(_, tf)| tf.translation.truncate().distance(base) < 500.0)
+        .map(|(e, _)| e)
+        .collect();
+    for e in nearby_water {
+        app.world_mut().entity_mut(e).despawn();
+    }
+    app.update();
+
     // 1. Test Harvester harvesting Scrap vs mining Ore (slower than Miner)
     let (scrap_heap, ore_node, harvester_scrap, harvester_ore, miner_ore, rp, smelter, fac) = {
         let mut commands = app.world_mut().commands();

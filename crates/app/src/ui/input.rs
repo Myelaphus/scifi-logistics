@@ -149,6 +149,7 @@ pub(crate) struct InputWorldNodes<'w, 's> {
             &'static ForestTile,
         ),
     >,
+    waters_q: Query<'w, 's, (Entity, &'static Transform, &'static WaterTile)>,
     piles_q: Query<'w, 's, (Entity, &'static Transform, &'static BodyRadius), With<ResourcePile>>,
 }
 
@@ -185,6 +186,7 @@ pub(crate) fn handle_world_mouse_input(
 
         let half = BuildingKind::TransportLine.half_extents(&cfg);
         let hub_half = hub_half_extents(&cfg);
+        let water_half = Vec2::splat(cfg.map.build_grid_size * 0.5);
         let circle_obstacles: Vec<(Vec2, f32)> = nodes
             .ores_q
             .iter()
@@ -210,6 +212,13 @@ pub(crate) fn handle_world_mouse_input(
                 .chain(sites_q.iter().map(|(_, _, s, tf, _, _)| {
                     (tf.translation.truncate(), s.kind.half_extents(&cfg))
                 }))
+                .chain(
+                    nodes
+                        .waters_q
+                        .iter()
+                        .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
+                        .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
+                )
                 .chain(hubs_q.iter().filter_map(|(_, _, tf, _, hs)| {
                     if hs.mode == HubMode::Building {
                         Some((tf.translation.truncate(), hub_half))
@@ -444,6 +453,7 @@ pub(crate) fn handle_world_mouse_input(
         }
         if mouse.just_pressed(MouseButton::Left) {
             if let Some(start) = control.trench_start.take() {
+                let water_trench_r = (cfg.map.build_grid_size * 0.5 - 5.0).max(8.0);
                 let solid_obstacles: Vec<(Vec2, f32)> =
                     nodes
                         .ores_q
@@ -460,6 +470,13 @@ pub(crate) fn handle_world_mouse_input(
                                 .map(|(_, tf, _, _)| {
                                     (tf.translation.truncate(), cfg.map.forest_tile_radius)
                                 }),
+                        )
+                        .chain(
+                            nodes
+                                .waters_q
+                                .iter()
+                                .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
+                                .map(|(_, tf, _)| (tf.translation.truncate(), water_trench_r)),
                         )
                         .chain(bldgs_q.iter().filter_map(|(_, _, b, tf, br, _)| {
                             if b.kind != BuildingKind::Trench {
@@ -668,6 +685,7 @@ pub(crate) fn handle_world_mouse_input(
             let snapped = snap_building_to_grid(wpos, kind, &cfg);
             let half = kind.half_extents(&cfg);
             let hub_half = hub_half_extents(&cfg);
+            let water_half = Vec2::splat(cfg.map.build_grid_size * 0.5);
             let circle_obstacles = nodes
                 .ores_q
                 .iter()
@@ -693,6 +711,13 @@ pub(crate) fn handle_world_mouse_input(
                 .chain(sites_q.iter().map(|(_, _, s, tf, _, _)| {
                     (tf.translation.truncate(), s.kind.half_extents(&cfg))
                 }))
+                .chain(
+                    nodes
+                        .waters_q
+                        .iter()
+                        .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
+                        .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
+                )
                 .chain(hubs_q.iter().filter_map(|(_, _, tf, _, hs)| {
                     if hs.mode == HubMode::Building {
                         Some((tf.translation.truncate(), hub_half))
@@ -822,6 +847,18 @@ pub(crate) fn handle_world_mouse_input(
                 if d <= br.0 + 10.0 {
                     consider_ranked(e, 1, d);
                 }
+            }
+        }
+        let water_half = Vec2::splat(cfg.map.build_grid_size * 0.5);
+        for (e, tf, w) in nodes.waters_q.iter() {
+            if w.remaining <= WATER_DRY_EPS {
+                continue;
+            }
+            let pos = tf.translation.truncate();
+            if fog.is_revealed(Faction::Blue, pos)
+                && box_signed_distance(wpos, pos, water_half) <= 2.0
+            {
+                consider_ranked(e, 2, pos.distance(wpos));
             }
         }
 

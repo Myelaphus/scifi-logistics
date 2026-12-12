@@ -62,6 +62,15 @@ pub struct MapConfig {
     pub forest_tiles_max: usize,
     pub forest_tile_wood: f32,
     pub forest_tile_radius: f32,
+    pub starting_water_min_dist: f32,
+    pub starting_water_max_dist: f32,
+    pub starting_water_tiles_min: usize,
+    pub starting_water_tiles_max: usize,
+    pub starting_water_per_tile: f32,
+    pub water_bodies: usize,
+    pub water_tiles_min: usize,
+    pub water_tiles_max: usize,
+    pub water_per_tile: f32,
     pub build_grid_size: f32,
 }
 
@@ -429,6 +438,23 @@ mod tests {
             cfg.drones.harvester.wood_rate > cfg.drones.worker.wood_rate
                 && cfg.drones.worker.wood_rate > 0.0,
             "Harvester must gather wood faster than generalist Worker"
+        );
+        assert!(
+            cfg.map.starting_water_min_dist > 0.0
+                && cfg.map.starting_water_min_dist <= cfg.map.starting_water_max_dist
+                && cfg.map.starting_water_max_dist < cfg.drones.hub.vision_radius
+                && cfg.map.starting_water_tiles_min >= 4
+                && cfg.map.starting_water_tiles_min <= cfg.map.starting_water_tiles_max
+                && cfg.map.starting_water_tiles_max < cfg.map.water_tiles_min
+                && cfg.map.starting_water_per_tile > 0.0,
+            "Starting small lake must spawn inside Hub vision and be smaller than scattered lakes"
+        );
+        assert!(
+            cfg.map.water_bodies > 0
+                && cfg.map.water_tiles_min >= 4
+                && cfg.map.water_tiles_max >= cfg.map.water_tiles_min
+                && cfg.map.water_per_tile > 0.0,
+            "Water bodies must be configured with positive counts, tile ranges, and volume per tile"
         );
         // Only generalist Worker is buildable at Hub; all non-Hub drones are buildable at Factory
         assert_eq!(DroneKind::HUB_BUILDABLE, [DroneKind::Worker]);

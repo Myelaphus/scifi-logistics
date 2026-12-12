@@ -1,3 +1,4 @@
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
@@ -74,6 +75,24 @@ type RenderDroneQuery<'w, 's> = Query<
     ),
 >;
 
+#[derive(SystemParam)]
+struct RenderWorldNodes<'w, 's> {
+    ores_q: Query<'w, 's, (Entity, &'static Transform, &'static OreDeposit)>,
+    scraps_q: Query<'w, 's, (Entity, &'static Transform, &'static ScrapHeap)>,
+    forests_q: Query<'w, 's, (Entity, &'static Transform, &'static ForestTile)>,
+    waters_q: Query<'w, 's, (Entity, &'static Transform, &'static WaterTile)>,
+    piles_q: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static Transform,
+            &'static BodyRadius,
+            &'static ResourcePile,
+        ),
+    >,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_world_overlays(
     mut gizmos: Gizmos,
@@ -81,10 +100,7 @@ fn draw_world_overlays(
     fog: Res<FogOfWar>,
     territory: Res<TerritoryState>,
     control: Res<PlayerControl>,
-    ores_q: Query<(Entity, &Transform, &OreDeposit)>,
-    scraps_q: Query<(Entity, &Transform, &ScrapHeap)>,
-    forests_q: Query<(Entity, &Transform, &ForestTile)>,
-    piles_q: Query<(Entity, &Transform, &BodyRadius, &ResourcePile)>,
+    nodes: RenderWorldNodes,
     sites_q: RenderSiteQuery,
     bldgs_q: RenderBuildingQuery,
     drones_q: RenderDroneQuery,
@@ -109,7 +125,7 @@ fn draw_world_overlays(
     }
 
     // 3. Ore deposit remaining ratio indicator + selection ring
-    for (entity, tf, ore) in ores_q.iter() {
+    for (entity, tf, ore) in nodes.ores_q.iter() {
         let pos = tf.translation.truncate();
         if !fog.is_revealed(Faction::Blue, pos) {
             continue;
@@ -132,7 +148,7 @@ fn draw_world_overlays(
     }
 
     // 3b. Scrap heap remaining ratio indicator + selection ring
-    for (entity, tf, scrap) in scraps_q.iter() {
+    for (entity, tf, scrap) in nodes.scraps_q.iter() {
         let pos = tf.translation.truncate();
         if !fog.is_revealed(Faction::Blue, pos) {
             continue;
@@ -156,7 +172,7 @@ fn draw_world_overlays(
     }
 
     // 3b2. Forest tiles (layered green tree canopies scaling with remaining wood + selection ring)
-    for (entity, tf, forest) in forests_q.iter() {
+    for (entity, tf, forest) in nodes.forests_q.iter() {
         let pos = tf.translation.truncate();
         if !fog.is_revealed(Faction::Blue, pos) {
             continue;
@@ -194,8 +210,93 @@ fn draw_world_overlays(
         }
     }
 
+    // 3b3. Water bodies (crisp shoreline outline + subtle ripple dashes + selection highlight)
+    {
+        let g = cfg.map.build_grid_size.max(8.0);
+        let half = g * 0.5;
+        let mut active_water_cells: HashSet<(i32, i32)> = HashSet::new();
+        let mut selected_body_id: Option<u32> = None;
+        for (entity, _, w) in nodes.waters_q.iter() {
+            if w.remaining > WATER_DRY_EPS {
+                active_water_cells.insert(w.cell);
+                if control.selected == Some(entity) {
+                    selected_body_id = Some(w.body_id);
+                }
+            }
+        }
+        let shore_col = Color::srgba(0.62, 0.86, 0.98, 0.82);
+        let sel_body_col = Color::srgba(1.0, 0.95, 0.35, 0.92);
+        for (entity, tf, w) in nodes.waters_q.iter() {
+            if w.remaining <= WATER_DRY_EPS {
+                continue;
+            }
+            let pos = tf.translation.truncate();
+            if !fog.is_revealed(Faction::Blue, pos) {
+                continue;
+            }
+            let is_body_selected = selected_body_id == Some(w.body_id);
+            let edge_col = if is_body_selected {
+                sel_body_col
+            } else {
+                shore_col
+            };
+            // Shoreline edges bordering dry land
+            let (gx, gy) = w.cell;
+            if !active_water_cells.contains(&(gx + 1, gy)) {
+                gizmos.line_2d(
+                    pos + Vec2::new(half, -half),
+                    pos + Vec2::new(half, half),
+                    edge_col,
+                );
+            }
+            if !active_water_cells.contains(&(gx - 1, gy)) {
+                gizmos.line_2d(
+                    pos + Vec2::new(-half, -half),
+                    pos + Vec2::new(-half, half),
+                    edge_col,
+                );
+            }
+            if !active_water_cells.contains(&(gx, gy + 1)) {
+                gizmos.line_2d(
+                    pos + Vec2::new(-half, half),
+                    pos + Vec2::new(half, half),
+                    edge_col,
+                );
+            }
+            if !active_water_cells.contains(&(gx, gy - 1)) {
+                gizmos.line_2d(
+                    pos + Vec2::new(-half, -half),
+                    pos + Vec2::new(half, -half),
+                    edge_col,
+                );
+            }
+            // Subtle water ripple highlight on checkerboard tiles so large lakes read as water
+            if (gx + gy).rem_euclid(2) == 0 {
+                let rip_col = Color::srgba(0.55, 0.82, 0.98, 0.25 + 0.20 * w.depth_fraction);
+                let rw = half * 0.42;
+                gizmos.line_2d(
+                    pos + Vec2::new(-rw, half * 0.18),
+                    pos + Vec2::new(rw * 0.6, half * 0.18),
+                    rip_col,
+                );
+                gizmos.line_2d(
+                    pos + Vec2::new(-rw * 0.5, -half * 0.22),
+                    pos + Vec2::new(rw, -half * 0.22),
+                    rip_col,
+                );
+            }
+            if control.selected == Some(entity) {
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(pos),
+                    Vec2::splat(g - 3.0),
+                    Color::srgb(1.0, 0.95, 0.3),
+                );
+            }
+        }
+    }
+
     // 3c. Loose jettisoned resource piles (color-coded crate outline + inner diamond/stack icon)
-    for (entity, tf, br, pile) in piles_q.iter() {
+    for (entity, tf, br, pile) in nodes.piles_q.iter() {
         let pos = tf.translation.truncate();
         if !fog.is_revealed(Faction::Blue, pos) {
             continue;
@@ -835,7 +936,7 @@ fn draw_world_overlays(
                 }
             }
             if let Some(ma) = miner_assign {
-                if let Ok((_, otf, _)) = ores_q.get(ma.ore_deposit) {
+                if let Ok((_, otf, _)) = nodes.ores_q.get(ma.ore_deposit) {
                     let opos = otf.translation.truncate();
                     let link_col = Color::srgba(0.95, 0.78, 0.25, 0.9);
                     gizmos.line_2d(pos, opos, link_col);
@@ -844,13 +945,22 @@ fn draw_world_overlays(
                         cfg.map.ore_deposit_radius + 8.0,
                         link_col,
                     );
-                } else if let Ok((_, stf, _)) = scraps_q.get(ma.ore_deposit) {
+                } else if let Ok((_, stf, _)) = nodes.scraps_q.get(ma.ore_deposit) {
                     let spos = stf.translation.truncate();
                     let link_col = Color::srgba(0.88, 0.52, 0.25, 0.9);
                     gizmos.line_2d(pos, spos, link_col);
                     gizmos.circle_2d(
                         Isometry2d::from_translation(spos),
                         cfg.map.scrap_heap_radius + 8.0,
+                        link_col,
+                    );
+                } else if let Ok((_, ftf, _)) = nodes.forests_q.get(ma.ore_deposit) {
+                    let fpos = ftf.translation.truncate();
+                    let link_col = Color::srgba(0.32, 0.82, 0.32, 0.9);
+                    gizmos.line_2d(pos, fpos, link_col);
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(fpos),
+                        cfg.map.forest_tile_radius + 8.0,
                         link_col,
                     );
                 }
@@ -919,19 +1029,30 @@ fn draw_world_overlays(
         }
 
         if kind == BuildingKind::Trench {
-            let solid_obstacles: Vec<(Vec2, f32)> = ores_q
+            let water_trench_r = (cfg.map.build_grid_size * 0.5 - 5.0).max(8.0);
+            let solid_obstacles: Vec<(Vec2, f32)> = nodes
+                .ores_q
                 .iter()
                 .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
                 .chain(
-                    scraps_q
+                    nodes
+                        .scraps_q
                         .iter()
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
                 )
                 .chain(
-                    forests_q
+                    nodes
+                        .forests_q
                         .iter()
                         .filter(|(_, _, f)| f.remaining > 0.05)
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
+                )
+                .chain(
+                    nodes
+                        .waters_q
+                        .iter()
+                        .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
+                        .map(|(_, tf, _)| (tf.translation.truncate(), water_trench_r)),
                 )
                 .chain(bldgs_q.iter().filter_map(|(_, _, b, tf, br, ..)| {
                     if b.kind != BuildingKind::Trench {
@@ -1015,16 +1136,20 @@ fn draw_world_overlays(
             }
         } else if kind == BuildingKind::TransportLine {
             let half = kind.half_extents(&cfg);
-            let circle_obstacles: Vec<(Vec2, f32)> = ores_q
+            let water_half = Vec2::splat(cfg.map.build_grid_size * 0.5);
+            let circle_obstacles: Vec<(Vec2, f32)> = nodes
+                .ores_q
                 .iter()
                 .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
                 .chain(
-                    scraps_q
+                    nodes
+                        .scraps_q
                         .iter()
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
                 )
                 .chain(
-                    forests_q
+                    nodes
+                        .forests_q
                         .iter()
                         .filter(|(_, _, f)| f.remaining > 0.05)
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
@@ -1038,6 +1163,13 @@ fn draw_world_overlays(
                     .chain(sites_q.iter().map(|(_, _, tf, _, s, _)| {
                         (tf.translation.truncate(), s.kind.half_extents(&cfg))
                     }))
+                    .chain(
+                        nodes
+                            .waters_q
+                            .iter()
+                            .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
+                            .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
+                    )
                     .chain(drones_q.iter().filter_map(
                         |(_, _, _, tf, _, _, _, hs, _, _, _, _, _)| {
                             hs.filter(|h| h.mode == HubMode::Building)
@@ -1165,16 +1297,20 @@ fn draw_world_overlays(
             let stats = kind.stats(&cfg);
             let bpos = snap_building_to_grid(raw_cpos, kind, &cfg);
             let half = kind.half_extents(&cfg);
-            let circle_obstacles = ores_q
+            let water_half = Vec2::splat(cfg.map.build_grid_size * 0.5);
+            let circle_obstacles = nodes
+                .ores_q
                 .iter()
                 .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
                 .chain(
-                    scraps_q
+                    nodes
+                        .scraps_q
                         .iter()
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
                 )
                 .chain(
-                    forests_q
+                    nodes
+                        .forests_q
                         .iter()
                         .filter(|(_, _, f)| f.remaining > 0.05)
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
@@ -1187,6 +1323,13 @@ fn draw_world_overlays(
                     .chain(sites_q.iter().map(|(_, _, tf, _, s, _)| {
                         (tf.translation.truncate(), s.kind.half_extents(&cfg))
                     }))
+                    .chain(
+                        nodes
+                            .waters_q
+                            .iter()
+                            .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
+                            .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
+                    )
                     .chain(drones_q.iter().filter_map(
                         |(_, _, _, tf, _, _, _, hs, _, _, _, _, _)| {
                             hs.filter(|h| h.mode == HubMode::Building)

@@ -346,3 +346,313 @@ fn grid_matched_building_footprints_snap_scale_and_allow_flush_placement() {
     }
     assert_eq!(hub_count, 2);
 }
+
+#[test]
+fn procedural_water_bodies_block_ground_units_and_recede_toward_center_when_drained() {
+    use sim::nav::NavGrid;
+    use sim::types::{
+        ForestTile, HubState, OreDeposit, ScrapHeap, WATER_DRY_EPS, WaterBodies, WaterTile,
+    };
+
+    let mut app = common::build_sim_app();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(50),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let g = cfg.map.build_grid_size;
+
+    // 1. Procedural water bodies spawn (2 guaranteed starting small lakes + mirrored scattered lakes),
+    //    track exact volumes, and avoid Hubs/nodes
+    let body_count = app.world().resource::<WaterBodies>().bodies.len();
+    assert_eq!(
+        body_count,
+        2 + cfg.map.water_bodies * 2,
+        "Expected 2 starting lakes + {} mirrored scattered water bodies, got {}",
+        cfg.map.water_bodies * 2,
+        body_count
+    );
+
+    let mut tiles_by_body: std::collections::HashMap<u32, (usize, f32)> =
+        std::collections::HashMap::new();
+    let mut water_positions: Vec<Vec2> = Vec::new();
+    {
+        let mut wq = app.world_mut().query::<(&Transform, &WaterTile)>();
+        for (tf, w) in wq.iter(app.world()) {
+            assert!(w.remaining > WATER_DRY_EPS);
+            let entry = tiles_by_body.entry(w.body_id).or_insert((0, 0.0));
+            entry.0 += 1;
+            entry.1 += w.remaining;
+            water_positions.push(tf.translation.truncate());
+        }
+    }
+    for (id, body) in &app.world().resource::<WaterBodies>().bodies {
+        let &(cnt, sum_rem) = tiles_by_body
+            .get(id)
+            .expect("Every registered WaterBody should have spawned WaterTiles");
+        assert_eq!(cnt, body.active_tiles);
+        assert_eq!(cnt, body.initial_tiles);
+        assert!(
+            (sum_rem - body.remaining).abs() < 1.0,
+            "Water volume conservation failed for body #{id}: tiles={sum_rem}, body={}",
+            body.remaining
+        );
+        assert!(
+            (body.remaining - body.max_water).abs() < 0.01,
+            "Freshly spawned body #{id} should start full"
+        );
+    }
+
+    // Water must not overlap Hubs, Ore Deposits, Scrap Heaps, or Forests
+    let hub_positions: Vec<Vec2> = app
+        .world_mut()
+        .query_filtered::<&Transform, With<HubState>>()
+        .iter(app.world())
+        .map(|tf| tf.translation.truncate())
+        .collect();
+    let mut node_positions: Vec<Vec2> = app
+        .world_mut()
+        .query_filtered::<&Transform, With<OreDeposit>>()
+        .iter(app.world())
+        .map(|tf| tf.translation.truncate())
+        .collect();
+    node_positions.extend(
+        app.world_mut()
+            .query_filtered::<&Transform, With<ScrapHeap>>()
+            .iter(app.world())
+            .map(|tf| tf.translation.truncate()),
+    );
+    node_positions.extend(
+        app.world_mut()
+            .query_filtered::<&Transform, With<ForestTile>>()
+            .iter(app.world())
+            .map(|tf| tf.translation.truncate()),
+    );
+    // Each player's Hub has a comparatively small starting lake close by (within initial vision),
+    // and no water tile ever overlaps a Hub, Ore Deposit, Scrap Heap, or Forest.
+    let mut water_tiles_with_body: Vec<(u32, Vec2)> = Vec::new();
+    {
+        let mut wq = app.world_mut().query::<(&Transform, &WaterTile)>();
+        for (tf, w) in wq.iter(app.world()) {
+            water_tiles_with_body.push((w.body_id, tf.translation.truncate()));
+        }
+    }
+    for hp in &hub_positions {
+        let near_bodies: Vec<&sim::types::WaterBody> = app
+            .world()
+            .resource::<WaterBodies>()
+            .bodies
+            .values()
+            .filter(|b| {
+                water_tiles_with_body.iter().any(|&(bid, wp)| {
+                    bid == b.id && wp.distance(*hp) <= cfg.drones.hub.vision_radius
+                })
+            })
+            .collect();
+        assert_eq!(
+            near_bodies.len(),
+            1,
+            "Expected exactly 1 starting small lake within Hub vision of {hp:?}, found {}",
+            near_bodies.len()
+        );
+        let starting_lake = near_bodies[0];
+        assert!(
+            starting_lake.initial_tiles >= cfg.map.starting_water_tiles_min
+                && starting_lake.initial_tiles < cfg.map.water_tiles_min,
+            "Starting lake ({} tiles) should be small compared to scattered lakes (>= {} tiles)",
+            starting_lake.initial_tiles,
+            cfg.map.water_tiles_min
+        );
+    }
+
+    for wp in &water_positions {
+        for hp in &hub_positions {
+            assert!(
+                wp.distance(*hp) > cfg.drones.hub.body_radius + g * 1.5,
+                "Water tile {wp:?} spawned too close to Hub {hp:?}"
+            );
+        }
+        for np in &node_positions {
+            assert!(
+                wp.distance(*np) > g * 0.9,
+                "Water tile {wp:?} overlapped resource/forest node {np:?}"
+            );
+        }
+    }
+
+    // 2. Spawn a clean 5x5 square lake centered at grid cell (0, 0) to verify pathfinding,
+    //    ground-unit blocking, and center-ward recession when drained.
+    let mut lake_cells = Vec::new();
+    for gx in -2..=2 {
+        for gy in -2..=2 {
+            lake_cells.push((gx, gy));
+        }
+    }
+    let lake_id = {
+        let mut wb = app.world_mut().resource_mut::<WaterBodies>().clone();
+        let mut commands = app.world_mut().commands();
+        let id = sim::water::spawn_water_body(&mut commands, &cfg, &mut wb, &lake_cells, 400.0);
+        *app.world_mut().resource_mut::<WaterBodies>() = wb;
+        id
+    };
+    let center_pos = sim::map::build_grid_to_world(0, 0, &cfg);
+    let drone_e = {
+        let mut commands = app.world_mut().commands();
+        sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::LightCombat,
+            center_pos,
+        )
+    };
+    app.world_mut().flush();
+    app.update();
+    app.update();
+
+    let west = sim::map::build_grid_to_world(-4, 0, &cfg);
+    let east = sim::map::build_grid_to_world(4, 0, &cfg);
+    let light_r = cfg.drones.light_combat.body_radius;
+
+    // Ground units cannot cross the active lake: LOS is blocked, A* detours around water,
+    // and collision resolution ejects any ground unit placed inside water onto dry land.
+    {
+        let nav = app.world().resource::<NavGrid>();
+        assert!(nav.is_water_cell(0, 0));
+        assert!(nav.is_water_cell(-2, -2));
+        assert!(
+            !nav.line_of_sight_clear(west, east, light_r),
+            "Active lake must block straight-line ground movement across it"
+        );
+        let path = nav.find_path(west, east, light_r);
+        assert!(
+            path.len() >= 2,
+            "Ground A* path must detour around the 5x5 lake, got {path:?}"
+        );
+        for wp in &path {
+            assert!(
+                !nav.is_water_at(*wp),
+                "Ground path waypoint {wp:?} must not land on water"
+            );
+        }
+    }
+    let ejected_pos = app
+        .world()
+        .entity(drone_e)
+        .get::<Transform>()
+        .unwrap()
+        .translation
+        .truncate();
+    assert!(
+        !app.world().resource::<NavGrid>().is_water_at(ejected_pos),
+        "Collision resolution must eject ground unit out of water: pos={ejected_pos:?}"
+    );
+
+    // 3. Drain 55% of the lake -> outer rim tiles dry up & despawn while center (0, 0) stays wet
+    let max_vol = app
+        .world()
+        .resource::<WaterBodies>()
+        .get(lake_id)
+        .unwrap()
+        .max_water;
+    let drained_1 = app
+        .world_mut()
+        .resource_mut::<WaterBodies>()
+        .drain(lake_id, max_vol * 0.55);
+    assert!((drained_1 - max_vol * 0.55).abs() < 0.01);
+    app.update();
+
+    let mut remaining_cells_mid: Vec<(i32, i32)> = Vec::new();
+    let mut sum_mid = 0.0_f32;
+    {
+        let mut wq = app.world_mut().query::<&WaterTile>();
+        for w in wq.iter(app.world()) {
+            if w.body_id == lake_id {
+                remaining_cells_mid.push(w.cell);
+                sum_mid += w.remaining;
+            }
+        }
+    }
+    let body_mid = app
+        .world()
+        .resource::<WaterBodies>()
+        .get(lake_id)
+        .unwrap()
+        .clone();
+    assert!(
+        remaining_cells_mid.len() < 25 && remaining_cells_mid.len() >= 5,
+        "Draining 55% should recede outer rim while preserving core, remaining={}",
+        remaining_cells_mid.len()
+    );
+    assert_eq!(remaining_cells_mid.len(), body_mid.active_tiles);
+    assert!(
+        (sum_mid - body_mid.remaining).abs() < 1.0,
+        "Total tile water ({sum_mid}) must match tracked WaterBody.remaining ({})",
+        body_mid.remaining
+    );
+    // Outermost corners must be dry while the deepest center (0, 0) remains wet!
+    assert!(!remaining_cells_mid.contains(&(-2, -2)));
+    assert!(!remaining_cells_mid.contains(&(2, 2)));
+    assert!(remaining_cells_mid.contains(&(0, 0)));
+    // Average distance to center must strictly shrink as water recedes inward
+    let avg_dist = |cells: &[(i32, i32)]| -> f32 {
+        cells
+            .iter()
+            .map(|&(gx, gy)| ((gx * gx + gy * gy) as f32).sqrt())
+            .sum::<f32>()
+            / cells.len().max(1) as f32
+    };
+    assert!(
+        avg_dist(&remaining_cells_mid) < avg_dist(&lake_cells),
+        "Water must recede strictly toward its center"
+    );
+    // Dried corner cell (-2, -2) is immediately passable in NavGrid again
+    assert!(
+        !app.world().resource::<NavGrid>().is_water_cell(-2, -2),
+        "Dried rim tile must immediately become passable in NavGrid"
+    );
+
+    // 4. Drain down to 4% -> only the deepest center tile (0, 0) remains
+    let drain_to_core = (body_mid.remaining - max_vol * 0.04).max(0.0);
+    app.world_mut()
+        .resource_mut::<WaterBodies>()
+        .drain(lake_id, drain_to_core);
+    app.update();
+
+    let remaining_core: Vec<(i32, i32)> = app
+        .world_mut()
+        .query::<&WaterTile>()
+        .iter(app.world())
+        .filter(|w| w.body_id == lake_id)
+        .map(|w| w.cell)
+        .collect();
+    assert!(
+        remaining_core.contains(&(0, 0)) && remaining_core.len() < remaining_cells_mid.len(),
+        "Near-empty lake should contract tightly around center (0, 0), got {remaining_core:?}"
+    );
+
+    // 5. Drain the rest -> lake completely dries up, all tiles despawn, ground LOS opens cleanly!
+    app.world_mut()
+        .resource_mut::<WaterBodies>()
+        .drain(lake_id, max_vol);
+    app.update();
+
+    let body_dry = app.world().resource::<WaterBodies>().get(lake_id).unwrap();
+    assert!(body_dry.is_dry());
+    assert_eq!(body_dry.active_tiles, 0);
+    assert_eq!(body_dry.remaining, 0.0);
+    let leftover = app
+        .world_mut()
+        .query::<&WaterTile>()
+        .iter(app.world())
+        .filter(|w| w.body_id == lake_id)
+        .count();
+    assert_eq!(leftover, 0);
+    assert!(
+        app.world()
+            .resource::<NavGrid>()
+            .line_of_sight_clear(west, east, light_r),
+        "Once completely drained, ground units must be able to move straight across the dried lakebed"
+    );
+}

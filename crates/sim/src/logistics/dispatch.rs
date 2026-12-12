@@ -10,6 +10,7 @@ use crate::logistics::transport::{
     dest_free_space, evacuate_rejected_storage, find_best_delivery_dest, pick_worker_transport_job,
 };
 use crate::map::{build_grid_to_world, overlaps_box_footprint, world_to_build_grid};
+use crate::nav::NavGrid;
 use crate::types::*;
 
 /// Picks the preferred recharge destination for a unit: always prefers the nearest
@@ -109,6 +110,7 @@ pub fn find_unoccupied_adjacent_tile(
     scraps: &[ScrapSnap],
     forests: &[ForestSnap],
     piles: &[PileSnap],
+    nav: &NavGrid,
     cfg: &GameConfig,
 ) -> Option<((i32, i32), Vec2)> {
     let grid = cfg.map.build_grid_size;
@@ -125,6 +127,9 @@ pub fn find_unoccupied_adjacent_tile(
                     continue;
                 }
                 let cell = (ox + dx, oy + dy);
+                if nav.is_water_cell(cell.0, cell.1) {
+                    continue;
+                }
                 let cpos = build_grid_to_world(cell.0, cell.1, cfg);
                 if cpos.x.abs() > half_w || cpos.y.abs() > half_h {
                     continue;
@@ -170,6 +175,7 @@ pub fn pick_self_removal_delivery(
     scraps: &[ScrapSnap],
     forests: &[ForestSnap],
     piles: &[PileSnap],
+    nav: &NavGrid,
     cfg: &GameConfig,
 ) -> Option<WorkerBehavior> {
     if !inv.has_any_removal_mark() {
@@ -182,7 +188,7 @@ pub fn pick_self_removal_delivery(
                 return Some(WorkerBehavior::TransportDeliver { dest, resource: rk });
             }
             if let Some((cell, tile_pos)) = find_unoccupied_adjacent_tile(
-                pos, rk, bldgs, hubs, sites, ores, scraps, forests, piles, cfg,
+                pos, rk, bldgs, hubs, sites, ores, scraps, forests, piles, nav, cfg,
             ) {
                 return Some(WorkerBehavior::JettisoningCargo {
                     cell,

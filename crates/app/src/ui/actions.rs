@@ -67,6 +67,7 @@ type ActionHubQuery<'w, 's> = Query<
         Without<OreDeposit>,
         Without<ScrapHeap>,
         Without<ForestTile>,
+        Without<WaterTile>,
         Without<ConstructionSite>,
         Without<Building>,
     ),
@@ -78,6 +79,7 @@ pub(crate) struct UiEntityQueries<'w, 's> {
     ores_q: Query<'w, 's, &'static Transform, With<OreDeposit>>,
     scraps_q: Query<'w, 's, &'static Transform, With<ScrapHeap>>,
     forests_q: Query<'w, 's, (&'static Transform, &'static ForestTile)>,
+    waters_q: Query<'w, 's, (&'static Transform, &'static WaterTile)>,
     factory_q: Query<'w, 's, &'static mut FactoryState>,
     inv_q: Query<'w, 's, &'static mut Inventory>,
     park_q: Query<'w, 's, &'static mut ParkingStationState>,
@@ -182,6 +184,7 @@ pub(crate) fn process_pending_ui_actions(
                                         )
                                     }),
                             );
+                        let water_half = Vec2::splat(state.cfg.map.build_grid_size * 0.5);
                         let box_obstacles = queries
                             .bldgs_q
                             .iter()
@@ -191,6 +194,13 @@ pub(crate) fn process_pending_ui_actions(
                             .chain(queries.sites_q.iter().map(|(_, _, tf, _, s, _)| {
                                 (tf.translation.truncate(), s.kind.half_extents(&state.cfg))
                             }))
+                            .chain(
+                                queries
+                                    .waters_q
+                                    .iter()
+                                    .filter(|(_, w)| w.remaining > WATER_DRY_EPS)
+                                    .map(|(tf, _)| (tf.translation.truncate(), water_half)),
+                            )
                             .chain(other_hubs);
                         let blocked = overlaps_box_footprint(
                             snapped,

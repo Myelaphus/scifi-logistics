@@ -33,7 +33,6 @@ barrel
 oil barrel
 convert recharge drone to refuel drone
     separate fuel storage and fuel tank
-harvestable forests
 destroyed get converted into scrap on the map
     harvesters can collect the scrap
 haulers can bring enemy disabled drones to recycle plant
