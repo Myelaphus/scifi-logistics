@@ -24,5 +24,8 @@
 - **Combat:** `LightCombat` (fast, uses `LightAmmo`, recharges power via `BatteryPack`s, occupies trenches, exerts territory), `HeavyCombat` (requires `ArmorPlate` to build, uses `LightShell`, can target structures), `Artillery` (long-range `ExplodingShell` with friendly-fire blast, sector fire + manual continuous fire toggle).
 
 ## Frontline & Territory
-- Supports three formations (`Circle`, `Arc`, `Envelop`).
-- Light Combat drones hold perimeter slots, expand when surplus exists, auto-occupy nearby trenches, and perform coordinated sector retreats under overwhelming enemy pressure. Heavy and Artillery drones form echelons behind the frontline.
+- **Army Formation** (shape) is independent of **Movement Stance**:
+  - Formations: `Circle` (360° ring), `Arc` (default; 180° enemy-facing front), `Line` (straight line perpendicular to the axis of movement).
+  - Movement Stances: `Hold` (default; hold position), `Slow Advance` (cautious advance with local retreat under heavy pressure), `Rapid Advance` (aggressive push), `Retreat` (pull back toward Hub).
+- Light Combat drones hold frontline slots, auto-occupy nearby trenches, and exert territory control. Heavy and Artillery drones form echelons behind the frontline.
+- Army controls (Formation & Stance) and the full-name Building menu are accessed from the bottom taskbar as right-side popup panels.

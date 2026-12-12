@@ -381,30 +381,61 @@ impl Default for SimSpeed {
     }
 }
 
-/// Perimeter shape used by a faction's combat drones around its Hub.
+/// Perimeter shape used by a faction's combat drones.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum PerimeterFormation {
-    #[default]
     Circle,
     /// Half-circle (180 degrees) facing the enemy base.
+    #[default]
     Arc,
-    /// Shallow deformable front whose unobstructed wings continue advancing and curling
-    /// inward around a stalled enemy center (emergent envelopment).
-    Envelop,
+    /// Straight line perpendicular to the axis of movement toward the enemy base.
+    Line,
 }
 
 impl PerimeterFormation {
     pub const ALL: [PerimeterFormation; 3] = [
         PerimeterFormation::Circle,
         PerimeterFormation::Arc,
-        PerimeterFormation::Envelop,
+        PerimeterFormation::Line,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Circle => "Circle",
-            Self::Arc => "Arc (Front)",
-            Self::Envelop => "Envelop",
+            Self::Arc => "Arc",
+            Self::Line => "Line",
+        }
+    }
+}
+
+/// Movement stance governing whether and how a faction's frontline moves.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum MovementStance {
+    /// Hold the current perimeter/line without advancing or retreating.
+    #[default]
+    Hold,
+    /// Steady, cautious advance when the frontline is manned; yields locally under overwhelming pressure.
+    SlowAdvance,
+    /// Aggressive rapid advance pushing forward without waiting for surplus.
+    RapidAdvance,
+    /// Coordinated withdrawal back toward the Hub's defensive perimeter.
+    Retreat,
+}
+
+impl MovementStance {
+    pub const ALL: [MovementStance; 4] = [
+        MovementStance::Hold,
+        MovementStance::SlowAdvance,
+        MovementStance::RapidAdvance,
+        MovementStance::Retreat,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hold => "Hold",
+            Self::SlowAdvance => "Slow Advance",
+            Self::RapidAdvance => "Rapid Advance",
+            Self::Retreat => "Retreat",
         }
     }
 }

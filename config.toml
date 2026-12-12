@@ -89,12 +89,6 @@ retreat_duration = 6.0
 trench_search_radius = 95.0
 # Seconds before a disconnected, undefended territory pocket decays
 pocket_decay_time = 2.0
-# Initial forward bow of the Envelop shallow-arc formation (fraction of half-span)
-envelop_curve_bow = 0.18
-# Weight (0..0.9) blending local curve normal + inward wrap vs straight forward advance
-envelop_normal_weight = 0.50
-# Max average drone spacing multiplier allowed during trailing-edge envelopment catch-up
-envelop_max_stretch_mult = 2.50
 
 [logistics]
 # Rate (units/sec) at which worker drones stream resources while loading/unloading at buildings

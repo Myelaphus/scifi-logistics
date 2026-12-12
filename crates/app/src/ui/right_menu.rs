@@ -1,0 +1,280 @@
+use bevy::prelude::*;
+
+use sim::config::GameConfig;
+use sim::territory::TerritoryState;
+use sim::types::*;
+
+use crate::ui::hud::spawn_styled_button;
+use crate::ui::{
+    ButtonBaseColor, RightMenuBodyText, RightMenuContentRoot, RightMenuHeaderText,
+    RightMenuPanelRoot, RightMenuUiTracker, TaskbarMenuButton, UiAction,
+};
+use crate::{PlayerControl, RightMenu};
+
+const BUILD_HOTKEYS: [&str; BuildingKind::ALL.len()] =
+    ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-"];
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_right_menu_panel(
+    mut commands: Commands,
+    time: Res<Time<Real>>,
+    cfg: Res<GameConfig>,
+    control: Res<PlayerControl>,
+    territory: Res<TerritoryState>,
+    mut tracker: ResMut<RightMenuUiTracker>,
+    mut panel_q: Query<&mut Node, With<RightMenuPanelRoot>>,
+    mut header_q: Query<&mut Text, (With<RightMenuHeaderText>, Without<RightMenuBodyText>)>,
+    mut body_q: Query<&mut Text, (With<RightMenuBodyText>, Without<RightMenuHeaderText>)>,
+    content_root_q: Query<(Entity, Option<&Children>), With<RightMenuContentRoot>>,
+    mut taskbar_q: Query<(
+        &TaskbarMenuButton,
+        &bevy::picking::hover::Hovered,
+        &mut ButtonBaseColor,
+        &mut BackgroundColor,
+    )>,
+    drones_q: Query<(&Faction, &Drone, &Health, Option<&CombatUnit>)>,
+) {
+    let Ok(mut panel_node) = panel_q.single_mut() else {
+        return;
+    };
+    let Ok(mut header) = header_q.single_mut() else {
+        return;
+    };
+    let Ok(mut body) = body_q.single_mut() else {
+        return;
+    };
+    let Ok((content_root, children)) = content_root_q.single() else {
+        return;
+    };
+
+    // Keep bottom taskbar menu buttons visually highlighted when their menu is open
+    for (btn, hovered, mut base, mut bg) in taskbar_q.iter_mut() {
+        let is_active = control.open_menu == Some(btn.0);
+        let desired = if is_active {
+            Color::srgb(0.22, 0.52, 0.84)
+        } else {
+            Color::srgb(0.18, 0.22, 0.30)
+        };
+        if base.0 != desired {
+            base.0 = desired;
+            if hovered.get() {
+                let s = desired.to_srgba();
+                bg.0 = Color::srgb(
+                    (s.red + 0.14).min(1.0),
+                    (s.green + 0.14).min(1.0),
+                    (s.blue + 0.14).min(1.0),
+                );
+            } else {
+                bg.0 = desired;
+            }
+        }
+    }
+
+    let open = control.open_menu;
+    let desired_display = if open.is_some() {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    if panel_node.display != desired_display {
+        panel_node.display = desired_display;
+    }
+
+    let Some(menu) = open else {
+        tracker.last_menu = None;
+        return;
+    };
+
+    tracker.refresh_timer += time.delta_secs();
+
+    let sig: u64 = match menu {
+        RightMenu::Buildings => {
+            100 + control.placing.map(|k| k as u64 + 1).unwrap_or(0)
+                + (cfg.buildings.warehouse.metal_cost as u64).wrapping_mul(17)
+        }
+        RightMenu::Army => {
+            200 + (territory.blue_front.formation as u64) * 31
+                + (territory.blue_front.stance as u64) * 997
+        }
+    };
+
+    let needs_rebuild = tracker.last_menu != Some(menu) || tracker.last_signature != sig;
+    if !needs_rebuild && tracker.refresh_timer < 0.20 {
+        return;
+    }
+    tracker.refresh_timer = 0.0;
+
+    if needs_rebuild {
+        tracker.last_menu = Some(menu);
+        tracker.last_signature = sig;
+        if let Some(kids) = children {
+            for kid in kids.iter() {
+                commands.entity(kid).try_despawn();
+            }
+        }
+    }
+
+    match menu {
+        RightMenu::Buildings => {
+            header.0 = "Buildings".into();
+            if let Some(kind) = control.placing {
+                body.0 = format!(
+                    "Placing: {} ({:.0}m)\nLeft-click to place (Shift: multi) | RMB/Esc: cancel",
+                    kind.label(),
+                    kind.stats(&cfg).metal_cost
+                );
+            } else {
+                body.0 = "Select a structure to place (or press 1-9, 0, -).".into();
+            }
+
+            if needs_rebuild {
+                commands.entity(content_root).with_children(|root| {
+                    for (idx, &kind) in BuildingKind::ALL.iter().enumerate() {
+                        let hotkey = BUILD_HOTKEYS.get(idx).copied().unwrap_or("?");
+                        let cost = kind.stats(&cfg).metal_cost as i32;
+                        let label = format!("[{}] {} ({}m)", hotkey, kind.label(), cost);
+                        let active = control.placing == Some(kind);
+                        spawn_full_width_button(root, &label, UiAction::SelectBuild(kind), active);
+                    }
+                    if control.placing.is_some() {
+                        spawn_full_width_button(
+                            root,
+                            "Cancel Placement [Esc]",
+                            UiAction::CancelPlacement,
+                            false,
+                        );
+                    }
+                });
+            }
+        }
+        RightMenu::Army => {
+            let mut lights = 0usize;
+            let mut heavies = 0usize;
+            let mut artys = 0usize;
+            let mut ready = 0usize;
+            for (f, d, h, cu) in drones_q.iter() {
+                if *f != Faction::Blue || h.is_destroyed() {
+                    continue;
+                }
+                match d.kind {
+                    DroneKind::LightCombat => lights += 1,
+                    DroneKind::HeavyCombat => heavies += 1,
+                    DroneKind::Artillery => artys += 1,
+                    _ => continue,
+                }
+                if cu.is_some_and(|c| c.ready_to_deploy) {
+                    ready += 1;
+                }
+            }
+
+            let cur_form = territory.blue_front.formation;
+            let cur_stance = territory.blue_front.stance;
+            header.0 = "Army Controls".into();
+            body.0 = format!(
+                "Combat Drones: L:{}  H:{}  A:{}  (Ready: {})\nFormation: {} | Stance: {}",
+                lights,
+                heavies,
+                artys,
+                ready,
+                cur_form.label(),
+                cur_stance.label(),
+            );
+
+            if needs_rebuild {
+                commands.entity(content_root).with_children(|root| {
+                    spawn_section_label(
+                        root,
+                        "Formation (Army Shape):",
+                        Color::srgb(0.68, 0.82, 0.96),
+                    );
+                    root.spawn(Node {
+                        flex_wrap: FlexWrap::Wrap,
+                        column_gap: Val::Px(4.0),
+                        row_gap: Val::Px(4.0),
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        for &fmt in &PerimeterFormation::ALL {
+                            spawn_styled_button(
+                                row,
+                                fmt.label(),
+                                UiAction::SetPerimeterFormation(fmt),
+                                cur_form == fmt,
+                            );
+                        }
+                    });
+
+                    spawn_section_label(root, "Movement Stance:", Color::srgb(1.0, 0.80, 0.45));
+                    root.spawn(Node {
+                        flex_wrap: FlexWrap::Wrap,
+                        column_gap: Val::Px(4.0),
+                        row_gap: Val::Px(4.0),
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        for &stance in &MovementStance::ALL {
+                            spawn_styled_button(
+                                row,
+                                stance.label(),
+                                UiAction::SetMovementStance(stance),
+                                cur_stance == stance,
+                            );
+                        }
+                    });
+                });
+            }
+        }
+    }
+}
+
+fn spawn_section_label(parent: &mut ChildSpawnerCommands, title: &str, color: Color) {
+    parent.spawn((
+        Node {
+            width: Val::Percent(100.0),
+            margin: UiRect::top(Val::Px(4.0)),
+            ..default()
+        },
+        Text::new(title.to_string()),
+        TextFont {
+            font_size: FontSize::Px(12.0),
+            ..default()
+        },
+        TextColor(color),
+    ));
+}
+
+fn spawn_full_width_button(
+    parent: &mut ChildSpawnerCommands,
+    label: &str,
+    action: UiAction,
+    active: bool,
+) {
+    let bg = if active {
+        Color::srgb(0.22, 0.52, 0.84)
+    } else {
+        Color::srgb(0.18, 0.22, 0.30)
+    };
+    parent
+        .spawn((
+            action,
+            ButtonBaseColor(bg),
+            bevy::picking::hover::Hovered::default(),
+            Node {
+                width: Val::Percent(100.0),
+                padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
+                justify_content: JustifyContent::FlexStart,
+                ..default()
+            },
+            BackgroundColor(bg),
+        ))
+        .with_children(|b| {
+            b.spawn((
+                Text::new(label.to_string()),
+                TextFont {
+                    font_size: FontSize::Px(12.0),
+                    ..default()
+                },
+                TextColor(Color::WHITE),
+            ));
+        });
+}

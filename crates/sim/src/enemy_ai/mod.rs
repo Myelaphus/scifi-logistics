@@ -71,7 +71,7 @@ fn run_enemy_ai(
     cfg: Res<GameConfig>,
     fog: Res<FogOfWar>,
     power_sum: Res<PowerSummary>,
-    territory: Res<TerritoryState>,
+    mut territory: ResMut<TerritoryState>,
     mut ai: ResMut<EnemyAiState>,
     mut queue_counter: ResMut<BuildQueueCounter>,
     nodes: EnemyAiNodes,
@@ -250,6 +250,18 @@ fn run_enemy_ai(
     // 5. Assign & enforce permanent specialized roles on Warehouses, Depots, Factories
     // -------------------------------------------------------------------------
     assign_and_configure_specialized_buildings(&mut ai, &eval, &cfg, &mut bldgs_q);
+
+    // -------------------------------------------------------------------------
+    // 6. Manage Red's army movement stance dynamically based on combat readiness
+    // -------------------------------------------------------------------------
+    let armed_lights = eval.lights.saturating_sub(eval.waiting_light_ammo);
+    territory.red_front.stance = if armed_lights >= 35 {
+        MovementStance::RapidAdvance
+    } else if armed_lights >= 4 {
+        MovementStance::SlowAdvance
+    } else {
+        MovementStance::Hold
+    };
 }
 
 #[allow(clippy::too_many_arguments)]

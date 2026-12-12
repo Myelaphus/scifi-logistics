@@ -2,18 +2,18 @@ use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 
-use sim::config::GameConfig;
 use sim::core::{MatchClock, SimRng};
 use sim::fog::FogOfWar;
 use sim::power::PowerSummary;
 use sim::types::*;
 
-use crate::PlayerControl;
 use crate::ui::{
-    BuildToolbarLabel, ButtonBaseColor, PendingUiActions, SelectionActionsRoot, SelectionBodyText,
-    SelectionHeaderText, SelectionPanelRoot, TopHudText, UiAction, VictoryBannerRoot,
-    VictoryBannerText,
+    ButtonBaseColor, PendingUiActions, RightMenuBodyText, RightMenuContentRoot,
+    RightMenuHeaderText, RightMenuPanelRoot, SelectionActionsRoot, SelectionBodyText,
+    SelectionHeaderText, SelectionPanelRoot, TaskbarMenuButton, TopHudText, UiAction,
+    VictoryBannerRoot, VictoryBannerText,
 };
+use crate::{PlayerControl, RightMenu};
 
 pub(crate) fn poll_ui_button_clicks(
     mouse: Res<ButtonInput<MouseButton>>,
@@ -30,7 +30,7 @@ pub(crate) fn poll_ui_button_clicks(
     }
 }
 
-pub(crate) fn setup_hud_ui(mut commands: Commands, cfg: Res<GameConfig>) {
+pub(crate) fn setup_hud_ui(mut commands: Commands) {
     // 1. Top HUD Bar
     commands
         .spawn((
@@ -73,53 +73,85 @@ pub(crate) fn setup_hud_ui(mut commands: Commands, cfg: Res<GameConfig>) {
                 });
         });
 
-    // 2. Bottom-Left Build Toolbar
+    // 2. Bottom Taskbar (opens right-side popup menus for Buildings & Army)
     commands
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
                 bottom: Val::Px(8.0),
                 left: Val::Px(8.0),
-                max_width: Val::Px(640.0),
-                flex_wrap: FlexWrap::Wrap,
-                row_gap: Val::Px(4.0),
-                column_gap: Val::Px(4.0),
-                padding: UiRect::all(Val::Px(6.0)),
+                column_gap: Val::Px(6.0),
+                align_items: AlignItems::Center,
+                padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
                 ..default()
             },
             Hovered::default(),
-            BackgroundColor(Color::srgba(0.08, 0.10, 0.14, 0.88)),
+            BackgroundColor(Color::srgba(0.08, 0.10, 0.14, 0.90)),
         ))
         .with_children(|bar| {
-            let hotkeys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-"];
-            for (idx, &kind) in BuildingKind::ALL.iter().enumerate() {
-                let hotkey = hotkeys.get(idx).copied().unwrap_or("?");
-                let cost = kind.stats(&cfg).metal_cost as i32;
-                let label = format!("[{}] {} ({}m)", hotkey, kind.short_tag(), cost);
-                let bg = Color::srgb(0.18, 0.22, 0.30);
-                bar.spawn((
-                    UiAction::SelectBuild(kind),
-                    ButtonBaseColor(bg),
-                    Hovered::default(),
-                    Node {
-                        padding: UiRect::axes(Val::Px(7.0), Val::Px(4.0)),
-                        ..default()
-                    },
-                    BackgroundColor(bg),
-                ))
-                .with_children(|b| {
-                    b.spawn((
-                        BuildToolbarLabel { hotkey, kind },
-                        Text::new(label),
+            spawn_taskbar_menu_button(bar, "Buildings [B]", RightMenu::Buildings);
+            spawn_taskbar_menu_button(bar, "Army [G]", RightMenu::Army);
+            spawn_small_button(bar, "[Esc] Cancel", UiAction::CancelPlacement);
+        });
+
+    // 2b. Right-Side Popup Menu Panel (Buildings / Army, hidden until toggled)
+    commands
+        .spawn((
+            RightMenuPanelRoot,
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(52.0),
+                right: Val::Px(8.0),
+                width: Val::Px(310.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(6.0),
+                padding: UiRect::all(Val::Px(10.0)),
+                display: Display::None,
+                ..default()
+            },
+            Hovered::default(),
+            BackgroundColor(Color::srgba(0.08, 0.10, 0.14, 0.92)),
+        ))
+        .with_children(|panel| {
+            panel
+                .spawn(Node {
+                    width: Val::Percent(100.0),
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    ..default()
+                })
+                .with_children(|hdr| {
+                    hdr.spawn((
+                        RightMenuHeaderText,
+                        Text::new("Menu"),
                         TextFont {
-                            font_size: FontSize::Px(11.5),
+                            font_size: FontSize::Px(15.0),
                             ..default()
                         },
-                        TextColor(Color::WHITE),
+                        TextColor(Color::srgb(0.55, 0.82, 1.0)),
                     ));
+                    spawn_small_button(hdr, "X", UiAction::CloseRightMenu);
                 });
-            }
-            spawn_small_button(bar, "[Esc] Cancel", UiAction::CancelPlacement);
+
+            panel.spawn((
+                RightMenuBodyText,
+                Text::new(""),
+                TextFont {
+                    font_size: FontSize::Px(12.0),
+                    ..default()
+                },
+                TextColor(Color::srgb(0.86, 0.89, 0.94)),
+            ));
+
+            panel.spawn((
+                RightMenuContentRoot,
+                Node {
+                    width: Val::Percent(100.0),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(3.0),
+                    ..default()
+                },
+            ));
         });
 
     // 3. Bottom-Right Context Selection Panel
@@ -204,6 +236,32 @@ pub(crate) fn setup_hud_ui(mut commands: Commands, cfg: Res<GameConfig>) {
         });
 }
 
+fn spawn_taskbar_menu_button(parent: &mut ChildSpawnerCommands, label: &str, menu: RightMenu) {
+    let bg = Color::srgb(0.18, 0.22, 0.30);
+    parent
+        .spawn((
+            TaskbarMenuButton(menu),
+            UiAction::ToggleRightMenu(menu),
+            ButtonBaseColor(bg),
+            Hovered::default(),
+            Node {
+                padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+                ..default()
+            },
+            BackgroundColor(bg),
+        ))
+        .with_children(|b| {
+            b.spawn((
+                Text::new(label.to_string()),
+                TextFont {
+                    font_size: FontSize::Px(12.5),
+                    ..default()
+                },
+                TextColor(Color::WHITE),
+            ));
+        });
+}
+
 pub(crate) fn spawn_small_button(parent: &mut ChildSpawnerCommands, label: &str, action: UiAction) {
     spawn_styled_button(parent, label, action, false);
 }
@@ -249,9 +307,18 @@ pub(crate) fn update_pointer_over_ui(
     control.pointer_over_ui = hovered_q.iter().any(|h| h.get());
 }
 
-pub(crate) fn highlight_hovered_buttons(
-    mut btn_q: Query<(&Hovered, &ButtonBaseColor, &mut BackgroundColor), Changed<Hovered>>,
-) {
+type HighlightedButtonQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Hovered,
+        &'static ButtonBaseColor,
+        &'static mut BackgroundColor,
+    ),
+    Or<(Changed<Hovered>, Changed<ButtonBaseColor>)>,
+>;
+
+pub(crate) fn highlight_hovered_buttons(mut btn_q: HighlightedButtonQuery) {
     for (hovered, base, mut bg) in btn_q.iter_mut() {
         if hovered.get() {
             let srgba = base.0.to_srgba();

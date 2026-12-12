@@ -42,10 +42,10 @@ impl BuildingKind {
             BuildingKind::Smelter => "Smelter",
             BuildingKind::Factory => "Factory",
             BuildingKind::PowerPlant => "Power Plant",
-            BuildingKind::RechargeStation => "Recharge Stn",
-            BuildingKind::RepairStation => "Repair Stn",
+            BuildingKind::RechargeStation => "Recharge Station",
+            BuildingKind::RepairStation => "Repair Station",
             BuildingKind::AmmoDepot => "Ammo Depot",
-            BuildingKind::ParkingStation => "Parking Stn",
+            BuildingKind::ParkingStation => "Parking Station",
             BuildingKind::RecyclingPlant => "Recycling Plant",
             BuildingKind::Trench => "Trench",
         }

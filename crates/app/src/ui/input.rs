@@ -8,7 +8,7 @@ use sim::map::{
 };
 use sim::types::*;
 
-use crate::PlayerControl;
+use crate::{PlayerControl, RightMenu};
 
 pub(crate) fn handle_hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
@@ -16,10 +16,32 @@ pub(crate) fn handle_hotkeys(
     mut sim: ResMut<SimSpeed>,
 ) {
     if keys.just_pressed(KeyCode::Escape) {
-        control.placing = None;
-        control.trench_start = None;
-        control.assigning_transport = None;
-        control.assigning_miner = None;
+        if control.placing.is_some()
+            || control.trench_start.is_some()
+            || control.assigning_transport.is_some()
+            || control.assigning_miner.is_some()
+        {
+            control.placing = None;
+            control.trench_start = None;
+            control.assigning_transport = None;
+            control.assigning_miner = None;
+        } else {
+            control.open_menu = None;
+        }
+    }
+    if keys.just_pressed(KeyCode::KeyB) {
+        control.open_menu = if control.open_menu == Some(RightMenu::Buildings) {
+            None
+        } else {
+            Some(RightMenu::Buildings)
+        };
+    }
+    if keys.just_pressed(KeyCode::KeyG) {
+        control.open_menu = if control.open_menu == Some(RightMenu::Army) {
+            None
+        } else {
+            Some(RightMenu::Army)
+        };
     }
     if keys.just_pressed(KeyCode::Space) {
         sim.paused = !sim.paused;

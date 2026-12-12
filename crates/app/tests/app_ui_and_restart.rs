@@ -431,3 +431,138 @@ fn restart_with_next_seed_generates_new_map_and_updates_hud_seed() {
         "Top HUD should display the active match seed ({seed2})"
     );
 }
+
+#[test]
+fn bottom_taskbar_opens_right_side_buildings_and_army_menus() {
+    use bevy::picking::hover::Hovered;
+    use scifi_logistics::RightMenu;
+    use scifi_logistics::ui::{RightMenuPanelRoot, TaskbarMenuButton};
+    use sim::territory::TerritoryState;
+    use sim::types::{MovementStance, PerimeterFormation};
+
+    let mut app = build_app_headless();
+    app.update();
+
+    let click_button_with_text = |app: &mut App, needle: &str| {
+        let mut target_btn = None;
+        let mut btn_q = app.world_mut().query::<(Entity, &Children, &Hovered)>();
+        let candidates: Vec<(Entity, Vec<Entity>)> = btn_q
+            .iter(app.world())
+            .map(|(e, kids, _)| (e, kids.iter().collect()))
+            .collect();
+        for (btn_e, kids) in candidates {
+            for kid in kids {
+                if let Some(t) = app.world().get::<Text>(kid)
+                    && t.0.contains(needle)
+                {
+                    target_btn = Some(btn_e);
+                    break;
+                }
+            }
+            if target_btn.is_some() {
+                break;
+            }
+        }
+        let btn_e = target_btn.unwrap_or_else(|| panic!("Button containing '{needle}' not found"));
+        app.world_mut().entity_mut(btn_e).insert(Hovered(true));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear_just_pressed(MouseButton::Left);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        if let Ok(mut ent) = app.world_mut().get_entity_mut(btn_e) {
+            ent.insert(Hovered(false));
+        }
+        app.update();
+    };
+
+    // 1. Right-side popup starts hidden; taskbar has both Buildings and Army buttons
+    assert_eq!(app.world().resource::<PlayerControl>().open_menu, None);
+    let panel_display = app
+        .world_mut()
+        .query_filtered::<&Node, With<RightMenuPanelRoot>>()
+        .single(app.world())
+        .unwrap()
+        .display;
+    assert_eq!(panel_display, Display::None);
+    let taskbar_menus: Vec<RightMenu> = app
+        .world_mut()
+        .query::<&TaskbarMenuButton>()
+        .iter(app.world())
+        .map(|b| b.0)
+        .collect();
+    assert!(taskbar_menus.contains(&RightMenu::Buildings));
+    assert!(taskbar_menus.contains(&RightMenu::Army));
+
+    // 2. Click "Buildings [B]" -> right-side panel opens with full structure names
+    click_button_with_text(&mut app, "Buildings [B]");
+    assert_eq!(
+        app.world().resource::<PlayerControl>().open_menu,
+        Some(RightMenu::Buildings)
+    );
+    let panel_node = app
+        .world_mut()
+        .query_filtered::<&Node, With<RightMenuPanelRoot>>()
+        .single(app.world())
+        .unwrap();
+    assert_eq!(panel_node.display, Display::Flex);
+    assert_eq!(panel_node.right, Val::Px(8.0));
+
+    let all_texts: Vec<String> = app
+        .world_mut()
+        .query::<&Text>()
+        .iter(app.world())
+        .map(|t| t.0.clone())
+        .collect();
+    for kind in BuildingKind::ALL {
+        assert!(
+            all_texts.iter().any(|t| t.contains(kind.label())),
+            "Buildings menu should display full name '{}'",
+            kind.label()
+        );
+    }
+
+    // Clicking a building entry selects it for placement
+    click_button_with_text(&mut app, "Recharge Station");
+    assert_eq!(
+        app.world().resource::<PlayerControl>().placing,
+        Some(BuildingKind::RechargeStation)
+    );
+
+    // 3. Click "Army [G]" -> switches right-side panel to Army Controls (Formation + Stance)
+    click_button_with_text(&mut app, "Army [G]");
+    assert_eq!(
+        app.world().resource::<PlayerControl>().open_menu,
+        Some(RightMenu::Army)
+    );
+    {
+        let terr = app.world().resource::<TerritoryState>();
+        assert_eq!(terr.blue_front.formation, PerimeterFormation::Arc);
+        assert_eq!(terr.blue_front.stance, MovementStance::Hold);
+    }
+
+    // Click "Line" and "Rapid Advance" -> updates Blue's formation & stance independently
+    click_button_with_text(&mut app, "Line");
+    click_button_with_text(&mut app, "Rapid Advance");
+    {
+        let terr = app.world().resource::<TerritoryState>();
+        assert_eq!(terr.blue_front.formation, PerimeterFormation::Line);
+        assert_eq!(terr.blue_front.stance, MovementStance::RapidAdvance);
+    }
+
+    // 4. Clicking "Army [G]" again closes the right-side popup panel
+    click_button_with_text(&mut app, "Army [G]");
+    assert_eq!(app.world().resource::<PlayerControl>().open_menu, None);
+    let panel_display_after = app
+        .world_mut()
+        .query_filtered::<&Node, With<RightMenuPanelRoot>>()
+        .single(app.world())
+        .unwrap()
+        .display;
+    assert_eq!(panel_display_after, Display::None);
+}

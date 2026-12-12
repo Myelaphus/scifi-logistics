@@ -31,11 +31,20 @@ pub fn fresh_random_seed() -> u64 {
     (raw as u64).max(1)
 }
 
+/// Right-side popup menus opened from the bottom taskbar.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum RightMenu {
+    Buildings,
+    Army,
+}
+
 /// Resource tracking what the player has selected and whether they are placing a building.
 #[derive(Resource, Default)]
 pub struct PlayerControl {
     pub selected: Option<Entity>,
     pub placing: Option<BuildingKind>,
+    /// Currently open right-side popup menu (Buildings or Army), if any.
+    pub open_menu: Option<RightMenu>,
     /// Start point (snapped to build grid) while drawing a custom trench line.
     pub trench_start: Option<Vec2>,
     /// If Some(transport_entity), the next left-click on a friendly building assigns that transport.

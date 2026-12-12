@@ -95,9 +95,6 @@ pub struct TerritoryConfig {
     pub retreat_duration: f32,
     pub trench_search_radius: f32,
     pub pocket_decay_time: f32,
-    pub envelop_curve_bow: f32,
-    pub envelop_normal_weight: f32,
-    pub envelop_max_stretch_mult: f32,
 }
 
 #[derive(Deserialize, Clone, Debug)]

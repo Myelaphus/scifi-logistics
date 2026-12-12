@@ -9,7 +9,7 @@ use sim::territory::TerritoryState;
 use sim::types::*;
 
 use crate::PlayerControl;
-use crate::ui::{PendingUiActions, SelectionUiTracker, UiAction};
+use crate::ui::{PendingUiActions, RightMenuUiTracker, SelectionUiTracker, UiAction};
 
 #[derive(SystemParam)]
 pub(crate) struct UiWorldState<'w> {
@@ -20,6 +20,7 @@ pub(crate) struct UiWorldState<'w> {
     territory: ResMut<'w, TerritoryState>,
     restart: ResMut<'w, MatchRestartRequest>,
     tracker: ResMut<'w, SelectionUiTracker>,
+    menu_tracker: ResMut<'w, RightMenuUiTracker>,
 }
 
 #[derive(SystemParam)]
@@ -68,7 +69,18 @@ pub(crate) fn process_pending_ui_actions(
 
     for action in actions {
         state.tracker.last_signature = u64::MAX; // force selection panel refresh
+        state.menu_tracker.last_signature = u64::MAX; // force right-side menu refresh
         match action {
+            UiAction::ToggleRightMenu(menu) => {
+                if state.control.open_menu == Some(menu) {
+                    state.control.open_menu = None;
+                } else {
+                    state.control.open_menu = Some(menu);
+                }
+            }
+            UiAction::CloseRightMenu => {
+                state.control.open_menu = None;
+            }
             UiAction::SelectBuild(kind) => {
                 state.control.assigning_transport = None;
                 state.control.assigning_miner = None;
@@ -169,12 +181,13 @@ pub(crate) fn process_pending_ui_actions(
                 }
             }
             UiAction::SetPerimeterFormation(formation) => {
-                state.territory.blue_front.formation = formation;
-                if formation == PerimeterFormation::Envelop {
-                    // Clear so `update_territory_and_frontline` initializes the shallow curve
-                    // sized to Blue's actual armed Light Combat count on the next tick.
-                    state.territory.blue_front.envelop_nodes.clear();
-                }
+                state
+                    .territory
+                    .blue_front
+                    .set_formation(formation, &state.cfg);
+            }
+            UiAction::SetMovementStance(stance) => {
+                state.territory.blue_front.stance = stance;
             }
             UiAction::SetFactoryRecipe(opt) => {
                 if let Some(sel) = state.control.selected

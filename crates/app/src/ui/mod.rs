@@ -1,19 +1,22 @@
 pub mod actions;
 pub mod hud;
 pub mod input;
+pub mod right_menu;
 pub mod selection_panel;
 
 use bevy::prelude::*;
-use sim::config::GameConfig;
 use sim::core::MatchResetWorld;
 pub use sim::core::{MatchClock, MatchRestartRequest};
 use sim::types::*;
+
+use crate::RightMenu;
 
 pub struct UiPlugin;
 
 impl Plugin for UiPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SelectionUiTracker>()
+            .init_resource::<RightMenuUiTracker>()
             .init_resource::<PendingUiActions>()
             .add_systems(Startup, hud::setup_hud_ui)
             .add_observer(on_match_reset_ui)
@@ -27,18 +30,13 @@ impl Plugin for UiPlugin {
                     input::handle_world_mouse_input,
                     actions::process_pending_ui_actions,
                     hud::update_top_hud_text,
+                    right_menu::sync_right_menu_panel,
                     selection_panel::sync_selection_panel,
                     hud::sync_victory_banner,
                 )
                     .chain(),
             );
     }
-}
-
-#[derive(Component)]
-pub(crate) struct BuildToolbarLabel {
-    pub hotkey: &'static str,
-    pub kind: BuildingKind,
 }
 
 #[derive(Resource, Default)]
@@ -48,6 +46,21 @@ pub(crate) struct PendingUiActions {
 
 #[derive(Component)]
 pub(crate) struct TopHudText;
+
+#[derive(Component)]
+pub struct TaskbarMenuButton(pub RightMenu);
+
+#[derive(Component)]
+pub struct RightMenuPanelRoot;
+
+#[derive(Component)]
+pub(crate) struct RightMenuHeaderText;
+
+#[derive(Component)]
+pub(crate) struct RightMenuBodyText;
+
+#[derive(Component)]
+pub(crate) struct RightMenuContentRoot;
 
 #[derive(Component)]
 pub(crate) struct SelectionPanelRoot;
@@ -72,6 +85,8 @@ pub(crate) struct ButtonBaseColor(pub Color);
 
 #[derive(Component, Clone, Debug)]
 pub(crate) enum UiAction {
+    ToggleRightMenu(RightMenu),
+    CloseRightMenu,
     SelectBuild(BuildingKind),
     CancelPlacement,
     TogglePause,
@@ -83,6 +98,7 @@ pub(crate) enum UiAction {
     CancelHubLast,
     ClearHubQueue,
     SetPerimeterFormation(PerimeterFormation),
+    SetMovementStance(MovementStance),
     SetFactoryRecipe(Option<FactoryRecipe>),
     ToggleBuildingPause,
     ToggleWarehouseFilter(ResourceKind),
@@ -107,15 +123,28 @@ pub(crate) struct SelectionUiTracker {
     pub refresh_timer: f32,
 }
 
+#[derive(Resource)]
+pub(crate) struct RightMenuUiTracker {
+    pub last_menu: Option<RightMenu>,
+    pub last_signature: u64,
+    pub refresh_timer: f32,
+}
+
+impl Default for RightMenuUiTracker {
+    fn default() -> Self {
+        Self {
+            last_menu: None,
+            last_signature: u64::MAX,
+            refresh_timer: 0.0,
+        }
+    }
+}
+
 fn on_match_reset_ui(
     _trigger: On<MatchResetWorld>,
-    cfg: Res<GameConfig>,
     mut tracker: ResMut<SelectionUiTracker>,
-    mut build_labels_q: Query<(&BuildToolbarLabel, &mut Text)>,
+    mut menu_tracker: ResMut<RightMenuUiTracker>,
 ) {
     tracker.last_signature = u64::MAX;
-    for (lbl, mut text) in build_labels_q.iter_mut() {
-        let cost = lbl.kind.stats(&cfg).metal_cost as i32;
-        **text = format!("[{}] {} ({}m)", lbl.hotkey, lbl.kind.short_tag(), cost);
-    }
+    menu_tracker.last_signature = u64::MAX;
 }

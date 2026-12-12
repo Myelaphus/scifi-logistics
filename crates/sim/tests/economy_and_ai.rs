@@ -291,7 +291,9 @@ fn enemy_ai_bootstraps_economy_and_produces_light_combat_drones() {
 
 #[test]
 fn unified_factory_retool_penalties_armor_plates_and_red_arc_default() {
-    use sim::types::{FactoryRecipe, FactoryState, Inventory, PerimeterFormation, ResourceKind};
+    use sim::types::{
+        FactoryRecipe, FactoryState, Inventory, MovementStance, PerimeterFormation, ResourceKind,
+    };
 
     let mut app = common::build_sim_app();
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
@@ -299,11 +301,12 @@ fn unified_factory_retool_penalties_armor_plates_and_red_arc_default() {
     ));
     app.update();
 
-    // 1. Red defaults to Arc formation, Blue defaults to Circle
+    // 1. Both factions default to Arc formation and Hold stance
     {
         let terr = app.world().resource::<sim::territory::TerritoryState>();
         assert_eq!(terr.red_front.formation, PerimeterFormation::Arc);
-        assert_eq!(terr.blue_front.formation, PerimeterFormation::Circle);
+        assert_eq!(terr.blue_front.formation, PerimeterFormation::Arc);
+        assert_eq!(terr.blue_front.stance, MovementStance::Hold);
     }
 
     let cfg = app.world().resource::<GameConfig>().clone();

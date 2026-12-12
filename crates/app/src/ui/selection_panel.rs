@@ -2,7 +2,6 @@ use bevy::prelude::*;
 
 use sim::config::GameConfig;
 use sim::map::{compute_trench_line, overlaps_any_obstacle};
-use sim::territory::TerritoryState;
 use sim::types::*;
 
 use crate::PlayerControl;
@@ -67,7 +66,6 @@ pub(crate) fn sync_selection_panel(
     time: Res<Time<Real>>,
     cfg: Res<GameConfig>,
     control: Res<PlayerControl>,
-    territory: Res<TerritoryState>,
     mut tracker: ResMut<SelectionUiTracker>,
     mut header_q: Query<&mut Text, (With<SelectionHeaderText>, Without<SelectionBodyText>)>,
     mut body_q: Query<&mut Text, (With<SelectionBodyText>, Without<SelectionHeaderText>)>,
@@ -131,7 +129,6 @@ pub(crate) fn sync_selection_panel(
                     + (hs.build_queue.len() as u64) * 3
                     + (blocked as u64) * 997
                     + (hp.0 as u64) * 4099
-                    + (territory.blue_front.formation as u64) * 8191
             } else if let Ok((_, _, b, _, _, inv, fac, park, demo, _, bp)) = bldg_q.get(e) {
                 let mut s = 1000 + b.kind as u64;
                 if let Some(f) = fac {
@@ -241,7 +238,7 @@ pub(crate) fn sync_selection_panel(
             }
         } else {
             header.0 = "No Selection".into();
-            body.0 = "Click Blue Hub, building, Supply Drone, or Artillery.\nRight-click to move Hub (Vehicle mode).\nKeys 1-9, -: Structures | Key 0: Trench (Left-click draw).".into();
+            body.0 = "Click Blue Hub, building, Supply Drone, or Artillery.\nRight-click to move Hub (Vehicle mode).\nTaskbar: Buildings [B] | Army [G] | Keys 1-9, 0, -.".into();
         }
         return;
     };
@@ -277,10 +274,6 @@ pub(crate) fn sync_selection_panel(
             lines.push_str("\nCannot deploy: Area obstructed");
         }
         if hub.mode == HubMode::Building {
-            lines.push_str(&format!(
-                "\nFormation: {}",
-                territory.blue_front.formation.label()
-            ));
             if let Some(&front) = hub.build_queue.front() {
                 let total_t =
                     (front.stats(&cfg).build_time * cfg.drones.hub.hub_build_time_mult).max(0.1);
@@ -333,28 +326,6 @@ pub(crate) fn sync_selection_panel(
                             UiAction::ToggleBuildingPause,
                             hub_paused.0,
                         );
-                        // Perimeter Formation section
-                        a.spawn((
-                            Node {
-                                width: Val::Percent(100.0),
-                                margin: UiRect::top(Val::Px(4.0)),
-                                ..default()
-                            },
-                            Text::new("Perimeter Formation:"),
-                            TextFont {
-                                font_size: FontSize::Px(11.5),
-                                ..default()
-                            },
-                            TextColor(Color::srgb(0.68, 0.82, 0.96)),
-                        ));
-                        for &fmt in &PerimeterFormation::ALL {
-                            spawn_styled_button(
-                                a,
-                                fmt.label(),
-                                UiAction::SetPerimeterFormation(fmt),
-                                territory.blue_front.formation == fmt,
-                            );
-                        }
                     }
                 });
         }
