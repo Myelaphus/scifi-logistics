@@ -622,7 +622,7 @@ pub fn spawn_completed_building_with_rotation(
         _ => Inventory::new(stats.storage_capacity),
     };
     if kind == BuildingKind::AmmoDepot {
-        inv.set_allowed_slice(&ResourceKind::AMMO_TYPES);
+        inv.set_domain_slice(&ResourceKind::AMMO_TYPES);
     } else if kind == BuildingKind::SupplyCache {
         inv.set_allowed_slice(&ResourceKind::SUPPLY_CACHE_TYPES);
     }

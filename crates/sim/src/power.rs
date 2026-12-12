@@ -297,6 +297,7 @@ type RechargeDroneQuery<'w, 's> = Query<
         &'static Drone,
         &'static Transform,
         &'static mut Power,
+        &'static MovementFlag,
         Option<&'static HubState>,
         Option<&'static TransportAssignment>,
     ),
@@ -343,7 +344,7 @@ fn run_station_and_hub_recharging(
     }
 
     // Deployed Hubs also recharge 1 unit in radius (design.txt L54)
-    for (_, faction, drone, tf, _, hub, _) in drones_q.iter() {
+    for (_, faction, drone, tf, _, _, hub, _) in drones_q.iter() {
         if drone.kind == DroneKind::Hub
             && let Some(h) = hub
             && h.mode == HubMode::Building
@@ -361,10 +362,11 @@ fn run_station_and_hub_recharging(
     // For each source, find lowest-power non-hub drones in radius and charge them
     for (src_faction, src_pos, radius, rate, max_targets) in sources {
         let mut candidates: Vec<(Entity, f32)> = Vec::new();
-        for (entity, faction, drone, tf, power, _, _) in drones_q.iter() {
+        for (entity, faction, drone, tf, power, moved, _, _) in drones_q.iter() {
             if *faction != src_faction
                 || drone.kind == DroneKind::Hub
                 || drone.kind.uses_battery_packs()
+                || (drone.kind.is_combat() && moved.is_moving())
             {
                 continue;
             }
@@ -377,7 +379,7 @@ fn run_station_and_hub_recharging(
         }
         candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
         for (target, _) in candidates.into_iter().take(max_targets) {
-            if let Ok((_, _, _, _, mut power, _, _)) = drones_q.get_mut(target) {
+            if let Ok((_, _, _, _, mut power, _, _, _)) = drones_q.get_mut(target) {
                 power.current = (power.current + rate * dt).min(power.max);
             }
         }
@@ -387,7 +389,7 @@ fn run_station_and_hub_recharging(
     if !electrified_lines.is_empty() {
         let snap_dist = cfg.map.build_grid_size * 0.85;
         let rail_rate = cfg.buildings.transport_line.recharge_rate.max(0.0);
-        for (_, faction, drone, tf, mut power, _, assign) in drones_q.iter_mut() {
+        for (_, faction, drone, tf, mut power, _, _, assign) in drones_q.iter_mut() {
             if drone.kind != DroneKind::Transport {
                 continue;
             }

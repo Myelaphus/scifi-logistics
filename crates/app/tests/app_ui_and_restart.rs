@@ -762,3 +762,284 @@ fn transport_line_multi_waypoint_drawing_cancel_and_exclusive_assignment() {
     );
     let _ = completed_tile;
 }
+
+#[test]
+fn warehouse_whitelist_checkbox_defaults_empty_and_toggles_resource_buttons() {
+    use bevy::picking::hover::Hovered;
+    use sim::map::spawn_completed_building;
+    use sim::types::{BuildingKind, Faction, Inventory, ResourceKind};
+
+    let mut app = build_app_headless();
+    app.update();
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let wh = {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            Vec2::new(-320.0, 200.0),
+        )
+    };
+    app.world_mut().flush();
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(wh);
+    app.update();
+
+    let button_labels = |app: &mut App| -> Vec<String> {
+        let mut labels = Vec::new();
+        let btns: Vec<Entity> = app
+            .world_mut()
+            .query_filtered::<Entity, With<Hovered>>()
+            .iter(app.world())
+            .collect();
+        for b in btns {
+            if let Some(children) = app.world().entity(b).get::<Children>() {
+                for child in children.iter() {
+                    if let Some(t) = app.world().entity(child).get::<Text>() {
+                        labels.push(t.0.clone());
+                    }
+                }
+            }
+        }
+        labels
+    };
+
+    let click_button = |app: &mut App, label: &str| {
+        let btn_e = {
+            let mut found = None;
+            let btns: Vec<Entity> = app
+                .world_mut()
+                .query_filtered::<Entity, With<Hovered>>()
+                .iter(app.world())
+                .collect();
+            for b in btns {
+                if let Some(children) = app.world().entity(b).get::<Children>() {
+                    for child in children.iter() {
+                        if let Some(t) = app.world().entity(child).get::<Text>()
+                            && t.0 == label
+                        {
+                            found = Some(b);
+                        }
+                    }
+                }
+            }
+            found.unwrap_or_else(|| panic!("Expected button with label '{label}'"))
+        };
+        app.world_mut().entity_mut(btn_e).insert(Hovered(true));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear_just_pressed(MouseButton::Left);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        if let Ok(mut ent) = app.world_mut().get_entity_mut(btn_e) {
+            ent.insert(Hovered(false));
+        }
+        app.update();
+    };
+
+    // 1. By default, Whitelist is unchecked, resource buttons are hidden, and all resources are accepted
+    let labels_off = button_labels(&mut app);
+    assert!(labels_off.contains(&"[ ] Whitelist".to_string()));
+    assert!(!labels_off.contains(&"Metal".to_string()));
+    {
+        let inv = app.world().entity(wh).get::<Inventory>().unwrap();
+        assert!(!inv.is_whitelist_enabled());
+        for &rk in &ResourceKind::ALL {
+            assert!(inv.accepts(rk), "Unchecked whitelist should accept {rk:?}");
+        }
+    }
+
+    // 2. Checking Whitelist reveals resource buttons, all deselected -> nothing accepted by default
+    click_button(&mut app, "[ ] Whitelist");
+    let labels_on = button_labels(&mut app);
+    assert!(labels_on.contains(&"[x] Whitelist".to_string()));
+    for &rk in &[
+        ResourceKind::Ore,
+        ResourceKind::Scrap,
+        ResourceKind::ScrapMetal,
+        ResourceKind::Metal,
+        ResourceKind::ArmorPlate,
+        ResourceKind::BatteryPack,
+        ResourceKind::LightAmmo,
+        ResourceKind::LightShell,
+        ResourceKind::ExplodingShell,
+    ] {
+        assert!(
+            labels_on.contains(&rk.label().to_string()),
+            "Checked whitelist should show resource button '{}'",
+            rk.label()
+        );
+    }
+    {
+        let inv = app.world().entity(wh).get::<Inventory>().unwrap();
+        assert!(inv.is_whitelist_enabled());
+        for &rk in &ResourceKind::ALL {
+            assert!(
+                !inv.accepts(rk),
+                "Newly enabled whitelist must reject {rk:?} by default"
+            );
+        }
+    }
+
+    // 3. Selecting "Metal" and "Battery Pack" accepts ONLY those two resources
+    click_button(&mut app, "Metal");
+    click_button(&mut app, "Battery Pack");
+    {
+        let inv = app.world().entity(wh).get::<Inventory>().unwrap();
+        assert!(inv.accepts(ResourceKind::Metal));
+        assert!(inv.accepts(ResourceKind::BatteryPack));
+        assert!(!inv.accepts(ResourceKind::Ore));
+        assert!(!inv.accepts(ResourceKind::Scrap));
+        assert!(!inv.accepts(ResourceKind::LightAmmo));
+    }
+
+    // 4. Unchecking Whitelist hides resource buttons and accepts all resources again
+    click_button(&mut app, "[x] Whitelist");
+    let labels_off2 = button_labels(&mut app);
+    assert!(labels_off2.contains(&"[ ] Whitelist".to_string()));
+    assert!(!labels_off2.contains(&"Metal".to_string()));
+    {
+        let inv = app.world().entity(wh).get::<Inventory>().unwrap();
+        assert!(!inv.is_whitelist_enabled());
+        for &rk in &ResourceKind::ALL {
+            assert!(inv.accepts(rk));
+        }
+    }
+
+    // 5. Transport Drone has the exact same whitelist checkbox behavior
+    let tr = {
+        let mut commands = app.world_mut().commands();
+        sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            sim::types::DroneKind::Transport,
+            Vec2::new(-280.0, 200.0),
+        )
+    };
+    app.world_mut().flush();
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(tr);
+    app.update();
+
+    let tr_off = button_labels(&mut app);
+    assert!(tr_off.contains(&"[ ] Whitelist".to_string()));
+    assert!(!tr_off.contains(&"Battery Pack".to_string()));
+    assert!(
+        !app.world()
+            .entity(tr)
+            .get::<Inventory>()
+            .unwrap()
+            .is_whitelist_enabled()
+    );
+
+    click_button(&mut app, "[ ] Whitelist");
+    let tr_on = button_labels(&mut app);
+    assert!(tr_on.contains(&"[x] Whitelist".to_string()));
+    assert!(tr_on.contains(&"Battery Pack".to_string()));
+    {
+        let inv = app.world().entity(tr).get::<Inventory>().unwrap();
+        assert!(inv.is_whitelist_enabled());
+        for &rk in &ResourceKind::ALL {
+            assert!(
+                !inv.accepts(rk),
+                "Transport whitelist should reject {rk:?} by default"
+            );
+        }
+    }
+
+    click_button(&mut app, "Battery Pack");
+    {
+        let inv = app.world().entity(tr).get::<Inventory>().unwrap();
+        assert!(inv.accepts(ResourceKind::BatteryPack));
+        assert!(!inv.accepts(ResourceKind::ScrapMetal));
+    }
+
+    click_button(&mut app, "[x] Whitelist");
+    let tr_off2 = button_labels(&mut app);
+    assert!(tr_off2.contains(&"[ ] Whitelist".to_string()));
+    assert!(!tr_off2.contains(&"Battery Pack".to_string()));
+    assert!(
+        !app.world()
+            .entity(tr)
+            .get::<Inventory>()
+            .unwrap()
+            .is_whitelist_enabled()
+    );
+
+    // 6. Ammo Depot shares the exact same whitelist system, bounded to AMMO_TYPES
+    let depot = {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::AmmoDepot,
+            Vec2::new(-240.0, 200.0),
+        )
+    };
+    app.world_mut().flush();
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(depot);
+    app.update();
+
+    let ad_off = button_labels(&mut app);
+    assert!(ad_off.contains(&"[ ] Whitelist".to_string()));
+    assert!(!ad_off.contains(&"Light Ammo".to_string()));
+    {
+        let inv = app.world().entity(depot).get::<Inventory>().unwrap();
+        assert!(!inv.is_whitelist_enabled());
+        for &ak in &ResourceKind::AMMO_TYPES {
+            assert!(
+                inv.accepts(ak),
+                "Unchecked Ammo Depot whitelist should accept {ak:?}"
+            );
+        }
+        assert!(
+            !inv.accepts(ResourceKind::Metal),
+            "Ammo Depot must still reject non-ammo even with whitelist unchecked"
+        );
+    }
+
+    click_button(&mut app, "[ ] Whitelist");
+    let ad_on = button_labels(&mut app);
+    assert!(ad_on.contains(&"[x] Whitelist".to_string()));
+    for &ak in &ResourceKind::AMMO_TYPES {
+        assert!(ad_on.contains(&ak.label().to_string()));
+    }
+    assert!(!ad_on.contains(&"Metal".to_string()));
+    {
+        let inv = app.world().entity(depot).get::<Inventory>().unwrap();
+        assert!(inv.is_whitelist_enabled());
+        for &ak in &ResourceKind::AMMO_TYPES {
+            assert!(
+                !inv.accepts(ak),
+                "Newly enabled Ammo Depot whitelist must reject {ak:?} by default"
+            );
+        }
+    }
+
+    click_button(&mut app, "Light Shell");
+    {
+        let inv = app.world().entity(depot).get::<Inventory>().unwrap();
+        assert!(inv.accepts(ResourceKind::LightShell));
+        assert!(!inv.accepts(ResourceKind::LightAmmo));
+        assert!(!inv.accepts(ResourceKind::ExplodingShell));
+    }
+
+    click_button(&mut app, "[x] Whitelist");
+    let ad_off2 = button_labels(&mut app);
+    assert!(ad_off2.contains(&"[ ] Whitelist".to_string()));
+    assert!(!ad_off2.contains(&"Light Shell".to_string()));
+    {
+        let inv = app.world().entity(depot).get::<Inventory>().unwrap();
+        assert!(!inv.is_whitelist_enabled());
+        assert!(inv.accepts(ResourceKind::LightAmmo));
+        assert!(inv.accepts(ResourceKind::LightShell));
+        assert!(!inv.accepts(ResourceKind::Metal));
+    }
+}

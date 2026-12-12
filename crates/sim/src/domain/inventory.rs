@@ -10,7 +10,11 @@ use crate::domain::resources::{ResourceKind, ResourceMask};
 pub struct Inventory {
     pub capacity: f32,
     amounts: [f32; ResourceKind::COUNT],
-    /// If `Some`, only resources whose bit is set in this mask are accepted.
+    /// Intrinsic universe of resource types this inventory can ever accept
+    /// (e.g. `ResourceMask::ALL` for Warehouses/Transports, `AMMO_TYPES` for Ammo Depots).
+    pub domain_mask: ResourceMask,
+    /// Optional user/AI whitelist filter (`None` = whitelist off, accepts full `domain_mask`;
+    /// `Some(mask)` = whitelist on, accepts `domain_mask.intersection(mask)`).
     pub allowed_mask: Option<ResourceMask>,
     /// For resource-producing buildings: input resource kinds sharing `input_cap` and separate `output_cap`.
     pub input_mask: ResourceMask,
@@ -26,6 +30,7 @@ impl Inventory {
         Self {
             capacity: sanitize_non_neg(capacity),
             amounts: [0.0; ResourceKind::COUNT],
+            domain_mask: ResourceMask::ALL,
             allowed_mask: None,
             input_mask: ResourceMask::EMPTY,
             input_cap: None,
@@ -44,6 +49,7 @@ impl Inventory {
         Self {
             capacity: gc + ded_total,
             amounts: [0.0; ResourceKind::COUNT],
+            domain_mask: ResourceMask::ALL,
             allowed_mask: None,
             input_mask: ResourceMask::EMPTY,
             input_cap: None,
@@ -66,6 +72,7 @@ impl Inventory {
         Self {
             capacity: ic + oc,
             amounts: [0.0; ResourceKind::COUNT],
+            domain_mask: ResourceMask::ALL,
             allowed_mask: None,
             input_mask: ResourceMask::from_slice(input_kinds),
             input_cap: Some(ic),
@@ -81,7 +88,15 @@ impl Inventory {
 
     #[inline]
     pub fn effective_allowed_mask(&self) -> ResourceMask {
-        self.allowed_mask.unwrap_or(ResourceMask::ALL)
+        match self.allowed_mask {
+            None => self.domain_mask,
+            Some(wl) => self.domain_mask.intersection(wl),
+        }
+    }
+
+    /// Sets the intrinsic resource domain accepted when the opt-in whitelist is disabled.
+    pub fn set_domain_slice(&mut self, kinds: &[ResourceKind]) {
+        self.domain_mask = ResourceMask::from_slice(kinds);
     }
 
     pub fn set_allowed_slice(&mut self, kinds: &[ResourceKind]) {
@@ -204,10 +219,7 @@ impl Inventory {
 
     #[inline]
     pub fn accepts(&self, kind: ResourceKind) -> bool {
-        match self.allowed_mask {
-            None => true,
-            Some(mask) => mask.contains(kind),
-        }
+        self.effective_allowed_mask().contains(kind)
     }
 
     pub fn add(&mut self, kind: ResourceKind, amount: f32) -> f32 {
@@ -253,6 +265,37 @@ impl Inventory {
             }
         }
         taken
+    }
+
+    #[inline]
+    pub fn is_whitelist_enabled(&self) -> bool {
+        self.allowed_mask.is_some()
+    }
+
+    pub fn set_whitelist_enabled(&mut self, enabled: bool) {
+        if enabled {
+            if self.allowed_mask.is_none() {
+                self.allowed_mask = Some(ResourceMask::EMPTY);
+            }
+        } else {
+            self.allowed_mask = None;
+        }
+    }
+
+    pub fn toggle_whitelist(&mut self) {
+        self.set_whitelist_enabled(!self.is_whitelist_enabled());
+    }
+
+    pub fn toggle_whitelist_item(&mut self, kind: ResourceKind) {
+        if !self.domain_mask.contains(kind) {
+            return;
+        }
+        let mask = self.allowed_mask.get_or_insert(ResourceMask::EMPTY);
+        if mask.contains(kind) {
+            mask.remove(kind);
+        } else {
+            mask.insert(kind);
+        }
     }
 
     pub fn toggle_filter(&mut self, kind: ResourceKind, universe: &[ResourceKind]) {

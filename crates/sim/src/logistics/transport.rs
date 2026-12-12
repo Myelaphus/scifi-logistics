@@ -25,100 +25,139 @@ pub fn pick_transport_job(
         return None;
     }
 
+    let allowed = inv.effective_allowed_mask();
+    if allowed.count() == 0 {
+        return None;
+    }
+
     // -------------------------------------------------------------------------
     // 1. Supply/demand priority waterfall
     // -------------------------------------------------------------------------
     // 2.1 Highest priority: feed active Hub with queued drone Metal deficit
-    if let Some(job) = feed_hub_metal_deficit(faction, pos, cap, bldgs, hubs, false) {
+    if allowed.contains(ResourceKind::Metal)
+        && let Some(job) = feed_hub_metal_deficit(faction, pos, cap, bldgs, hubs, false)
+    {
         return Some(job);
     }
 
     // 2.2 Evacuate excluded resources from filtered storage buildings and non-required resources from Factories
-    if let Some(job) = evacuate_rejected_storage(faction, pos, cap, bldgs, hubs, sites, None) {
+    if let Some(job) =
+        evacuate_rejected_storage(faction, pos, cap, allowed, bldgs, hubs, sites, None)
+    {
         return Some(job);
     }
 
     // 2.3 Critically low active (unpaused) Factory inputs so production never stalls
-    if let Some(job) = feed_factory_battery_packs(faction, pos, cap, bldgs, false, true, None) {
+    if allowed.contains(ResourceKind::BatteryPack)
+        && let Some(job) = feed_factory_battery_packs(faction, pos, cap, bldgs, false, true, None)
+    {
         return Some(job);
     }
-    if let Some(job) = feed_factory_armor_plates(faction, pos, cap, bldgs, false, None) {
+    if allowed.contains(ResourceKind::ArmorPlate)
+        && let Some(job) = feed_factory_armor_plates(faction, pos, cap, bldgs, false, None)
+    {
         return Some(job);
     }
-    if let Some(job) = feed_metal_consumers(faction, pos, cap, bldgs, hubs, false, true, None) {
+    if allowed.contains(ResourceKind::Metal)
+        && let Some(job) = feed_metal_consumers(faction, pos, cap, bldgs, hubs, false, true, None)
+    {
         return Some(job);
     }
 
     // 2.4 Urgent producer output unload when nearly full (including Ammo Factories so depots never starve)
-    if let Some(job) = unload_smelter_metal(faction, pos, cap, bldgs, 45.0, None) {
+    if allowed.contains(ResourceKind::Metal)
+        && let Some(job) = unload_smelter_metal(faction, pos, cap, bldgs, 45.0, None)
+    {
         return Some(job);
     }
-    if let Some(job) = unload_factory_ammo(faction, pos, cap, bldgs, 20.0, true, None) {
+    if let Some(job) = unload_factory_ammo(faction, pos, cap, allowed, bldgs, 20.0, true, None) {
         return Some(job);
     }
-    if let Some(job) = unload_recycling_outputs(faction, pos, cap, bldgs, 25.0, None) {
+    if let Some(job) = unload_recycling_outputs(faction, pos, cap, allowed, bldgs, 25.0, None) {
         return Some(job);
     }
 
     // 2.5 Feed active (unpaused) Smelters & Recycling Plants
-    if let Some(job) = feed_smelter(faction, pos, cap, bldgs, false, None) {
+    if let Some(job) = feed_smelter(faction, pos, cap, allowed, bldgs, false, None) {
         return Some(job);
     }
-    if let Some(job) = feed_recycling_plant(faction, pos, cap, bldgs, false, None) {
+    if allowed.contains(ResourceKind::Scrap)
+        && let Some(job) = feed_recycling_plant(faction, pos, cap, bldgs, false, None)
+    {
         return Some(job);
     }
 
     // 2.6 Deliver Metal to queued construction sites in FIFO order
-    if let Some(job) = feed_construction_sites(faction, pos, cap, bldgs, hubs, sites, None) {
+    if allowed.contains(ResourceKind::Metal)
+        && let Some(job) = feed_construction_sites(faction, pos, cap, bldgs, hubs, sites, None)
+    {
         return Some(job);
     }
 
     // 2.7 Top off remaining active Battery Pack & Metal consumer buffers
-    if let Some(job) = feed_factory_battery_packs(faction, pos, cap, bldgs, false, false, None) {
+    if allowed.contains(ResourceKind::BatteryPack)
+        && let Some(job) = feed_factory_battery_packs(faction, pos, cap, bldgs, false, false, None)
+    {
         return Some(job);
     }
-    if let Some(job) = feed_metal_consumers(faction, pos, cap, bldgs, hubs, false, false, None) {
+    if allowed.contains(ResourceKind::Metal)
+        && let Some(job) = feed_metal_consumers(faction, pos, cap, bldgs, hubs, false, false, None)
+    {
         return Some(job);
     }
 
     // 2.8 Routine producer output unload -> Warehouse
-    if let Some(job) = unload_smelter_metal(faction, pos, cap, bldgs, 1.0, None) {
+    if allowed.contains(ResourceKind::Metal)
+        && let Some(job) = unload_smelter_metal(faction, pos, cap, bldgs, 1.0, None)
+    {
         return Some(job);
     }
-    if let Some(job) = unload_recycling_outputs(faction, pos, cap, bldgs, 1.0, None) {
+    if let Some(job) = unload_recycling_outputs(faction, pos, cap, allowed, bldgs, 1.0, None) {
         return Some(job);
     }
 
     // 2.9 Unload Factory Ammo & ArmorPlate outputs
-    if let Some(job) = unload_factory_ammo(faction, pos, cap, bldgs, 1.0, false, None) {
+    if let Some(job) = unload_factory_ammo(faction, pos, cap, allowed, bldgs, 1.0, false, None) {
         return Some(job);
     }
-    if let Some(job) = unload_factory_armor_plates(faction, pos, cap, bldgs, None) {
+    if allowed.contains(ResourceKind::ArmorPlate)
+        && let Some(job) = unload_factory_armor_plates(faction, pos, cap, bldgs, None)
+    {
         return Some(job);
     }
 
     // 2.10 Move Ammo & Battery Packs from Warehouse -> AmmoDepot / SupplyCache
-    if let Some(job) = stock_depots_from_warehouses(faction, pos, cap, bldgs, None, None) {
+    if let Some(job) = stock_depots_from_warehouses(faction, pos, cap, allowed, bldgs, None, None) {
         return Some(job);
     }
 
     // 2.11 Lowest priority: feed paused buildings only when active production needs nothing
-    if let Some(job) = feed_hub_metal_deficit(faction, pos, cap, bldgs, hubs, true) {
+    if allowed.contains(ResourceKind::Metal)
+        && let Some(job) = feed_hub_metal_deficit(faction, pos, cap, bldgs, hubs, true)
+    {
         return Some(job);
     }
-    if let Some(job) = feed_factory_battery_packs(faction, pos, cap, bldgs, true, false, None) {
+    if allowed.contains(ResourceKind::BatteryPack)
+        && let Some(job) = feed_factory_battery_packs(faction, pos, cap, bldgs, true, false, None)
+    {
         return Some(job);
     }
-    if let Some(job) = feed_factory_armor_plates(faction, pos, cap, bldgs, true, None) {
+    if allowed.contains(ResourceKind::ArmorPlate)
+        && let Some(job) = feed_factory_armor_plates(faction, pos, cap, bldgs, true, None)
+    {
         return Some(job);
     }
-    if let Some(job) = feed_metal_consumers(faction, pos, cap, bldgs, hubs, true, false, None) {
+    if allowed.contains(ResourceKind::Metal)
+        && let Some(job) = feed_metal_consumers(faction, pos, cap, bldgs, hubs, true, false, None)
+    {
         return Some(job);
     }
-    if let Some(job) = feed_smelter(faction, pos, cap, bldgs, true, None) {
+    if let Some(job) = feed_smelter(faction, pos, cap, allowed, bldgs, true, None) {
         return Some(job);
     }
-    if let Some(job) = feed_recycling_plant(faction, pos, cap, bldgs, true, None) {
+    if allowed.contains(ResourceKind::Scrap)
+        && let Some(job) = feed_recycling_plant(faction, pos, cap, bldgs, true, None)
+    {
         return Some(job);
     }
 
@@ -452,10 +491,12 @@ fn feed_hub_metal_deficit(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evacuate_rejected_storage(
     faction: Faction,
     pos: Vec2,
     cap: f32,
+    allowed: ResourceMask,
     bldgs: &[BuildingSnap],
     hubs: &[HubSnap],
     sites: &[SiteSnap],
@@ -467,6 +508,9 @@ fn evacuate_rejected_storage(
             && !b.rejected_resources.is_empty()
     }) {
         for &(res, avail) in &src.rejected_resources {
+            if !allowed.contains(res) {
+                continue;
+            }
             let min_avail = if src.has_demo { 0.05 } else { 1.0 };
             if avail < min_avail {
                 continue;
@@ -714,12 +758,16 @@ fn feed_smelter(
     faction: Faction,
     pos: Vec2,
     cap: f32,
+    allowed: ResourceMask,
     bldgs: &[BuildingSnap],
     want_paused: bool,
     only_dest: Option<Entity>,
 ) -> Option<WorkerBehavior> {
     // Prefer ScrapMetal first, then Ore
     for res in [ResourceKind::ScrapMetal, ResourceKind::Ore] {
+        if !allowed.contains(res) {
+            continue;
+        }
         let smelter = bldgs
             .iter()
             .filter(|b| {
@@ -871,6 +919,7 @@ fn unload_recycling_outputs(
     faction: Faction,
     pos: Vec2,
     cap: f32,
+    allowed: ResourceMask,
     bldgs: &[BuildingSnap],
     min_output: f32,
     only_source: Option<Entity>,
@@ -892,6 +941,9 @@ fn unload_recycling_outputs(
 
     // Prefer moving ScrapMetal -> Smelter or Warehouse, BatteryPack -> Factory, SupplyCache, or Warehouse
     for res in [ResourceKind::ScrapMetal, ResourceKind::BatteryPack] {
+        if !allowed.contains(res) {
+            continue;
+        }
         let avail = rp.amount(res);
         if avail < 1.0 {
             continue;
@@ -962,10 +1014,12 @@ fn unload_recycling_outputs(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn unload_factory_ammo(
     faction: Faction,
     pos: Vec2,
     cap: f32,
+    allowed: ResourceMask,
     bldgs: &[BuildingSnap],
     min_ammo: f32,
     urgent_only: bool,
@@ -977,7 +1031,7 @@ fn unload_factory_ammo(
             && b.kind == BuildingKind::Factory
     }) {
         for &ak in &ResourceKind::AMMO_TYPES {
-            if !fac.offers_as_output(ak, min_ammo) {
+            if !allowed.contains(ak) || !fac.offers_as_output(ak, min_ammo) {
                 continue;
             }
             let avail = fac.amount(ak);
@@ -1074,6 +1128,7 @@ fn stock_depots_from_warehouses(
     faction: Faction,
     pos: Vec2,
     cap: f32,
+    allowed: ResourceMask,
     bldgs: &[BuildingSnap],
     only_source: Option<Entity>,
     only_dest: Option<Entity>,
@@ -1084,6 +1139,9 @@ fn stock_depots_from_warehouses(
             && b.kind == BuildingKind::Warehouse
     }) {
         for &res in &ResourceKind::SUPPLY_CACHE_TYPES {
+            if !allowed.contains(res) {
+                continue;
+            }
             let avail = wh.amount(res);
             if avail < 1.0 {
                 continue;

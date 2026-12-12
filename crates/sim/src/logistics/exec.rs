@@ -81,6 +81,7 @@ pub type CombatQuery<'w, 's> = Query<
         &'static mut Health,
         &'static mut Power,
         &'static mut CombatUnit,
+        &'static MovementFlag,
         Option<&'static CarriedBy>,
     ),
     (Without<Building>, Without<WorkerTask>),
@@ -592,6 +593,14 @@ fn exec_transport_pickup(
     bldgs_q: &mut BuildingQuery,
     hubs_q: &mut HubQuery,
 ) {
+    if ctx.kind == DroneKind::Transport && !inv.accepts(resource) {
+        task.state = if inv.amount(resource) > 0.001 {
+            WorkerBehavior::TransportDeliver { dest, resource }
+        } else {
+            WorkerBehavior::Idle
+        };
+        return;
+    }
     if !bldgs_q.contains(dest) && !hubs_q.contains(dest) && !sites_q.contains(dest) {
         task.state = WorkerBehavior::Idle;
         return;
@@ -897,8 +906,11 @@ fn exec_recharge_unit(
         moved.moved = true;
     } else {
         let max_targets = ctx.stats.max_simultaneous_targets.max(1);
-        let mut targets: Vec<Entity> = vec![target_e];
-        if max_targets > 1 {
+        let mut targets: Vec<Entity> = Vec::new();
+        if !(u.kind.is_combat() && u.is_moving) {
+            targets.push(target_e);
+        }
+        if max_targets > targets.len() {
             let mut extras: Vec<(Entity, f32)> = ctx
                 .snap
                 .units
@@ -909,13 +921,14 @@ fn exec_recharge_unit(
                         && o.faction == ctx.faction
                         && o.kind != DroneKind::Hub
                         && !o.is_carried
+                        && !(o.kind.is_combat() && o.is_moving)
                         && o.power_frac < 0.99
                         && pos.distance(o.pos) <= ctx.stats.service_radius
                 })
                 .map(|o| (o.entity, o.power_frac))
                 .collect();
             extras.sort_by(|a, b| a.1.total_cmp(&b.1));
-            for (extra_e, _) in extras.into_iter().take(max_targets - 1) {
+            for (extra_e, _) in extras.into_iter().take(max_targets - targets.len()) {
                 targets.push(extra_e);
             }
         }
@@ -1173,6 +1186,8 @@ fn exec_resupply_unit(
             ctx.stats.body_radius,
         );
         moved.moved = true;
+    } else if u.is_moving {
+        // Combat units must stop before receiving ammo or battery packs; wait in range until halted.
     } else {
         if can_give_battery {
             let used = inv.take(ResourceKind::BatteryPack, 1.0);
@@ -1353,7 +1368,7 @@ pub fn apply_deferred_effects(
     for eff in effects {
         match eff {
             DeferredEffect::PowerUnit { target, amount } => {
-                if let Ok((_, _, _, _, _, mut p, _, _)) = combat_q.get_mut(target) {
+                if let Ok((_, _, _, _, _, mut p, _, _, _)) = combat_q.get_mut(target) {
                     p.current = (p.current + amount).min(p.max);
                 } else if let Ok((_, _, _, _, _, mut p, _, _, _, _, _, _, _, _)) =
                     workers_q.get_mut(target)
@@ -1362,7 +1377,7 @@ pub fn apply_deferred_effects(
                 }
             }
             DeferredEffect::RepairUnit { target, amount } => {
-                if let Ok((_, _, _, _, mut h, _, _, _)) = combat_q.get_mut(target) {
+                if let Ok((_, _, _, _, mut h, _, _, _, _)) = combat_q.get_mut(target) {
                     h.current = (h.current + amount).min(h.max);
                 } else if let Ok((_, _, _, _, mut h, _, _, _, _, _, _, _, _, _)) =
                     workers_q.get_mut(target)
@@ -1376,7 +1391,7 @@ pub fn apply_deferred_effects(
                 }
             }
             DeferredEffect::GiveAmmo { target, amount } => {
-                if let Ok((_, _, _, _, _, _, mut c, _)) = combat_q.get_mut(target) {
+                if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(target) {
                     c.ammo = (c.ammo + amount).min(c.max_ammo);
                     if c.ammo >= c.max_ammo * 0.65 {
                         c.ready_to_deploy = true;
@@ -1384,7 +1399,7 @@ pub fn apply_deferred_effects(
                 }
             }
             DeferredEffect::GiveBatteryPack { target } => {
-                if let Ok((_, _, _, _, _, mut p, _, _)) = combat_q.get_mut(target) {
+                if let Ok((_, _, _, _, _, mut p, _, _, _)) = combat_q.get_mut(target) {
                     p.current = p.max;
                 }
             }
@@ -1408,7 +1423,7 @@ pub fn apply_deferred_effects(
             }
             DeferredEffect::DropCarry { unit, pos } => {
                 let mut alive = false;
-                if let Ok((_, _, _, mut tf, h, _, _, _)) = combat_q.get_mut(unit) {
+                if let Ok((_, _, _, mut tf, h, _, _, _, _)) = combat_q.get_mut(unit) {
                     if !h.is_destroyed() {
                         tf.translation.x = pos.x;
                         tf.translation.y = pos.y;

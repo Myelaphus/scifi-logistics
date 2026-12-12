@@ -719,6 +719,7 @@ fn hauler_ignores_disabled_unit_already_inside_repair_station_radius() {
         health_tier: DamageTier::Heavy,
         power_frac: 0.5,
         is_carried: false,
+        is_moving: false,
         ammo_kind: Some(ResourceKind::LightAmmo),
         ammo_frac: 0.5,
     };
@@ -731,6 +732,7 @@ fn hauler_ignores_disabled_unit_already_inside_repair_station_radius() {
         health_tier: DamageTier::Heavy,
         power_frac: 0.5,
         is_carried: false,
+        is_moving: false,
         ammo_kind: Some(ResourceKind::LightAmmo),
         ammo_frac: 0.5,
     };
@@ -1091,4 +1093,135 @@ fn factory_inputs_depend_only_on_current_recipe_and_evacuate_unused_resources() 
         "LightAmmo Factory should evacuate leftover BatteryPacks directly to LightCombat Factory, got {:?}",
         job_evac_lc
     );
+}
+
+#[test]
+fn transport_whitelist_filters_both_autonomous_and_line_pickups_while_delivering_carried_cargo() {
+    use crate::logistics::lines::{build_transport_line_snaps, pick_line_transport_job};
+    use crate::logistics::snapshot::{ClaimSets, WorldSnapshot};
+    use std::collections::HashMap;
+
+    let cfg = GameConfig::load_from_disk();
+    let g = cfg.map.build_grid_size;
+
+    // Recycling Plant with BOTH ScrapMetal and BatteryPacks, connected to a Warehouse accepting all
+    let mut rp = mk_bldg(401, BuildingKind::RecyclingPlant, 0.0, 60.0, false);
+    rp.pos = Vec2::new(0.0, 0.0);
+    rp.half_extents = Vec2::splat(g);
+    rp.amounts[ResourceKind::ScrapMetal.index()] = 20.0;
+    rp.amounts[ResourceKind::BatteryPack.index()] = 15.0;
+
+    let mut wh = mk_bldg(402, BuildingKind::Warehouse, 0.0, 300.0, false);
+    wh.pos = Vec2::new(g * 4.0, 0.0);
+    wh.half_extents = Vec2::splat(g);
+
+    let tiles = vec![
+        (Faction::Blue, 1u64, 0usize, Vec2::new(g * 1.5, 0.0), 1.0),
+        (Faction::Blue, 1u64, 1usize, Vec2::new(g * 2.5, 0.0), 1.0),
+    ];
+    let bldgs = vec![rp.clone(), wh.clone()];
+    let lines = build_transport_line_snaps(&tiles, &bldgs, &[], &[], &cfg);
+    let line = lines.get(&(Faction::Blue, 1)).expect("line should exist");
+    let snap = WorldSnapshot {
+        bldgs: bldgs.clone(),
+        hubs: Vec::new(),
+        sites: Vec::new(),
+        lines: HashMap::new(),
+        pending_line_ids: HashSet::new(),
+        ores: Vec::new(),
+        scraps: Vec::new(),
+        node_patches: HashMap::new(),
+        units: Vec::new(),
+        claims: ClaimSets::default(),
+    };
+
+    // 1. Default (whitelist off): carries ScrapMetal/BatteryPack normally
+    let mut t_inv = Inventory::new(45.0);
+    assert!(pick_transport_job(Faction::Blue, Vec2::ZERO, &t_inv, &bldgs, &[], &[]).is_some());
+    assert!(
+        pick_line_transport_job(
+            Faction::Blue,
+            Vec2::new(g * 1.5, 0.0),
+            &t_inv,
+            line,
+            &snap,
+            &cfg
+        )
+        .is_some()
+    );
+
+    // 2. Whitelist ON (empty by default): picks up NOTHING on auto or line
+    t_inv.toggle_whitelist();
+    assert!(pick_transport_job(Faction::Blue, Vec2::ZERO, &t_inv, &bldgs, &[], &[]).is_none());
+    assert!(
+        pick_line_transport_job(
+            Faction::Blue,
+            Vec2::new(g * 1.5, 0.0),
+            &t_inv,
+            line,
+            &snap,
+            &cfg
+        )
+        .is_none()
+    );
+
+    // 3. Whitelist ON with only BatteryPack selected: skips ScrapMetal and picks up ONLY BatteryPack
+    t_inv.toggle_whitelist_item(ResourceKind::BatteryPack);
+    let auto_job = pick_transport_job(Faction::Blue, Vec2::ZERO, &t_inv, &bldgs, &[], &[]);
+    assert!(
+        matches!(
+            auto_job,
+            Some(WorkerBehavior::TransportPickup {
+                resource: ResourceKind::BatteryPack,
+                ..
+            })
+        ),
+        "Autonomous transport whitelisted for BatteryPack should pick BatteryPack, got {:?}",
+        auto_job
+    );
+    let line_job = pick_line_transport_job(
+        Faction::Blue,
+        Vec2::new(g * 1.5, 0.0),
+        &t_inv,
+        line,
+        &snap,
+        &cfg,
+    );
+    assert!(
+        matches!(
+            line_job,
+            Some(WorkerBehavior::TransportPickup {
+                resource: ResourceKind::BatteryPack,
+                ..
+            })
+        ),
+        "Line transport whitelisted for BatteryPack should pick BatteryPack, got {:?}",
+        line_job
+    );
+
+    // 4. Even when Metal is NOT whitelisted, already-carried Metal is still delivered so cargo isn't trapped
+    t_inv.add_unfiltered(ResourceKind::Metal, 10.0);
+    let deliver_auto = pick_transport_job(Faction::Blue, Vec2::ZERO, &t_inv, &bldgs, &[], &[]);
+    assert!(matches!(
+        deliver_auto,
+        Some(WorkerBehavior::TransportDeliver {
+            resource: ResourceKind::Metal,
+            ..
+        })
+    ));
+    let deliver_line = pick_line_transport_job(
+        Faction::Blue,
+        Vec2::new(g * 1.5, 0.0),
+        &t_inv,
+        line,
+        &snap,
+        &cfg,
+    );
+    assert!(matches!(
+        deliver_line,
+        Some(WorkerBehavior::TransportDeliver {
+            resource: ResourceKind::Metal,
+            ..
+        })
+    ));
 }

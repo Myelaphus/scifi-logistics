@@ -613,7 +613,7 @@ fn capture_world_snapshot(
     }
 
     let mut units: Vec<UnitSnap> = Vec::new();
-    for (e, f, d, tf, h, p, c, carried) in combat_q.iter() {
+    for (e, f, d, tf, h, p, c, moved, carried) in combat_q.iter() {
         if !h.is_destroyed() {
             units.push(UnitSnap {
                 entity: e,
@@ -624,12 +624,13 @@ fn capture_world_snapshot(
                 health_tier: h.tier(&cfg.health),
                 power_frac: p.fraction(),
                 is_carried: carried.is_some(),
+                is_moving: moved.is_moving(),
                 ammo_kind: Some(c.ammo_kind),
                 ammo_frac: c.ammo_fraction(),
             });
         }
     }
-    for (e, f, d, tf, h, p, _, _, _, _, carried, _, _, _) in workers_q.iter() {
+    for (e, f, d, tf, h, p, _, _, moved, _, carried, _, _, _) in workers_q.iter() {
         if !h.is_destroyed() {
             units.push(UnitSnap {
                 entity: e,
@@ -640,6 +641,7 @@ fn capture_world_snapshot(
                 health_tier: h.tier(&cfg.health),
                 power_frac: p.fraction(),
                 is_carried: carried.is_some(),
+                is_moving: moved.is_moving(),
                 ammo_kind: None,
                 ammo_frac: 1.0,
             });

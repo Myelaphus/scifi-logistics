@@ -242,18 +242,30 @@ pub(crate) fn process_pending_ui_actions(
                     p.0 = !p.0;
                 }
             }
-            UiAction::ToggleWarehouseFilter(res) => {
+            UiAction::ToggleInventoryWhitelist => {
                 if let Some(sel) = state.control.selected
                     && let Ok(mut inv) = queries.inv_q.get_mut(sel)
                 {
-                    inv.toggle_filter(res, &ResourceKind::ALL);
+                    inv.toggle_whitelist();
+                    if let Ok(mut wt) = queries.worker_q.get_mut(sel)
+                        && let WorkerBehavior::TransportPickup { resource, .. } = wt.state
+                        && !inv.accepts(resource)
+                    {
+                        wt.state = WorkerBehavior::Idle;
+                    }
                 }
             }
-            UiAction::ToggleAmmoDepotFilter(ak) => {
+            UiAction::ToggleInventoryWhitelistItem(res) => {
                 if let Some(sel) = state.control.selected
                     && let Ok(mut inv) = queries.inv_q.get_mut(sel)
                 {
-                    inv.toggle_filter(ak, &ResourceKind::AMMO_TYPES);
+                    inv.toggle_whitelist_item(res);
+                    if let Ok(mut wt) = queries.worker_q.get_mut(sel)
+                        && let WorkerBehavior::TransportPickup { resource, .. } = wt.state
+                        && !inv.accepts(resource)
+                    {
+                        wt.state = WorkerBehavior::Idle;
+                    }
                 }
             }
             UiAction::ToggleSupplyCacheFilter(rk) => {

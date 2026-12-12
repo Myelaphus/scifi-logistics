@@ -34,33 +34,200 @@ type CombatMoveQuery<'w, 's> = Query<
     'w,
     's,
     (
+        Entity,
+        &'static Faction,
         &'static Drone,
         &'static mut Transform,
         &'static Health,
         &'static Power,
-        &'static CombatUnit,
+        &'static mut CombatUnit,
         &'static mut MovementFlag,
         &'static mut NavPath,
     ),
     Without<CarriedBy>,
 >;
 
+type ActiveSupplierQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Drone,
+        &'static Transform,
+        &'static Health,
+        &'static Power,
+        &'static Inventory,
+        &'static WorkerTask,
+    ),
+    (Without<CombatUnit>, Without<CarriedBy>),
+>;
+
+type SupplyBuildingQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Building,
+        &'static Transform,
+        &'static Health,
+        &'static PowerStatus,
+        &'static Inventory,
+    ),
+    Without<CombatUnit>,
+>;
+
+type SupplyHubQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Transform,
+        &'static Health,
+        &'static HubState,
+        &'static Inventory,
+    ),
+    (With<Drone>, Without<CombatUnit>, Without<Building>),
+>;
+
 fn move_combat_units(
     time: Res<Time>,
     cfg: Res<GameConfig>,
     nav: Res<NavGrid>,
+    suppliers_q: ActiveSupplierQuery,
+    depots_q: SupplyBuildingQuery,
+    hubs_q: SupplyHubQuery,
     mut q: CombatMoveQuery,
 ) {
     let dt = time.delta_secs();
 
-    for (drone, mut tf, health, power, combat, mut moved, mut nav_path) in q.iter_mut() {
-        if health.is_disabled(&cfg.health) || health.is_destroyed() || power.is_offline() {
+    // Collect Supply/Recharge drones currently servicing a target unit in range so that
+    // combat units halt cleanly to receive ammo, battery packs, or electric power.
+    let mut active_supply_drones: Vec<(Faction, Entity, Vec2, f32, bool, Inventory)> = Vec::new();
+    for (sf, sd, stf, sh, sp, sinv, swt) in suppliers_q.iter() {
+        if sh.is_disabled(&cfg.health) || sh.is_destroyed() || sp.is_offline() {
             continue;
         }
+        match swt.state {
+            WorkerBehavior::ResupplyingUnit(target) if sd.kind == DroneKind::Supply => {
+                let rad = sd.kind.stats(&cfg).service_radius * 0.95;
+                active_supply_drones.push((
+                    *sf,
+                    target,
+                    stf.translation.truncate(),
+                    rad,
+                    false,
+                    *sinv,
+                ));
+            }
+            WorkerBehavior::RechargingUnit(target) if sd.kind == DroneKind::Recharge => {
+                let rad = sd.kind.stats(&cfg).service_radius * 0.95;
+                active_supply_drones.push((
+                    *sf,
+                    target,
+                    stf.translation.truncate(),
+                    rad,
+                    true,
+                    *sinv,
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    for (entity, faction, drone, mut tf, health, power, mut combat, mut moved, mut nav_path) in
+        q.iter_mut()
+    {
+        if health.is_disabled(&cfg.health) || health.is_destroyed() || power.is_offline() {
+            combat.resupplying = false;
+            continue;
+        }
+        let pos = tf.translation.truncate();
+
+        // Check if a Supply/Recharge Drone is actively servicing this unit within range
+        let serviced_by_drone =
+            active_supply_drones
+                .iter()
+                .any(|(sf, tgt, spos, rad, is_recharge, sinv)| {
+                    if *sf != *faction || *tgt != entity || pos.distance(*spos) > *rad {
+                        return false;
+                    }
+                    if *is_recharge {
+                        !drone.kind.uses_battery_packs() && power.fraction() < 0.96
+                    } else {
+                        let wants_bat = drone.kind.uses_battery_packs()
+                            && power.fraction() < 0.65
+                            && sinv.amount(ResourceKind::BatteryPack) >= 1.0;
+                        let wants_ammo =
+                            combat.ammo_fraction() < 0.96 && sinv.amount(combat.ammo_kind) > 0.05;
+                        wants_bat || wants_ammo
+                    }
+                });
+
+        // Check if unit needs supplies from an in-range friendly Depot, Supply Cache, Hub, or Recharge Station
+        let wants_battery_now = drone.kind.uses_battery_packs() && power.fraction() <= 0.55;
+        let wants_ammo_now = !combat.ready_to_deploy
+            || combat.ammo_fraction() < 0.35
+            || (combat.resupplying && combat.ammo_fraction() < 0.95);
+        let wants_electric_now = !drone.kind.uses_battery_packs()
+            && (power.fraction() <= 0.40 || (combat.resupplying && power.fraction() < 0.95));
+
+        let mut serviced_by_structure = false;
+        if wants_battery_now || wants_ammo_now || wants_electric_now {
+            for (df, db, dtf, dh, dps, dinv) in depots_q.iter() {
+                if *df != *faction || dh.is_destroyed() {
+                    continue;
+                }
+                let dpos = dtf.translation.truncate();
+                let rad = db.kind.stats(&cfg).service_radius;
+                if pos.distance(dpos) > rad {
+                    continue;
+                }
+                match db.kind {
+                    BuildingKind::AmmoDepot | BuildingKind::SupplyCache => {
+                        if (wants_battery_now && dinv.amount(ResourceKind::BatteryPack) >= 1.0)
+                            || (wants_ammo_now && dinv.amount(combat.ammo_kind) >= 0.2)
+                        {
+                            serviced_by_structure = true;
+                            break;
+                        }
+                    }
+                    BuildingKind::RechargeStation
+                        if wants_electric_now && dps.efficiency > 0.05 =>
+                    {
+                        serviced_by_structure = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !serviced_by_structure && (wants_ammo_now || wants_electric_now) {
+            for (hf, htf, hh, hs, hinv) in hubs_q.iter() {
+                if *hf != *faction || hh.is_destroyed() || hs.mode != HubMode::Building {
+                    continue;
+                }
+                if pos.distance(htf.translation.truncate()) <= cfg.power.hub_service_radius
+                    && ((wants_ammo_now && hinv.amount(combat.ammo_kind) >= 0.2)
+                        || wants_electric_now)
+                {
+                    serviced_by_structure = true;
+                    break;
+                }
+            }
+        }
+
+        if serviced_by_drone || serviced_by_structure {
+            combat.resupplying = true;
+            nav_path.waypoints.clear();
+            nav_path.stuck_timer = 0.0;
+            nav_path.sidestep_timer = 0.0;
+            continue;
+        }
+        combat.resupplying = false;
+
         let Some(raw_target) = combat.move_target else {
             continue;
         };
-        let pos = tf.translation.truncate();
         let stats = drone.kind.stats(&cfg);
         // If target is obstructed (e.g. a building was just placed there), settle at next best clear point
         let target = if combat.trench.is_some() {

@@ -485,6 +485,9 @@ pub fn pick_line_transport_job(
                 continue;
             }
             for &res in &ResourceKind::ALL {
+                if !inv.accepts(res) {
+                    continue;
+                }
                 let Some((avail, is_evac)) = source_supply(src, res, &sub_bldgs, &sub_hubs) else {
                     continue;
                 };

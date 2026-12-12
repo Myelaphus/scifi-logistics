@@ -13,6 +13,68 @@ use crate::ui::{
     SelectionActionsRoot, SelectionBodyText, SelectionHeaderText, SelectionUiTracker, UiAction,
 };
 
+/// Returns the configurable opt-in whitelist resource options for buildings that use
+/// the shared checkbox whitelist UI.
+fn building_whitelist_options(kind: BuildingKind) -> Option<&'static [ResourceKind]> {
+    match kind {
+        BuildingKind::Warehouse => Some(&ResourceKind::ACTIVE_CARGO_TYPES),
+        BuildingKind::AmmoDepot => Some(&ResourceKind::AMMO_TYPES),
+        _ => None,
+    }
+}
+
+fn whitelist_ui_signature(inv: &Inventory, resources: &[ResourceKind]) -> u64 {
+    let mask = resources
+        .iter()
+        .enumerate()
+        .fold(0u64, |acc, (i, r)| acc | ((inv.accepts(*r) as u64) << i));
+    mask ^ ((inv.is_whitelist_enabled() as u64) << 16)
+}
+
+fn append_whitelist_status(
+    lines: &mut String,
+    inv: &Inventory,
+    all_label: &str,
+    empty_label: &str,
+) {
+    if !inv.is_whitelist_enabled() {
+        lines.push_str(&format!("\nFilter: {all_label}"));
+    } else if inv.effective_allowed_mask().count() == 0 {
+        lines.push_str(&format!("\nWhitelist: None ({empty_label})"));
+    } else {
+        lines.push_str("\nWhitelist: Active");
+    }
+}
+
+fn spawn_whitelist_controls(
+    parent: &mut ChildSpawnerCommands,
+    inv: &Inventory,
+    resources: &[ResourceKind],
+) {
+    let wl_enabled = inv.is_whitelist_enabled();
+    let wl_label = if wl_enabled {
+        "[x] Whitelist"
+    } else {
+        "[ ] Whitelist"
+    };
+    spawn_styled_button(
+        parent,
+        wl_label,
+        UiAction::ToggleInventoryWhitelist,
+        wl_enabled,
+    );
+    if wl_enabled {
+        for &rk in resources {
+            spawn_styled_button(
+                parent,
+                rk.label(),
+                UiAction::ToggleInventoryWhitelistItem(rk),
+                inv.accepts(rk),
+            );
+        }
+    }
+}
+
 type PanelHubQuery<'w, 's> = Query<
     'w,
     's,
@@ -175,11 +237,10 @@ pub(crate) fn sync_selection_panel(
                         .fold(0u64, |acc, (i, k)| acc | ((p.accepts(*k) as u64) << i));
                     s = s.wrapping_mul(31) ^ mask;
                 }
-                if matches!(
-                    b.kind,
-                    BuildingKind::Warehouse | BuildingKind::AmmoDepot | BuildingKind::SupplyCache
-                ) {
-                    let mask = ResourceKind::ALL
+                if let Some(wl_opts) = building_whitelist_options(b.kind) {
+                    s = s.wrapping_mul(31) ^ whitelist_ui_signature(inv, wl_opts);
+                } else if b.kind == BuildingKind::SupplyCache {
+                    let mask = ResourceKind::SUPPLY_CACHE_TYPES
                         .iter()
                         .enumerate()
                         .fold(0u64, |acc, (i, r)| acc | ((inv.accepts(*r) as u64) << i));
@@ -196,6 +257,10 @@ pub(crate) fn sync_selection_panel(
                 (2000 + line_tile.map(|t| t.line_id).unwrap_or(0)) ^ ((s.cancelled as u64) << 32)
             } else if let Ok((_, d, _, _, inv, c, _, assign, miner_assign)) = drone_q.get(e) {
                 let mut s = 3000 + d.kind as u64;
+                if d.kind == DroneKind::Transport {
+                    s = s.wrapping_mul(31)
+                        ^ whitelist_ui_signature(inv, &ResourceKind::ACTIVE_CARGO_TYPES);
+                }
                 if d.kind == DroneKind::Supply {
                     let mask = ResourceKind::ACTIVE_SUPPLY_TYPES
                         .iter()
@@ -490,6 +555,16 @@ pub(crate) fn sync_selection_panel(
                     lines.push_str(&format!(" | {}: {:.0}", rk.label(), amt));
                 }
             }
+            if bldg.kind == BuildingKind::Warehouse {
+                append_whitelist_status(
+                    &mut lines,
+                    inv,
+                    "All resources accepted",
+                    "accepting nothing",
+                );
+            } else if bldg.kind == BuildingKind::AmmoDepot {
+                append_whitelist_status(&mut lines, inv, "All ammo accepted", "accepting nothing");
+            }
         }
         if let Some(f) = fac {
             if f.switch_timer > 0.0 {
@@ -710,35 +785,8 @@ pub(crate) fn sync_selection_panel(
                     };
                     spawn_styled_button(a, lbl, UiAction::ToggleBuildingPause, pp.0);
                 }
-                if bldg.kind == BuildingKind::Warehouse {
-                    for &rk in &[
-                        ResourceKind::Ore,
-                        ResourceKind::Scrap,
-                        ResourceKind::ScrapMetal,
-                        ResourceKind::Metal,
-                        ResourceKind::ArmorPlate,
-                        ResourceKind::BatteryPack,
-                        ResourceKind::LightAmmo,
-                        ResourceKind::LightShell,
-                        ResourceKind::ExplodingShell,
-                    ] {
-                        spawn_styled_button(
-                            a,
-                            rk.label(),
-                            UiAction::ToggleWarehouseFilter(rk),
-                            inv.accepts(rk),
-                        );
-                    }
-                }
-                if bldg.kind == BuildingKind::AmmoDepot {
-                    for &ak in &ResourceKind::AMMO_TYPES {
-                        spawn_styled_button(
-                            a,
-                            ak.label(),
-                            UiAction::ToggleAmmoDepotFilter(ak),
-                            inv.accepts(ak),
-                        );
-                    }
+                if let Some(wl_opts) = building_whitelist_options(bldg.kind) {
+                    spawn_whitelist_controls(a, inv, wl_opts);
                 }
                 if bldg.kind == BuildingKind::SupplyCache {
                     for &rk in &ResourceKind::SUPPLY_CACHE_TYPES {
@@ -919,7 +967,7 @@ pub(crate) fn sync_selection_panel(
         }
         if let Some(c) = combat {
             lines.push_str(&format!(
-                "\n{}: {:.0}/{:.0}{}",
+                "\n{}: {:.0}/{:.0}{}{}",
                 c.ammo_kind.label(),
                 c.ammo,
                 c.max_ammo,
@@ -927,7 +975,13 @@ pub(crate) fn sync_selection_panel(
                     " [ENTRENCHED]"
                 } else {
                     ""
-                }
+                },
+                if c.resupplying {
+                    " [RESUPPLYING]"
+                } else {
+                    ""
+                },
+                if c.resupplying { " [RESUPPLYING]" } else { "" }
             ));
         }
         if inv.capacity > 0.0 && combat.is_none() {
@@ -973,6 +1027,7 @@ pub(crate) fn sync_selection_panel(
             } else {
                 lines.push_str("\nAssigned: Auto (All Jobs)");
             }
+            append_whitelist_status(&mut lines, inv, "All resources", "carrying nothing");
         }
         if drone.kind == DroneKind::Miner || drone.kind == DroneKind::Harvester {
             if let Some(ma) = miner_assign {
@@ -1018,6 +1073,7 @@ pub(crate) fn sync_selection_panel(
                             false,
                         );
                     }
+                    spawn_whitelist_controls(a, inv, &ResourceKind::ACTIVE_CARGO_TYPES);
                 }
                 if drone.kind == DroneKind::Miner || drone.kind == DroneKind::Harvester {
                     let picking = control.assigning_miner == Some(entity);

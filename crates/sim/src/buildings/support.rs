@@ -39,6 +39,7 @@ type CombatAmmoQuery<'w, 's> = Query<
         &'static Health,
         &'static mut Power,
         &'static mut CombatUnit,
+        &'static MovementFlag,
     ),
 >;
 
@@ -83,8 +84,12 @@ pub fn update_ammo_depots_and_hub_ammo(
         }
         let bstats = bldg.kind.stats(&cfg);
         let dpos = dtf.translation.truncate();
-        for (cfaction, drone, ctf, health, mut power, mut combat) in combat_q.iter_mut() {
-            if cfaction != dfaction || health.is_disabled(&cfg.health) || health.is_destroyed() {
+        for (cfaction, drone, ctf, health, mut power, mut combat, moved) in combat_q.iter_mut() {
+            if cfaction != dfaction
+                || health.is_disabled(&cfg.health)
+                || health.is_destroyed()
+                || moved.is_moving()
+            {
                 continue;
             }
             if ctf.translation.truncate().distance(dpos) > bstats.service_radius {
@@ -117,8 +122,12 @@ pub fn update_ammo_depots_and_hub_ammo(
             continue;
         }
         let hpos = htf.translation.truncate();
-        for (cfaction, _, ctf, health, _, mut combat) in combat_q.iter_mut() {
-            if cfaction != hfaction || health.is_disabled(&cfg.health) || health.is_destroyed() {
+        for (cfaction, _, ctf, health, _, mut combat, moved) in combat_q.iter_mut() {
+            if cfaction != hfaction
+                || health.is_disabled(&cfg.health)
+                || health.is_destroyed()
+                || moved.is_moving()
+            {
                 continue;
             }
             let need = (combat.max_ammo - combat.ammo).max(0.0);

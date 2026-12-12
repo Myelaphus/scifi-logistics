@@ -244,6 +244,7 @@ pub struct UnitSnap {
     pub health_tier: DamageTier,
     pub power_frac: f32,
     pub is_carried: bool,
+    pub is_moving: bool,
     pub ammo_kind: Option<ResourceKind>,
     pub ammo_frac: f32,
 }

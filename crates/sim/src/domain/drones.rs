@@ -261,6 +261,8 @@ pub struct CombatUnit {
     pub max_ammo: f32,
     pub fire_cooldown: f32,
     pub ready_to_deploy: bool,
+    /// True while this unit is holding position to replenish ammo, battery packs, or power.
+    pub resupplying: bool,
     pub move_target: Option<Vec2>,
     pub trench: Option<Entity>,
     pub continuous_fire: bool,
@@ -275,6 +277,7 @@ impl CombatUnit {
             max_ammo,
             fire_cooldown: 0.0,
             ready_to_deploy: false,
+            resupplying: false,
             move_target: None,
             trench: None,
             continuous_fire: false,
@@ -313,6 +316,14 @@ impl Carrying {
 pub struct MovementFlag {
     pub moved: bool,
     pub last_moved: bool,
+}
+
+impl MovementFlag {
+    /// True if the entity moved on this tick or the previous tick (safe across all `SimSet` stages).
+    #[inline]
+    pub fn is_moving(&self) -> bool {
+        self.moved || self.last_moved
+    }
 }
 
 #[derive(Component, Clone, Debug)]

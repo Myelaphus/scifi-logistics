@@ -45,6 +45,19 @@ impl ResourceKind {
         ResourceKind::ExplodingShell,
     ];
 
+    /// Active cargo resources displayed in general whitelist UIs (Warehouses & Transport Drones).
+    pub const ACTIVE_CARGO_TYPES: [ResourceKind; 9] = [
+        ResourceKind::Ore,
+        ResourceKind::Scrap,
+        ResourceKind::ScrapMetal,
+        ResourceKind::Metal,
+        ResourceKind::ArmorPlate,
+        ResourceKind::BatteryPack,
+        ResourceKind::LightAmmo,
+        ResourceKind::LightShell,
+        ResourceKind::ExplodingShell,
+    ];
+
     /// Resources accepted by Supply Caches (all ammo types + battery packs).
     pub const SUPPLY_CACHE_TYPES: [ResourceKind; 6] = [
         ResourceKind::BatteryPack,
@@ -134,6 +147,11 @@ impl ResourceMask {
     #[inline]
     pub fn remove(&mut self, kind: ResourceKind) {
         self.0 &= !kind.bit();
+    }
+
+    #[inline]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
     }
 
     #[inline]
