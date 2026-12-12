@@ -355,7 +355,9 @@ vision_radius = 340.0
 metal_cost = 0.0
 build_time = 0.0
 storage_capacity = 600.0
-body_radius = 36.0
+grid_w = 2
+grid_h = 2
+body_radius = 40.0
 # Starting resources loaded in each player's Hub at match start
 starting_metal = 360.0
 starting_light_ammo = 160.0

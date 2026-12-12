@@ -155,7 +155,7 @@ pub fn drone_mesh_and_mat(
     kind: DroneKind,
 ) -> (Handle<Mesh>, Handle<ColorMaterial>) {
     match kind {
-        DroneKind::Hub => (assets.hex.clone(), faction_material(assets, faction, 0)),
+        DroneKind::Hub => (assets.rect.clone(), faction_material(assets, faction, 0)),
         DroneKind::Constructor => (assets.rect.clone(), faction_material(assets, faction, 1)),
         DroneKind::Harvester => (assets.hex.clone(), faction_material(assets, faction, 1)),
         DroneKind::Miner => (assets.diamond.clone(), faction_material(assets, faction, 1)),

@@ -184,7 +184,7 @@ pub(crate) fn setup_hud_ui(mut commands: Commands) {
             panel.spawn((
                 SelectionBodyText,
                 Text::new(
-                    "Click your Blue Hub to move or deploy.\nWASD/Arrows: Pan | Scroll: Zoom",
+                    "Click your Blue Hub, building, Transport Line, or drone.\nWASD/Arrows: Pan | Scroll: Zoom",
                 ),
                 TextFont {
                     font_size: FontSize::Px(12.0),

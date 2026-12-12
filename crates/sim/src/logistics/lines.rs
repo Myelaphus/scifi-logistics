@@ -103,11 +103,9 @@ pub fn build_transport_line_snaps(
     let grid = cfg.map.build_grid_size.max(8.0);
     // An orthogonally edge-adjacent 1x1 tile center is `0.5 * grid` from a building face,
     // whereas a diagonally corner-touching tile is `sqrt(2) * 0.5 * grid` (~0.707 * grid).
-    // Using `0.60 * grid` connects strictly edge-adjacent structures without leaking across
-    // diagonal corners between flush-adjacent buildings.
+    // Using `0.60 * grid` connects strictly edge-adjacent structures (including the grid-snapped
+    // Hub) without leaking across diagonal corners between flush-adjacent buildings.
     let box_touch_margin = grid * 0.60;
-    // Deployed Hubs are circular and free-placed off-grid, so allow slightly wider reach.
-    let hub_touch_margin = grid * 0.75;
 
     let mut out = HashMap::with_capacity(grouped.len());
     for ((faction, line_id), mut raw_tiles) in grouped {
@@ -134,9 +132,9 @@ pub fn build_transport_line_snaps(
             if h.faction != faction {
                 continue;
             }
-            if let Some(conn) =
-                compute_connection(&tiles, hub_touch_margin, |tp| tp.distance(h.pos) - h.radius)
-            {
+            if let Some(conn) = compute_connection(&tiles, box_touch_margin, |tp| {
+                box_signed_distance(tp, h.pos, h.half_extents)
+            }) {
                 connections.insert(h.entity, conn);
             }
         }

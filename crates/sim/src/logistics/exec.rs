@@ -102,6 +102,7 @@ pub type WorkerQuery<'w, 's> = Query<
         Option<&'static CarriedBy>,
         Option<&'static TransportAssignment>,
         Option<&'static MinerAssignment>,
+        Has<RailSnapped>,
     ),
     (Without<Building>, Without<CombatUnit>),
 >;
@@ -726,8 +727,10 @@ fn exec_transport_deliver(
         }
     } else if let Ok((_, _, htf, _, _, mut hinv)) = hubs_q.get_mut(dest) {
         let dpos = htf.translation.truncate();
-        let hrad = ctx.cfg.drones.hub.body_radius;
-        if ctx.assigned_line.is_none() && pos.distance(dpos) > hrad + ctx.stats.body_radius + 16.0 {
+        let hhalf = hub_half_extents(ctx.cfg);
+        if ctx.assigned_line.is_none()
+            && box_signed_distance(*pos, dpos, hhalf) > ctx.stats.body_radius + 18.0
+        {
             *pos = move_toward(
                 ctx.nav,
                 nav_path,
@@ -1280,7 +1283,7 @@ pub fn apply_deferred_effects(
             DeferredEffect::PowerUnit { target, amount } => {
                 if let Ok((_, _, _, _, _, mut p, _, _)) = combat_q.get_mut(target) {
                     p.current = (p.current + amount).min(p.max);
-                } else if let Ok((_, _, _, _, _, mut p, _, _, _, _, _, _, _)) =
+                } else if let Ok((_, _, _, _, _, mut p, _, _, _, _, _, _, _, _)) =
                     workers_q.get_mut(target)
                 {
                     p.current = (p.current + amount).min(p.max);
@@ -1289,7 +1292,7 @@ pub fn apply_deferred_effects(
             DeferredEffect::RepairUnit { target, amount } => {
                 if let Ok((_, _, _, _, mut h, _, _, _)) = combat_q.get_mut(target) {
                     h.current = (h.current + amount).min(h.max);
-                } else if let Ok((_, _, _, _, mut h, _, _, _, _, _, _, _, _)) =
+                } else if let Ok((_, _, _, _, mut h, _, _, _, _, _, _, _, _, _)) =
                     workers_q.get_mut(target)
                 {
                     h.current = (h.current + amount).min(h.max);
@@ -1339,7 +1342,7 @@ pub fn apply_deferred_effects(
                         tf.translation.y = pos.y;
                         alive = true;
                     }
-                } else if let Ok((_, _, _, mut tf, h, _, _, _, _, _, _, _, _)) =
+                } else if let Ok((_, _, _, mut tf, h, _, _, _, _, _, _, _, _, _)) =
                     workers_q.get_mut(unit)
                     && !h.is_destroyed()
                 {

@@ -47,10 +47,10 @@ pub fn spawn_initial_match_entities(
     let rng = &mut sim_rng.rng;
 
     let start_x = effective_start_x_offset(cfg);
-    let blue_start = Vec2::new(-start_x, 0.0);
-    let red_start = Vec2::new(start_x, 0.0);
+    let blue_start = snap_hub_to_grid(Vec2::new(-start_x, 0.0), cfg);
+    let red_start = snap_hub_to_grid(Vec2::new(start_x, 0.0), cfg);
 
-    // Spawn both Hubs in Vehicle mode with starting metal & light ammo
+    // Spawn both Hubs already deployed in Building mode, snapped to the build grid
     spawn_drone(commands, cfg, Faction::Blue, DroneKind::Hub, blue_start);
     spawn_drone(commands, cfg, Faction::Red, DroneKind::Hub, red_start);
 
@@ -427,6 +427,17 @@ pub fn spawn_drone(
         inv.add_unfiltered(ResourceKind::LightAmmo, stats.starting_light_ammo);
     }
 
+    let (spawn_pos, body_radius, scale) = if kind == DroneKind::Hub {
+        let half = hub_half_extents(cfg);
+        (
+            snap_hub_to_grid(pos, cfg),
+            half.x.max(half.y),
+            Vec3::new((half.x - 2.0).max(4.0), (half.y - 2.0).max(4.0), 1.0),
+        )
+    } else {
+        (pos, stats.body_radius, Vec3::splat(stats.body_radius))
+    };
+
     let mut entity_cmd = commands.spawn((
         MatchEntity,
         faction,
@@ -435,14 +446,18 @@ pub fn spawn_drone(
         Power::new(stats.max_power),
         inv,
         VisionRadius(stats.vision_radius),
-        BodyRadius(stats.body_radius),
+        BodyRadius(body_radius),
         MovementFlag::default(),
         NavPath::default(),
-        Transform::from_xyz(pos.x, pos.y, z).with_scale(Vec3::splat(stats.body_radius)),
+        Transform::from_xyz(spawn_pos.x, spawn_pos.y, z).with_scale(scale),
     ));
 
     if kind == DroneKind::Hub {
-        entity_cmd.insert((HubState::default(), ProductionPaused::default()));
+        entity_cmd.insert((
+            HubState::default(),
+            ProductionPaused::default(),
+            BodyHalfExtents(hub_half_extents(cfg)),
+        ));
     } else if kind.is_combat() {
         entity_cmd.insert(CombatUnit::new(kind, stats.storage_capacity));
     } else {
@@ -680,6 +695,33 @@ pub fn build_grid_to_world(gx: i32, gy: i32, cfg: &GameConfig) -> Vec2 {
 pub fn snap_to_build_grid(pos: Vec2, cfg: &GameConfig) -> Vec2 {
     let (gx, gy) = world_to_build_grid(pos, cfg);
     build_grid_to_world(gx, gy, cfg)
+}
+
+/// Snaps the Hub's `(grid_w x grid_h)` footprint cleanly onto the build grid lines.
+pub fn snap_hub_to_grid(pos: Vec2, cfg: &GameConfig) -> Vec2 {
+    let g = cfg.map.build_grid_size.max(8.0);
+    let gw = cfg.drones.hub.grid_w.max(2);
+    let gh = cfg.drones.hub.grid_h.max(2);
+    let half_w = gw as f32 * g * 0.5;
+    let half_h = gh as f32 * g * 0.5;
+
+    let max_x = (cfg.map.width * 0.5 - half_w).max(0.0);
+    let max_y = (cfg.map.height * 0.5 - half_h).max(0.0);
+    let cx = pos.x.clamp(-max_x, max_x);
+    let cy = pos.y.clamp(-max_y, max_y);
+
+    let sx = if gw % 2 == 1 {
+        ((cx / g).floor() + 0.5) * g
+    } else {
+        (cx / g).round() * g
+    };
+    let sy = if gh % 2 == 1 {
+        ((cy / g).floor() + 0.5) * g
+    } else {
+        (cy / g).round() * g
+    };
+
+    Vec2::new(sx.clamp(-max_x, max_x), sy.clamp(-max_y, max_y))
 }
 
 /// Snaps a building of kind `kind` (with grid dimensions `grid_w x grid_h`) so its edges

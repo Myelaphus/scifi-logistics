@@ -141,6 +141,12 @@ pub struct TransportAssignment {
     pub line_id: u64,
 }
 
+/// Marker present on a Transport Drone while it is physically snapped onto its Transport Line.
+/// Rail-snapped drones are unpushable (`inv_mass = 0`) and treated as solid obstacles in `NavGrid`
+/// so other drones route smoothly around them instead of ramming and oscillating.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct RailSnapped;
+
 /// Optional manual assignment pinning a Miner Drone to a specific OreDeposit.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct MinerAssignment {
@@ -150,6 +156,14 @@ pub struct MinerAssignment {
 #[derive(Component, Clone, Copy, Debug)]
 pub struct Drone {
     pub kind: DroneKind,
+}
+
+/// World-space half-extents `(half_w, half_h)` for the deployed Hub's tile-aligned footprint.
+pub fn hub_half_extents(cfg: &GameConfig) -> Vec2 {
+    let g = cfg.map.build_grid_size.max(8.0);
+    let gw = cfg.drones.hub.grid_w.max(2);
+    let gh = cfg.drones.hub.grid_h.max(2);
+    Vec2::new(gw as f32 * g * 0.5, gh as f32 * g * 0.5)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -170,7 +184,7 @@ pub struct HubState {
 impl Default for HubState {
     fn default() -> Self {
         Self {
-            mode: HubMode::Vehicle,
+            mode: HubMode::Building,
             move_target: None,
             build_queue: VecDeque::new(),
             production_progress: 0.0,

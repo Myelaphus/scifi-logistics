@@ -4,7 +4,7 @@ use bevy::prelude::*;
 use sim::config::GameConfig;
 use sim::core::MatchRestartRequest;
 use sim::fog::FogOfWar;
-use sim::map::overlaps_any_obstacle;
+use sim::map::{overlaps_box_footprint, snap_hub_to_grid};
 use sim::territory::TerritoryState;
 use sim::types::*;
 
@@ -51,18 +51,27 @@ type ActionBuildingQuery<'w, 's> = Query<
     Without<ConstructionSite>,
 >;
 
+#[allow(clippy::type_complexity)]
+type ActionHubQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut Transform,
+        &'static BodyRadius,
+        &'static mut HubState,
+    ),
+    (
+        Without<OreDeposit>,
+        Without<ScrapHeap>,
+        Without<ConstructionSite>,
+        Without<Building>,
+    ),
+>;
+
 #[derive(SystemParam)]
 pub(crate) struct UiEntityQueries<'w, 's> {
-    hubs_q: Query<
-        'w,
-        's,
-        (
-            Entity,
-            &'static Transform,
-            &'static BodyRadius,
-            &'static mut HubState,
-        ),
-    >,
+    hubs_q: ActionHubQuery<'w, 's>,
     ores_q: Query<'w, 's, &'static Transform, With<OreDeposit>>,
     scraps_q: Query<'w, 's, &'static Transform, With<ScrapHeap>>,
     factory_q: Query<'w, 's, &'static mut FactoryState>,
@@ -138,39 +147,41 @@ pub(crate) fn process_pending_ui_actions(
             }
             UiAction::DeployHub => {
                 if let Some(sel) = state.control.selected {
-                    let other_hubs: Vec<(Vec2, f32)> = queries
+                    let hub_half = hub_half_extents(&state.cfg);
+                    let other_hubs: Vec<(Vec2, Vec2)> = queries
                         .hubs_q
                         .iter()
                         .filter(|(e, _, _, hs)| *e != sel && hs.mode == HubMode::Building)
-                        .map(|(_, tf, br, _)| (tf.translation.truncate(), br.0))
+                        .map(|(_, tf, _, _)| (tf.translation.truncate(), hub_half))
                         .collect();
-                    if let Ok((_, htf, _, mut hub)) = queries.hubs_q.get_mut(sel) {
-                        let obstacles = queries
+                    if let Ok((_, mut htf, _, mut hub)) = queries.hubs_q.get_mut(sel) {
+                        let snapped = snap_hub_to_grid(htf.translation.truncate(), &state.cfg);
+                        let circle_obstacles = queries
                             .ores_q
                             .iter()
                             .map(|tf| (tf.translation.truncate(), state.cfg.map.ore_deposit_radius))
                             .chain(queries.scraps_q.iter().map(|tf| {
                                 (tf.translation.truncate(), state.cfg.map.scrap_heap_radius)
+                            }));
+                        let box_obstacles = queries
+                            .bldgs_q
+                            .iter()
+                            .map(|(_, _, tf, _, b, _)| {
+                                (tf.translation.truncate(), b.kind.half_extents(&state.cfg))
+                            })
+                            .chain(queries.sites_q.iter().map(|(_, _, tf, _, s, _)| {
+                                (tf.translation.truncate(), s.kind.half_extents(&state.cfg))
                             }))
-                            .chain(
-                                queries
-                                    .bldgs_q
-                                    .iter()
-                                    .map(|(_, _, tf, br, _, _)| (tf.translation.truncate(), br.0)),
-                            )
-                            .chain(
-                                queries
-                                    .sites_q
-                                    .iter()
-                                    .map(|(_, _, tf, br, _, _)| (tf.translation.truncate(), br.0)),
-                            )
                             .chain(other_hubs);
-                        let blocked = overlaps_any_obstacle(
-                            htf.translation.truncate(),
-                            state.cfg.drones.hub.body_radius,
-                            obstacles,
+                        let blocked = overlaps_box_footprint(
+                            snapped,
+                            hub_half,
+                            circle_obstacles,
+                            box_obstacles,
                         );
                         if !blocked {
+                            htf.translation.x = snapped.x;
+                            htf.translation.y = snapped.y;
                             hub.mode = HubMode::Building;
                             hub.move_target = None;
                         }

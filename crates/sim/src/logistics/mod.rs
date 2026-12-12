@@ -135,6 +135,7 @@ fn run_worker_logistics(
         carried,
         transport_assign,
         miner_assign,
+        has_rail_snapped,
     ) in workers_q.iter_mut()
     {
         if carried.is_some()
@@ -142,6 +143,9 @@ fn run_worker_logistics(
             || health.is_destroyed()
             || power.is_offline()
         {
+            if has_rail_snapped {
+                commands.entity(w_entity).try_remove::<RailSnapped>();
+            }
             if let Some(st) = task.parked_at.take() {
                 effects.push(DeferredEffect::UnparkFrom {
                     station: st,
@@ -208,6 +212,11 @@ fn run_worker_logistics(
                     task.state = WorkerBehavior::Idle;
                 }
             }
+        }
+        if snapped_to_line && !has_rail_snapped {
+            commands.entity(w_entity).try_insert(RailSnapped);
+        } else if !snapped_to_line && has_rail_snapped {
+            commands.entity(w_entity).try_remove::<RailSnapped>();
         }
 
         // Dynamic return-to-base power threshold (suppressed while snapped to an electrified rail)
@@ -345,6 +354,9 @@ fn run_worker_logistics(
             moved.moved = true;
             if pos.distance(proj_pt) <= 14.0 {
                 pos = proj_pt;
+                if !has_rail_snapped {
+                    commands.entity(w_entity).try_insert(RailSnapped);
+                }
             }
             tf.translation.x = pos.x;
             tf.translation.y = pos.y;
@@ -526,11 +538,13 @@ fn capture_world_snapshot(
                 .iter()
                 .map(|k| k.stats(cfg).metal_cost)
                 .fold(0.0_f32, |a, b| a + b);
+            let hub_half = hub_half_extents(cfg);
             hubs.push(HubSnap {
                 entity: e,
                 faction: *f,
                 pos: tf.translation.truncate(),
-                radius: cfg.drones.hub.body_radius,
+                radius: hub_half.x.max(hub_half.y),
+                half_extents: hub_half,
                 metal: inv.amount(ResourceKind::Metal),
                 metal_incoming: 0.0,
                 metal_outgoing: 0.0,
@@ -609,7 +623,7 @@ fn capture_world_snapshot(
             });
         }
     }
-    for (e, f, d, tf, h, p, _, _, _, _, carried, _, _) in workers_q.iter() {
+    for (e, f, d, tf, h, p, _, _, _, _, carried, _, _, _) in workers_q.iter() {
         if !h.is_destroyed() {
             units.push(UnitSnap {
                 entity: e,
@@ -629,7 +643,7 @@ fn capture_world_snapshot(
     let mut claims = ClaimSets::default();
     let mut in_flight_to_dest: HashMap<(Entity, ResourceKind), f32> = HashMap::new();
     let mut in_flight_from_src: HashMap<(Entity, ResourceKind), f32> = HashMap::new();
-    for (_, _, _, _, _, _, winv, wt, _, _, _, _, _) in workers_q.iter() {
+    for (_, _, _, _, _, _, winv, wt, _, _, _, _, _, _) in workers_q.iter() {
         match wt.state {
             WorkerBehavior::FetchingDisabledUnit(u)
             | WorkerBehavior::DeliveringDisabledUnit { unit: u, .. } => {

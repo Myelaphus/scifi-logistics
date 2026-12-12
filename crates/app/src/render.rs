@@ -585,17 +585,29 @@ fn draw_world_overlays(
         let r = br.0;
         let selected = control.selected == Some(entity);
 
-        // Hub visuals
+        // Hub visuals (tile-aligned square/rectangular structure with distinctive inner core emblem)
         if let Some(hs) = hub {
             if hs.mode == HubMode::Building {
+                let hhalf = hub_half_extents(&cfg);
+                let hr = hhalf.x.min(hhalf.y);
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(pos),
+                    (hhalf * 2.0 - Vec2::splat(4.0)).max(Vec2::splat(6.0)),
+                    faction.accent_color().with_alpha(0.75),
+                );
                 gizmos.circle_2d(
                     Isometry2d::from_translation(pos),
-                    r * 0.65,
+                    hr * 0.56,
                     Color::srgb(0.95, 0.95, 1.0),
                 );
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(pos),
+                    hr * 0.24,
+                    faction.accent_color(),
+                );
                 if prod_paused.is_some_and(|p| p.0) {
-                    let h = r * 0.36;
-                    let dx = r * 0.15;
+                    let h = hr * 0.36;
+                    let dx = hr * 0.15;
                     let col = Color::srgb(1.0, 0.88, 0.22);
                     gizmos.line_2d(pos + Vec2::new(-dx, -h), pos + Vec2::new(-dx, h), col);
                     gizmos.line_2d(pos + Vec2::new(dx, -h), pos + Vec2::new(dx, h), col);
@@ -694,11 +706,20 @@ fn draw_world_overlays(
         }
 
         if selected {
-            gizmos.circle_2d(
-                Isometry2d::from_translation(pos),
-                r + 6.0,
-                Color::srgb(1.0, 0.95, 0.3),
-            );
+            if hub.is_some_and(|h| h.mode == HubMode::Building) {
+                let hhalf = hub_half_extents(&cfg);
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(pos),
+                    hhalf * 2.0 + Vec2::splat(6.0),
+                    Color::srgb(1.0, 0.95, 0.3),
+                );
+            } else {
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(pos),
+                    r + 6.0,
+                    Color::srgb(1.0, 0.95, 0.3),
+                );
+            }
             if let Some(asgn) = assign {
                 let nearest_tile = bldgs_q
                     .iter()
@@ -892,29 +913,30 @@ fn draw_world_overlays(
             }
         } else if kind == BuildingKind::TransportLine {
             let half = kind.half_extents(&cfg);
-            let circle_obstacles: Vec<(Vec2, f32)> =
-                ores_q
+            let circle_obstacles: Vec<(Vec2, f32)> = ores_q
+                .iter()
+                .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+                .chain(
+                    scraps_q
+                        .iter()
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+                )
+                .collect();
+            let hub_half = hub_half_extents(&cfg);
+            let box_obstacles: Vec<(Vec2, Vec2)> =
+                bldgs_q
                     .iter()
-                    .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
-                    .chain(
-                        scraps_q.iter().map(|(_, tf, _)| {
-                            (tf.translation.truncate(), cfg.map.scrap_heap_radius)
-                        }),
-                    )
+                    .map(|(_, _, b, tf, ..)| (tf.translation.truncate(), b.kind.half_extents(&cfg)))
+                    .chain(sites_q.iter().map(|(_, _, tf, _, s, _)| {
+                        (tf.translation.truncate(), s.kind.half_extents(&cfg))
+                    }))
                     .chain(drones_q.iter().filter_map(
-                        |(_, _, _, tf, br, _, _, hs, _, _, _, _, _)| {
+                        |(_, _, _, tf, _, _, _, hs, _, _, _, _, _)| {
                             hs.filter(|h| h.mode == HubMode::Building)
-                                .map(|_| (tf.translation.truncate(), br.0))
+                                .map(|_| (tf.translation.truncate(), hub_half))
                         },
                     ))
                     .collect();
-            let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
-                .iter()
-                .map(|(_, _, b, tf, ..)| (tf.translation.truncate(), b.kind.half_extents(&cfg)))
-                .chain(sites_q.iter().map(|(_, _, tf, _, s, _)| {
-                    (tf.translation.truncate(), s.kind.half_extents(&cfg))
-                }))
-                .collect();
             let is_blocked = |cell: (i32, i32)| -> bool {
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
                 overlaps_box_footprint(
@@ -995,27 +1017,28 @@ fn draw_world_overlays(
             let stats = kind.stats(&cfg);
             let bpos = snap_building_to_grid(raw_cpos, kind, &cfg);
             let half = kind.half_extents(&cfg);
-            let circle_obstacles =
-                ores_q
+            let circle_obstacles = ores_q
+                .iter()
+                .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+                .chain(
+                    scraps_q
+                        .iter()
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+                );
+            let hub_half = hub_half_extents(&cfg);
+            let box_obstacles =
+                bldgs_q
                     .iter()
-                    .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
-                    .chain(
-                        scraps_q.iter().map(|(_, tf, _)| {
-                            (tf.translation.truncate(), cfg.map.scrap_heap_radius)
-                        }),
-                    )
+                    .map(|(_, _, b, tf, ..)| (tf.translation.truncate(), b.kind.half_extents(&cfg)))
+                    .chain(sites_q.iter().map(|(_, _, tf, _, s, _)| {
+                        (tf.translation.truncate(), s.kind.half_extents(&cfg))
+                    }))
                     .chain(drones_q.iter().filter_map(
-                        |(_, _, _, tf, br, _, _, hs, _, _, _, _, _)| {
+                        |(_, _, _, tf, _, _, _, hs, _, _, _, _, _)| {
                             hs.filter(|h| h.mode == HubMode::Building)
-                                .map(|_| (tf.translation.truncate(), br.0))
+                                .map(|_| (tf.translation.truncate(), hub_half))
                         },
                     ));
-            let box_obstacles = bldgs_q
-                .iter()
-                .map(|(_, _, b, tf, ..)| (tf.translation.truncate(), b.kind.half_extents(&cfg)))
-                .chain(sites_q.iter().map(|(_, _, tf, _, s, _)| {
-                    (tf.translation.truncate(), s.kind.half_extents(&cfg))
-                }));
             let blocked = overlaps_box_footprint(bpos, half, circle_obstacles, box_obstacles);
             let ghost_col = if blocked {
                 Color::srgba(1.0, 0.25, 0.22, 0.95)

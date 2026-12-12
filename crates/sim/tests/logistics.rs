@@ -1404,3 +1404,153 @@ fn transport_line_snaps_charges_blocks_pushing_and_delivers_directed_warehouse_t
         "BatteryPacks in End Warehouse must NOT flow backward to Start Warehouse (src_bat={src_bat:.1}, dst_bat={dst_bat:.1})"
     );
 }
+
+#[test]
+fn deployed_hub_works_as_both_startpoint_and_endpoint_for_transport_lines() {
+    use sim::map::{
+        build_grid_to_world, build_transport_line_cells, snap_hub_to_grid,
+        spawn_completed_building, spawn_completed_transport_line_tile, spawn_drone,
+    };
+    use sim::types::{
+        BodyHalfExtents, HubMode, HubState, Inventory, ResourceKind, TransportAssignment,
+        hub_half_extents,
+    };
+
+    let mut app = common::build_sim_app();
+    app.set_error_handler(bevy::ecs::error::panic);
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(50),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let grid = cfg.map.build_grid_size;
+
+    // Verify Blue Hub starts already deployed in Building mode, grid-snapped with a 2x2 tile footprint
+    let (blue_hub, initial_hub_pos, initial_mode, initial_half) = {
+        let mut q = app.world_mut().query::<(
+            Entity,
+            &Faction,
+            &Drone,
+            &Transform,
+            &HubState,
+            &BodyHalfExtents,
+        )>();
+        q.iter(app.world())
+            .find(|(_, f, d, ..)| **f == Faction::Blue && d.kind == DroneKind::Hub)
+            .map(|(e, _, _, tf, hs, half)| (e, tf.translation.truncate(), hs.mode, half.0))
+            .expect("Blue Hub should exist")
+    };
+    assert_eq!(initial_mode, HubMode::Building);
+    assert_eq!(initial_hub_pos, snap_hub_to_grid(initial_hub_pos, &cfg));
+    assert_eq!(initial_half, hub_half_extents(&cfg));
+
+    // Place Blue Hub at a clean grid-aligned 2x2 position: (-10*g, 0) -> x in [-11*g, -9*g], y in [-g, +g]
+    let hub_pos = Vec2::new(-10.0 * grid, 0.0);
+    {
+        let mut ent = app.world_mut().entity_mut(blue_hub);
+        ent.get_mut::<Transform>().unwrap().translation = hub_pos.extend(2.0);
+        let mut hs = ent.get_mut::<HubState>().unwrap();
+        // Queue 1 Constructor (25m) so Hub reserves 25m and exposes surplus above 25m
+        hs.build_queue.push_back(DroneKind::Constructor);
+        let mut inv = ent.get_mut::<Inventory>().unwrap();
+        inv.take(ResourceKind::Metal, 9999.0);
+        inv.take(ResourceKind::LightAmmo, 9999.0);
+        inv.add_unfiltered(ResourceKind::Metal, 80.0);
+    }
+
+    // Line #1 (Hub -> East Warehouse): Flush east of Hub's east face (-9*g): cells (-9, 0) -> (-7, 0)
+    let east_cells = build_transport_line_cells(&[(-9, 0), (-7, 0)], None);
+    let east_wh_pos = Vec2::new(-5.0 * grid, 0.0); // flush east of (-7, 0)
+
+    // Line #2 (West Warehouse -> Hub): Flush west of Hub's west face (-11*g): cells (-14, 0) -> (-12, 0)
+    let west_cells = build_transport_line_cells(&[(-14, 0), (-12, 0)], None);
+    let west_wh_pos = Vec2::new(-15.0 * grid, 0.0); // flush west of (-14, 0)
+
+    let (east_wh, west_wh) = {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::PowerPlant,
+            Vec2::new(-10.0 * grid, 4.0 * grid),
+        );
+        let ewh = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            east_wh_pos,
+        );
+        let wwh = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            west_wh_pos,
+        );
+        for (ord, &c) in east_cells.iter().enumerate() {
+            spawn_completed_transport_line_tile(&mut commands, &cfg, Faction::Blue, 1, ord, c);
+        }
+        for (ord, &c) in west_cells.iter().enumerate() {
+            spawn_completed_transport_line_tile(&mut commands, &cfg, Faction::Blue, 2, ord, c);
+        }
+        let t_east = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Transport,
+            build_grid_to_world(east_cells[0].0, east_cells[0].1, &cfg),
+        );
+        commands
+            .entity(t_east)
+            .insert(TransportAssignment { line_id: 1 });
+        let t_west = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Transport,
+            build_grid_to_world(west_cells[0].0, west_cells[0].1, &cfg),
+        );
+        commands
+            .entity(t_west)
+            .insert(TransportAssignment { line_id: 2 });
+        (ewh, wwh)
+    };
+    app.world_mut().flush();
+
+    // Seed West Warehouse with Metal to feed INTO the Hub (and pause Hub queue after first check)
+    app.world_mut()
+        .get_mut::<Inventory>(west_wh)
+        .unwrap()
+        .add_unfiltered(ResourceKind::Metal, 60.0);
+
+    // Step 10 seconds (200 ticks):
+    // - Line #1 (Hub -> East Warehouse) hauls surplus Metal OUT of the Hub into East Warehouse
+    // - Line #2 (West Warehouse -> Hub) hauls Metal INTO the Hub from West Warehouse
+    for _ in 0..200 {
+        app.update();
+    }
+
+    let east_metal = app
+        .world()
+        .entity(east_wh)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::Metal);
+    let west_metal = app
+        .world()
+        .entity(west_wh)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::Metal);
+    assert!(
+        east_metal > 10.0,
+        "Hub as Transport Line startpoint should export surplus Metal to East Warehouse (east_metal={east_metal:.1})"
+    );
+    assert!(
+        west_metal < 50.0,
+        "Hub as Transport Line endpoint should receive Metal from West Warehouse (west_metal={west_metal:.1})"
+    );
+}

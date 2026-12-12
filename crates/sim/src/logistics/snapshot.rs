@@ -135,6 +135,7 @@ pub struct HubSnap {
     pub faction: Faction,
     pub pos: Vec2,
     pub radius: f32,
+    pub half_extents: Vec2,
     pub metal: f32,
     pub metal_incoming: f32,
     pub metal_outgoing: f32,
@@ -250,7 +251,7 @@ impl WorldSnapshot {
                 self.hubs
                     .iter()
                     .find(|h| h.entity == entity)
-                    .map(|h| (h.pos, Vec2::splat(h.radius), false))
+                    .map(|h| (h.pos, h.half_extents, true))
             })
     }
 

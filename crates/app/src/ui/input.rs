@@ -157,6 +157,7 @@ pub(crate) fn handle_world_mouse_input(
         }
 
         let half = BuildingKind::TransportLine.half_extents(&cfg);
+        let hub_half = hub_half_extents(&cfg);
         let circle_obstacles: Vec<(Vec2, f32)> = ores_q
             .iter()
             .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
@@ -165,13 +166,6 @@ pub(crate) fn handle_world_mouse_input(
                     .iter()
                     .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
             )
-            .chain(hubs_q.iter().filter_map(|(_, _, tf, br, hs)| {
-                if hs.mode == HubMode::Building {
-                    Some((tf.translation.truncate(), br.0))
-                } else {
-                    None
-                }
-            }))
             .collect();
         let box_obstacles: Vec<(Vec2, Vec2)> =
             bldgs_q
@@ -179,6 +173,13 @@ pub(crate) fn handle_world_mouse_input(
                 .map(|(_, _, b, tf, _, _)| (tf.translation.truncate(), b.kind.half_extents(&cfg)))
                 .chain(sites_q.iter().map(|(_, _, s, tf, _, _)| {
                     (tf.translation.truncate(), s.kind.half_extents(&cfg))
+                }))
+                .chain(hubs_q.iter().filter_map(|(_, _, tf, _, hs)| {
+                    if hs.mode == HubMode::Building {
+                        Some((tf.translation.truncate(), hub_half))
+                    } else {
+                        None
+                    }
                 }))
                 .collect();
 
@@ -492,6 +493,7 @@ pub(crate) fn handle_world_mouse_input(
         if let Some(kind) = control.placing {
             let snapped = snap_building_to_grid(wpos, kind, &cfg);
             let half = kind.half_extents(&cfg);
+            let hub_half = hub_half_extents(&cfg);
             let circle_obstacles = ores_q
                 .iter()
                 .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
@@ -499,19 +501,19 @@ pub(crate) fn handle_world_mouse_input(
                     scraps_q
                         .iter()
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
-                )
-                .chain(hubs_q.iter().filter_map(|(_, _, tf, br, hs)| {
-                    if hs.mode == HubMode::Building {
-                        Some((tf.translation.truncate(), br.0))
-                    } else {
-                        None
-                    }
-                }));
+                );
             let box_obstacles = bldgs_q
                 .iter()
                 .map(|(_, _, b, tf, _, _)| (tf.translation.truncate(), b.kind.half_extents(&cfg)))
                 .chain(sites_q.iter().map(|(_, _, s, tf, _, _)| {
                     (tf.translation.truncate(), s.kind.half_extents(&cfg))
+                }))
+                .chain(hubs_q.iter().filter_map(|(_, _, tf, _, hs)| {
+                    if hs.mode == HubMode::Building {
+                        Some((tf.translation.truncate(), hub_half))
+                    } else {
+                        None
+                    }
                 }));
             let blocked = overlaps_box_footprint(snapped, half, circle_obstacles, box_obstacles);
             if blocked {
@@ -574,11 +576,19 @@ pub(crate) fn handle_world_mouse_input(
                 }
             }
         }
-        for (e, f, tf, br, _) in hubs_q.iter() {
+        let hub_half = hub_half_extents(&cfg);
+        for (e, f, tf, br, hs) in hubs_q.iter() {
             if *f == Faction::Blue {
-                let d = tf.translation.truncate().distance(wpos);
-                if d <= br.0 + 10.0 {
-                    consider_ranked(e, 0, d);
+                let pos = tf.translation.truncate();
+                if hs.mode == HubMode::Building {
+                    if box_signed_distance(wpos, pos, hub_half) <= 8.0 {
+                        consider_ranked(e, 1, pos.distance(wpos));
+                    }
+                } else {
+                    let d = pos.distance(wpos);
+                    if d <= br.0 + 10.0 {
+                        consider_ranked(e, 0, d);
+                    }
                 }
             }
         }

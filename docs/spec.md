@@ -4,8 +4,8 @@
 
 ## Core Loop
 - 2D top-down RTS prototype: **Blue (player)** vs. **Red (AI)**.
-- Both sides start with a **Hub Drone** in `Vehicle` mode carrying starting `Metal` and `LightAmmo`, plus a guaranteed nearby multi-tile **Scrap Heap** patch inside initial vision, and mirrored random multi-tile **Ore Deposit** and extra **Scrap Heap** patches across the map (each tile has its own resource pool).
-- Converting the Hub into `Building` mode is permanent, claims initial territory, provides emergency power/recharging/ammo, and unlocks FIFO worker production (`Constructor`, `Harvester`, `Miner`, `Transport`).
+- Both sides start with a **Hub** already deployed in `Building` mode on the build grid (`2×2` tile footprint, matching other structures), carrying starting `Metal` and `LightAmmo`, plus a guaranteed nearby multi-tile **Scrap Heap** patch inside initial vision, and mirrored random multi-tile **Ore Deposit** and extra **Scrap Heap** patches across the map (each tile has its own resource pool).
+- The deployed Hub claims initial territory, provides emergency power/recharging/ammo, connects flush to adjacent structures and `TransportLine`s, and unlocks FIFO worker production (`Constructor`, `Harvester`, `Miner`, `Transport`).
 - **Victory:** Opponent's Hub reaches `DamageTier::Heavy` (disabled) or is destroyed.
 
 ## Resources

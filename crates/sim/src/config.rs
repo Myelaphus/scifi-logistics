@@ -227,6 +227,10 @@ pub struct DroneStats {
     pub storage_capacity: f32,
     #[serde(default)]
     pub battery_pack_capacity: f32,
+    #[serde(default)]
+    pub grid_w: u32,
+    #[serde(default)]
+    pub grid_h: u32,
     pub body_radius: f32,
     #[serde(default)]
     pub starting_metal: f32,

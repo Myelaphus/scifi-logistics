@@ -358,8 +358,8 @@ fn evaluate_red_world(
     let mut bldg_counts = HashMap::<BuildingKind, usize>::new();
     let mut built_factories = 0usize;
     let mut built_warehouses = 0usize;
-    let mut occupied_boxes = Vec::new();
-    let mut occupied_circles = vec![(hub_pos, cfg.drones.hub.body_radius + 12.0)];
+    let mut occupied_boxes = vec![(hub_pos, hub_half_extents(cfg))];
+    let mut occupied_circles = Vec::new();
     for &np in all_node_positions {
         occupied_circles.push((np, node_radius + 14.0));
     }

@@ -188,10 +188,16 @@ fn opposing_heavy_and_light_drones_pass_each_other_near_building() {
     );
     app.world_mut().flush();
 
-    // Give them directly opposing targets (Heavy going +Y, Light going -Y)
-    // Note: Blue Hub is still in Vehicle mode so assign_combat_positions won't overwrite move_target
+    // Give them directly opposing targets (Heavy going +Y, Light going -Y).
+    // Temporarily put Blue Hub in Vehicle mode so assign_combat_positions won't overwrite move_target.
     {
         let world = app.world_mut();
+        let mut hq = world.query::<(&Faction, &mut sim::types::HubState)>();
+        for (f, mut hs) in hq.iter_mut(world) {
+            if *f == Faction::Blue {
+                hs.mode = sim::types::HubMode::Vehicle;
+            }
+        }
         let mut hc = world.get_mut::<sim::types::CombatUnit>(heavy).unwrap();
         hc.ready_to_deploy = true;
         hc.ammo = 20.0;
@@ -302,4 +308,41 @@ fn grid_matched_building_footprints_snap_scale_and_allow_flush_placement() {
     let scale = app.world().entity(fac).get::<Transform>().unwrap().scale;
     assert!((scale.x - (fa_half.x - 2.0)).abs() < 0.01);
     assert!((scale.y - (fa_half.y - 2.0)).abs() < 0.01);
+
+    // Starting Hubs spawn deployed in Building mode, grid-aligned, scaled to their 2x2 footprint,
+    // and allow flush-adjacent buildings without overlap
+    let hub_half = sim::types::hub_half_extents(&cfg);
+    let mut hub_count = 0;
+    let mut hq = app.world_mut().query::<(
+        &Transform,
+        &sim::types::HubState,
+        &sim::types::BodyHalfExtents,
+    )>();
+    for (tf, hs, he) in hq.iter(app.world()) {
+        hub_count += 1;
+        assert_eq!(hs.mode, sim::types::HubMode::Building);
+        assert_eq!(he.0, hub_half);
+        let hpos = tf.translation.truncate();
+        let min_edge = hpos - hub_half;
+        let max_edge = hpos + hub_half;
+        assert!(
+            (min_edge.x / g - (min_edge.x / g).round()).abs() < 0.001
+                && (min_edge.y / g - (min_edge.y / g).round()).abs() < 0.001
+                && (max_edge.x / g - (max_edge.x / g).round()).abs() < 0.001
+                && (max_edge.y / g - (max_edge.y / g).round()).abs() < 0.001,
+            "Hub edges {:?}..{:?} must lie on exact build grid lines",
+            min_edge,
+            max_edge
+        );
+        assert!((tf.scale.x - (hub_half.x - 2.0)).abs() < 0.01);
+        assert!((tf.scale.y - (hub_half.y - 2.0)).abs() < 0.01);
+        let flush_wh = hpos + Vec2::new(hub_half.x + wh_half.x, 0.0);
+        assert!(!sim::map::overlaps_box_footprint(
+            flush_wh,
+            wh_half,
+            [],
+            [(hpos, hub_half)]
+        ));
+    }
+    assert_eq!(hub_count, 2);
 }

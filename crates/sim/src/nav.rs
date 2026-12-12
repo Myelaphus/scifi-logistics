@@ -838,6 +838,7 @@ type NavGridDroneQuery<'w, 's> = Query<
         Option<&'static HubState>,
         Option<&'static WorkerTask>,
         Option<&'static CarriedBy>,
+        Has<RailSnapped>,
     ),
     With<Drone>,
 >;
@@ -870,7 +871,7 @@ fn update_nav_grid(
             }
         }
     }
-    for (tf, br, health, power, hub, worker, carried) in drones_q.iter() {
+    for (tf, br, health, power, hub, worker, carried, is_rail_snapped) in drones_q.iter() {
         if carried.is_some() || health.is_destroyed() {
             continue;
         }
@@ -879,7 +880,12 @@ fn update_nav_grid(
             || health.is_disabled(&cfg.health)
             || worker.is_some_and(|w| matches!(w.state, WorkerBehavior::Parked(_)));
 
-        if is_building_hub || is_immobile_drone {
+        // Rail-snapped Transport Drones are unpushable (`inv_mass = 0`) and move strictly via
+        // `move_along_line` (never `NavGrid`), so register them as solid obstacles so other
+        // drones route smoothly around them instead of colliding and oscillating.
+        if is_building_hub {
+            box_obstacles.push((tf.translation.truncate(), hub_half_extents(&cfg)));
+        } else if is_immobile_drone || is_rail_snapped {
             circle_obstacles.push((tf.translation.truncate(), br.0));
         }
     }
@@ -921,7 +927,7 @@ type CollisionDroneQuery<'w, 's> = Query<
         Option<&'static HubState>,
         Option<&'static WorkerTask>,
         Option<&'static CarriedBy>,
-        Option<&'static TransportAssignment>,
+        Has<RailSnapped>,
     ),
     Without<Building>,
 >;
@@ -960,7 +966,7 @@ fn resolve_collisions(
     }
 
     let mut mobiles: Vec<MobileUnit> = Vec::new();
-    for (entity, drone, tf, br, health, power, mflag, hub, worker, carried, transport_assign) in
+    for (entity, drone, tf, br, health, power, mflag, hub, worker, carried, is_rail_snapped) in
         drones_q.iter()
     {
         if carried.is_some() || health.is_destroyed() {
@@ -968,13 +974,11 @@ fn resolve_collisions(
         }
         let pos = tf.translation.truncate();
         if hub.is_some_and(|h| h.mode == HubMode::Building) {
-            solid_circles.push((pos, br.0));
+            solid_boxes.push((pos, hub_half_extents(&cfg)));
             continue;
         }
-        let rail_locked = drone.kind == DroneKind::Transport
-            && transport_assign.is_some()
-            && !health.is_disabled(&cfg.health)
-            && !power.is_offline();
+        let rail_locked =
+            is_rail_snapped && !health.is_disabled(&cfg.health) && !power.is_offline();
         // Rail-locked Transport Drones cannot be pushed off their Transport Line (`inv_mass = 0.0`).
         // Offline/disabled/parked units resist being shoved heavily, but yield a tiny bit
         // so live drones can never permanently wedge in a doorway.
@@ -1285,6 +1289,60 @@ mod tests {
             pos_far.y > 120.0,
             "Recharge drone got stuck between Smelters for far goal! Final pos={:?}",
             pos_far
+        );
+    }
+
+    #[test]
+    fn constructor_routes_around_rail_snapped_transporter_above_warehouses_without_oscillating() {
+        let cfg = GameConfig::load_from_disk();
+        let g = cfg.map.build_grid_size; // 40.0
+        let c_r = cfg.drones.constructor.body_radius;
+        let c_speed = cfg.drones.constructor.speed;
+        let t_r = cfg.drones.transport.body_radius;
+
+        // Reproduces two flush 2x2 Warehouses with a RailSnapped Transporter sitting directly
+        // above the left Warehouse and a Constructor pinched to its left trying to reach the Hub.
+        let boxes = vec![
+            (Vec2::new(-3.0 * g, 0.0), Vec2::splat(g)),
+            (Vec2::new(-g, 0.0), Vec2::splat(g)),
+        ];
+        let rail_transporter = Vec2::new(-2.5 * g, 1.5 * g);
+        let circles = vec![(rail_transporter, t_r)];
+
+        let mut nav = NavGrid::new(&cfg);
+        nav.rebuild_from_shapes(&circles, &boxes);
+
+        let hub_goal = Vec2::new(3.5 * g, -4.0 * g);
+        let mut pos = Vec2::new(-3.15 * g, 1.35 * g);
+        let mut path = NavPath::default();
+        let dt = 1.0 / 20.0;
+
+        for _ in 0..(20 * 10) {
+            if pos.distance(hub_goal) <= cfg.power.hub_service_radius * 0.72 {
+                break;
+            }
+            let (next, _) = steer_with_nav(&nav, &mut path, pos, hub_goal, c_speed, dt, &cfg, c_r);
+            // Simulate immovable rail-snapped transporter + solid warehouses
+            let mut p = next;
+            let delta = p - rail_transporter;
+            let min_d = c_r + t_r + 1.0;
+            if delta.length() < min_d {
+                p = rail_transporter + delta.normalize_or_zero() * min_d;
+            }
+            for &(bpos, bhalf) in &boxes {
+                let clamped = (p - bpos).clamp(-bhalf, bhalf);
+                let closest = bpos + clamped;
+                let d = p - closest;
+                if d.length() < c_r + 1.5 {
+                    p = closest + d.normalize_or_zero() * (c_r + 1.5);
+                }
+            }
+            pos = p;
+        }
+
+        assert!(
+            pos.distance(hub_goal) <= cfg.power.hub_service_radius * 0.72,
+            "Constructor oscillated instead of routing around rail-snapped transporter to Hub! Final pos={pos:?}"
         );
     }
 }

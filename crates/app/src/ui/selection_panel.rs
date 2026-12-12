@@ -2,7 +2,8 @@ use bevy::prelude::*;
 
 use sim::config::GameConfig;
 use sim::map::{
-    build_transport_line_cells, compute_trench_line, overlaps_any_obstacle, world_to_build_grid,
+    build_transport_line_cells, compute_trench_line, overlaps_box_footprint, snap_hub_to_grid,
+    world_to_build_grid,
 };
 use sim::types::*;
 
@@ -108,34 +109,34 @@ pub(crate) fn sync_selection_panel(
     let sel = control.selected;
 
     let hub_deploy_blocked = |sel_e: Entity, hpos: Vec2| -> bool {
-        let obstacles = ores_q
+        let snapped = snap_hub_to_grid(hpos, &cfg);
+        let hub_half = hub_half_extents(&cfg);
+        let circle_obstacles = ores_q
             .iter()
             .map(|(tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
             .chain(
                 scraps_q
                     .iter()
                     .map(|(tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
-            )
-            .chain(
-                bldg_q
-                    .iter()
-                    .map(|(_, tf, br, _, _, _, _, _, _, _, _, _, _)| {
-                        (tf.translation.truncate(), br.0)
-                    }),
-            )
+            );
+        let box_obstacles = bldg_q
+            .iter()
+            .map(|(_, tf, _, b, _, _, _, _, _, _, _, _, _)| {
+                (tf.translation.truncate(), b.kind.half_extents(&cfg))
+            })
             .chain(
                 site_q
                     .iter()
-                    .map(|(_, tf, br, _, _)| (tf.translation.truncate(), br.0)),
+                    .map(|(_, tf, _, s, _)| (tf.translation.truncate(), s.kind.half_extents(&cfg))),
             )
-            .chain(hub_q.iter().filter_map(|(he, tf, br, _, _, _, hs, _)| {
+            .chain(hub_q.iter().filter_map(|(he, tf, _, _, _, _, hs, _)| {
                 if he != sel_e && hs.mode == HubMode::Building {
-                    Some((tf.translation.truncate(), br.0))
+                    Some((tf.translation.truncate(), hub_half))
                 } else {
                     None
                 }
             }));
-        overlaps_any_obstacle(hpos, cfg.drones.hub.body_radius, obstacles)
+        overlaps_box_footprint(snapped, hub_half, circle_obstacles, box_obstacles)
     };
 
     let sig: u64 = match sel {
@@ -282,7 +283,7 @@ pub(crate) fn sync_selection_panel(
             }
         } else {
             header.0 = "No Selection".into();
-            body.0 = "Click Blue Hub, building, Supply Drone, or Artillery.\nRight-click to move Hub (Vehicle mode).\nTaskbar: Buildings [B] | Army [G] | Keys 1-9, 0, -.".into();
+            body.0 = "Click Blue Hub, building, Transport Line, or drone.\nTaskbar: Buildings [B] | Army [G] | Keys 1-9, 0, -, =.".into();
         }
         return;
     };
