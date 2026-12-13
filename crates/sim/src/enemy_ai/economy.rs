@@ -128,7 +128,7 @@ pub fn pick_next_building(
         eval.count_b(BuildingKind::PowerPlant) as f32 * cfg.buildings.power_plant.power_output;
     let needs_power_plant = eval.pending_power_plants == 0
         && eval.count_b(BuildingKind::PowerPlant) > 0
-        && projected_demand > built_plants_cap * 0.90;
+        && projected_demand > built_plants_cap * 0.94;
 
     // 1. Opening bootstrap sequence: WaterPump(s) -> PowerPlant -> PowerPole -> RecyclingPlant -> Smelter
     let desired_water_pumps = ((eval.count_b(BuildingKind::PowerPlant).max(1) as f32
@@ -318,7 +318,7 @@ pub fn pick_next_building(
         return Some(BuildingKind::AmmoDepot);
     }
 
-    let target_trenches = if eval.lights >= 8 {
+    let target_trenches = if eval.lights >= 12 {
         6 + eval.lights / 20
     } else {
         0
@@ -354,7 +354,14 @@ pub fn pick_build_anchor(
             if !front.sectors.is_empty() {
                 let trench_idx = eval.count_b(BuildingKind::Trench);
                 let sector = (15 + (trench_idx % 7)) % front.sectors.len();
-                front.sector_point(sector, -18.0)
+                let pt = front.sector_point(sector, -18.0);
+                let delta = pt - hub_pos;
+                let max_trench_dist = 360.0;
+                if delta.length() > max_trench_dist {
+                    hub_pos + delta.normalize_or_zero() * max_trench_dist
+                } else {
+                    pt
+                }
             } else {
                 hub_pos + Vec2::new(-240.0, 0.0)
             }
@@ -425,7 +432,7 @@ pub fn pick_build_anchor(
             let x_push = if !front.sectors.is_empty() {
                 let mid = front.sectors.len() / 2;
                 let front_x = front.sector_point(mid, -160.0).x;
-                (front_x - hub_pos.x).clamp(-900.0, -245.0)
+                (front_x - hub_pos.x).clamp(-450.0, -245.0)
             } else {
                 -245.0
             };

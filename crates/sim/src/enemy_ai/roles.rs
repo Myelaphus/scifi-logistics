@@ -180,15 +180,27 @@ fn desired_support_drone(eval: &AiWorldEval, cfg: &GameConfig) -> Option<DroneKi
         eval.count_b(BuildingKind::AmmoDepot) > 0 || eval.count_b(BuildingKind::SupplyCache) > 0;
 
     // Upgrade economy with faster specialist Harvesters/Constructors/Miners once Factory #3 is online.
-    let target_harvesters = if eval.revealed_scrap_nodes.is_empty() {
+    // Only count patches within practical hauling distance of Red's Hub so far-away scouted patches
+    // don't trigger Harvester/Miner spam into enemy territory.
+    let nearby_scrap = eval
+        .revealed_scrap_nodes
+        .iter()
+        .filter(|&&p| eval.hub_pos.distance(p) <= 1800.0)
+        .count();
+    let nearby_ore = eval
+        .revealed_ore_nodes
+        .iter()
+        .filter(|&&p| eval.hub_pos.distance(p) <= 1800.0)
+        .count();
+    let target_harvesters = if nearby_scrap == 0 {
         0
     } else {
-        (2 + eval.revealed_scrap_nodes.len() / 2).min(6)
+        (2 + nearby_scrap / 2).min(6)
     };
-    let target_miners = if eval.revealed_ore_nodes.is_empty() {
+    let target_miners = if nearby_ore == 0 {
         0
     } else {
-        (1 + eval.revealed_ore_nodes.len() / 2).min(4)
+        (1 + nearby_ore / 2).min(4)
     };
     let target_constructors = 2 + eval.count_b(BuildingKind::Factory) / 4;
 
@@ -205,28 +217,28 @@ fn desired_support_drone(eval: &AiWorldEval, cfg: &GameConfig) -> Option<DroneKi
     let target_repair = (1 + total_combat / 18).max(cfg.enemy_ai.target_repair_drones.min(1));
     let target_haulers = (1 + total_combat / 25).max(cfg.enemy_ai.target_haulers);
 
-    if eval.lights < 6 {
+    if eval.lights < 4 {
         return None;
     }
     if eval.count_d(DroneKind::Recharge) < 1 {
         return Some(DroneKind::Recharge);
     }
-    if eval.lights < 14 {
-        return None;
-    }
     if has_ammo_drop && eval.count_d(DroneKind::Supply) < 1 {
         return Some(DroneKind::Supply);
+    }
+    if eval.lights < 20 {
+        return None;
     }
     if eval.count_d(DroneKind::Repair) < 1 {
         return Some(DroneKind::Repair);
     }
-    if eval.count_d(DroneKind::Harvester) < target_harvesters {
+    if eval.lights >= 22 && eval.count_d(DroneKind::Harvester) < target_harvesters {
         return Some(DroneKind::Harvester);
     }
-    if eval.count_d(DroneKind::Constructor) < target_constructors {
+    if eval.lights >= 22 && eval.count_d(DroneKind::Constructor) < target_constructors {
         return Some(DroneKind::Constructor);
     }
-    if eval.count_d(DroneKind::Miner) < target_miners {
+    if eval.lights >= 22 && eval.count_d(DroneKind::Miner) < target_miners {
         return Some(DroneKind::Miner);
     }
     if eval.count_b(BuildingKind::RepairStation) > 0

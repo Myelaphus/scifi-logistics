@@ -964,8 +964,8 @@ fn enemy_ai_specializes_buildings_and_scales_without_caps() {
     ));
     app.update();
 
-    // Run 14 minutes of simulated game time (8400 steps @ 0.1s; accounts for Hub-only Worker & 0-LightAmmo bootstrap)
-    for _ in 0..8400 {
+    // Run ~16.7 minutes of simulated game time (10000 steps @ 0.1s; accounts for WaterPump/Pipe/PowerPole/Wood & 0-LightAmmo bootstrap)
+    for _ in 0..10000 {
         app.update();
     }
 
@@ -1039,7 +1039,28 @@ fn enemy_ai_specializes_buildings_and_scales_without_caps() {
     );
     assert!(
         red_lights >= 20,
-        "Red AI should sustain strong LightCombat production without deadlocking (got {red_lights})"
+        "Red AI should sustain strong LightCombat production without deadlocking (got {red_lights}); factories: {:?}",
+        world
+            .query::<(
+                &Faction,
+                &Building,
+                &sim::types::PowerStatus,
+                &Inventory,
+                Option<&sim::types::FactoryState>,
+                Option<&sim::types::ProductionPaused>,
+            )>()
+            .iter(world)
+            .filter(|(f, b, _, _, _, _)| **f == Faction::Red && b.kind == BuildingKind::Factory)
+            .map(|(_, _, ps, inv, fs, pp)| format!(
+                "eff={:.2} met={:.0} bat={:.0} paused={:?} sel={:?} prog={:.1}",
+                ps.efficiency,
+                inv.amount(ResourceKind::Metal),
+                inv.amount(ResourceKind::BatteryPack),
+                pp.map(|p| p.0),
+                fs.and_then(|s| s.selected),
+                fs.map(|s| s.progress).unwrap_or(0.0),
+            ))
+            .collect::<Vec<_>>()
     );
 }
 

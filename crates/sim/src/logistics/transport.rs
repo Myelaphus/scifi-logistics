@@ -364,6 +364,7 @@ pub(crate) fn find_best_delivery_dest(
                     && not_excluded(b.entity)
                     && b.kind == BuildingKind::Factory
                     && b.needs_battery_packs > 0.0
+                    && b.amount(res) < (b.needs_battery_packs * 6.0).max(6.0)
                     && b.free_space_for(res) >= 0.5
             })
             .min_by(|a, b| {
@@ -1248,6 +1249,7 @@ fn unload_recycling_outputs(
                         && !b.has_demo
                         && b.kind == BuildingKind::Factory
                         && b.needs_battery_packs > 0.0
+                        && b.amount(res) < (b.needs_battery_packs * 6.0).max(6.0)
                         && b.free_space_for(res) >= 1.0
                 })
                 .min_by(|a, b| {

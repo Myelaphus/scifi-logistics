@@ -286,7 +286,7 @@ pub fn pick_worker_job(
                 if u.kind == DroneKind::Transport && u.is_rail_snapped {
                     u.power_frac < 0.55
                 } else {
-                    u.power_frac <= 0.01 || u.power_frac < 0.35
+                    (u.power_frac <= 0.01 || u.power_frac < 0.35) && pos.distance(u.pos) <= 2200.0
                 }
             })
             .min_by(|a, b| {
@@ -1138,8 +1138,13 @@ pub fn pick_harvester_job(
         }
 
         // First pass: prefer resource types that actually have an accepting dropoff building
+        // within practical hauling range (so unassigned Harvesters/Workers don't trek across the
+        // map to distant scouted Ore/Scrap patches and die of battery exhaustion).
+        let dropoff_pos =
+            |ent: Entity| -> Option<Vec2> { bldgs.iter().find(|b| b.entity == ent).map(|b| b.pos) };
         if let Some(s) = nearest_scrap
-            && scrap_dropoff.is_some()
+            && let Some(sd) = scrap_dropoff
+            && dropoff_pos(sd).is_none_or(|dp| dp.distance(s.pos) <= 1800.0)
         {
             if carrying_ore > 0.1
                 && let Some(d) = ore_dropoff
@@ -1154,7 +1159,8 @@ pub fn pick_harvester_job(
             return Some(WorkerBehavior::HarvestingScrap(s.entity));
         }
         if let Some(o) = nearest_ore
-            && ore_dropoff.is_some()
+            && let Some(od) = ore_dropoff
+            && dropoff_pos(od).is_none_or(|dp| dp.distance(o.pos) <= 1500.0)
         {
             if carrying_scrap > 0.1
                 && let Some(d) = scrap_dropoff
@@ -1169,7 +1175,8 @@ pub fn pick_harvester_job(
             return Some(WorkerBehavior::Mining(o.entity));
         }
         if let Some(f) = nearest_forest
-            && wood_dropoff.is_some()
+            && let Some(wd) = wood_dropoff
+            && dropoff_pos(wd).is_none_or(|dp| dp.distance(f.pos) <= 1800.0)
         {
             if carrying_scrap > 0.1
                 && let Some(d) = scrap_dropoff

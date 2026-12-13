@@ -699,7 +699,8 @@ fn update_territory_and_frontline(
     }
 
     // Resolve cell ownership persistently: once claimed, territory never reverts to unclaimed
-    // and only changes if captured by enemy exertion.
+    // and only changes if captured by enemy exertion. Territory beyond the initial Hub circle
+    // is captured exclusively by Light Combat drone exertion (never synthetically from formation radii).
     for idx in 0..(cols * rows) {
         let b = territory.blue_exertion[idx];
         let r = territory.red_exertion[idx];
@@ -707,53 +708,6 @@ fn update_territory_and_frontline(
             territory.owners[idx] = Some(Faction::Blue);
         } else if r > b + 0.08 && r > 0.18 {
             territory.owners[idx] = Some(Faction::Red);
-        }
-    }
-
-    // Keep each faction's interior between Hub and active perimeter contiguous (fills any
-    // unclaimed `None` cells behind advancing drones, without overriding enemy-owned cells).
-    for faction in [Faction::Blue, Faction::Red] {
-        let front = territory.front(faction).clone();
-        let Some(hub) = front.hub_pos else {
-            continue;
-        };
-        if front.sectors.is_empty() || front.formation == PerimeterFormation::Line {
-            continue;
-        }
-        let sector_step = std::f32::consts::TAU / front.sectors.len() as f32;
-        for cy in 0..rows {
-            let wy = (cy as f32 + 0.5) * cell - hh;
-            for cx in 0..cols {
-                let idx = cy * cols + cx;
-                if territory.owners[idx].is_some() {
-                    continue;
-                }
-                let wx = (cx as f32 + 0.5) * cell - hw;
-                let delta = Vec2::new(wx - hub.x, wy - hub.y);
-                let dist = delta.length();
-                let mut angle = delta.y.atan2(delta.x);
-                if angle < 0.0 {
-                    angle += std::f32::consts::TAU;
-                }
-                let f_idx = angle / sector_step;
-                let s0 = (f_idx.floor() as usize) % front.sectors.len();
-                let s1 = (s0 + 1) % front.sectors.len();
-                let t = f_idx.fract();
-                let interp_r = front.sectors[s0].radius * (1.0 - t) + front.sectors[s1].radius * t;
-                let interp_max_r = front.sectors[s0].max_map_radius * (1.0 - t)
-                    + front.sectors[s1].max_map_radius * t;
-                // When a sector has reached the map wall (which is inset by 45 units from the outer
-                // edge), extend the contiguous fill all the way to the map border so edge cells
-                // never stay unclaimed as 1-cell dimples.
-                let fill_r = if interp_r >= interp_max_r - 12.0 {
-                    interp_r + 72.0
-                } else {
-                    interp_r
-                };
-                if dist <= fill_r {
-                    territory.owners[idx] = Some(faction);
-                }
-            }
         }
     }
 
@@ -814,9 +768,17 @@ fn update_territory_and_frontline(
             .filter(|&&p| dist_to_polyline(p, &arc_pts, arc_closed) <= 165.0)
             .count();
         let occupancy_ratio = occupied_on_perimeter as f32 / capacity;
+        let army_on_perimeter_ratio =
+            occupied_on_perimeter as f32 / my_armed_lights.len().max(1) as f32;
         let surplus = occupied_on_perimeter as f32 - capacity;
         let stance = front.stance;
         let fwd = front.normalized_front_dir();
+        // Frontline is ready for SlowAdvance when armed units are actually manning the perimeter
+        // (either enough to cover >= 35% of perimeter length OR at least half of all armed
+        // Light Combat drones have arrived on the perimeter, so small/medium Arc & Circle armies
+        // advance smoothly without stalling while depleted fronts still wait for reinforcements).
+        let slow_advance_ready = occupied_on_perimeter >= 1
+            && (occupancy_ratio >= 0.35 || army_on_perimeter_ratio >= 0.50);
 
         // First pass: evaluate pressure, contact, and (in SlowAdvance) coordinated emergency retreat
         let mut retreat_triggers: Vec<usize> = Vec::new();
@@ -934,37 +896,38 @@ fn update_territory_and_frontline(
                 continue;
             }
 
-            // SlowAdvance: cautious advance, halting locally at equal/greater enemy contact
+            // SlowAdvance: cautious advance matching Line formation's pace, halting locally at
+            // equal/greater enemy contact and waiting if the frontline is depleted.
             if local_enemies > 0 && local_friends <= local_enemies {
                 continue;
             }
 
             if surplus > 0.0 && local_friends >= 1 {
-                let speed_scale = (surplus / 6.0).clamp(0.45, 2.2) * toward_enemy_bonus;
+                let speed_scale = (surplus / 6.0).clamp(0.95, 1.55) * toward_enemy_bonus;
                 let probe = clamp_to_map(p + dir * 110.0, &cfg, 20.0);
                 let salient_mult =
                     if owner_lookup(probe) == Some(faction.enemy()) && local_enemies == 0 {
-                        1.55
+                        1.35
                     } else {
                         1.0
                     };
                 s.radius = (s.radius
                     + cfg.territory.perimeter_expand_rate * speed_scale * salient_mult * step_dt)
                     .min(s.max_map_radius);
-            } else if occupancy_ratio >= 0.70
-                && local_friends >= 3
-                && local_enemies == 0
-                && s.contested
-            {
-                s.radius = (s.radius + cfg.territory.perimeter_expand_rate * 0.85 * step_dt)
-                    .min(s.max_map_radius);
-            } else if occupancy_ratio >= 0.35
-                && local_friends >= 1
-                && local_enemies == 0
-                && dir.dot(fwd) > 0.15
-            {
-                s.radius = (s.radius + cfg.territory.perimeter_expand_rate * 0.65 * step_dt)
-                    .min(s.max_map_radius);
+            } else if slow_advance_ready {
+                let can_push_sector = if local_enemies > 0 {
+                    local_friends > local_enemies
+                } else if s.contested {
+                    local_friends >= 1
+                } else {
+                    true
+                };
+                if can_push_sector {
+                    let bonus = toward_enemy_bonus.clamp(0.75, 1.15);
+                    s.radius = (s.radius
+                        + cfg.territory.perimeter_expand_rate * 0.95 * bonus * step_dt)
+                        .min(s.max_map_radius);
+                }
             }
         }
 
@@ -1924,11 +1887,28 @@ mod tests {
         );
 
         // Simulate Blue's connected advance reaching up to Red's Hub before capturing `probe`
+        // (represents territory physically captured by Blue drones marching east from Blue's Hub)
         {
             let mut ts = app.world_mut().resource_mut::<TerritoryState>();
-            let reach = (probe.x - blue_hub.x).abs();
-            for s in &mut ts.blue_front.sectors {
-                s.radius = reach.min(s.max_map_radius);
+            let cols = ts.cols;
+            let rows = ts.rows;
+            let cell = ts.cell_size;
+            let hw = ts.map_width * 0.5;
+            let hh = ts.map_height * 0.5;
+            for cy in 0..rows {
+                let wy = (cy as f32 + 0.5) * cell - hh;
+                if wy.abs() > 160.0 {
+                    continue;
+                }
+                for cx in 0..cols {
+                    let wx = (cx as f32 + 0.5) * cell - hw;
+                    if wx >= blue_hub.x && wx <= probe.x {
+                        let idx = cy * cols + cx;
+                        if ts.owners[idx].is_none() {
+                            ts.owners[idx] = Some(Faction::Blue);
+                        }
+                    }
+                }
             }
         }
 
@@ -2554,6 +2534,175 @@ mod tests {
             "Retreat stance should pull perimeter back ({:.1} -> {:.1})",
             r_after_rapid,
             r_after_retreat
+        );
+    }
+
+    #[test]
+    fn slow_advance_works_on_arc_formation_with_small_army_and_after_expansion() {
+        let cfg = GameConfig::load_from_disk();
+        let mut app = make_territory_test_app();
+        let blue_hub = Vec2::new(-cfg.map.start_x_offset, 0.0);
+        let red_hub = Vec2::new(cfg.map.start_x_offset, 0.0);
+        spawn_deployed_hub(&mut app, Faction::Blue, blue_hub, &cfg);
+        spawn_deployed_hub(&mut app, Faction::Red, red_hub, &cfg);
+        app.update();
+
+        // Spawn only 3 armed Light Combat drones on the default Arc formation (far below 35% of
+        // initial arc capacity ~17.5 drones) — SlowAdvance must still advance steadily!
+        let mut drones = Vec::new();
+        for i in 0..3 {
+            let y = -120.0 + i as f32 * 120.0;
+            drones.push(spawn_ready_light_drone(
+                &mut app,
+                Faction::Blue,
+                Vec2::new(blue_hub.x + cfg.territory.hub_initial_radius, y),
+                &cfg,
+            ));
+        }
+
+        {
+            let mut ts = app.world_mut().resource_mut::<TerritoryState>();
+            assert_eq!(ts.blue_front.formation, PerimeterFormation::Arc);
+            ts.blue_front.stance = MovementStance::SlowAdvance;
+        }
+
+        let r0_start = app.world().resource::<TerritoryState>().blue_front.sectors[0].radius;
+        for _ in 0..20 {
+            app.update();
+            let targets: Vec<(Entity, Option<Vec2>)> = drones
+                .iter()
+                .map(|&e| (e, app.world().get::<CombatUnit>(e).unwrap().move_target))
+                .collect();
+            for (e, tgt) in targets {
+                if let Some(t) = tgt {
+                    app.world_mut().get_mut::<Transform>(e).unwrap().translation = t.extend(2.0);
+                }
+            }
+        }
+        let r0_mid = app.world().resource::<TerritoryState>().blue_front.sectors[0].radius;
+        assert!(
+            r0_mid > r0_start + 70.0,
+            "Small 3-drone Arc should visibly advance in SlowAdvance ({:.1} -> {:.1})",
+            r0_start,
+            r0_mid
+        );
+
+        // Even after expanding to r = 900 (where 3 drones is < 6% of arc capacity), SlowAdvance
+        // must keep advancing smoothly rather than stalling mid-map.
+        {
+            let mut ts = app.world_mut().resource_mut::<TerritoryState>();
+            for s in &mut ts.blue_front.sectors {
+                s.radius = 900.0_f32.min(s.max_map_radius);
+            }
+        }
+        for (i, &e) in drones.iter().enumerate() {
+            let angle = -0.5 + i as f32 * 0.5;
+            let p = blue_hub + Vec2::from_angle(angle) * 900.0;
+            app.world_mut().get_mut::<Transform>(e).unwrap().translation = p.extend(2.0);
+        }
+        for _ in 0..20 {
+            app.update();
+            let targets: Vec<(Entity, Option<Vec2>)> = drones
+                .iter()
+                .map(|&e| (e, app.world().get::<CombatUnit>(e).unwrap().move_target))
+                .collect();
+            for (e, tgt) in targets {
+                if let Some(t) = tgt {
+                    app.world_mut().get_mut::<Transform>(e).unwrap().translation = t.extend(2.0);
+                }
+            }
+        }
+        let r0_far = app.world().resource::<TerritoryState>().blue_front.sectors[0].radius;
+        assert!(
+            r0_far > 900.0 + 70.0,
+            "Expanded Arc should keep advancing in SlowAdvance without stalling (900.0 -> {:.1})",
+            r0_far
+        );
+    }
+
+    #[test]
+    fn switching_from_line_to_arc_never_claims_territory_without_drone_capture() {
+        let cfg = GameConfig::load_from_disk();
+        let mut app = make_territory_test_app();
+        let blue_hub = Vec2::new(-cfg.map.start_x_offset, 0.0);
+        let red_hub = Vec2::new(cfg.map.start_x_offset, 0.0);
+        spawn_deployed_hub(&mut app, Faction::Blue, blue_hub, &cfg);
+        spawn_deployed_hub(&mut app, Faction::Red, red_hub, &cfg);
+        app.update();
+
+        // Advance Blue in Line formation straight east to depth = 1600 with drones only along y=0
+        {
+            let mut ts = app.world_mut().resource_mut::<TerritoryState>();
+            ts.blue_front.set_formation(PerimeterFormation::Line, &cfg);
+            ts.blue_front.stance = MovementStance::Hold;
+            ts.blue_front.line_depth = 1600.0;
+            ts.blue_front.line_initialized = true;
+        }
+        spawn_ready_light_drone(
+            &mut app,
+            Faction::Blue,
+            Vec2::new(blue_hub.x + 1600.0, 0.0),
+            &cfg,
+        );
+        app.update();
+
+        let blue_cells_before: usize = app
+            .world()
+            .resource::<TerritoryState>()
+            .owners
+            .iter()
+            .filter(|&&o| o == Some(Faction::Blue))
+            .count();
+
+        // Flank point well north of the narrow Line corridor (inside r=1600 arc, untouched by drones)
+        let untouched_flank = Vec2::new(blue_hub.x + 700.0, 900.0);
+        assert_eq!(
+            app.world()
+                .resource::<TerritoryState>()
+                .owner_at(untouched_flank),
+            None
+        );
+
+        // Switch Line -> Arc (and later -> Circle) WITHOUT moving the drone!
+        app.world_mut()
+            .resource_mut::<TerritoryState>()
+            .blue_front
+            .set_formation(PerimeterFormation::Arc, &cfg);
+        for _ in 0..5 {
+            app.update();
+        }
+        assert_eq!(
+            app.world()
+                .resource::<TerritoryState>()
+                .owner_at(untouched_flank),
+            None,
+            "Switching from Line to Arc must NEVER paint territory where no drone moved!"
+        );
+        let blue_cells_after_arc: usize = app
+            .world()
+            .resource::<TerritoryState>()
+            .owners
+            .iter()
+            .filter(|&&o| o == Some(Faction::Blue))
+            .count();
+        assert_eq!(
+            blue_cells_after_arc, blue_cells_before,
+            "Switching Line -> Arc without drone movement must not increase owned territory cells"
+        );
+
+        app.world_mut()
+            .resource_mut::<TerritoryState>()
+            .blue_front
+            .set_formation(PerimeterFormation::Circle, &cfg);
+        for _ in 0..5 {
+            app.update();
+        }
+        assert_eq!(
+            app.world()
+                .resource::<TerritoryState>()
+                .owner_at(untouched_flank),
+            None,
+            "Switching to Circle must also never claim territory without drone capture!"
         );
     }
 }
