@@ -69,6 +69,7 @@ fn mk_bldg(
         needs_armor_plates: 0.0,
         needs_battery_packs: 0.0,
         needs_lead: 0.0,
+        needs_gunpowder: 0.0,
         needs_sulfuric_acid: 0.0,
         needs_diesel: 0.0,
         fluid: None,
@@ -81,6 +82,10 @@ fn mk_bldg(
         refinery_crude_cap: 0.0,
         refinery_crude_piped: false,
         refinery_crude_network_id: 0,
+        chem_fluid_in: [0.0; FluidKind::COUNT],
+        chem_fluid_in_cap: 0.0,
+        chem_fluid_piped: [false; FluidKind::COUNT],
+        chem_fluid_nets: [0; FluidKind::COUNT],
         parking_free: false,
         parking_allowed: None,
     }

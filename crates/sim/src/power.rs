@@ -638,6 +638,7 @@ mod tests {
                     current_output: cfg.buildings.power_plant.power_output,
                     water_flow: cfg.buildings.power_plant.water_consumption_rate,
                     fuel_flow: cfg.buildings.power_plant.fuel_consumption_rate,
+                    ..Default::default()
                 });
             }
             cmd.id()

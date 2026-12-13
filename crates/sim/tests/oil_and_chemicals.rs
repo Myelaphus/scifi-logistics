@@ -442,7 +442,7 @@ fn chemical_plant_produces_sulfuric_acid_from_water_and_sulfur_into_storage_tank
             .get::<ChemicalPlantState>()
             .unwrap();
         assert!(
-            st.water_connected,
+            st.input_pipes_connected[FluidKind::Water.index()],
             "ChemicalPlant should receive Water via pipe"
         );
         assert!(
@@ -1010,5 +1010,436 @@ fn hub_no_power_fueling_station_pipes_and_tanker_factory_diesel_chain() {
             .any(|&(f, _)| f <= cfg.drones.heavy_combat.diesel_cost + 0.1 && f > 1.0),
         "Constructed HeavyCombat must spawn with construction Diesel ({:.1}) as initial Fuel, got {built_heavies:?}",
         cfg.drones.heavy_combat.diesel_cost
+    );
+}
+
+#[test]
+fn power_plant_brine_and_full_chemical_gunpowder_to_light_ammo_chain() {
+    let mut app = common::build_sim_app();
+    app.update();
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let g = cfg.map.build_grid_size;
+
+    common::clear_procedural_terrain_near(&mut app, Vec2::new(12.0 * g, 12.0 * g), 1200.0);
+
+    // 1. PowerPlant powered by Wood + WaterPump via north side, with SEPARATE Brine pipe on south side -> Brine StorageTank!
+    // PowerPlant 2x2 centered at (6*g, 10*g) covers cells (5..=6, 9..=10)
+    let pp_e = common::spawn_supplied_power_grid(
+        &mut app,
+        Faction::Blue,
+        Vec2::new(6.0 * g, 10.0 * g),
+        &[
+            build_grid_to_world(10, 8, &cfg),
+            build_grid_to_world(12, 6, &cfg),
+            build_grid_to_world(14, 2, &cfg),
+            build_grid_to_world(15, 7, &cfg),
+            build_grid_to_world(18, 8, &cfg),
+        ],
+    );
+    // Brine pipe south of PowerPlant: (5, 8) -> (5, 7) -> Brine StorageTank covering (5..=6, 5..=6) at (6*g, 6*g)
+    // Pipe from Brine StorageTank east: (7, 5) -> (8, 5) -> ChemicalPlant #1 (SodiumHydroxide, 3x2) at build_grid_to_world(10, 5) covering (9..=11, 5..=6)
+    let (brine_tank_e, chem_naoh_e) = {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (5, 8));
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (5, 7));
+        let bt = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::StorageTank,
+            Vec2::new(6.0 * g, 6.0 * g),
+        );
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (7, 5));
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (8, 5));
+        let cp = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::ChemicalPlant,
+            Vec2::new(10.5 * g, 6.0 * g),
+        );
+        (bt, cp)
+    };
+    app.world_mut().flush();
+    {
+        let mut em = app.world_mut().entity_mut(chem_naoh_e);
+        let mut cs = em.get_mut::<ChemicalPlantState>().unwrap();
+        cs.selected = Some(ChemicalRecipe::SodiumHydroxide);
+        cs.active = Some(ChemicalRecipe::SodiumHydroxide);
+        cs.switch_timer = 0.0;
+    }
+
+    // Step 20s (400 ticks): 13.3s to accumulate 10 Brine at 0.75/s + 2.5s batch time -> SodiumHydroxide produced!
+    step(&mut app, 400);
+
+    let pp_st = app.world().entity(pp_e).get::<PowerPlantState>().unwrap();
+    assert!(
+        pp_st.generating && pp_st.brine_pipe_connected,
+        "PowerPlant must stay generating while pumping Brine out via separate pipe (gen={}, brine_pipe={})",
+        pp_st.generating,
+        pp_st.brine_pipe_connected
+    );
+    let brine_in_tank = app
+        .world()
+        .entity(brine_tank_e)
+        .get::<FluidStorage>()
+        .unwrap()
+        .amount_of(FluidKind::Brine);
+    let naoh_produced = app
+        .world()
+        .entity(chem_naoh_e)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::SodiumHydroxide);
+    assert!(
+        naoh_produced >= 4.0,
+        "ChemicalPlant should produce SodiumHydroxide from PowerPlant Brine via pipes (naoh={naoh_produced:.1}, brine_tank={brine_in_tank:.1})"
+    );
+
+    // 2. ChemicalPlant #2 (WoodPulp): Wood + SodiumHydroxide -> WoodPulp
+    // 3. ChemicalPlant #3 (Ammonia): Water (pipe) + SulfuricAcid (pipe) -> Ammonia (pipe -> StorageTank)
+    // 4. ChemicalPlant #4 (NitricAcid): Ammonia (pipe) + Water (pipe) -> NitricAcid (pipe -> StorageTank)
+    // 5. ChemicalPlant #5 (SingleBaseGunpowder): WoodPulp + NitricAcid (pipe) + SulfuricAcid (pipe) -> SingleBaseGunpowder
+    // 6. Factory (LightAmmo): requires Metal + SingleBaseGunpowder!
+    let mut wb = app.world().resource::<WaterBodies>().clone();
+    let (
+        chem_pulp_e,
+        chem_amm_e,
+        amm_tank_e,
+        chem_nitric_e,
+        nitric_tank_e,
+        chem_gp_e,
+        fac_ammo_e,
+        acid_tank_e,
+        water_tank_e,
+    ) = {
+        let mut commands = app.world_mut().commands();
+        // WoodPulp plant (3x2) at (14.5*g, 10*g)
+        let cp_pulp = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::ChemicalPlant,
+            Vec2::new(14.5 * g, 10.0 * g),
+        );
+        // Dedicated Water lake + WaterPump feeding Water StorageTank at (14*g, 14*g)
+        let body_id = spawn_water_body(&mut commands, &cfg, &mut wb, &[(13, 17)], 50_000.0);
+        spawn_completed_water_pump(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            WaterPumpState::new((13, 16), (13, 17), body_id),
+        );
+        let wt = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::StorageTank,
+            Vec2::new(14.0 * g, 14.0 * g),
+        );
+        // SulfuricAcid StorageTank at (10*g, 14*g) (cells 9..=10, 13..=14)
+        let at = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::StorageTank,
+            Vec2::new(10.0 * g, 14.0 * g),
+        );
+        // Ammonia plant (3x2) at (12.5*g, 12*g)? Wait: let's space them cleanly on separate non-overlapping cells:
+        // Ammonia plant at (12.5*g, 4*g) covers x in [11..=13], y in [3..=4]
+        let cp_amm = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::ChemicalPlant,
+            Vec2::new(12.5 * g, 4.0 * g),
+        );
+        // Ammonia output pipe east: (14, 4) -> Ammonia StorageTank at (16*g, 4*g) covering (15..=16, 3..=4)
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (14, 4));
+        let ammt = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::StorageTank,
+            Vec2::new(16.0 * g, 4.0 * g),
+        );
+        // NitricAcid plant (3x2) at (18.5*g, 6*g) covering (17..=19, 5..=6)
+        let cp_nit = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::ChemicalPlant,
+            Vec2::new(18.5 * g, 6.0 * g),
+        );
+        // Pipe from Ammonia StorageTank (16, 4) -> (16, 5) -> NitricAcid plant (17, 5)
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (16, 5));
+        // NitricAcid output pipe east: (20, 6) -> NitricAcid StorageTank at (22*g, 6*g) covering (21..=22, 5..=6)
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (20, 6));
+        let nitt = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::StorageTank,
+            Vec2::new(22.0 * g, 6.0 * g),
+        );
+        // Gunpowder plant (3x2) at (16.5*g, 10*g) covering (15..=17, 9..=10) - wait pulp is at 14.5! Put GP at (18.5*g, 10*g) covering (17..=19, 9..=10)
+        let cp_gp = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::ChemicalPlant,
+            Vec2::new(18.5 * g, 10.0 * g),
+        );
+        // Factory (3x2) at (14.5*g, 1*g) covering (13..=15, 0..=1)
+        let fac = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Factory,
+            Vec2::new(14.5 * g, 1.0 * g),
+        );
+        (cp_pulp, cp_amm, ammt, cp_nit, nitt, cp_gp, fac, at, wt)
+    };
+    *app.world_mut().resource_mut::<WaterBodies>() = wb;
+    app.world_mut().flush();
+
+    // Seed storage tanks & recipes directly to test every recipe cleanly without waiting on long cross-map walks
+    app.world_mut()
+        .entity_mut(acid_tank_e)
+        .get_mut::<FluidStorage>()
+        .unwrap()
+        .add(FluidKind::SulfuricAcid, 200.0);
+    app.world_mut()
+        .entity_mut(water_tank_e)
+        .get_mut::<FluidStorage>()
+        .unwrap()
+        .add(FluidKind::Water, 200.0);
+    // Configure WoodPulp plant with Wood + SodiumHydroxide produced above
+    {
+        let mut em = app.world_mut().entity_mut(chem_pulp_e);
+        let mut cs = em.get_mut::<ChemicalPlantState>().unwrap();
+        cs.selected = Some(ChemicalRecipe::WoodPulp);
+        cs.active = Some(ChemicalRecipe::WoodPulp);
+        cs.switch_timer = 0.0;
+        let mut inv = em.get_mut::<Inventory>().unwrap();
+        inv.add_unfiltered(ResourceKind::Wood, 20.0);
+        inv.add_unfiltered(ResourceKind::SodiumHydroxide, naoh_produced);
+    }
+    // Configure Ammonia plant with Water + SulfuricAcid inputs
+    {
+        let mut em = app.world_mut().entity_mut(chem_amm_e);
+        let mut cs = em.get_mut::<ChemicalPlantState>().unwrap();
+        cs.selected = Some(ChemicalRecipe::Ammonia);
+        cs.active = Some(ChemicalRecipe::Ammonia);
+        cs.switch_timer = 0.0;
+        cs.add_fluid_in(FluidKind::Water, 40.0);
+        cs.add_fluid_in(FluidKind::SulfuricAcid, 40.0);
+    }
+    // Configure NitricAcid plant (gets Ammonia via pipe from Ammonia StorageTank + Water)
+    {
+        let mut em = app.world_mut().entity_mut(chem_nitric_e);
+        let mut cs = em.get_mut::<ChemicalPlantState>().unwrap();
+        cs.selected = Some(ChemicalRecipe::NitricAcid);
+        cs.active = Some(ChemicalRecipe::NitricAcid);
+        cs.switch_timer = 0.0;
+        cs.add_fluid_in(FluidKind::Water, 40.0);
+    }
+    // Configure LightAmmo Factory with ONLY Metal first -> must produce 0 LightAmmo without Single-Base Gunpowder!
+    {
+        let mut em = app.world_mut().entity_mut(fac_ammo_e);
+        let mut fs = em.get_mut::<FactoryState>().unwrap();
+        fs.selected = Some(FactoryRecipe::Ammo(ResourceKind::LightAmmo));
+        fs.active = Some(FactoryRecipe::Ammo(ResourceKind::LightAmmo));
+        fs.switch_timer = 0.0;
+        em.get_mut::<Inventory>()
+            .unwrap()
+            .add_unfiltered(ResourceKind::Metal, 50.0);
+    }
+
+    step(&mut app, 220); // 11s
+
+    let pulp_made = app
+        .world()
+        .entity(chem_pulp_e)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::WoodPulp);
+    let amm_in_tank = app
+        .world()
+        .entity(amm_tank_e)
+        .get::<FluidStorage>()
+        .unwrap()
+        .amount_of(FluidKind::Ammonia);
+    let nitric_in_tank = app
+        .world()
+        .entity(nitric_tank_e)
+        .get::<FluidStorage>()
+        .unwrap()
+        .amount_of(FluidKind::NitricAcid);
+    let ammo_without_gp = app
+        .world()
+        .entity(fac_ammo_e)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::LightAmmo);
+
+    assert!(
+        pulp_made >= 4.0,
+        "ChemicalPlant should produce WoodPulp from Wood + SodiumHydroxide (got {pulp_made:.1})"
+    );
+    assert!(
+        amm_in_tank > 0.0 || nitric_in_tank > 0.0,
+        "ChemicalPlant should produce Ammonia into StorageTank (amm={amm_in_tank:.1}, nitric={nitric_in_tank:.1})"
+    );
+    assert!(
+        nitric_in_tank >= 8.0,
+        "ChemicalPlant should produce NitricAcid from piped Ammonia + Water into StorageTank (got {nitric_in_tank:.1})"
+    );
+    assert!(
+        ammo_without_gp < 0.01,
+        "Factory must NOT produce LightAmmo with Metal alone (without Single-Base Gunpowder), got {ammo_without_gp:.1}"
+    );
+
+    // Feed WoodPulp + NitricAcid + SulfuricAcid into Gunpowder ChemicalPlant -> produces SingleBaseGunpowder
+    {
+        let mut em = app.world_mut().entity_mut(chem_gp_e);
+        let mut cs = em.get_mut::<ChemicalPlantState>().unwrap();
+        cs.selected = Some(ChemicalRecipe::SingleBaseGunpowder);
+        cs.active = Some(ChemicalRecipe::SingleBaseGunpowder);
+        cs.switch_timer = 0.0;
+        cs.add_fluid_in(FluidKind::NitricAcid, nitric_in_tank.min(30.0));
+        cs.add_fluid_in(FluidKind::SulfuricAcid, 30.0);
+        em.get_mut::<Inventory>()
+            .unwrap()
+            .add_unfiltered(ResourceKind::WoodPulp, pulp_made);
+    }
+    step(&mut app, 100); // 5s
+
+    let gp_made = app
+        .world()
+        .entity(chem_gp_e)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::SingleBaseGunpowder);
+    assert!(
+        gp_made >= 4.0,
+        "ChemicalPlant should produce SingleBaseGunpowder from WoodPulp + NitricAcid + SulfuricAcid (got {gp_made:.1})"
+    );
+
+    // Supply SingleBaseGunpowder to Factory -> produces LightAmmo consuming both Metal and Gunpowder!
+    app.world_mut()
+        .entity_mut(fac_ammo_e)
+        .get_mut::<Inventory>()
+        .unwrap()
+        .add_unfiltered(ResourceKind::SingleBaseGunpowder, gp_made);
+    step(&mut app, 80); // 4s
+
+    let ammo_with_gp = app
+        .world()
+        .entity(fac_ammo_e)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::LightAmmo);
+    let metal_left = app
+        .world()
+        .entity(fac_ammo_e)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::Metal);
+    let gp_left = app
+        .world()
+        .entity(fac_ammo_e)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::SingleBaseGunpowder);
+    assert!(
+        ammo_with_gp >= cfg.buildings.factory.ammo_per_batch - 0.1,
+        "Factory should produce LightAmmo once Metal + Single-Base Gunpowder are supplied (got {ammo_with_gp:.1})"
+    );
+    assert!(
+        metal_left < 49.0 && gp_left < gp_made - 0.5,
+        "Producing LightAmmo must consume both Metal ({metal_left:.1}) and Single-Base Gunpowder ({gp_left:.1}/{gp_made:.1})"
+    );
+}
+
+#[test]
+fn chemical_plant_recipe_switch_requires_long_retooling_period() {
+    let mut app = common::build_sim_app();
+    app.update();
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let g = cfg.map.build_grid_size;
+
+    common::clear_procedural_terrain_near(&mut app, Vec2::new(-8.0 * g, 8.0 * g), 500.0);
+    common::spawn_supplied_power_grid(
+        &mut app,
+        Faction::Blue,
+        Vec2::new(-10.0 * g, 8.0 * g),
+        &[build_grid_to_world(-8, 8, &cfg)],
+    );
+    let chem_e = {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::ChemicalPlant,
+            Vec2::new(-6.5 * g, 8.0 * g),
+        )
+    };
+    app.world_mut().flush();
+
+    // Load Wood + SodiumHydroxide and switch recipe from default SulfuricAcid -> WoodPulp
+    {
+        let mut em = app.world_mut().entity_mut(chem_e);
+        em.get_mut::<ChemicalPlantState>().unwrap().selected = Some(ChemicalRecipe::WoodPulp);
+        let mut inv = em.get_mut::<Inventory>().unwrap();
+        inv.add_unfiltered(ResourceKind::Wood, 20.0);
+        inv.add_unfiltered(ResourceKind::SodiumHydroxide, 20.0);
+    }
+
+    // After 10s (200 ticks), must STILL be retooling (switch_downtime = 25s) and have 0 WoodPulp!
+    step(&mut app, 200);
+    {
+        let st = app
+            .world()
+            .entity(chem_e)
+            .get::<ChemicalPlantState>()
+            .unwrap();
+        let pulp = app
+            .world()
+            .entity(chem_e)
+            .get::<Inventory>()
+            .unwrap()
+            .amount(ResourceKind::WoodPulp);
+        assert!(
+            st.switch_timer > 5.0 && st.active == Some(ChemicalRecipe::SulfuricAcid),
+            "ChemicalPlant should still be in long retooling after 10s (timer={:.1}, active={:?})",
+            st.switch_timer,
+            st.active
+        );
+        assert!(
+            pulp < 0.01,
+            "ChemicalPlant must not produce WoodPulp while retooling (got {pulp:.1})"
+        );
+    }
+
+    // Step another 22s (440 ticks -> total 32s > 25s retool + 2.5s batch) -> retooling completes & WoodPulp is produced!
+    step(&mut app, 440);
+    let st = app
+        .world()
+        .entity(chem_e)
+        .get::<ChemicalPlantState>()
+        .unwrap();
+    let pulp = app
+        .world()
+        .entity(chem_e)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::WoodPulp);
+    assert_eq!(st.active, Some(ChemicalRecipe::WoodPulp));
+    assert!(st.switch_timer <= 0.001);
+    assert!(
+        pulp >= 4.0,
+        "ChemicalPlant should produce WoodPulp once long retooling completes (got {pulp:.1})"
     );
 }

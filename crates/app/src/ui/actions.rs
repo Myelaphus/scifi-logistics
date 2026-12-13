@@ -303,7 +303,12 @@ pub(crate) fn process_pending_ui_actions(
                     && chem.selected != opt
                 {
                     chem.selected = opt;
-                    chem.progress = 0.0;
+                    if opt.is_none() {
+                        chem.active = None;
+                        chem.switching_to = None;
+                        chem.switch_timer = 0.0;
+                        chem.progress = 0.0;
+                    }
                 }
             }
             UiAction::SetFluidFilter(opt) => {

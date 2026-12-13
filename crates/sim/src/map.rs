@@ -1387,7 +1387,11 @@ pub fn spawn_completed_building_with_rotation(
             stats.output_capacity,
         ),
         BuildingKind::Factory => Inventory::new_multi_input_producer(
-            &[ResourceKind::Metal, ResourceKind::Lead],
+            &[
+                ResourceKind::Metal,
+                ResourceKind::Lead,
+                ResourceKind::SingleBaseGunpowder,
+            ],
             stats.input_capacity,
             stats.output_capacity,
         ),
@@ -1401,11 +1405,11 @@ pub fn spawn_completed_building_with_rotation(
             or_inv.set_domain_slice(&[ResourceKind::Sulfur]);
             or_inv
         }
-        BuildingKind::ChemicalPlant => {
-            let mut cp_inv = Inventory::new(stats.input_capacity.max(stats.storage_capacity));
-            cp_inv.set_domain_slice(&[ResourceKind::Sulfur]);
-            cp_inv
-        }
+        BuildingKind::ChemicalPlant => Inventory::new_multi_input_producer(
+            &[ResourceKind::Sulfur],
+            stats.input_capacity.max(60.0),
+            stats.output_capacity.max(60.0),
+        ),
         _ => Inventory::new(stats.storage_capacity),
     };
     if kind == BuildingKind::AmmoDepot {
@@ -1454,7 +1458,13 @@ pub fn spawn_completed_building_with_rotation(
             ));
         }
         BuildingKind::PowerPlant => {
-            cmd.insert((PowerPlantState::default(), ProductionPaused::default()));
+            cmd.insert((
+                PowerPlantState {
+                    brine_cap: stats.fluid_capacity.max(10.0),
+                    ..Default::default()
+                },
+                ProductionPaused::default(),
+            ));
         }
         BuildingKind::Pumpjack => {
             cmd.insert(PumpjackState::new(world_to_build_grid(pos, cfg), 0));

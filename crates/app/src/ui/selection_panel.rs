@@ -351,6 +351,11 @@ pub(crate) fn sync_selection_panel(
                         let ccode: u64 = match chem.selected {
                             None => 0,
                             Some(ChemicalRecipe::SulfuricAcid) => 1,
+                            Some(ChemicalRecipe::SodiumHydroxide) => 2,
+                            Some(ChemicalRecipe::WoodPulp) => 3,
+                            Some(ChemicalRecipe::Ammonia) => 4,
+                            Some(ChemicalRecipe::NitricAcid) => 5,
+                            Some(ChemicalRecipe::SingleBaseGunpowder) => 6,
                         };
                         s = s.wrapping_mul(31) ^ (ccode << 8);
                     }
@@ -825,9 +830,20 @@ pub(crate) fn sync_selection_panel(
                 } else {
                     "Offline (requires Wood fuel + Water via Pipe)".to_string()
                 };
+                let brine_lbl = if ps.brine_pipe_connected {
+                    format!(
+                        "{:.0}/{:.0} ({:.2}/s, Pipe Connected)",
+                        ps.brine_out, ps.brine_cap, ps.brine_flow
+                    )
+                } else {
+                    format!(
+                        "{:.0}/{:.0} ({:.2}/s, No Brine Pipe)",
+                        ps.brine_out, ps.brine_cap, ps.brine_flow
+                    )
+                };
                 lines.push_str(&format!(
-                    "\nWater: {}\nOutput: {}\nDistribute via Power Lines [P]",
-                    water_lbl, gen_lbl
+                    "\nWater: {}\nOutput: {}\nBrine Byproduct: {}\nDistribute via Power Lines [P]",
+                    water_lbl, gen_lbl, brine_lbl
                 ));
             }
             if let Some(wp) = pump_opt {
@@ -907,31 +923,64 @@ pub(crate) fn sync_selection_panel(
                 ));
             }
             if let Some(chem) = chem_opt {
-                let rec_lbl = chem.selected.map(|r| r.label()).unwrap_or("Idle");
-                let pct = (chem.progress / cfg.buildings.chemical_plant.production_time.max(0.1)
-                    * 100.0)
-                    .min(100.0);
-                let water_lbl = if chem.water_connected {
-                    "Connected"
+                if chem.switch_timer > 0.0 {
+                    let target_lbl = chem.selected.map(|r| r.label()).unwrap_or("Idle");
+                    lines.push_str(&format!(
+                        "\nRetooling -> {}: {:.1}s",
+                        target_lbl, chem.switch_timer
+                    ));
                 } else {
-                    "NO WATER PIPE"
-                };
-                let out_lbl = if chem.output_pipe_connected {
-                    "Connected"
-                } else {
-                    "NO ACID PIPE/TANK"
-                };
-                lines.push_str(&format!(
-                    "\nRecipe: {} ({:.0}%)\nWater In: {:.0}/{:.0} ({})\nAcid Out: {:.0}/{:.0} ({})",
-                    rec_lbl,
-                    pct,
-                    chem.fluid_in,
-                    chem.fluid_in_cap,
-                    water_lbl,
-                    chem.fluid_out,
-                    chem.fluid_out_cap,
-                    out_lbl
-                ));
+                    let rec_lbl = chem.active.map(|r| r.label()).unwrap_or("Idle");
+                    let pct = (chem.progress
+                        / cfg.buildings.chemical_plant.production_time.max(0.1)
+                        * 100.0)
+                        .min(100.0);
+                    lines.push_str(&format!("\nRecipe: {} ({:.0}%)", rec_lbl, pct));
+                }
+                if let Some(rec) = chem.effective_recipe() {
+                    for &fk in rec.fluid_inputs() {
+                        let pipe_lbl = if chem.input_pipes_connected[fk.index()] {
+                            "Pipe"
+                        } else {
+                            "No Pipe"
+                        };
+                        lines.push_str(&format!(
+                            "\n{} In: {:.0}/{:.0} ({})",
+                            fk.label(),
+                            chem.fluid_in_amount(fk),
+                            chem.fluid_in_cap,
+                            pipe_lbl
+                        ));
+                    }
+                    let solids = rec.solid_inputs();
+                    if !solids.is_empty() {
+                        let req_str: Vec<String> = solids
+                            .iter()
+                            .map(|&rk| format!("{} ({:.0})", rk.label(), inv.amount(rk)))
+                            .collect();
+                        lines.push_str(&format!("\nSolid Inputs: {}", req_str.join(" + ")));
+                    }
+                    if let Some(of) = rec.fluid_output() {
+                        let out_lbl = if chem.output_pipe_connected {
+                            "Pipe Connected"
+                        } else {
+                            "NO OUTPUT PIPE/TANK"
+                        };
+                        lines.push_str(&format!(
+                            "\n{} Out: {:.0}/{:.0} ({})",
+                            of.label(),
+                            chem.fluid_out,
+                            chem.fluid_out_cap,
+                            out_lbl
+                        ));
+                    } else if let Some(so) = rec.solid_output() {
+                        lines.push_str(&format!(
+                            "\nSolid Output: {} ({:.0})",
+                            so.label(),
+                            inv.amount(so)
+                        ));
+                    }
+                }
             }
             if bldg.kind == BuildingKind::FuelingStation
                 && let Some(fst) = fuel_st_opt
@@ -1039,6 +1088,17 @@ pub(crate) fn sync_selection_panel(
                     act.label(),
                     (f.progress / total_t * 100.0).min(100.0)
                 ));
+                if act == FactoryRecipe::Ammo(ResourceKind::LightAmmo)
+                    && act.gunpowder_input_needed(&cfg) > 0.0
+                {
+                    lines.push_str(&format!(
+                        "\nRequires: {:.0} Metal (have {:.0}) + {:.0} Gunpowder (have {:.0})",
+                        act.metal_input_needed(&cfg),
+                        inv.amount(ResourceKind::Metal),
+                        act.gunpowder_input_needed(&cfg),
+                        inv.amount(ResourceKind::SingleBaseGunpowder),
+                    ));
+                }
                 if act == FactoryRecipe::BatteryPack {
                     let acid_have = nodes
                         .bldg_infra_q

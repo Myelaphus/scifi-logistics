@@ -98,6 +98,9 @@ pub fn resource_pile_color(kind: ResourceKind) -> Color {
         ResourceKind::CopperWire => Color::srgb(0.88, 0.48, 0.20),
         ResourceKind::Sulfur => Color::srgb(0.94, 0.90, 0.24),
         ResourceKind::Lead => Color::srgb(0.46, 0.50, 0.58),
+        ResourceKind::SodiumHydroxide => Color::srgb(0.90, 0.94, 0.96),
+        ResourceKind::WoodPulp => Color::srgb(0.84, 0.76, 0.58),
+        ResourceKind::SingleBaseGunpowder => Color::srgb(0.42, 0.44, 0.34),
     }
 }
 
@@ -108,6 +111,9 @@ pub fn fluid_color(kind: FluidKind) -> Color {
         FluidKind::CrudeOil => Color::srgb(0.32, 0.24, 0.42),
         FluidKind::Diesel => Color::srgb(0.94, 0.68, 0.18),
         FluidKind::SulfuricAcid => Color::srgb(0.76, 0.96, 0.22),
+        FluidKind::Brine => Color::srgb(0.45, 0.86, 0.78),
+        FluidKind::Ammonia => Color::srgb(0.72, 0.68, 0.98),
+        FluidKind::NitricAcid => Color::srgb(0.98, 0.46, 0.24),
     }
 }
 

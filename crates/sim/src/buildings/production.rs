@@ -260,27 +260,73 @@ pub fn update_chemical_plants(time: Res<Time>, cfg: Res<GameConfig>, mut q: Chem
     let dt = time.delta_secs();
     let stats = &cfg.buildings.chemical_plant;
     let dur = stats.production_time.max(0.05);
-    let water_need = stats.water_per_batch.max(0.1);
-    let sulfur_need = stats.sulfur_per_batch.max(0.1);
-    let acid_out = stats.sulfuric_acid_per_batch.max(0.0);
 
     for (bldg, health, power, paused, mut inv, mut state) in q.iter_mut() {
-        if bldg.kind != BuildingKind::ChemicalPlant || paused.0 {
+        if bldg.kind != BuildingKind::ChemicalPlant {
             continue;
         }
-        let Some(recipe) = state.selected else {
+        // Keep input mask and fluid buffers synchronized with the currently selected recipe.
+        let desired_recipe = state.effective_recipe();
+        inv.input_mask = desired_recipe
+            .map(|r| r.solid_input_mask())
+            .unwrap_or(ResourceMask::EMPTY);
+        state.sync_buffers_for_recipe(desired_recipe);
+
+        // Switching to Idle has zero downtime even while paused or unpowered.
+        if state.selected.is_none() {
+            state.active = None;
+            state.switching_to = None;
+            state.switch_timer = 0.0;
             state.progress = 0.0;
             continue;
-        };
+        }
+        if paused.0 {
+            continue;
+        }
         let mult = building_prod_mult(health, power, &cfg);
         if mult <= 0.0 {
             continue;
         }
+
+        // Long retooling downtime when switching production at a Chemical Plant.
+        if state.selected != state.active {
+            if state.switching_to != state.selected {
+                state.switching_to = state.selected;
+                state.switch_timer =
+                    ChemicalPlantState::switch_downtime_for(state.active, state.selected, stats);
+                state.progress = 0.0;
+            }
+            if state.switch_timer <= 0.0 {
+                state.active = state.selected;
+                state.switching_to = None;
+                state.switch_timer = 0.0;
+                state.progress = 0.0;
+            } else {
+                state.switch_timer -= dt * mult;
+                if state.switch_timer <= 0.0 {
+                    state.active = state.selected;
+                    state.switching_to = None;
+                    state.switch_timer = 0.0;
+                    state.progress = 0.0;
+                }
+                continue;
+            }
+        } else {
+            state.switching_to = None;
+            state.switch_timer = 0.0;
+        }
+
+        let Some(recipe) = state.active else {
+            continue;
+        };
         match recipe {
             ChemicalRecipe::SulfuricAcid => {
+                let water_need = stats.water_per_batch.max(0.1);
+                let sulfur_need = stats.sulfur_per_batch.max(0.1);
+                let acid_out = stats.sulfuric_acid_per_batch.max(0.0);
                 let can_run = |st: &ChemicalPlantState, iv: &Inventory| -> bool {
                     st.output_pipe_connected
-                        && st.fluid_in >= water_need
+                        && st.fluid_in_amount(FluidKind::Water) >= water_need
                         && iv.amount(ResourceKind::Sulfur) >= sulfur_need
                         && (st.fluid_out_cap - st.fluid_out) >= acid_out
                 };
@@ -294,9 +340,134 @@ pub fn update_chemical_plants(time: Res<Time>, cfg: Res<GameConfig>, mut q: Chem
                         break;
                     }
                     state.progress -= dur;
-                    state.fluid_in = (state.fluid_in - water_need).max(0.0);
+                    state.take_fluid_in(FluidKind::Water, water_need);
                     inv.take(ResourceKind::Sulfur, sulfur_need);
+                    state.fluid_out_kind = Some(FluidKind::SulfuricAcid);
                     state.fluid_out = (state.fluid_out + acid_out).min(state.fluid_out_cap);
+                }
+            }
+            ChemicalRecipe::SodiumHydroxide => {
+                let brine_need = stats.naoh_brine_per_batch.max(0.1);
+                let naoh_out = stats.naoh_per_batch.max(0.1);
+                let can_run = |st: &ChemicalPlantState, iv: &Inventory| -> bool {
+                    st.fluid_in_amount(FluidKind::Brine) >= brine_need
+                        && iv.free_space_for(ResourceKind::SodiumHydroxide) >= naoh_out
+                };
+                if !can_run(&state, &inv) {
+                    continue;
+                }
+                state.progress += dt * mult;
+                while state.progress >= dur {
+                    if !can_run(&state, &inv) {
+                        state.progress = 0.0;
+                        break;
+                    }
+                    state.progress -= dur;
+                    state.take_fluid_in(FluidKind::Brine, brine_need);
+                    inv.add_unfiltered(ResourceKind::SodiumHydroxide, naoh_out);
+                }
+            }
+            ChemicalRecipe::WoodPulp => {
+                let wood_need = stats.wood_pulp_wood_per_batch.max(0.1);
+                let naoh_need = stats.wood_pulp_naoh_per_batch.max(0.1);
+                let pulp_out = stats.wood_pulp_per_batch.max(0.1);
+                let can_run = |iv: &Inventory| -> bool {
+                    iv.amount(ResourceKind::Wood) >= wood_need
+                        && iv.amount(ResourceKind::SodiumHydroxide) >= naoh_need
+                        && iv.free_space_for(ResourceKind::WoodPulp) >= pulp_out
+                };
+                if !can_run(&inv) {
+                    continue;
+                }
+                state.progress += dt * mult;
+                while state.progress >= dur {
+                    if !can_run(&inv) {
+                        state.progress = 0.0;
+                        break;
+                    }
+                    state.progress -= dur;
+                    inv.take(ResourceKind::Wood, wood_need);
+                    inv.take(ResourceKind::SodiumHydroxide, naoh_need);
+                    inv.add_unfiltered(ResourceKind::WoodPulp, pulp_out);
+                }
+            }
+            ChemicalRecipe::Ammonia => {
+                let water_need = stats.ammonia_water_per_batch.max(0.1);
+                let acid_need = stats.ammonia_acid_per_batch.max(0.1);
+                let amm_out = stats.ammonia_per_batch.max(0.0);
+                let can_run = |st: &ChemicalPlantState| -> bool {
+                    st.output_pipe_connected
+                        && st.fluid_in_amount(FluidKind::Water) >= water_need
+                        && st.fluid_in_amount(FluidKind::SulfuricAcid) >= acid_need
+                        && (st.fluid_out_cap - st.fluid_out) >= amm_out
+                };
+                if !can_run(&state) {
+                    continue;
+                }
+                state.progress += dt * mult;
+                while state.progress >= dur {
+                    if !can_run(&state) {
+                        state.progress = 0.0;
+                        break;
+                    }
+                    state.progress -= dur;
+                    state.take_fluid_in(FluidKind::Water, water_need);
+                    state.take_fluid_in(FluidKind::SulfuricAcid, acid_need);
+                    state.fluid_out_kind = Some(FluidKind::Ammonia);
+                    state.fluid_out = (state.fluid_out + amm_out).min(state.fluid_out_cap);
+                }
+            }
+            ChemicalRecipe::NitricAcid => {
+                let amm_need = stats.nitric_acid_ammonia_per_batch.max(0.1);
+                let water_need = stats.nitric_acid_water_per_batch.max(0.1);
+                let nitric_out = stats.nitric_acid_per_batch.max(0.0);
+                let can_run = |st: &ChemicalPlantState| -> bool {
+                    st.output_pipe_connected
+                        && st.fluid_in_amount(FluidKind::Ammonia) >= amm_need
+                        && st.fluid_in_amount(FluidKind::Water) >= water_need
+                        && (st.fluid_out_cap - st.fluid_out) >= nitric_out
+                };
+                if !can_run(&state) {
+                    continue;
+                }
+                state.progress += dt * mult;
+                while state.progress >= dur {
+                    if !can_run(&state) {
+                        state.progress = 0.0;
+                        break;
+                    }
+                    state.progress -= dur;
+                    state.take_fluid_in(FluidKind::Ammonia, amm_need);
+                    state.take_fluid_in(FluidKind::Water, water_need);
+                    state.fluid_out_kind = Some(FluidKind::NitricAcid);
+                    state.fluid_out = (state.fluid_out + nitric_out).min(state.fluid_out_cap);
+                }
+            }
+            ChemicalRecipe::SingleBaseGunpowder => {
+                let pulp_need = stats.gunpowder_pulp_per_batch.max(0.1);
+                let nitric_need = stats.gunpowder_nitric_per_batch.max(0.1);
+                let sulf_need = stats.gunpowder_sulfuric_per_batch.max(0.1);
+                let gp_out = stats.gunpowder_per_batch.max(0.1);
+                let can_run = |st: &ChemicalPlantState, iv: &Inventory| -> bool {
+                    iv.amount(ResourceKind::WoodPulp) >= pulp_need
+                        && st.fluid_in_amount(FluidKind::NitricAcid) >= nitric_need
+                        && st.fluid_in_amount(FluidKind::SulfuricAcid) >= sulf_need
+                        && iv.free_space_for(ResourceKind::SingleBaseGunpowder) >= gp_out
+                };
+                if !can_run(&state, &inv) {
+                    continue;
+                }
+                state.progress += dt * mult;
+                while state.progress >= dur {
+                    if !can_run(&state, &inv) {
+                        state.progress = 0.0;
+                        break;
+                    }
+                    state.progress -= dur;
+                    inv.take(ResourceKind::WoodPulp, pulp_need);
+                    state.take_fluid_in(FluidKind::NitricAcid, nitric_need);
+                    state.take_fluid_in(FluidKind::SulfuricAcid, sulf_need);
+                    inv.add_unfiltered(ResourceKind::SingleBaseGunpowder, gp_out);
                 }
             }
         }
@@ -447,17 +618,35 @@ pub fn update_factories(
                 if !ammo_kind.is_ammo() {
                     continue;
                 }
-                let inputs = [RecipeInput::Exact(
-                    ResourceKind::Metal,
-                    fstats.metal_per_batch,
-                )];
                 let outputs = [RecipeOutput::fixed(ammo_kind, fstats.ammo_per_batch)];
-                let recipe = ProductionRecipe {
-                    inputs: &inputs,
-                    outputs: &outputs,
-                    duration: fstats.production_time,
-                };
-                recipe.tick(&mut state.progress, &mut inv, dt, mult, &mut sim_rng);
+                if ammo_kind == ResourceKind::LightAmmo
+                    && fstats.light_ammo_gunpowder_per_batch > 0.0
+                {
+                    let inputs = [
+                        RecipeInput::Exact(ResourceKind::Metal, fstats.metal_per_batch),
+                        RecipeInput::Exact(
+                            ResourceKind::SingleBaseGunpowder,
+                            fstats.light_ammo_gunpowder_per_batch,
+                        ),
+                    ];
+                    let recipe = ProductionRecipe {
+                        inputs: &inputs,
+                        outputs: &outputs,
+                        duration: fstats.production_time,
+                    };
+                    recipe.tick(&mut state.progress, &mut inv, dt, mult, &mut sim_rng);
+                } else {
+                    let inputs = [RecipeInput::Exact(
+                        ResourceKind::Metal,
+                        fstats.metal_per_batch,
+                    )];
+                    let recipe = ProductionRecipe {
+                        inputs: &inputs,
+                        outputs: &outputs,
+                        duration: fstats.production_time,
+                    };
+                    recipe.tick(&mut state.progress, &mut inv, dt, mult, &mut sim_rng);
+                }
             }
             Some(FactoryRecipe::ArmorPlate) => {
                 let inputs = [RecipeInput::Exact(

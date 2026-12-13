@@ -1810,6 +1810,49 @@ pub fn pick_tanker_job(
                 {
                     return Some(fac.entity);
                 }
+                // 1b. ChemicalPlant needing Sulfuric Acid (Ammonia or Single-Base Gunpowder)
+                if let Some(cp) = bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && !b.has_demo
+                            && exclude != Some(b.entity)
+                            && b.kind == BuildingKind::ChemicalPlant
+                            && b.fluid_free_space_for(fl) >= 0.5
+                    })
+                    .min_by(|a, b| {
+                        (a.is_paused as u8)
+                            .cmp(&(b.is_paused as u8))
+                            .then_with(|| {
+                                a.chem_fluid_in[fl.index()].total_cmp(&b.chem_fluid_in[fl.index()])
+                            })
+                            .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+                    })
+                {
+                    return Some(cp.entity);
+                }
+            }
+            FluidKind::Brine | FluidKind::Ammonia | FluidKind::NitricAcid => {
+                if let Some(cp) = bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && !b.has_demo
+                            && exclude != Some(b.entity)
+                            && b.kind == BuildingKind::ChemicalPlant
+                            && b.fluid_free_space_for(fl) >= 0.5
+                    })
+                    .min_by(|a, b| {
+                        (a.is_paused as u8)
+                            .cmp(&(b.is_paused as u8))
+                            .then_with(|| {
+                                a.chem_fluid_in[fl.index()].total_cmp(&b.chem_fluid_in[fl.index()])
+                            })
+                            .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+                    })
+                {
+                    return Some(cp.entity);
+                }
             }
             FluidKind::Diesel => {
                 // 1. Factory constructing Diesel-powered Support or Combat drones
@@ -2024,6 +2067,55 @@ pub fn pick_tanker_job(
                 return Some(WorkerBehavior::TankerPickup {
                     source: src.entity,
                     dest: fac.entity,
+                    fluid: fl,
+                    amount: amt,
+                });
+            }
+        }
+    }
+
+    // 3b. Deliver Brine / SulfuricAcid / Ammonia / NitricAcid from Storage Tank -> ChemicalPlant needing it
+    for fl in [
+        FluidKind::Brine,
+        FluidKind::SulfuricAcid,
+        FluidKind::Ammonia,
+        FluidKind::NitricAcid,
+    ] {
+        if !allows(fl) {
+            continue;
+        }
+        if let Some(cp) = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && !b.has_demo
+                    && b.kind == BuildingKind::ChemicalPlant
+                    && b.fluid_free_space_for(fl) >= 4.0
+                    && (!b.chem_fluid_piped[fl.index()]
+                        || b.chem_fluid_in[fl.index()] < b.chem_fluid_in_cap * 0.5)
+            })
+            .min_by(|a, b| {
+                (a.is_paused as u8)
+                    .cmp(&(b.is_paused as u8))
+                    .then_with(|| {
+                        (a.chem_fluid_piped[fl.index()] as u8)
+                            .cmp(&(b.chem_fluid_piped[fl.index()] as u8))
+                    })
+                    .then_with(|| {
+                        a.chem_fluid_in[fl.index()].total_cmp(&b.chem_fluid_in[fl.index()])
+                    })
+                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            })
+            && let Some(src) =
+                pick_tank_source(fl, cp.chem_fluid_nets[fl.index()], Some(cp.entity), false)
+        {
+            let amt = cap
+                .min(src.fluid_amount_of(fl))
+                .min(cp.fluid_free_space_for(fl));
+            if amt >= 0.5 {
+                return Some(WorkerBehavior::TankerPickup {
+                    source: src.entity,
+                    dest: cp.entity,
                     fluid: fl,
                     amount: amt,
                 });

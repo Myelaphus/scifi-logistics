@@ -1,8 +1,9 @@
 use bevy::prelude::*;
 use std::collections::HashMap;
 
+use crate::config::BuildingStats;
 use crate::domain::health::sanitize_non_neg;
-use crate::domain::resources::ResourceKind;
+use crate::domain::resources::{ResourceKind, ResourceMask};
 
 /// Threshold below which a fluid volume or oil reservoir is considered empty.
 pub const FLUID_EMPTY_EPS: f32 = 0.05;
@@ -16,23 +17,32 @@ pub enum FluidKind {
     CrudeOil = 1,
     Diesel = 2,
     SulfuricAcid = 3,
+    Brine = 4,
+    Ammonia = 5,
+    NitricAcid = 6,
 }
 
 impl FluidKind {
-    pub const COUNT: usize = 4;
+    pub const COUNT: usize = 7;
 
     pub const ALL: [FluidKind; Self::COUNT] = [
         FluidKind::Water,
         FluidKind::CrudeOil,
         FluidKind::Diesel,
         FluidKind::SulfuricAcid,
+        FluidKind::Brine,
+        FluidKind::Ammonia,
+        FluidKind::NitricAcid,
     ];
 
     /// Fluids that a Tanker Drone is capable of transporting (one fluid type at a time).
-    pub const TANKER_FLUIDS: [FluidKind; 3] = [
+    pub const TANKER_FLUIDS: [FluidKind; 6] = [
         FluidKind::CrudeOil,
         FluidKind::Diesel,
         FluidKind::SulfuricAcid,
+        FluidKind::Brine,
+        FluidKind::Ammonia,
+        FluidKind::NitricAcid,
     ];
 
     #[inline]
@@ -43,7 +53,12 @@ impl FluidKind {
     pub fn is_tanker_fluid(self) -> bool {
         matches!(
             self,
-            FluidKind::CrudeOil | FluidKind::Diesel | FluidKind::SulfuricAcid
+            FluidKind::CrudeOil
+                | FluidKind::Diesel
+                | FluidKind::SulfuricAcid
+                | FluidKind::Brine
+                | FluidKind::Ammonia
+                | FluidKind::NitricAcid
         )
     }
 
@@ -53,6 +68,9 @@ impl FluidKind {
             FluidKind::CrudeOil => "Crude Oil",
             FluidKind::Diesel => "Diesel",
             FluidKind::SulfuricAcid => "Sulfuric Acid",
+            FluidKind::Brine => "Brine",
+            FluidKind::Ammonia => "Ammonia",
+            FluidKind::NitricAcid => "Nitric Acid",
         }
     }
 }
@@ -148,7 +166,7 @@ impl FluidStorage {
         if amt <= 0.0 || !self.accepts(kind) {
             return 0.0;
         }
-        if self.amount <= FLUID_EMPTY_EPS {
+        if self.fluid != Some(kind) && self.amount <= FLUID_EMPTY_EPS {
             self.amount = 0.0;
             self.fluid = Some(kind);
         }
@@ -366,46 +384,125 @@ impl OilRefineryState {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ChemicalRecipe {
     SulfuricAcid,
+    SodiumHydroxide,
+    WoodPulp,
+    Ammonia,
+    NitricAcid,
+    SingleBaseGunpowder,
 }
 
 impl ChemicalRecipe {
-    pub const ALL: [ChemicalRecipe; 1] = [ChemicalRecipe::SulfuricAcid];
+    pub const ALL: [ChemicalRecipe; 6] = [
+        ChemicalRecipe::SulfuricAcid,
+        ChemicalRecipe::SodiumHydroxide,
+        ChemicalRecipe::WoodPulp,
+        ChemicalRecipe::Ammonia,
+        ChemicalRecipe::NitricAcid,
+        ChemicalRecipe::SingleBaseGunpowder,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             ChemicalRecipe::SulfuricAcid => "Sulfuric Acid",
+            ChemicalRecipe::SodiumHydroxide => "Sodium Hydroxide",
+            ChemicalRecipe::WoodPulp => "Wood Pulp",
+            ChemicalRecipe::Ammonia => "Ammonia",
+            ChemicalRecipe::NitricAcid => "Nitric Acid",
+            ChemicalRecipe::SingleBaseGunpowder => "Single-Base Gunpowder",
         }
     }
 
-    pub fn fluid_input(self) -> Option<FluidKind> {
+    /// Up to 2 fluid inputs required by this chemical recipe.
+    pub fn fluid_inputs(self) -> &'static [FluidKind] {
         match self {
-            ChemicalRecipe::SulfuricAcid => Some(FluidKind::Water),
+            ChemicalRecipe::SulfuricAcid => &[FluidKind::Water],
+            ChemicalRecipe::SodiumHydroxide => &[FluidKind::Brine],
+            ChemicalRecipe::WoodPulp => &[],
+            ChemicalRecipe::Ammonia => &[FluidKind::Water, FluidKind::SulfuricAcid],
+            ChemicalRecipe::NitricAcid => &[FluidKind::Ammonia, FluidKind::Water],
+            ChemicalRecipe::SingleBaseGunpowder => {
+                &[FluidKind::NitricAcid, FluidKind::SulfuricAcid]
+            }
         }
     }
 
+    /// Primary fluid input, if any (convenience helper).
+    pub fn fluid_input(self) -> Option<FluidKind> {
+        self.fluid_inputs().first().copied()
+    }
+
+    pub fn requires_fluid(self, kind: FluidKind) -> bool {
+        self.fluid_inputs().contains(&kind)
+    }
+
+    /// Fluid output produced into connected output pipe / Storage Tank, if any.
     pub fn fluid_output(self) -> Option<FluidKind> {
         match self {
             ChemicalRecipe::SulfuricAcid => Some(FluidKind::SulfuricAcid),
+            ChemicalRecipe::Ammonia => Some(FluidKind::Ammonia),
+            ChemicalRecipe::NitricAcid => Some(FluidKind::NitricAcid),
+            ChemicalRecipe::SodiumHydroxide
+            | ChemicalRecipe::WoodPulp
+            | ChemicalRecipe::SingleBaseGunpowder => None,
         }
     }
 
-    pub fn solid_input(self) -> Option<ResourceKind> {
+    /// Solid inputs required by this chemical recipe.
+    pub fn solid_inputs(self) -> &'static [ResourceKind] {
         match self {
-            ChemicalRecipe::SulfuricAcid => Some(ResourceKind::Sulfur),
+            ChemicalRecipe::SulfuricAcid => &[ResourceKind::Sulfur],
+            ChemicalRecipe::SodiumHydroxide => &[],
+            ChemicalRecipe::WoodPulp => &[ResourceKind::Wood, ResourceKind::SodiumHydroxide],
+            ChemicalRecipe::Ammonia => &[],
+            ChemicalRecipe::NitricAcid => &[],
+            ChemicalRecipe::SingleBaseGunpowder => &[ResourceKind::WoodPulp],
+        }
+    }
+
+    /// Bitmask of all solid inputs required by this recipe.
+    pub fn solid_input_mask(self) -> ResourceMask {
+        ResourceMask::from_slice(self.solid_inputs())
+    }
+
+    /// Primary solid input, if any.
+    pub fn solid_input(self) -> Option<ResourceKind> {
+        self.solid_inputs().first().copied()
+    }
+
+    /// Solid output placed into the Chemical Plant's output inventory, if any.
+    pub fn solid_output(self) -> Option<ResourceKind> {
+        match self {
+            ChemicalRecipe::SodiumHydroxide => Some(ResourceKind::SodiumHydroxide),
+            ChemicalRecipe::WoodPulp => Some(ResourceKind::WoodPulp),
+            ChemicalRecipe::SingleBaseGunpowder => Some(ResourceKind::SingleBaseGunpowder),
+            ChemicalRecipe::SulfuricAcid | ChemicalRecipe::Ammonia | ChemicalRecipe::NitricAcid => {
+                None
+            }
         }
     }
 }
 
-/// Live recipe & fluid buffer state attached to a completed `BuildingKind::ChemicalPlant`.
+/// Live recipe, retooling, and multi-fluid buffer state attached to a completed `BuildingKind::ChemicalPlant`.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct ChemicalPlantState {
     pub selected: Option<ChemicalRecipe>,
+    pub active: Option<ChemicalRecipe>,
+    /// Target recipe currently being retooled toward (used to recalc timer if selection changes mid-retool).
+    pub switching_to: Option<ChemicalRecipe>,
+    /// Remaining retooling downtime (seconds) before `active` switches to `selected`.
+    pub switch_timer: f32,
     pub progress: f32,
-    pub fluid_in: f32,
+    /// Per-fluid internal input buffers (indexed by `FluidKind::index()`).
+    pub fluid_in: [f32; FluidKind::COUNT],
     pub fluid_in_cap: f32,
+    /// Internal output fluid manifold (pumped out via pipe into a Storage Tank).
     pub fluid_out: f32,
+    pub fluid_out_kind: Option<FluidKind>,
     pub fluid_out_cap: f32,
-    pub water_connected: bool,
+    /// Per-fluid pipe connectivity flags for input fluids.
+    pub input_pipes_connected: [bool; FluidKind::COUNT],
+    /// Per-fluid input pipe network IDs (0 if none), used so Tankers don't shuttle from the same pipe.
+    pub input_network_ids: [usize; FluidKind::COUNT],
     pub output_pipe_connected: bool,
 }
 
@@ -413,28 +510,79 @@ impl ChemicalPlantState {
     pub fn new(fluid_in_cap: f32, fluid_out_cap: f32) -> Self {
         Self {
             selected: Some(ChemicalRecipe::SulfuricAcid),
+            active: Some(ChemicalRecipe::SulfuricAcid),
+            switching_to: None,
+            switch_timer: 0.0,
             progress: 0.0,
-            fluid_in: 0.0,
+            fluid_in: [0.0; FluidKind::COUNT],
             fluid_in_cap: sanitize_non_neg(fluid_in_cap),
             fluid_out: 0.0,
+            fluid_out_kind: Some(FluidKind::SulfuricAcid),
             fluid_out_cap: sanitize_non_neg(fluid_out_cap),
-            water_connected: false,
+            input_pipes_connected: [false; FluidKind::COUNT],
+            input_network_ids: [0; FluidKind::COUNT],
             output_pipe_connected: false,
         }
     }
 
-    #[inline]
-    pub fn fluid_in_free_space(&self) -> f32 {
-        sanitize_non_neg(self.fluid_in_cap - sanitize_non_neg(self.fluid_in))
+    pub fn switch_downtime_for(
+        from: Option<ChemicalRecipe>,
+        to: Option<ChemicalRecipe>,
+        stats: &BuildingStats,
+    ) -> f32 {
+        if from == to || to.is_none() {
+            return 0.0;
+        }
+        stats.switch_downtime.max(0.0)
     }
 
-    pub fn add_fluid_in(&mut self, amount: f32) -> f32 {
+    #[inline]
+    pub fn effective_recipe(&self) -> Option<ChemicalRecipe> {
+        self.selected
+    }
+
+    #[inline]
+    pub fn fluid_in_amount(&self, kind: FluidKind) -> f32 {
+        sanitize_non_neg(self.fluid_in[kind.index()])
+    }
+
+    #[inline]
+    pub fn fluid_in_free_space(&self, kind: FluidKind) -> f32 {
+        sanitize_non_neg(self.fluid_in_cap - self.fluid_in_amount(kind))
+    }
+
+    pub fn add_fluid_in(&mut self, kind: FluidKind, amount: f32) -> f32 {
         let amt = sanitize_non_neg(amount);
-        let added = amt.min(self.fluid_in_free_space());
+        let added = amt.min(self.fluid_in_free_space(kind));
         if added > 0.0 {
-            self.fluid_in = sanitize_non_neg(self.fluid_in + added);
+            self.fluid_in[kind.index()] = sanitize_non_neg(self.fluid_in[kind.index()] + added);
         }
         added
+    }
+
+    pub fn take_fluid_in(&mut self, kind: FluidKind, amount: f32) -> f32 {
+        let amt = sanitize_non_neg(amount);
+        let avail = self.fluid_in_amount(kind);
+        let taken = amt.min(avail);
+        if taken > 0.0 {
+            let rem = sanitize_non_neg(avail - taken);
+            self.fluid_in[kind.index()] = if rem <= 0.001 { 0.0 } else { rem };
+        }
+        taken
+    }
+
+    /// Clears input fluid buffers not required by `recipe` and flushes output fluid if incompatible.
+    pub fn sync_buffers_for_recipe(&mut self, recipe: Option<ChemicalRecipe>) {
+        for &fk in &FluidKind::ALL {
+            if !recipe.is_some_and(|r| r.requires_fluid(fk)) {
+                self.fluid_in[fk.index()] = 0.0;
+            }
+        }
+        let desired_out = recipe.and_then(|r| r.fluid_output());
+        if self.fluid_out_kind != desired_out {
+            self.fluid_out = 0.0;
+            self.fluid_out_kind = desired_out;
+        }
     }
 
     pub fn take_fluid_out(&mut self, amount: f32) -> f32 {

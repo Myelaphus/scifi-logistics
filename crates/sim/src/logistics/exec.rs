@@ -80,7 +80,7 @@ pub type BuildingQuery<'w, 's> = Query<
             Option<&'static mut FluidStorage>,
             Option<&'static StorageTankState>,
             Option<&'static mut OilRefineryState>,
-            Option<&'static ChemicalPlantState>,
+            Option<&'static mut ChemicalPlantState>,
         ),
     ),
     Without<Drone>,
@@ -2162,41 +2162,59 @@ fn exec_tanker_pickup(
     }
 
     // Check destination still has live fluid space
-    let dest_live_space =
-        if let Ok((_, _, dbldg, _, _, _, _, _, demo, _, _, dfac, _, (df_opt, _, ref_opt, _))) =
-            bldgs_q.get(dest)
-        {
-            if demo.is_some() {
-                0.0
-            } else {
-                match dbldg.kind {
-                    BuildingKind::Factory => {
-                        let wants = dfac
-                            .and_then(|f| f.effective_recipe())
-                            .and_then(|r| r.required_fluid(ctx.cfg))
-                            .is_some_and(|(fk, _)| fk == fluid);
-                        if wants {
-                            df_opt.map(|f| f.free_space_for(fluid)).unwrap_or(0.0)
-                        } else {
-                            0.0
-                        }
-                    }
-                    BuildingKind::OilRefinery => {
-                        if fluid == FluidKind::CrudeOil {
-                            ref_opt.map(|r| r.crude_free_space()).unwrap_or(0.0)
-                        } else {
-                            0.0
-                        }
-                    }
-                    BuildingKind::StorageTank => {
-                        df_opt.map(|f| f.free_space_for(fluid)).unwrap_or(0.0)
-                    }
-                    _ => 0.0,
-                }
-            }
-        } else {
+    let dest_live_space = if let Ok((
+        _,
+        _,
+        dbldg,
+        _,
+        _,
+        _,
+        _,
+        _,
+        demo,
+        _,
+        _,
+        dfac,
+        _,
+        (df_opt, _, ref_opt, chem_opt),
+    )) = bldgs_q.get(dest)
+    {
+        if demo.is_some() {
             0.0
-        };
+        } else {
+            match dbldg.kind {
+                BuildingKind::Factory => {
+                    let wants = dfac
+                        .and_then(|f| f.effective_recipe())
+                        .and_then(|r| r.required_fluid(ctx.cfg))
+                        .is_some_and(|(fk, _)| fk == fluid);
+                    if wants {
+                        df_opt.map(|f| f.free_space_for(fluid)).unwrap_or(0.0)
+                    } else {
+                        0.0
+                    }
+                }
+                BuildingKind::OilRefinery => {
+                    if fluid == FluidKind::CrudeOil {
+                        ref_opt.map(|r| r.crude_free_space()).unwrap_or(0.0)
+                    } else {
+                        0.0
+                    }
+                }
+                BuildingKind::ChemicalPlant => chem_opt
+                    .filter(|c| {
+                        c.effective_recipe()
+                            .is_some_and(|r| r.requires_fluid(fluid))
+                    })
+                    .map(|c| c.fluid_in_free_space(fluid))
+                    .unwrap_or(0.0),
+                BuildingKind::StorageTank => df_opt.map(|f| f.free_space_for(fluid)).unwrap_or(0.0),
+                _ => 0.0,
+            }
+        }
+    } else {
+        0.0
+    };
 
     let remaining = amount
         .min(fluid_inv.free_space_for(fluid))
@@ -2264,8 +2282,22 @@ fn exec_tanker_deliver(
         task.state = WorkerBehavior::Idle;
         return;
     }
-    let Ok((_, _, bldg, dtf, _, _, _, _, demo, _, _, dfac, _, (mut df_opt, _, mut ref_opt, _))) =
-        bldgs_q.get_mut(dest)
+    let Ok((
+        _,
+        _,
+        bldg,
+        dtf,
+        _,
+        _,
+        _,
+        _,
+        demo,
+        _,
+        _,
+        dfac,
+        _,
+        (mut df_opt, _, mut ref_opt, mut chem_opt),
+    )) = bldgs_q.get_mut(dest)
     else {
         task.state = WorkerBehavior::Idle;
         return;
@@ -2312,6 +2344,14 @@ fn exec_tanker_deliver(
                 0.0
             }
         }
+        BuildingKind::ChemicalPlant => chem_opt
+            .as_mut()
+            .filter(|c| {
+                c.effective_recipe()
+                    .is_some_and(|r| r.requires_fluid(fluid))
+            })
+            .map(|c| c.add_fluid_in(fluid, step))
+            .unwrap_or(0.0),
         BuildingKind::StorageTank => df_opt.as_mut().map(|f| f.add(fluid, step)).unwrap_or(0.0),
         _ => 0.0,
     };

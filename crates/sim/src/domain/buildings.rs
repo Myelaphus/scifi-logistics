@@ -378,6 +378,18 @@ impl FactoryRecipe {
         }
     }
 
+    pub fn gunpowder_input_needed(self, cfg: &GameConfig) -> f32 {
+        match self {
+            FactoryRecipe::Ammo(ResourceKind::LightAmmo) => {
+                cfg.buildings.factory.light_ammo_gunpowder_per_batch
+            }
+            FactoryRecipe::Drone(_)
+            | FactoryRecipe::Ammo(_)
+            | FactoryRecipe::ArmorPlate
+            | FactoryRecipe::BatteryPack => 0.0,
+        }
+    }
+
     pub fn sulfuric_acid_input_needed(self, cfg: &GameConfig) -> f32 {
         match self {
             FactoryRecipe::BatteryPack => cfg.buildings.factory.battery_pack_acid_per_batch,
@@ -432,6 +444,9 @@ impl FactoryRecipe {
         }
         if self.lead_input_needed(cfg) > 0.0 {
             mask.insert(ResourceKind::Lead);
+        }
+        if self.gunpowder_input_needed(cfg) > 0.0 {
+            mask.insert(ResourceKind::SingleBaseGunpowder);
         }
         mask
     }
@@ -631,8 +646,8 @@ pub struct PipeTile {
     pub cell: (i32, i32),
 }
 
-/// Live fuel, water, and generation state for a completed `BuildingKind::PowerPlant`.
-#[derive(Component, Clone, Copy, Debug, Default)]
+/// Live fuel, water, brine byproduct, and generation state for a completed `BuildingKind::PowerPlant`.
+#[derive(Component, Clone, Copy, Debug)]
 pub struct PowerPlantState {
     /// True if connected via completed Pipes (or directly adjacent) to an active wet WaterPump.
     pub water_connected: bool,
@@ -644,6 +659,44 @@ pub struct PowerPlantState {
     pub water_flow: f32,
     /// Wood fuel consumed per second during the most recent tick.
     pub fuel_flow: f32,
+    /// Accumulated Brine byproduct fluid ready to be pumped out via connected Pipes into Storage Tanks.
+    pub brine_out: f32,
+    /// Maximum internal Brine output buffer capacity.
+    pub brine_cap: f32,
+    /// Brine byproduct generated per second during the most recent tick.
+    pub brine_flow: f32,
+    /// True when connected via Brine Pipe or directly adjacent to a Storage Tank accepting Brine.
+    pub brine_pipe_connected: bool,
+}
+
+impl Default for PowerPlantState {
+    fn default() -> Self {
+        Self {
+            water_connected: false,
+            generating: false,
+            current_output: 0.0,
+            water_flow: 0.0,
+            fuel_flow: 0.0,
+            brine_out: 0.0,
+            brine_cap: 60.0,
+            brine_flow: 0.0,
+            brine_pipe_connected: false,
+        }
+    }
+}
+
+impl PowerPlantState {
+    pub fn take_brine(&mut self, amount: f32) -> f32 {
+        let amt = amount.max(0.0);
+        let taken = amt.min(self.brine_out.max(0.0));
+        if taken > 0.0 {
+            self.brine_out = (self.brine_out - taken).max(0.0);
+            if self.brine_out <= 0.001 {
+                self.brine_out = 0.0;
+            }
+        }
+        taken
+    }
 }
 
 /// Grid cell and explicit wire links for a `BuildingKind::PowerPole` (both sites and completed poles).

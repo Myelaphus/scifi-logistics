@@ -39,6 +39,7 @@ pub struct BuildingSnap {
     pub needs_armor_plates: f32,
     pub needs_battery_packs: f32,
     pub needs_lead: f32,
+    pub needs_gunpowder: f32,
     pub needs_sulfuric_acid: f32,
     pub needs_diesel: f32,
     pub fluid: Option<FluidKind>,
@@ -51,6 +52,10 @@ pub struct BuildingSnap {
     pub refinery_crude_cap: f32,
     pub refinery_crude_piped: bool,
     pub refinery_crude_network_id: usize,
+    pub chem_fluid_in: [f32; FluidKind::COUNT],
+    pub chem_fluid_in_cap: f32,
+    pub chem_fluid_piped: [bool; FluidKind::COUNT],
+    pub chem_fluid_nets: [usize; FluidKind::COUNT],
     pub parking_free: bool,
     pub parking_allowed: Option<HashSet<DroneKind>>,
 }
@@ -137,6 +142,11 @@ impl BuildingSnap {
             BuildingKind::OilRefinery if kind == FluidKind::CrudeOil => {
                 (self.refinery_crude_cap - self.refinery_crude_in).max(0.0)
             }
+            BuildingKind::ChemicalPlant
+                if self.chemical_recipe.is_some_and(|r| r.requires_fluid(kind)) =>
+            {
+                (self.chem_fluid_in_cap - self.chem_fluid_in[kind.index()]).max(0.0)
+            }
             _ => 0.0,
         }
     }
@@ -181,7 +191,8 @@ impl BuildingSnap {
                 kind == ResourceKind::Wood && self.free_space_for(kind) >= min_space
             }
             BuildingKind::ChemicalPlant => {
-                self.chemical_recipe.and_then(|r| r.solid_input()) == Some(kind)
+                self.chemical_recipe
+                    .is_some_and(|r| r.solid_input_mask().contains(kind))
                     && self.free_space_for(kind) >= min_space
             }
             BuildingKind::WaterPump
@@ -216,9 +227,9 @@ impl BuildingSnap {
                     | ResourceKind::Lead
             ),
             BuildingKind::OilRefinery => kind == ResourceKind::Sulfur,
-            BuildingKind::ChemicalPlant => {
-                self.chemical_recipe.and_then(|r| r.solid_input()) != Some(kind)
-            }
+            BuildingKind::ChemicalPlant => !self
+                .chemical_recipe
+                .is_some_and(|r| r.solid_input_mask().contains(kind)),
             BuildingKind::Factory => !self.factory_required_inputs().contains(kind),
             BuildingKind::Warehouse | BuildingKind::AmmoDepot | BuildingKind::SupplyCache => true,
             BuildingKind::PowerPlant
@@ -734,6 +745,13 @@ impl WorldSnapshot {
                             b.refinery_crude_in =
                                 (b.refinery_crude_in + incoming).min(b.refinery_crude_cap);
                         }
+                        BuildingKind::ChemicalPlant
+                            if b.chemical_recipe.is_some_and(|r| r.requires_fluid(*fluid)) =>
+                        {
+                            b.chem_fluid_in[fluid.index()] = (b.chem_fluid_in[fluid.index()]
+                                + incoming)
+                                .min(b.chem_fluid_in_cap);
+                        }
                         BuildingKind::Factory | BuildingKind::StorageTank => {
                             b.fluid = Some(*fluid);
                             b.fluid_amount = (b.fluid_amount + incoming).min(b.fluid_capacity);
@@ -751,6 +769,12 @@ impl WorldSnapshot {
                         BuildingKind::OilRefinery if *fluid == FluidKind::CrudeOil => {
                             b.refinery_crude_in =
                                 (b.refinery_crude_in + carried).min(b.refinery_crude_cap);
+                        }
+                        BuildingKind::ChemicalPlant
+                            if b.chemical_recipe.is_some_and(|r| r.requires_fluid(*fluid)) =>
+                        {
+                            b.chem_fluid_in[fluid.index()] =
+                                (b.chem_fluid_in[fluid.index()] + carried).min(b.chem_fluid_in_cap);
                         }
                         BuildingKind::Factory | BuildingKind::StorageTank => {
                             b.fluid = Some(*fluid);
@@ -912,6 +936,20 @@ pub(crate) fn apply_in_flight_reservations(
                     }
                 }
             }
+            BuildingKind::ChemicalPlant => {
+                let req = b
+                    .chemical_recipe
+                    .map(|r| r.solid_input_mask())
+                    .unwrap_or(ResourceMask::EMPTY);
+                for &rk in &ResourceKind::ALL {
+                    if !req.contains(rk)
+                        && let Some(&amt) = in_flight_from_src.get(&(b.entity, rk))
+                    {
+                        let slot = b.amount_mut(rk);
+                        *slot = (*slot - amt).max(0.0);
+                    }
+                }
+            }
             _ => {}
         }
 
@@ -926,6 +964,12 @@ pub(crate) fn apply_in_flight_reservations(
                 match b.kind {
                     BuildingKind::OilRefinery if fl == FluidKind::CrudeOil => {
                         b.refinery_crude_in = (b.refinery_crude_in + amt).min(b.refinery_crude_cap);
+                    }
+                    BuildingKind::ChemicalPlant
+                        if b.chemical_recipe.is_some_and(|r| r.requires_fluid(fl)) =>
+                    {
+                        b.chem_fluid_in[fl.index()] =
+                            (b.chem_fluid_in[fl.index()] + amt).min(b.chem_fluid_in_cap);
                     }
                     BuildingKind::Factory | BuildingKind::StorageTank => {
                         b.fluid = Some(fl);
@@ -1028,7 +1072,7 @@ pub(crate) fn build_building_snap(
         BuildingKind::Warehouse | BuildingKind::AmmoDepot | BuildingKind::SupplyCache
     );
     let factory_recipe = factory_state.and_then(|fs| fs.effective_recipe());
-    let chemical_recipe = chemical_state.and_then(|cs| cs.selected);
+    let chemical_recipe = chemical_state.and_then(|cs| cs.effective_recipe());
     let needs_metal = factory_recipe
         .map(|r| r.metal_input_needed(cfg))
         .unwrap_or(0.0);
@@ -1041,6 +1085,9 @@ pub(crate) fn build_building_snap(
     let needs_lead = factory_recipe
         .map(|r| r.lead_input_needed(cfg))
         .unwrap_or(0.0);
+    let needs_gunpowder = factory_recipe
+        .map(|r| r.gunpowder_input_needed(cfg))
+        .unwrap_or(0.0);
     let needs_sulfuric_acid = factory_recipe
         .map(|r| r.sulfuric_acid_input_needed(cfg))
         .unwrap_or(0.0);
@@ -1051,7 +1098,10 @@ pub(crate) fn build_building_snap(
         .map(|r| r.required_inputs(cfg))
         .unwrap_or(ResourceMask::EMPTY);
     let factory_output = factory_recipe.and_then(|r| r.output_resource());
-    let chem_required = chemical_recipe.and_then(|r| r.solid_input());
+    let chem_required = chemical_recipe
+        .map(|r| r.solid_input_mask())
+        .unwrap_or(ResourceMask::EMPTY);
+    let chem_output = chemical_recipe.and_then(|r| r.solid_output());
 
     for &rk in &ResourceKind::ALL {
         let marked = inv.is_marked_for_removal(rk);
@@ -1070,7 +1120,9 @@ pub(crate) fn build_building_snap(
             let rejected_factory = kind == BuildingKind::Factory
                 && !factory_required.contains(rk)
                 && factory_output != Some(rk);
-            let rejected_chem = kind == BuildingKind::ChemicalPlant && chem_required != Some(rk);
+            let rejected_chem = kind == BuildingKind::ChemicalPlant
+                && !chem_required.contains(rk)
+                && chem_output != Some(rk);
             if rejected_storage || rejected_factory || rejected_chem {
                 rejected_resources.push((rk, amt));
             }
@@ -1094,6 +1146,21 @@ pub(crate) fn build_building_snap(
                 )
             })
             .unwrap_or((0.0, 0.0, false, 0));
+    let (chem_fluid_in, chem_fluid_in_cap, chem_fluid_piped, chem_fluid_nets) = chemical_state
+        .map(|cs| {
+            (
+                cs.fluid_in,
+                cs.fluid_in_cap,
+                cs.input_pipes_connected,
+                cs.input_network_ids,
+            )
+        })
+        .unwrap_or((
+            [0.0; FluidKind::COUNT],
+            0.0,
+            [false; FluidKind::COUNT],
+            [0; FluidKind::COUNT],
+        ));
 
     BuildingSnap {
         entity,
@@ -1122,6 +1189,7 @@ pub(crate) fn build_building_snap(
         needs_armor_plates,
         needs_battery_packs,
         needs_lead,
+        needs_gunpowder,
         needs_sulfuric_acid,
         needs_diesel,
         fluid,
@@ -1134,6 +1202,10 @@ pub(crate) fn build_building_snap(
         refinery_crude_cap,
         refinery_crude_piped,
         refinery_crude_network_id,
+        chem_fluid_in,
+        chem_fluid_in_cap,
+        chem_fluid_piped,
+        chem_fluid_nets,
         parking_free,
         parking_allowed,
     }

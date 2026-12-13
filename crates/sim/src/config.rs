@@ -198,6 +198,8 @@ pub struct BuildingStats {
     #[serde(default)]
     pub metal_per_batch: f32,
     #[serde(default)]
+    pub light_ammo_gunpowder_per_batch: f32,
+    #[serde(default)]
     pub ammo_per_batch: f32,
     #[serde(default)]
     pub armor_plate_time: f32,
@@ -226,6 +228,36 @@ pub struct BuildingStats {
     #[serde(default)]
     pub sulfuric_acid_per_batch: f32,
     #[serde(default)]
+    pub naoh_brine_per_batch: f32,
+    #[serde(default)]
+    pub naoh_per_batch: f32,
+    #[serde(default)]
+    pub wood_pulp_wood_per_batch: f32,
+    #[serde(default)]
+    pub wood_pulp_naoh_per_batch: f32,
+    #[serde(default)]
+    pub wood_pulp_per_batch: f32,
+    #[serde(default)]
+    pub ammonia_water_per_batch: f32,
+    #[serde(default)]
+    pub ammonia_acid_per_batch: f32,
+    #[serde(default)]
+    pub ammonia_per_batch: f32,
+    #[serde(default)]
+    pub nitric_acid_ammonia_per_batch: f32,
+    #[serde(default)]
+    pub nitric_acid_water_per_batch: f32,
+    #[serde(default)]
+    pub nitric_acid_per_batch: f32,
+    #[serde(default)]
+    pub gunpowder_pulp_per_batch: f32,
+    #[serde(default)]
+    pub gunpowder_nitric_per_batch: f32,
+    #[serde(default)]
+    pub gunpowder_sulfuric_per_batch: f32,
+    #[serde(default)]
+    pub gunpowder_per_batch: f32,
+    #[serde(default)]
     pub switch_downtime: f32,
     #[serde(default)]
     pub section_switch_downtime: f32,
@@ -235,6 +267,8 @@ pub struct BuildingStats {
     pub fuel_consumption_rate: f32,
     #[serde(default)]
     pub water_consumption_rate: f32,
+    #[serde(default)]
+    pub brine_output_rate: f32,
     #[serde(default)]
     pub pump_rate: f32,
     #[serde(default)]
@@ -620,6 +654,21 @@ mod tests {
             cfg.buildings.storage_tank.fluid_capacity >= 400.0,
             "Storage Tank must hold large volumes of fluid"
         );
+        assert!(
+            cfg.buildings.power_plant.brine_output_rate > 0.0
+                && cfg.buildings.power_plant.fluid_capacity > 0.0,
+            "Power Plant must produce Brine byproduct fluid"
+        );
+        assert!(
+            cfg.buildings.chemical_plant.switch_downtime
+                > cfg.buildings.factory.section_switch_downtime,
+            "Chemical Plant must require a long retooling period when switching recipes"
+        );
+        assert!(
+            cfg.buildings.factory.light_ammo_gunpowder_per_batch > 0.0,
+            "Light Ammo must require Single-Base Gunpowder alongside Metal"
+        );
+        assert_eq!(crate::types::ChemicalRecipe::ALL.len(), 6);
         assert!(
             cfg.buildings.oil_refinery.crude_per_batch > 0.0
                 && cfg.buildings.oil_refinery.diesel_per_batch > 0.0

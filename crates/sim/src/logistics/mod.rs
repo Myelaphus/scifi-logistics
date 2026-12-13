@@ -672,7 +672,7 @@ fn capture_world_snapshot(
             demo.as_deref(),
             paused.is_some_and(|p| p.0),
             factory_state,
-            chemical_state,
+            chemical_state.as_deref(),
             fluid_storage.as_deref(),
             tank_state,
             refinery_state.as_deref(),

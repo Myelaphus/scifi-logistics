@@ -896,32 +896,46 @@ fn draw_world_overlays(
             }
             BuildingKind::ChemicalPlant => {
                 let chem = extras.and_then(|e| e.6.3);
-                let water_col =
-                    if chem.is_some_and(|st| st.water_connected || st.fluid_in > FLUID_EMPTY_EPS) {
-                        fluid_color(FluidKind::Water)
+                let in_col = chem
+                    .and_then(|st| st.effective_recipe().and_then(|r| r.fluid_input()))
+                    .map(|fk| {
+                        if chem.is_some_and(|st| {
+                            st.input_pipes_connected[fk.index()]
+                                || st.fluid_in_amount(fk) > FLUID_EMPTY_EPS
+                        }) {
+                            fluid_color(fk)
+                        } else {
+                            fluid_color(fk).with_alpha(0.45)
+                        }
+                    })
+                    .unwrap_or(Color::srgb(0.56, 0.62, 0.66));
+                let out_col = if chem.is_some_and(|st| st.switch_timer > 0.0) {
+                    Color::srgb(1.0, 0.72, 0.24)
+                } else if let Some(of) =
+                    chem.and_then(|st| st.effective_recipe().and_then(|r| r.fluid_output()))
+                {
+                    if chem.is_some_and(|st| st.output_pipe_connected) {
+                        fluid_color(of)
                     } else {
-                        Color::srgb(0.45, 0.52, 0.58)
-                    };
-                let acid_col =
-                    if chem.is_some_and(|st| st.selected.is_some() && st.output_pipe_connected) {
-                        fluid_color(FluidKind::SulfuricAcid)
-                    } else {
-                        Color::srgb(0.52, 0.60, 0.38)
-                    };
+                        fluid_color(of).with_alpha(0.45)
+                    }
+                } else {
+                    Color::srgb(0.78, 0.84, 0.72)
+                };
                 gizmos.circle_2d(
                     Isometry2d::from_translation(pos + Vec2::new(-r * 0.32, -r * 0.15)),
                     r * 0.26,
-                    water_col,
+                    in_col,
                 );
                 gizmos.circle_2d(
                     Isometry2d::from_translation(pos + Vec2::new(r * 0.32, r * 0.15)),
                     r * 0.26,
-                    acid_col,
+                    out_col,
                 );
                 gizmos.line_2d(
                     pos + Vec2::new(-r * 0.15, -r * 0.05),
                     pos + Vec2::new(r * 0.15, r * 0.05),
-                    acid_col,
+                    out_col,
                 );
             }
             BuildingKind::FuelingStation => {

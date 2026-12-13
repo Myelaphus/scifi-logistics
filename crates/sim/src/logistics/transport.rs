@@ -154,9 +154,12 @@ fn pick_routine_transport_job(
     {
         return Some(job);
     }
-    if allowed.contains(ResourceKind::Sulfur)
-        && let Some(job) = feed_chemical_plant_sulfur(faction, pos, cap, bldgs, false, None)
+    if allowed.contains(ResourceKind::SingleBaseGunpowder)
+        && let Some(job) = feed_factory_gunpowder(faction, pos, cap, bldgs, false, None)
     {
+        return Some(job);
+    }
+    if let Some(job) = feed_chemical_plant_solids(faction, pos, cap, allowed, bldgs, false, None) {
         return Some(job);
     }
     if allowed.contains(ResourceKind::Metal)
@@ -179,6 +182,10 @@ fn pick_routine_transport_job(
     }
     if allowed.contains(ResourceKind::Sulfur)
         && let Some(job) = unload_oil_refinery_sulfur(faction, pos, cap, bldgs, 25.0, None)
+    {
+        return Some(job);
+    }
+    if let Some(job) = unload_chemical_plant_outputs(faction, pos, cap, allowed, bldgs, 25.0, None)
     {
         return Some(job);
     }
@@ -226,6 +233,9 @@ fn pick_routine_transport_job(
     {
         return Some(job);
     }
+    if let Some(job) = unload_chemical_plant_outputs(faction, pos, cap, allowed, bldgs, 1.0, None) {
+        return Some(job);
+    }
 
     // 2.9 Unload Factory Ammo, ArmorPlate & BatteryPack outputs
     if let Some(job) = unload_factory_ammo(faction, pos, cap, allowed, bldgs, 1.0, false, None) {
@@ -269,9 +279,12 @@ fn pick_routine_transport_job(
     {
         return Some(job);
     }
-    if allowed.contains(ResourceKind::Sulfur)
-        && let Some(job) = feed_chemical_plant_sulfur(faction, pos, cap, bldgs, true, None)
+    if allowed.contains(ResourceKind::SingleBaseGunpowder)
+        && let Some(job) = feed_factory_gunpowder(faction, pos, cap, bldgs, true, None)
     {
+        return Some(job);
+    }
+    if let Some(job) = feed_chemical_plant_solids(faction, pos, cap, allowed, bldgs, true, None) {
         return Some(job);
     }
     if allowed.contains(ResourceKind::Metal)
@@ -456,15 +469,41 @@ pub(crate) fn find_best_delivery_dest(
         return Some(pp.entity);
     }
 
-    if res == ResourceKind::Sulfur
-        && let Some(cp) = bldgs
+    if matches!(
+        res,
+        ResourceKind::Sulfur
+            | ResourceKind::Wood
+            | ResourceKind::SodiumHydroxide
+            | ResourceKind::WoodPulp
+    ) && let Some(cp) = bldgs
+        .iter()
+        .filter(|b| {
+            b.faction == faction
+                && !b.has_demo
+                && not_excluded(b.entity)
+                && b.kind == BuildingKind::ChemicalPlant
+                && b.accepts_as_input(res, 0.5)
+        })
+        .min_by(|a, b| {
+            (a.is_paused as u8)
+                .cmp(&(b.is_paused as u8))
+                .then_with(|| a.amount(res).total_cmp(&b.amount(res)))
+                .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+        })
+    {
+        return Some(cp.entity);
+    }
+
+    if res == ResourceKind::SingleBaseGunpowder
+        && let Some(fac) = bldgs
             .iter()
             .filter(|b| {
                 b.faction == faction
                     && !b.has_demo
                     && not_excluded(b.entity)
-                    && b.kind == BuildingKind::ChemicalPlant
-                    && b.accepts_as_input(res, 0.5)
+                    && b.kind == BuildingKind::Factory
+                    && b.needs_gunpowder > 0.0
+                    && b.free_space_for(res) >= 0.5
             })
             .min_by(|a, b| {
                 (a.is_paused as u8)
@@ -473,7 +512,7 @@ pub(crate) fn find_best_delivery_dest(
                     .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
             })
     {
-        return Some(cp.entity);
+        return Some(fac.entity);
     }
 
     if res == ResourceKind::Lead
@@ -1647,7 +1686,7 @@ fn feed_factory_lead(
     }
 }
 
-fn feed_chemical_plant_sulfur(
+fn feed_factory_gunpowder(
     faction: Faction,
     pos: Vec2,
     cap: f32,
@@ -1655,17 +1694,18 @@ fn feed_chemical_plant_sulfur(
     want_paused: bool,
     only_dest: Option<Entity>,
 ) -> Option<WorkerBehavior> {
-    let res = ResourceKind::Sulfur;
-    let cp = bldgs
+    let res = ResourceKind::SingleBaseGunpowder;
+    let fac = bldgs
         .iter()
         .filter(|b| {
             b.faction == faction
                 && !b.has_demo
                 && only_dest.is_none_or(|e| e == b.entity)
-                && b.kind == BuildingKind::ChemicalPlant
+                && b.kind == BuildingKind::Factory
                 && b.is_paused == want_paused
-                && b.accepts_as_input(res, 1.0)
-                && b.amount(res) < 30.0
+                && b.needs_gunpowder > 0.0
+                && b.free_space_for(res) >= 1.0
+                && b.amount(res) < (b.needs_gunpowder * 8.0).max(24.0)
         })
         .min_by(|a, b| {
             a.amount(res)
@@ -1677,28 +1717,192 @@ fn feed_chemical_plant_sulfur(
         .iter()
         .filter(|b| {
             b.faction == faction
-                && b.entity != cp.entity
+                && b.entity != fac.entity
                 && b.offers_as_output(res, 1.0)
-                && matches!(b.kind, BuildingKind::OilRefinery | BuildingKind::Warehouse)
+                && matches!(
+                    b.kind,
+                    BuildingKind::ChemicalPlant | BuildingKind::Warehouse
+                )
         })
         .min_by(|a, b| {
-            let prio = |k: BuildingKind| if k == BuildingKind::OilRefinery { 0 } else { 1 };
+            let prio = |k: BuildingKind| {
+                if k == BuildingKind::ChemicalPlant {
+                    0
+                } else {
+                    1
+                }
+            };
             prio(a.kind)
                 .cmp(&prio(b.kind))
                 .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
         })?;
 
-    let amt = cap.min(cp.free_space_for(res)).min(src.amount(res));
+    let target_buf = (fac.needs_gunpowder * 8.0).max(24.0);
+    let need = (target_buf - fac.amount(res))
+        .max(0.0)
+        .min(fac.free_space_for(res));
+    let amt = cap.min(need).min(src.amount(res));
     if amt >= 0.5 {
         Some(WorkerBehavior::TransportPickup {
             source: src.entity,
-            dest: cp.entity,
+            dest: fac.entity,
             resource: res,
             amount: amt,
         })
     } else {
         None
     }
+}
+
+fn feed_chemical_plant_solids(
+    faction: Faction,
+    pos: Vec2,
+    cap: f32,
+    allowed: ResourceMask,
+    bldgs: &[BuildingSnap],
+    want_paused: bool,
+    only_dest: Option<Entity>,
+) -> Option<WorkerBehavior> {
+    const CHEM_SOLID_INPUTS: [ResourceKind; 4] = [
+        ResourceKind::Sulfur,
+        ResourceKind::Wood,
+        ResourceKind::SodiumHydroxide,
+        ResourceKind::WoodPulp,
+    ];
+    for &res in &CHEM_SOLID_INPUTS {
+        if !allowed.contains(res) {
+            continue;
+        }
+        let Some(cp) = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && !b.has_demo
+                    && only_dest.is_none_or(|e| e == b.entity)
+                    && b.kind == BuildingKind::ChemicalPlant
+                    && b.is_paused == want_paused
+                    && b.accepts_as_input(res, 1.0)
+                    && b.amount(res) < 30.0
+            })
+            .min_by(|a, b| {
+                a.amount(res)
+                    .total_cmp(&b.amount(res))
+                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            })
+        else {
+            continue;
+        };
+
+        let Some(src) = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && b.entity != cp.entity
+                    && b.offers_as_output(res, 1.0)
+                    && matches!(
+                        b.kind,
+                        BuildingKind::OilRefinery
+                            | BuildingKind::ChemicalPlant
+                            | BuildingKind::Warehouse
+                    )
+            })
+            .min_by(|a, b| {
+                let prio = |k: BuildingKind| {
+                    if k == BuildingKind::Warehouse { 1 } else { 0 }
+                };
+                prio(a.kind)
+                    .cmp(&prio(b.kind))
+                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            })
+        else {
+            continue;
+        };
+
+        let amt = cap.min(cp.free_space_for(res)).min(src.amount(res));
+        if amt >= 0.5 {
+            return Some(WorkerBehavior::TransportPickup {
+                source: src.entity,
+                dest: cp.entity,
+                resource: res,
+                amount: amt,
+            });
+        }
+    }
+    None
+}
+
+fn unload_chemical_plant_outputs(
+    faction: Faction,
+    pos: Vec2,
+    cap: f32,
+    allowed: ResourceMask,
+    bldgs: &[BuildingSnap],
+    min_amount: f32,
+    only_source: Option<Entity>,
+) -> Option<WorkerBehavior> {
+    const CHEM_SOLID_OUTPUTS: [ResourceKind; 3] = [
+        ResourceKind::SodiumHydroxide,
+        ResourceKind::WoodPulp,
+        ResourceKind::SingleBaseGunpowder,
+    ];
+    for &res in &CHEM_SOLID_OUTPUTS {
+        if !allowed.contains(res) {
+            continue;
+        }
+        let Some(cp) = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && only_source.is_none_or(|e| e == b.entity)
+                    && b.kind == BuildingKind::ChemicalPlant
+                    && b.offers_as_output(res, min_amount)
+            })
+            .max_by(|a, b| a.amount(res).total_cmp(&b.amount(res)))
+        else {
+            continue;
+        };
+
+        let dest = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && !b.has_demo
+                    && b.entity != cp.entity
+                    && matches!(b.kind, BuildingKind::ChemicalPlant | BuildingKind::Factory)
+                    && b.accepts_as_input(res, 1.0)
+            })
+            .min_by(|a, b| {
+                (a.is_paused as u8)
+                    .cmp(&(b.is_paused as u8))
+                    .then_with(|| a.amount(res).total_cmp(&b.amount(res)))
+                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            })
+            .or_else(|| {
+                bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && !b.has_demo
+                            && b.kind == BuildingKind::Warehouse
+                            && b.accepts(res)
+                            && b.free_space >= 1.0
+                    })
+                    .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            });
+
+        if let Some(d) = dest {
+            let amt = cap.min(cp.amount(res)).min(d.free_space_for(res));
+            if amt >= 0.5 {
+                return Some(WorkerBehavior::TransportPickup {
+                    source: cp.entity,
+                    dest: d.entity,
+                    resource: res,
+                    amount: amt,
+                });
+            }
+        }
+    }
+    None
 }
 
 fn unload_oil_refinery_sulfur(

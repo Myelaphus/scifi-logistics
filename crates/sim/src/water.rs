@@ -321,6 +321,8 @@ pub fn update_water_pipes_and_power_plants(
         plant.current_output = 0.0;
         plant.water_flow = 0.0;
         plant.fuel_flow = 0.0;
+        plant.brine_flow = 0.0;
+        plant.brine_cap = pp_stats.fluid_capacity.max(10.0);
 
         if health.is_destroyed() || demo.is_some() {
             continue;
@@ -382,6 +384,7 @@ pub fn update_water_pipes_and_power_plants(
                 plant.current_output = pp_stats.power_output * dmg_mult;
                 plant.water_flow = pp_stats.water_consumption_rate;
                 plant.fuel_flow = pp_stats.fuel_consumption_rate;
+                plant.brine_flow = pp_stats.brine_output_rate.max(0.0);
             }
             continue;
         }
@@ -449,6 +452,11 @@ pub fn update_water_pipes_and_power_plants(
             plant.current_output = pp_stats.power_output * dmg_mult * eff_frac;
             plant.water_flow = water_drawn / dt;
             plant.fuel_flow = fuel_taken / dt;
+            let brine_prod = pp_stats.brine_output_rate.max(0.0) * dt * eff_frac;
+            if brine_prod > 0.0 {
+                plant.brine_out = (plant.brine_out + brine_prod).min(plant.brine_cap);
+                plant.brine_flow = brine_prod / dt;
+            }
         }
     }
 

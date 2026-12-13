@@ -2001,4 +2001,31 @@ fn oil_well_pumpjack_chemical_plant_tanker_and_factory_battery_ui_work() {
             .any(|t| t.contains("Own Fuel (Diesel):") && t.contains("Cargo Fluid Tank:")),
         "Selecting Tanker Drone should display separate Own Fuel and Cargo Fluid Tank, got {tk_texts:?}"
     );
+
+    // 7. ChemicalPlant UI lists all 6 chemical recipes (including Sodium Hydroxide, Wood Pulp, Ammonia,
+    //    Nitric Acid, Single-Base Gunpowder) and switching triggers long retooling display.
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(chem_e);
+    app.update();
+    let chem_texts: Vec<String> = app
+        .world_mut()
+        .query::<&Text>()
+        .iter(app.world())
+        .map(|t| t.0.clone())
+        .collect();
+    for rec in ChemicalRecipe::ALL {
+        assert!(
+            chem_texts.iter().any(|t| t.contains(rec.label())),
+            "ChemicalPlant UI must list recipe '{}', got {chem_texts:?}",
+            rec.label()
+        );
+    }
+    click_button(&mut app, "Single-Base Gunpowder");
+    assert_eq!(
+        app.world()
+            .entity(chem_e)
+            .get::<ChemicalPlantState>()
+            .unwrap()
+            .selected,
+        Some(ChemicalRecipe::SingleBaseGunpowder)
+    );
 }
