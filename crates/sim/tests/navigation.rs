@@ -293,6 +293,31 @@ fn grid_matched_building_footprints_snap_scale_and_allow_flush_placement() {
         [(w1, wh_half)]
     ));
 
+    // A Pipe (1x1) placed flush-adjacent to an Oil Well + Pumpjack (1x1) MUST be allowed,
+    // while placing directly on top of the Oil Well is still blocked.
+    let well_pos = sim::map::build_grid_to_world(5, 5, &cfg);
+    let pipe_half = BuildingKind::Pipe.half_extents(&cfg);
+    let pj_half = BuildingKind::Pumpjack.half_extents(&cfg);
+    let adj_pipe_pos = sim::map::build_grid_to_world(6, 5, &cfg);
+    assert!(
+        !sim::map::overlaps_box_footprint(
+            adj_pipe_pos,
+            pipe_half,
+            [(well_pos, cfg.map.oil_well_radius)],
+            [(well_pos, pj_half)],
+        ),
+        "Pipe flush-adjacent to an Oil Well / Pumpjack must NOT be blocked"
+    );
+    assert!(
+        sim::map::overlaps_box_footprint(
+            well_pos,
+            pipe_half,
+            [(well_pos, cfg.map.oil_well_radius)],
+            [],
+        ),
+        "Pipe directly overlapping an Oil Well tile must still be blocked"
+    );
+
     // Spawned Factory transform scale matches its 3x2 grid footprint (minus 2px seam)
     let fac = {
         let mut commands = app.world_mut().commands();

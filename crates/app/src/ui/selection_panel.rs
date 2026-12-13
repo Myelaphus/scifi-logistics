@@ -878,13 +878,18 @@ pub(crate) fn sync_selection_panel(
                 } else {
                     format!("Reservoir #{}", pj.reservoir_id)
                 };
-                let status_lbl = if pj.has_oil {
+                let status_lbl = if !pj.has_oil {
+                    "DEPLETED (reservoir dry)".to_string()
+                } else if pj.last_pumped_rate > 0.01 {
                     format!(
                         "Active ({:.1}/s, max {:.0}/s)",
                         pj.last_pumped_rate, cfg.buildings.pumpjack.pump_rate
                     )
                 } else {
-                    "DEPLETED (reservoir dry)".to_string()
+                    format!(
+                        "No output demand (0.0/s, max {:.0}/s) — connect Pipe to Storage Tank or Oil Refinery",
+                        cfg.buildings.pumpjack.pump_rate
+                    )
                 };
                 lines.push_str(&format!("\n{}\nPump: {}", res_lbl, status_lbl));
             }

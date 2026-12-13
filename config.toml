@@ -900,12 +900,12 @@ artillery_per_lights = 7
 unlimited_ammo_and_power = true
 
 [enemy_ai.spawner.easy]
-grace_period_secs = 180.0
-light_interval_secs = 28.0
-heavy_unlock_secs = 480.0
-heavy_interval_secs = 90.0
-artillery_unlock_secs = 780.0
-artillery_interval_secs = 150.0
+grace_period_secs = 360.0
+light_interval_secs = 56.0
+heavy_unlock_secs = 960.0
+heavy_interval_secs = 180.0
+artillery_unlock_secs = 1560.0
+artillery_interval_secs = 300.0
 ramp_per_minute = 0.03
 max_ramp_mult = 2.0
 max_combat_cap = 35

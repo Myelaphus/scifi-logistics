@@ -1614,7 +1614,7 @@ pub fn overlaps_box_footprint(
     box_obstacles: impl IntoIterator<Item = (Vec2, Vec2)>,
 ) -> bool {
     for (op, or) in circle_obstacles {
-        if box_signed_distance(op, pos, half) < or + 4.0 {
+        if box_signed_distance(op, pos, half) < or - 0.5 {
             return true;
         }
     }
