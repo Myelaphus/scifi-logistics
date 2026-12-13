@@ -440,15 +440,20 @@ fn unified_factory_retool_penalties_armor_plates_and_red_arc_default() {
         "Heavy Combat drone must NOT be built without Armor Plates"
     );
 
-    // Supply Armor Plates -> Heavy Combat drone builds and consumes both Metal and Armor Plates
-    app.world_mut()
-        .entity_mut(fac)
-        .get_mut::<Inventory>()
-        .unwrap()
-        .add_unfiltered(
+    // Supply Armor Plates + Diesel -> Heavy Combat drone builds and consumes Metal, Armor Plates, and Diesel
+    {
+        let mut em = app.world_mut().entity_mut(fac);
+        em.get_mut::<Inventory>().unwrap().add_unfiltered(
             ResourceKind::ArmorPlate,
             cfg.drones.heavy_combat.armor_plate_cost,
         );
+        let mut fs = em.get_mut::<sim::types::FluidStorage>().unwrap();
+        fs.filter = Some(sim::types::FluidKind::Diesel);
+        fs.add(
+            sim::types::FluidKind::Diesel,
+            cfg.drones.heavy_combat.diesel_cost,
+        );
+    }
     for _ in 0..60 {
         app.update();
     }
@@ -460,7 +465,7 @@ fn unified_factory_retool_penalties_armor_plates_and_red_arc_default() {
         .count();
     assert_eq!(
         heavies_with_plates, 1,
-        "Heavy Combat drone should build once Metal + Armor Plates are supplied"
+        "Heavy Combat drone should build once Metal + Armor Plates + Diesel are supplied"
     );
 }
 
@@ -916,7 +921,7 @@ fn scrap_economy_harvester_recycling_smelter_and_light_combat_battery_requiremen
         "Smelter should smelt 30 ScrapMetal into 30 Metal (got {sm_metal:.1})"
     );
 
-    // 4. Test LightCombat requires 1 BatteryPack + Metal in Factory
+    // 4. Test LightCombat requires 1 BatteryPack + Metal in Factory (and carries Power, not Fuel)
     {
         let mut fe = app.world_mut().entity_mut(fac);
         let mut fs = fe.get_mut::<FactoryState>().unwrap();
@@ -960,14 +965,14 @@ fn scrap_economy_harvester_recycling_smelter_and_light_combat_battery_requiremen
     }
     let lights_after_battery = app
         .world_mut()
-        .query::<(&Faction, &Drone)>()
+        .query::<(&Faction, &Drone, &sim::types::Power)>()
         .iter(app.world())
-        .filter(|(f, d)| **f == Faction::Blue && d.kind == DroneKind::LightCombat)
+        .filter(|(f, d, _)| **f == Faction::Blue && d.kind == DroneKind::LightCombat)
         .count();
     assert_eq!(
         lights_after_battery,
         lights_before + 1,
-        "Factory should build exactly 1 LightCombat drone when supplied with 1 Battery Pack"
+        "Factory should build exactly 1 LightCombat drone with Power component when supplied with 1 Battery Pack"
     );
     let remaining_packs = app
         .world()
@@ -2216,12 +2221,13 @@ fn spawner_enemy_ai_respects_grace_period_difficulty_presets_cap_and_unlimited_s
         let mut heavies = 0usize;
         let mut artys = 0usize;
         let mut all_ok = true;
-        for (f, d, p, cu, unl) in app
+        for (f, d, p, fl, cu, unl) in app
             .world_mut()
             .query::<(
                 &Faction,
                 &Drone,
-                &Power,
+                Option<&Power>,
+                Option<&sim::types::Fuel>,
                 &CombatUnit,
                 Option<&UnlimitedSupplies>,
             )>()
@@ -2236,10 +2242,11 @@ fn spawner_enemy_ai_respects_grace_period_difficulty_presets_cap_and_unlimited_s
                 DroneKind::Artillery => artys += 1,
                 _ => {}
             }
+            let (e_cur, e_max) = sim::types::drone_energy(p, fl);
             if unl.is_none()
                 || !cu.ready_to_deploy
                 || (cu.ammo - cu.max_ammo).abs() > 0.01
-                || (p.current - p.max).abs() > 0.01
+                || (e_cur - e_max).abs() > 0.01
             {
                 all_ok = false;
             }

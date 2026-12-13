@@ -13,43 +13,28 @@ use crate::map::{build_grid_to_world, overlaps_box_footprint, world_to_build_gri
 use crate::nav::NavGrid;
 use crate::types::*;
 
-/// Picks the preferred recharge destination for a unit: always prefers the nearest
-/// powered `RechargeStation` over the Hub when available (falling back to the deployed
-/// Hub only if no powered RechargeStation exists or the drone lacks power to reach it).
-#[allow(clippy::too_many_arguments)]
-pub fn pick_preferred_charger(
+/// Picks the nearest friendly `FuelingStation` with Diesel and an open refueling bay (0..4)
+/// for a Diesel-powered Support drone.
+pub fn pick_fueling_station_bay(
     faction: Faction,
     from: Vec2,
-    power_current: f32,
-    speed: f32,
-    move_power_drain: f32,
     bldgs: &[BuildingSnap],
-    hubs: &[HubSnap],
+    claims: &ClaimSets,
     cfg: &GameConfig,
-) -> Option<(Entity, Vec2, f32)> {
-    let best_station = bldgs
+) -> Option<(Entity, usize, Vec2)> {
+    let station = bldgs
         .iter()
         .filter(|b| {
-            b.faction == faction && b.kind == BuildingKind::RechargeStation && b.power_eff > 0.05
+            b.faction == faction
+                && !b.has_demo
+                && b.kind == BuildingKind::FuelingStation
+                && b.fluid_amount_of(FluidKind::Diesel) >= 1.0
+                && claims.first_free_fuel_bay(b.entity).is_some()
         })
-        .min_by(|a, b| from.distance(a.pos).total_cmp(&from.distance(b.pos)))
-        .map(|b| (b.entity, b.pos, b.service_radius));
-
-    let best_hub = hubs
-        .iter()
-        .filter(|h| h.faction == faction)
-        .min_by(|a, b| from.distance(a.pos).total_cmp(&from.distance(b.pos)))
-        .map(|h| (h.entity, h.pos, cfg.power.hub_service_radius));
-
-    if let Some((se, spos, srad)) = best_station {
-        let dist = from.distance(spos);
-        let travel_cost = (dist / speed.max(1.0)) * move_power_drain;
-        let hub_closer = best_hub.is_some_and(|(_, hpos, _)| from.distance(hpos) < dist);
-        if !hub_closer || travel_cost <= power_current * 0.95 {
-            return Some((se, spos, srad));
-        }
-    }
-    best_hub
+        .min_by(|a, b| from.distance(a.pos).total_cmp(&from.distance(b.pos)))?;
+    let bay = claims.first_free_fuel_bay(station.entity)?;
+    let bay_pos = BuildingKind::fueling_bay_slots(station.pos, cfg)[bay];
+    Some((station.entity, bay, bay_pos))
 }
 
 /// Picks the nearest friendly source holding at least 1 Battery Pack for worker-type drones
@@ -1519,63 +1504,6 @@ pub fn pick_harvester_job(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn pick_recharge_job(
-    faction: Faction,
-    pos: Vec2,
-    power: &Power,
-    speed: f32,
-    move_power_drain: f32,
-    cfg: &GameConfig,
-    bldgs: &[BuildingSnap],
-    hubs: &[HubSnap],
-    units: &[UnitSnap],
-    claimed: &mut HashSet<Entity>,
-) -> Option<WorkerBehavior> {
-    if power.fraction() < 0.55
-        && let Some((ch, _, _)) = pick_preferred_charger(
-            faction,
-            pos,
-            power.current,
-            speed,
-            move_power_drain,
-            bldgs,
-            hubs,
-            cfg,
-        )
-    {
-        return Some(WorkerBehavior::SeekingRecharge(ch));
-    }
-    if power.fraction() <= cfg.power.support_return_reserve_fraction + 0.05 {
-        return None;
-    }
-
-    let target = units
-        .iter()
-        .filter(|u| {
-            u.faction == faction
-                && u.kind != DroneKind::Hub
-                && u.kind != DroneKind::Recharge
-                && !u.kind.uses_battery_packs()
-                && !u.is_carried
-                && u.power_frac < 0.78
-                && !claimed.contains(&u.entity)
-        })
-        .min_by(|a, b| {
-            let a_prio = if a.kind.is_combat() { 0 } else { 1 };
-            let b_prio = if b.kind.is_combat() { 0 } else { 1 };
-            a_prio
-                .cmp(&b_prio)
-                .then_with(|| a.power_frac.total_cmp(&b.power_frac))
-        });
-
-    if let Some(u) = target {
-        claimed.insert(u.entity);
-        return Some(WorkerBehavior::RechargingUnit(u.entity));
-    }
-    None
-}
-
 pub fn pick_repair_job(
     faction: Faction,
     pos: Vec2,
@@ -1810,15 +1738,52 @@ pub fn pick_hauler_job(
     None
 }
 
-/// Dispatches a `DroneKind::Tanker` support drone to haul `CrudeOil`, `Diesel`, or `SulfuricAcid`
-/// (strictly one fluid type at a time) from friendly `StorageTank`s to consumers or receiving tanks.
+/// Dispatches a `DroneKind::Tanker` support drone to:
+/// 1. Refuel low-fuel/stranded Diesel Support & Combat units in the field (from its large cargo tank),
+/// 2. Haul `SulfuricAcid` / `Diesel` to Factories, `CrudeOil` to Oil Refineries, and fluids between
+///    `StorageTank`s (strictly one fluid type at a time in its cargo tank).
+#[allow(clippy::too_many_arguments)]
 pub fn pick_tanker_job(
+    w_entity: Entity,
     faction: Faction,
     pos: Vec2,
+    fuel: &Fuel,
     fluid_inv: &FluidStorage,
     bldgs: &[BuildingSnap],
+    units: &[UnitSnap],
+    claims: &mut ClaimSets,
+    cfg: &GameConfig,
 ) -> Option<WorkerBehavior> {
-    // Helper: best destination for an already-loaded fluid cargo
+    let pick_field_refuel_target = |max_frac: f32, claimed: &HashSet<Entity>| -> Option<Entity> {
+        units
+            .iter()
+            .filter(|u| {
+                u.entity != w_entity
+                    && u.faction == faction
+                    && u.kind.uses_diesel()
+                    && !u.is_carried
+                    && u.power_frac < max_frac
+                    && !claimed.contains(&u.entity)
+            })
+            .min_by(|a, b| {
+                let prio = |u: &UnitSnap| -> u8 {
+                    if u.power_frac <= 0.01 {
+                        0
+                    } else if u.kind.is_combat() {
+                        1
+                    } else {
+                        2
+                    }
+                };
+                prio(a)
+                    .cmp(&prio(b))
+                    .then_with(|| a.power_frac.total_cmp(&b.power_frac))
+                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            })
+            .map(|u| u.entity)
+    };
+
+    // Helper: best building destination for an already-loaded fluid cargo
     let find_fluid_dest = |fl: FluidKind, exclude: Option<Entity>| -> Option<Entity> {
         if !fl.is_tanker_fluid() {
             return None;
@@ -1834,6 +1799,28 @@ pub fn pick_tanker_job(
                             && exclude != Some(b.entity)
                             && b.kind == BuildingKind::Factory
                             && b.needs_sulfuric_acid > 0.0
+                            && b.fluid_free_space_for(fl) >= 0.5
+                    })
+                    .min_by(|a, b| {
+                        (a.is_paused as u8)
+                            .cmp(&(b.is_paused as u8))
+                            .then_with(|| a.fluid_amount_of(fl).total_cmp(&b.fluid_amount_of(fl)))
+                            .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+                    })
+                {
+                    return Some(fac.entity);
+                }
+            }
+            FluidKind::Diesel => {
+                // 1. Factory constructing Diesel-powered Support or Combat drones
+                if let Some(fac) = bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && !b.has_demo
+                            && exclude != Some(b.entity)
+                            && b.kind == BuildingKind::Factory
+                            && b.needs_diesel > 0.0
                             && b.fluid_free_space_for(fl) >= 0.5
                     })
                     .min_by(|a, b| {
@@ -1870,7 +1857,7 @@ pub fn pick_tanker_job(
                     return Some(rf.entity);
                 }
             }
-            FluidKind::Diesel | FluidKind::Water => {}
+            FluidKind::Water => {}
         }
 
         // 2. Receiving StorageTank explicitly filtered to `fl` and not producer-fed
@@ -1909,10 +1896,19 @@ pub fn pick_tanker_job(
             .map(|b| b.entity)
     };
 
-    // 0. Deliver any already-carried fluid first
+    // 0. If already carrying fluid in cargo tank:
+    //    - If carrying Diesel and a Support/Combat unit needs field refueling, service it first!
+    //    - Otherwise deliver carried fluid to a Factory / OilRefinery / StorageTank.
     if !fluid_inv.is_empty()
         && let Some(carried) = fluid_inv.fluid
     {
+        if carried == FluidKind::Diesel
+            && fuel.fraction() > cfg.power.support_return_reserve_fraction
+            && let Some(tgt) = pick_field_refuel_target(0.75, &claims.refuel)
+        {
+            claims.refuel.insert(tgt);
+            return Some(WorkerBehavior::RefuelingUnit(tgt));
+        }
         if let Some(dest) = find_fluid_dest(carried, None) {
             return Some(WorkerBehavior::TankerDeliver {
                 dest,
@@ -1929,7 +1925,7 @@ pub fn pick_tanker_job(
 
     let allows = |fl: FluidKind| -> bool { fl.is_tanker_fluid() && fluid_inv.accepts(fl) };
 
-    // Helper: pick best friendly StorageTank holding at least `min_amt` of `fl`
+    // Helper: pick best friendly StorageTank holding at least `1.0` of `fl`
     let pick_tank_source = |fl: FluidKind,
                             exclude_net: usize,
                             exclude_ent: Option<Entity>,
@@ -1954,7 +1950,20 @@ pub fn pick_tanker_job(
             })
     };
 
-    // 1. Highest priority: Deliver Sulfuric Acid from Storage Tank -> Factory producing Battery Packs
+    // 1. Field Refueling: load Diesel from a StorageTank to refuel low-fuel/stranded Support & Combat units
+    if allows(FluidKind::Diesel)
+        && fuel.fraction() > cfg.power.support_return_reserve_fraction
+        && let Some(tgt) = pick_field_refuel_target(0.55, &claims.refuel)
+        && let Some(src) = pick_tank_source(FluidKind::Diesel, 0, None, false)
+    {
+        claims.refuel.insert(tgt);
+        return Some(WorkerBehavior::TankerLoadFieldDiesel {
+            source: src.entity,
+            target: tgt,
+        });
+    }
+
+    // 2. Deliver Sulfuric Acid from Storage Tank -> Factory producing Battery Packs
     if allows(FluidKind::SulfuricAcid) {
         let fl = FluidKind::SulfuricAcid;
         if let Some(fac) = bldgs
@@ -1988,7 +1997,41 @@ pub fn pick_tanker_job(
         }
     }
 
-    // 2. Deliver Crude Oil from Storage Tank -> Oil Refinery needing Crude Oil
+    // 3. Deliver Diesel from Storage Tank -> Factory constructing Support or Combat drones
+    if allows(FluidKind::Diesel) {
+        let fl = FluidKind::Diesel;
+        if let Some(fac) = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && !b.has_demo
+                    && b.kind == BuildingKind::Factory
+                    && b.needs_diesel > 0.0
+                    && b.fluid_free_space_for(fl) >= 1.0
+            })
+            .min_by(|a, b| {
+                (a.is_paused as u8)
+                    .cmp(&(b.is_paused as u8))
+                    .then_with(|| a.fluid_amount_of(fl).total_cmp(&b.fluid_amount_of(fl)))
+                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            })
+            && let Some(src) = pick_tank_source(fl, 0, Some(fac.entity), false)
+        {
+            let amt = cap
+                .min(src.fluid_amount_of(fl))
+                .min(fac.fluid_free_space_for(fl));
+            if amt >= 0.5 {
+                return Some(WorkerBehavior::TankerPickup {
+                    source: src.entity,
+                    dest: fac.entity,
+                    fluid: fl,
+                    amount: amt,
+                });
+            }
+        }
+    }
+
+    // 4. Deliver Crude Oil from Storage Tank -> Oil Refinery needing Crude Oil
     if allows(FluidKind::CrudeOil) {
         let fl = FluidKind::CrudeOil;
         if let Some(rf) = bldgs
@@ -2026,7 +2069,7 @@ pub fn pick_tanker_job(
         }
     }
 
-    // 3. Tank-to-Tank transfer: haul CrudeOil, Diesel, or SulfuricAcid from a supply StorageTank
+    // 5. Tank-to-Tank transfer: haul CrudeOil, Diesel, or SulfuricAcid from a supply StorageTank
     //    to a filtered, non-producer-fed receiving StorageTank!
     for &fl in &FluidKind::TANKER_FLUIDS {
         if !allows(fl) {

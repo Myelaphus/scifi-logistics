@@ -14,7 +14,6 @@ pub enum DroneKind {
     Harvester,
     Miner,
     Transport,
-    Recharge,
     Repair,
     Supply,
     Hauler,
@@ -35,8 +34,7 @@ impl DroneKind {
         DroneKind::Transport,
     ];
 
-    pub const FACTORY_SUPPORT_DRONES: [DroneKind; 5] = [
-        DroneKind::Recharge,
+    pub const FACTORY_SUPPORT_DRONES: [DroneKind; 4] = [
         DroneKind::Repair,
         DroneKind::Supply,
         DroneKind::Hauler,
@@ -49,13 +47,12 @@ impl DroneKind {
         DroneKind::Artillery,
     ];
 
-    pub const FACTORY_BUILDABLE: [DroneKind; 13] = [
+    pub const FACTORY_BUILDABLE: [DroneKind; 12] = [
         DroneKind::Worker,
         DroneKind::Constructor,
         DroneKind::Harvester,
         DroneKind::Miner,
         DroneKind::Transport,
-        DroneKind::Recharge,
         DroneKind::Repair,
         DroneKind::Supply,
         DroneKind::Hauler,
@@ -65,13 +62,12 @@ impl DroneKind {
         DroneKind::Artillery,
     ];
 
-    pub const WORKER_TYPES: [DroneKind; 10] = [
+    pub const WORKER_TYPES: [DroneKind; 9] = [
         DroneKind::Worker,
         DroneKind::Constructor,
         DroneKind::Harvester,
         DroneKind::Miner,
         DroneKind::Transport,
-        DroneKind::Recharge,
         DroneKind::Repair,
         DroneKind::Supply,
         DroneKind::Hauler,
@@ -86,7 +82,6 @@ impl DroneKind {
             DroneKind::Harvester => "Harvester",
             DroneKind::Miner => "Miner",
             DroneKind::Transport => "Transport",
-            DroneKind::Recharge => "Recharge Drone",
             DroneKind::Repair => "Repair Drone",
             DroneKind::Supply => "Supply Drone",
             DroneKind::Hauler => "Hauler",
@@ -106,11 +101,9 @@ impl DroneKind {
             | DroneKind::Transport
             | DroneKind::LightCombat => SizeClass::Small,
             DroneKind::HeavyCombat | DroneKind::Artillery => SizeClass::Medium,
-            DroneKind::Recharge
-            | DroneKind::Repair
-            | DroneKind::Supply
-            | DroneKind::Hauler
-            | DroneKind::Tanker => SizeClass::Large,
+            DroneKind::Repair | DroneKind::Supply | DroneKind::Hauler | DroneKind::Tanker => {
+                SizeClass::Large
+            }
             DroneKind::Hub => SizeClass::VeryLarge,
         }
     }
@@ -127,9 +120,24 @@ impl DroneKind {
         )
     }
 
-    /// True if this drone regains power by consuming Battery Packs instead of electric recharging.
+    /// True if this drone is one of the 4 mobile support drones (Diesel-fueled).
+    pub fn is_support_drone(self) -> bool {
+        matches!(
+            self,
+            DroneKind::Repair | DroneKind::Supply | DroneKind::Hauler | DroneKind::Tanker
+        )
+    }
+
+    /// True if this drone regains electric power by consuming Battery Packs
+    /// (all Worker-class drones and Light Combat drones).
     pub fn uses_battery_packs(self) -> bool {
         self.is_worker_class() || self == DroneKind::LightCombat
+    }
+
+    /// True if this drone runs on Diesel fuel (`Fuel` component) instead of electric `Power`:
+    /// all Support units and non-light Combat drones (`HeavyCombat`, `Artillery`).
+    pub fn uses_diesel(self) -> bool {
+        self.is_support_drone() || matches!(self, DroneKind::HeavyCombat | DroneKind::Artillery)
     }
 
     /// True if this drone is a ground unit (cannot traverse active water tiles).
@@ -141,7 +149,6 @@ impl DroneKind {
             | DroneKind::Harvester
             | DroneKind::Miner
             | DroneKind::Transport
-            | DroneKind::Recharge
             | DroneKind::Repair
             | DroneKind::Supply
             | DroneKind::Hauler
@@ -189,7 +196,6 @@ impl DroneKind {
             DroneKind::Harvester => &cfg.drones.harvester,
             DroneKind::Miner => &cfg.drones.miner,
             DroneKind::Transport => &cfg.drones.transport,
-            DroneKind::Recharge => &cfg.drones.recharge,
             DroneKind::Repair => &cfg.drones.repair,
             DroneKind::Supply => &cfg.drones.supply,
             DroneKind::Hauler => &cfg.drones.hauler,
@@ -326,6 +332,11 @@ pub enum WorkerBehavior {
     MovingToPark(Entity),
     Parked(Entity),
     SeekingRecharge(Entity),
+    /// Diesel-powered Support drone heading to / occupying one of the 4 refueling bays of a FuelingStation.
+    SeekingFuel {
+        station: Entity,
+        bay: usize,
+    },
     // Constructor
     FetchingMetalForBuild {
         source: Entity,
@@ -380,8 +391,6 @@ pub enum WorkerBehavior {
     },
     /// Worker Drone carrying a Battery Pack to resupply a low-power worker-type unit (including line Transports).
     DeliveringBatteryToWorker(Entity),
-    // Recharge drone
-    RechargingUnit(Entity),
     // Repair drone
     RefillingRepairMetal(Entity),
     RepairingTarget(Entity),
@@ -405,6 +414,13 @@ pub enum WorkerBehavior {
         dest: Entity,
         fluid: FluidKind,
     },
+    /// Tanker drone loading Diesel from a StorageTank to refuel Support/Combat drones in the field.
+    TankerLoadFieldDiesel {
+        source: Entity,
+        target: Entity,
+    },
+    /// Tanker drone refueling a friendly Diesel-powered Support or Combat unit in the field.
+    RefuelingUnit(Entity),
 }
 
 #[derive(Component, Clone, Debug)]

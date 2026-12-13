@@ -40,6 +40,7 @@ pub struct BuildingSnap {
     pub needs_battery_packs: f32,
     pub needs_lead: f32,
     pub needs_sulfuric_acid: f32,
+    pub needs_diesel: f32,
     pub fluid: Option<FluidKind>,
     pub fluid_amount: f32,
     pub fluid_capacity: f32,
@@ -127,6 +128,12 @@ impl BuildingSnap {
             {
                 (self.fluid_capacity - self.fluid_amount_of(FluidKind::SulfuricAcid)).max(0.0)
             }
+            BuildingKind::Factory if kind == FluidKind::Diesel && self.needs_diesel > 0.0 => {
+                (self.fluid_capacity - self.fluid_amount_of(FluidKind::Diesel)).max(0.0)
+            }
+            BuildingKind::FuelingStation if kind == FluidKind::Diesel => {
+                (self.fluid_capacity - self.fluid_amount_of(FluidKind::Diesel)).max(0.0)
+            }
             BuildingKind::OilRefinery if kind == FluidKind::CrudeOil => {
                 (self.refinery_crude_cap - self.refinery_crude_in).max(0.0)
             }
@@ -180,13 +187,13 @@ impl BuildingSnap {
             BuildingKind::WaterPump
             | BuildingKind::Pipe
             | BuildingKind::PowerPole
-            | BuildingKind::RechargeStation
             | BuildingKind::ParkingStation
             | BuildingKind::Trench
             | BuildingKind::TransportLine
             | BuildingKind::Pumpjack
             | BuildingKind::StorageTank
-            | BuildingKind::OilRefinery => false,
+            | BuildingKind::OilRefinery
+            | BuildingKind::FuelingStation => false,
         }
     }
 
@@ -218,13 +225,13 @@ impl BuildingSnap {
             | BuildingKind::WaterPump
             | BuildingKind::Pipe
             | BuildingKind::PowerPole
-            | BuildingKind::RechargeStation
             | BuildingKind::RepairStation
             | BuildingKind::ParkingStation
             | BuildingKind::Trench
             | BuildingKind::TransportLine
             | BuildingKind::Pumpjack
-            | BuildingKind::StorageTank => false,
+            | BuildingKind::StorageTank
+            | BuildingKind::FuelingStation => false,
         }
     }
 }
@@ -412,6 +419,8 @@ pub struct UnitSnap {
     pub health_frac: f32,
     pub health_tier: DamageTier,
     pub power_frac: f32,
+    pub power_current: f32,
+    pub power_max: f32,
     pub is_carried: bool,
     pub is_moving: bool,
     pub is_rail_snapped: bool,
@@ -424,7 +433,7 @@ pub struct UnitSnap {
 #[derive(Default)]
 pub struct ClaimSets {
     pub haul: HashSet<Entity>,
-    pub recharge: HashSet<Entity>,
+    pub refuel: HashSet<Entity>,
     pub repair: HashSet<Entity>,
     pub supply: HashSet<Entity>,
     pub worker_battery: HashSet<Entity>,
@@ -434,9 +443,29 @@ pub struct ClaimSets {
     pub build_workers: HashMap<Faction, usize>,
     /// Tracks claimed 4-tile sorting-bay slots per `RecyclingPlant`.
     pub recycling_slots: HashMap<Entity, [Option<Entity>; BuildingKind::RECYCLING_MAX_SLOTS]>,
+    /// Tracks claimed 4-bay refueling slots per `FuelingStation`.
+    pub fuel_bays: HashMap<Entity, [Option<Entity>; BuildingKind::FUELING_BAY_COUNT]>,
 }
 
 impl ClaimSets {
+    #[inline]
+    pub fn first_free_fuel_bay(&self, station: Entity) -> Option<usize> {
+        match self.fuel_bays.get(&station) {
+            Some(slots) => slots.iter().position(|s| s.is_none()),
+            None => Some(0),
+        }
+    }
+
+    #[inline]
+    pub fn claim_fuel_bay(&mut self, station: Entity, bay: usize, worker: Entity) {
+        if bay < BuildingKind::FUELING_BAY_COUNT {
+            let entry = self
+                .fuel_bays
+                .entry(station)
+                .or_insert([None; BuildingKind::FUELING_BAY_COUNT]);
+            entry[bay] = Some(worker);
+        }
+    }
     #[inline]
     pub fn recycling_slot_count(&self, plant: Entity) -> usize {
         self.recycling_slots
@@ -657,6 +686,25 @@ impl WorldSnapshot {
                 self.claims
                     .claim_recycling_slot(*plant, *slot, Entity::PLACEHOLDER);
             }
+            WorkerBehavior::SeekingFuel { station, bay } => {
+                self.claims
+                    .claim_fuel_bay(*station, *bay, Entity::PLACEHOLDER);
+            }
+            WorkerBehavior::TankerLoadFieldDiesel { source, target } => {
+                self.claims.refuel.insert(*target);
+                let free = fluid_inv
+                    .map(|f| f.free_space_for(FluidKind::Diesel))
+                    .unwrap_or(0.0);
+                if free > 0.01
+                    && let Some(b) = self.bldgs.iter_mut().find(|b| b.entity == *source)
+                    && b.fluid == Some(FluidKind::Diesel)
+                {
+                    b.fluid_amount = (b.fluid_amount - free).max(0.0);
+                }
+            }
+            WorkerBehavior::RefuelingUnit(u) => {
+                self.claims.refuel.insert(*u);
+            }
             WorkerBehavior::BuildingSite(site) => {
                 let carry_m = inv.amount(ResourceKind::Metal);
                 let carry_w = inv.amount(ResourceKind::CopperWire);
@@ -719,7 +767,7 @@ impl WorldSnapshot {
 
 /// Deferred cross-entity mutations applied cleanly after stepping all workers.
 pub enum DeferredEffect {
-    PowerUnit {
+    RefuelUnit {
         target: Entity,
         amount: f32,
     },
@@ -996,6 +1044,9 @@ pub(crate) fn build_building_snap(
     let needs_sulfuric_acid = factory_recipe
         .map(|r| r.sulfuric_acid_input_needed(cfg))
         .unwrap_or(0.0);
+    let needs_diesel = factory_recipe
+        .map(|r| r.diesel_input_needed(cfg))
+        .unwrap_or(0.0);
     let factory_required = factory_recipe
         .map(|r| r.required_inputs(cfg))
         .unwrap_or(ResourceMask::EMPTY);
@@ -1072,6 +1123,7 @@ pub(crate) fn build_building_snap(
         needs_battery_packs,
         needs_lead,
         needs_sulfuric_acid,
+        needs_diesel,
         fluid,
         fluid_amount,
         fluid_capacity,

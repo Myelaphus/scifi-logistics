@@ -183,7 +183,7 @@ type PanelDroneQuery<'w, 's> = Query<
         &'static Faction,
         &'static Drone,
         &'static Health,
-        &'static Power,
+        (Option<&'static Power>, Option<&'static Fuel>),
         &'static Inventory,
         Option<&'static CombatUnit>,
         Option<&'static WorkerTask>,
@@ -211,6 +211,7 @@ type PanelBuildingInfraQuery<'w, 's> = Query<
             Option<&'static FluidStorage>,
             Option<&'static OilRefineryState>,
             Option<&'static ChemicalPlantState>,
+            Option<&'static FuelingStationState>,
         ),
     ),
     With<Building>,
@@ -343,7 +344,7 @@ pub(crate) fn sync_selection_panel(
                     };
                     s = s.wrapping_mul(31) ^ recipe_code;
                 }
-                if let Ok((_, _, _, _, _, _, (_, tank_opt, _, chem_opt))) =
+                if let Ok((_, _, _, _, _, _, (_, tank_opt, _, chem_opt, _))) =
                     nodes.bldg_infra_q.get(e)
                 {
                     if let Some(chem) = chem_opt {
@@ -795,7 +796,7 @@ pub(crate) fn sync_selection_panel(
             plant_opt,
             pole_opt,
             rp_opt,
-            (pumpjack_opt, tank_opt, refinery_opt, chem_opt),
+            (pumpjack_opt, tank_opt, refinery_opt, chem_opt, fuel_st_opt),
         )) = nodes.bldg_infra_q.get(entity)
         {
             if let Some(rp) = rp_opt {
@@ -932,16 +933,49 @@ pub(crate) fn sync_selection_panel(
                     out_lbl
                 ));
             }
+            if bldg.kind == BuildingKind::FuelingStation
+                && let Some(fst) = fuel_st_opt
+            {
+                let (amt, cap) = tank_opt
+                    .map(|t| (t.amount_of(FluidKind::Diesel), t.capacity))
+                    .unwrap_or((0.0, cfg.buildings.fueling_station.fluid_capacity));
+                let pipe_lbl = if fst.diesel_pipe_connected {
+                    "Connected"
+                } else {
+                    "NO DIESEL PIPE (connect Pipe to Diesel Storage Tank)"
+                };
+                lines.push_str(&format!(
+                    "\nDiesel: {:.0}/{:.0} ({})\nRefueling Bays: {}/4 occupied ({} refueling)\nPassive (4 traversable bays for Support & Combat drones)",
+                    amt,
+                    cap,
+                    pipe_lbl,
+                    fst.occupied_count(),
+                    fst.active_refueling
+                ));
+            }
             if bldg.kind == BuildingKind::Factory
                 && let Some(tank) = tank_opt
-                && (fac.and_then(|f| f.effective_recipe()) == Some(FactoryRecipe::BatteryPack)
-                    || !tank.is_empty())
             {
-                lines.push_str(&format!(
-                    "\nInternal Fluid (Sulfuric Acid): {:.0}/{:.0}",
-                    tank.amount_of(FluidKind::SulfuricAcid),
-                    tank.capacity
-                ));
+                if let Some((req_fl, _)) = fac
+                    .and_then(|f| f.effective_recipe())
+                    .and_then(|r| r.required_fluid(&cfg))
+                {
+                    lines.push_str(&format!(
+                        "\nInternal Fluid ({}): {:.0}/{:.0}",
+                        req_fl.label(),
+                        tank.amount_of(req_fl),
+                        tank.capacity
+                    ));
+                } else if let Some(cur_fl) = tank.fluid
+                    && !tank.is_empty()
+                {
+                    lines.push_str(&format!(
+                        "\nInternal Fluid ({}): {:.0}/{:.0}",
+                        cur_fl.label(),
+                        tank.amount,
+                        tank.capacity
+                    ));
+                }
             }
             if let Some(pt) = pipe_opt {
                 if nodes.pipe_net.conflicted_cells.contains(&pt.cell) {
@@ -1023,35 +1057,41 @@ pub(crate) fn sync_selection_panel(
                 }
                 let plate_req = act.armor_plate_input_needed(&cfg);
                 let bat_req = act.battery_pack_input_needed(&cfg);
-                if plate_req > 0.0 || bat_req > 0.0 {
+                let diesel_req = act.diesel_input_needed(&cfg);
+                if plate_req > 0.0 || bat_req > 0.0 || diesel_req > 0.0 {
                     let m_cost = match act {
                         FactoryRecipe::Drone(dk) => dk.stats(&cfg).metal_cost,
                         _ => 0.0,
                     };
-                    if plate_req > 0.0 && bat_req > 0.0 {
-                        lines.push_str(&format!(
-                            "\nRequires: {:.0}m + {:.0}p (have {:.0}) + {:.0}b (have {:.0})",
-                            m_cost,
-                            plate_req,
-                            inv.amount(ResourceKind::ArmorPlate),
-                            bat_req,
-                            inv.amount(ResourceKind::BatteryPack)
-                        ));
-                    } else if plate_req > 0.0 {
-                        lines.push_str(&format!(
-                            "\nRequires: {:.0}m + {:.0} Armor Plates (have {:.0})",
-                            m_cost,
+                    let mut parts = vec![format!("{:.0}m", m_cost)];
+                    if plate_req > 0.0 {
+                        parts.push(format!(
+                            "{:.0} Armor Plates (have {:.0})",
                             plate_req,
                             inv.amount(ResourceKind::ArmorPlate)
                         ));
-                    } else {
-                        lines.push_str(&format!(
-                            "\nRequires: {:.0}m + {:.0} Battery Pack (have {:.0})",
-                            m_cost,
+                    }
+                    if bat_req > 0.0 {
+                        parts.push(format!(
+                            "{:.0} Battery Pack (have {:.0})",
                             bat_req,
                             inv.amount(ResourceKind::BatteryPack)
                         ));
                     }
+                    if diesel_req > 0.0 {
+                        let diesel_have = nodes
+                            .bldg_infra_q
+                            .get(entity)
+                            .ok()
+                            .and_then(|e| e.6.1)
+                            .map(|t| t.amount_of(FluidKind::Diesel))
+                            .unwrap_or(0.0);
+                        parts.push(format!(
+                            "{:.0} Diesel (have {:.0}, via Tanker)",
+                            diesel_req, diesel_have
+                        ));
+                    }
+                    lines.push_str(&format!("\nRequires: {}", parts.join(" + ")));
                 }
             } else {
                 lines.push_str("\nIdle (select a recipe below)");
@@ -1147,33 +1187,17 @@ pub(crate) fn sync_selection_panel(
                     let spawn_drone_recipe_btn =
                         |parent: &mut ChildSpawnerCommands, dk: DroneKind| {
                             let dstats = dk.stats(&cfg);
-                            let lbl = if dstats.armor_plate_cost > 0.0
-                                && dstats.battery_pack_cost > 0.0
-                            {
-                                format!(
-                                    "{} ({}m+{}p+{}b)",
-                                    dk.label(),
-                                    dstats.metal_cost as i32,
-                                    dstats.armor_plate_cost as i32,
-                                    dstats.battery_pack_cost as i32
-                                )
-                            } else if dstats.armor_plate_cost > 0.0 {
-                                format!(
-                                    "{} ({}m+{}p)",
-                                    dk.label(),
-                                    dstats.metal_cost as i32,
-                                    dstats.armor_plate_cost as i32
-                                )
-                            } else if dstats.battery_pack_cost > 0.0 {
-                                format!(
-                                    "{} ({}m+{}b)",
-                                    dk.label(),
-                                    dstats.metal_cost as i32,
-                                    dstats.battery_pack_cost as i32
-                                )
-                            } else {
-                                format!("{} ({}m)", dk.label(), dstats.metal_cost as i32)
-                            };
+                            let mut costs = vec![format!("{}m", dstats.metal_cost as i32)];
+                            if dstats.armor_plate_cost > 0.0 {
+                                costs.push(format!("{}p", dstats.armor_plate_cost as i32));
+                            }
+                            if dstats.battery_pack_cost > 0.0 {
+                                costs.push(format!("{}b", dstats.battery_pack_cost as i32));
+                            }
+                            if dstats.diesel_cost > 0.0 {
+                                costs.push(format!("{}d", dstats.diesel_cost as i32));
+                            }
+                            let lbl = format!("{} ({})", dk.label(), costs.join("+"));
                             let recipe = FactoryRecipe::Drone(dk);
                             spawn_styled_button(
                                 parent,
@@ -1236,7 +1260,7 @@ pub(crate) fn sync_selection_panel(
                         f.selected.is_none(),
                     );
                 }
-                if let Ok((_, _, _, _, _, _, (_, tank_opt, _, chem_opt))) =
+                if let Ok((_, _, _, _, _, _, (_, tank_opt, _, chem_opt, _))) =
                     nodes.bldg_infra_q.get(entity)
                 {
                     if let Some(chem) = chem_opt {
@@ -1587,7 +1611,7 @@ pub(crate) fn sync_selection_panel(
         _,
         drone,
         health,
-        power,
+        (power, fuel),
         inv,
         combat,
         worker,
@@ -1599,17 +1623,48 @@ pub(crate) fn sync_selection_panel(
     )) = drone_q.get(entity)
     {
         header.0 = drone.kind.label().to_string();
-        let mut lines = format!(
-            "HP: {:.0}/{:.0} ({})\nPower: {:.0}/{:.0}{}",
-            health.current,
-            health.max,
-            health.tier(&cfg.health).label(),
-            power.current,
-            power.max,
-            if power.is_offline() { " [OFFLINE]" } else { "" }
-        );
+        let mut lines = if let Some(fl) = fuel {
+            let fuel_lbl = if drone.kind == DroneKind::Tanker {
+                "Own Fuel (Diesel)"
+            } else {
+                "Fuel (Diesel)"
+            };
+            format!(
+                "HP: {:.0}/{:.0} ({})\n{}: {:.0}/{:.0}{}",
+                health.current,
+                health.max,
+                health.tier(&cfg.health).label(),
+                fuel_lbl,
+                fl.current,
+                fl.max,
+                if fl.is_offline() {
+                    " [OUT OF FUEL]"
+                } else {
+                    ""
+                }
+            )
+        } else if let Some(p) = power {
+            format!(
+                "HP: {:.0}/{:.0} ({})\nPower: {:.0}/{:.0}{}",
+                health.current,
+                health.max,
+                health.tier(&cfg.health).label(),
+                p.current,
+                p.max,
+                if p.is_offline() { " [OFFLINE]" } else { "" }
+            )
+        } else {
+            format!(
+                "HP: {:.0}/{:.0} ({})",
+                health.current,
+                health.max,
+                health.tier(&cfg.health).label()
+            )
+        };
         if drone.kind.uses_battery_packs() {
             lines.push_str("\nPower Source: Battery Pack (1 = 100%)");
+        } else if drone.kind.uses_diesel() {
+            lines.push_str("\nFuel Source: Diesel (Fueling Station or Tanker Drone)");
         }
         if let Some(c) = combat {
             lines.push_str(&format!(
@@ -1676,7 +1731,7 @@ pub(crate) fn sync_selection_panel(
                 .map(|fk| fk.label())
                 .unwrap_or("Any (Crude Oil / Diesel / Sulfuric Acid)");
             lines.push_str(&format!(
-                "\nFluid Tank: {}\nFilter: {}",
+                "\nCargo Fluid Tank: {}\nFilter: {}",
                 contents, filter_lbl
             ));
         }

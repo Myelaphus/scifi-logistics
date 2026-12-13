@@ -398,6 +398,7 @@ pub(crate) fn process_pending_ui_actions(
                         && !matches!(
                             wt.state,
                             WorkerBehavior::SeekingRecharge(_)
+                                | WorkerBehavior::SeekingFuel { .. }
                                 | WorkerBehavior::TransportDeliver { .. }
                                 | WorkerBehavior::DeliveringBatteryToWorker(_)
                         )

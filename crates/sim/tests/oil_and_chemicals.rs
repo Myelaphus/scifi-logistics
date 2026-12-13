@@ -810,3 +810,205 @@ fn recycling_plant_recovers_lead_from_scrap_at_low_probability() {
         cfg.buildings.recycling_plant.lead_chance
     );
 }
+
+#[test]
+fn hub_no_power_fueling_station_pipes_and_tanker_factory_diesel_chain() {
+    let mut app = common::build_sim_app();
+    app.update();
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let g = cfg.map.build_grid_size;
+
+    // 1. Hub does NOT provide power or recharge nearby drones
+    let blue_hub_pos = app
+        .world_mut()
+        .query::<(&Faction, &Drone, &Transform)>()
+        .iter(app.world())
+        .find(|(f, d, _)| **f == Faction::Blue && d.kind == DroneKind::Hub)
+        .map(|(_, _, tf)| tf.translation.truncate())
+        .expect("Blue Hub must exist");
+    let near_hub_drone = {
+        let mut commands = app.world_mut().commands();
+        spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Repair,
+            blue_hub_pos + Vec2::new(60.0, 0.0),
+        )
+    };
+    app.world_mut().flush();
+    app.world_mut()
+        .entity_mut(near_hub_drone)
+        .get_mut::<Fuel>()
+        .unwrap()
+        .current = 12.0;
+    step(&mut app, 20);
+    let after_hub = app
+        .world()
+        .entity(near_hub_drone)
+        .get::<Fuel>()
+        .unwrap()
+        .current;
+    assert!(
+        after_hub <= 12.01,
+        "Hub must NOT recharge nearby drones (got {after_hub:.2})"
+    );
+    app.world_mut().entity_mut(near_hub_drone).despawn();
+
+    // 2. StorageTank (Diesel) -> Pipes -> FuelingStation (4 traversable bays + solid left half)
+    let origin = Vec2::new(-320.0, -360.0);
+    common::clear_procedural_terrain_near(&mut app, origin, 520.0);
+    // StorageTank 2x2 at (-12*g, -9*g) covers (-13..=-12, -10..=-9)
+    // Pipes: (-11, -9) -> (-10, -9)
+    // FuelingStation 4x2 at (-7*g, -9*g) covers x in [-9..=-6], y in [-10..=-9]
+    let (diesel_tank_e, fueling_e, repair_e) = {
+        let mut commands = app.world_mut().commands();
+        let dt = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::StorageTank,
+            Vec2::new(-12.0 * g, -9.0 * g),
+        );
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (-11, -9));
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (-10, -9));
+        let fs = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::FuelingStation,
+            Vec2::new(-7.0 * g, -9.0 * g),
+        );
+        // Low-fuel Repair Drone nearby -> should automatically route into one of the 4 refueling bays!
+        let rp = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Repair,
+            Vec2::new(-4.0 * g, -9.0 * g),
+        );
+        (dt, fs, rp)
+    };
+    app.world_mut().flush();
+    app.world_mut()
+        .entity_mut(diesel_tank_e)
+        .get_mut::<FluidStorage>()
+        .unwrap()
+        .add(FluidKind::Diesel, 300.0);
+    app.world_mut()
+        .entity_mut(repair_e)
+        .get_mut::<Fuel>()
+        .unwrap()
+        .current = 6.0;
+
+    step(&mut app, 120);
+
+    // Verify NavGrid treats FuelingStation's left half as solid and right 4 bays as traversable
+    let fs_center = Vec2::new(-7.0 * g, -9.0 * g);
+    let (solid_c, _) = BuildingKind::fueling_solid_box(fs_center, &cfg);
+    let bays = BuildingKind::fueling_bay_slots(fs_center, &cfg);
+    let nav = app.world().resource::<sim::nav::NavGrid>();
+    let (scx, scy) = nav.world_to_cell(solid_c);
+    assert!(
+        !nav.is_passable(scx, scy, cfg.drones.light_combat.body_radius),
+        "FuelingStation solid manifold half must be impassable"
+    );
+    for (i, &bp) in bays.iter().enumerate() {
+        let (bcx, bcy) = nav.world_to_cell(bp);
+        assert!(
+            nav.is_passable(bcx, bcy, cfg.drones.light_combat.body_radius),
+            "FuelingStation bay {i} must be traversable"
+        );
+    }
+
+    let fst = app
+        .world()
+        .entity(fueling_e)
+        .get::<FuelingStationState>()
+        .unwrap();
+    assert!(
+        fst.diesel_pipe_connected,
+        "FuelingStation connected to Diesel StorageTank via Pipe must report diesel_pipe_connected"
+    );
+    let fs_diesel = app
+        .world()
+        .entity(fueling_e)
+        .get::<FluidStorage>()
+        .unwrap()
+        .amount_of(FluidKind::Diesel);
+    assert!(
+        fs_diesel > 50.0,
+        "Diesel should flow via pipes from StorageTank into FuelingStation (got {fs_diesel:.1})"
+    );
+    let repair_fuel = app.world().entity(repair_e).get::<Fuel>().unwrap().current;
+    assert!(
+        repair_fuel >= cfg.drones.repair.max_power * 0.90,
+        "Low-fuel Repair Drone should autonomously drive into a FuelingStation bay and refuel (got {repair_fuel:.1}/{:.1})",
+        cfg.drones.repair.max_power
+    );
+
+    // 3. Tanker delivers Diesel from StorageTank to Factory constructing a HeavyCombat drone;
+    //    constructed drone carries `Fuel` (not `Power`) initialized to `diesel_cost`!
+    common::spawn_supplied_power_grid(
+        &mut app,
+        Faction::Blue,
+        build_grid_to_world(-10, -4, &cfg),
+        &[build_grid_to_world(-8, -5, &cfg)],
+    );
+    let (fac_e, _tanker_e) = {
+        let mut commands = app.world_mut().commands();
+        let fac = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Factory,
+            build_grid_to_world(-6, -5, &cfg),
+        );
+        let tk = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Tanker,
+            Vec2::new(-9.0 * g, -7.0 * g),
+        );
+        (fac, tk)
+    };
+    app.world_mut().flush();
+    {
+        let mut fe = app.world_mut().entity_mut(fac_e);
+        {
+            let mut inv = fe.get_mut::<Inventory>().unwrap();
+            inv.add_unfiltered(ResourceKind::Metal, 100.0);
+            inv.add_unfiltered(ResourceKind::ArmorPlate, 10.0);
+        }
+        let mut fs = fe.get_mut::<FactoryState>().unwrap();
+        fs.selected = Some(FactoryRecipe::Drone(DroneKind::HeavyCombat));
+        fs.active = Some(FactoryRecipe::Drone(DroneKind::HeavyCombat));
+        fs.switch_timer = 0.0;
+    }
+
+    step(&mut app, 440);
+
+    let built_heavies: Vec<(f32, bool)> = app
+        .world_mut()
+        .query::<(&Faction, &Drone, &Fuel, Option<&Power>)>()
+        .iter(app.world())
+        .filter(|(f, d, _, _)| **f == Faction::Blue && d.kind == DroneKind::HeavyCombat)
+        .map(|(_, _, fl, p)| (fl.current, p.is_none()))
+        .collect();
+    assert!(
+        !built_heavies.is_empty(),
+        "Tanker should deliver Diesel to Factory so HeavyCombat constructs with Fuel component"
+    );
+    assert!(
+        built_heavies.iter().all(|&(_, no_power)| no_power),
+        "HeavyCombat must carry Fuel and NOT Power"
+    );
+    assert!(
+        built_heavies
+            .iter()
+            .any(|&(f, _)| f <= cfg.drones.heavy_combat.diesel_cost + 0.1 && f > 1.0),
+        "Constructed HeavyCombat must spawn with construction Diesel ({:.1}) as initial Fuel, got {built_heavies:?}",
+        cfg.drones.heavy_combat.diesel_cost
+    );
+}

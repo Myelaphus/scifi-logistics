@@ -39,7 +39,7 @@ type CombatAmmoQuery<'w, 's> = Query<
         &'static Drone,
         &'static Transform,
         &'static Health,
-        &'static mut Power,
+        Option<&'static mut Power>,
         &'static mut CombatUnit,
         &'static MovementFlag,
     ),
@@ -86,7 +86,7 @@ pub fn update_ammo_depots_and_hub_ammo(
         }
         let bstats = bldg.kind.stats(&cfg);
         let dpos = dtf.translation.truncate();
-        for (cfaction, drone, ctf, health, mut power, mut combat, moved) in combat_q.iter_mut() {
+        for (cfaction, drone, ctf, health, power_opt, mut combat, moved) in combat_q.iter_mut() {
             if cfaction != dfaction
                 || health.is_disabled(&cfg.health)
                 || health.is_destroyed()
@@ -99,6 +99,7 @@ pub fn update_ammo_depots_and_hub_ammo(
             }
             // Light Combat Drones consume 1 Battery Pack to restore full power
             if drone.kind.uses_battery_packs()
+                && let Some(mut power) = power_opt
                 && power.fraction() <= 0.55
                 && dinv.amount(ResourceKind::BatteryPack) >= 1.0
             {

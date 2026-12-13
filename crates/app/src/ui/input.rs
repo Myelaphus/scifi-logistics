@@ -82,7 +82,6 @@ pub(crate) fn handle_hotkeys(
         (KeyCode::Digit2, BuildingKind::Smelter),
         (KeyCode::Digit3, BuildingKind::Factory),
         (KeyCode::Digit4, BuildingKind::PowerPlant),
-        (KeyCode::Digit5, BuildingKind::RechargeStation),
         (KeyCode::Digit6, BuildingKind::RepairStation),
         (KeyCode::Digit7, BuildingKind::AmmoDepot),
         (KeyCode::Digit8, BuildingKind::ParkingStation),
@@ -97,6 +96,7 @@ pub(crate) fn handle_hotkeys(
         (KeyCode::KeyT, BuildingKind::StorageTank),
         (KeyCode::KeyO, BuildingKind::OilRefinery),
         (KeyCode::KeyC, BuildingKind::ChemicalPlant),
+        (KeyCode::KeyU, BuildingKind::FuelingStation),
     ];
     for (kc, kind) in build_keys {
         if keys.just_pressed(kc) {

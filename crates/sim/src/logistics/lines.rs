@@ -355,13 +355,13 @@ fn receiver_demand(
             BuildingKind::WaterPump
             | BuildingKind::Pipe
             | BuildingKind::PowerPole
-            | BuildingKind::RechargeStation
             | BuildingKind::ParkingStation
             | BuildingKind::Trench
             | BuildingKind::TransportLine
             | BuildingKind::Pumpjack
             | BuildingKind::StorageTank
-            | BuildingKind::OilRefinery => return None,
+            | BuildingKind::OilRefinery
+            | BuildingKind::FuelingStation => return None,
         };
         return Some((tier, space));
     }

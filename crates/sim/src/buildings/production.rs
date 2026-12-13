@@ -5,7 +5,7 @@ use crate::buildings::building_prod_mult;
 use crate::buildings::recipes::{ProductionRecipe, RecipeInput, RecipeOutput};
 use crate::config::GameConfig;
 use crate::core::SimRng;
-use crate::map::{clamp_to_map, spawn_drone};
+use crate::map::{clamp_to_map, spawn_drone_with_initial_power};
 use crate::nav::NavGrid;
 use crate::types::*;
 
@@ -320,6 +320,21 @@ pub fn update_factories(
         if bldg.kind != BuildingKind::Factory {
             continue;
         }
+        // Keep Factory's internal FluidStorage filter synchronized with the currently selected recipe.
+        // If retooling to a recipe requiring a different fluid (e.g. BatteryPack [SulfuricAcid] <->
+        // Support/Combat Drone [Diesel]), clear incompatible leftover fluid so Tankers can deliver.
+        if let Some(ref mut fluid) = fluid_opt {
+            let desired_fluid = state
+                .effective_recipe()
+                .and_then(|r| r.required_fluid(&cfg))
+                .map(|(fk, _)| fk);
+            fluid.filter = desired_fluid;
+            if let Some(cur) = fluid.fluid
+                && desired_fluid.is_some_and(|want| want != cur)
+            {
+                fluid.flush();
+            }
+        }
         // Switching to Idle has zero downtime even while paused or unpowered.
         if state.selected.is_none() {
             state.active = None;
@@ -371,9 +386,22 @@ pub fn update_factories(
                     continue;
                 }
                 let dstats = kind.stats(&cfg);
+                let diesel_need = if kind.uses_diesel() {
+                    dstats.diesel_cost.max(0.0)
+                } else {
+                    0.0
+                };
+                let has_diesel = if diesel_need > 0.0 {
+                    fluid_opt
+                        .as_ref()
+                        .is_some_and(|fl| fl.amount_of(FluidKind::Diesel) >= diesel_need)
+                } else {
+                    true
+                };
                 if inv.amount(ResourceKind::Metal) < dstats.metal_cost
                     || inv.amount(ResourceKind::ArmorPlate) < dstats.armor_plate_cost
                     || inv.amount(ResourceKind::BatteryPack) < dstats.battery_pack_cost
+                    || !has_diesel
                 {
                     continue;
                 }
@@ -387,6 +415,16 @@ pub fn update_factories(
                     if dstats.battery_pack_cost > 0.0 {
                         inv.take(ResourceKind::BatteryPack, dstats.battery_pack_cost);
                     }
+                    let initial_power = if diesel_need > 0.0 {
+                        if let Some(ref mut fl) = fluid_opt {
+                            fl.take(FluidKind::Diesel, diesel_need)
+                                .min(dstats.max_power)
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        dstats.max_power
+                    };
                     state.progress = 0.0;
                     let angle = sim_rng.rng.random_range(0.0..std::f32::consts::TAU);
                     let offset =
@@ -395,7 +433,14 @@ pub fn update_factories(
                     let raw_spawn = clamp_to_map(fpos + offset, &cfg, 20.0);
                     let spawn_pos =
                         nav.nearest_clear_point(raw_spawn, dstats.body_radius, Some(fpos));
-                    spawn_drone(&mut commands, &cfg, *faction, kind, spawn_pos);
+                    spawn_drone_with_initial_power(
+                        &mut commands,
+                        &cfg,
+                        *faction,
+                        kind,
+                        spawn_pos,
+                        initial_power,
+                    );
                 }
             }
             Some(FactoryRecipe::Ammo(ammo_kind)) => {

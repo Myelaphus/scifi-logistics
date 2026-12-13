@@ -83,13 +83,13 @@ fn collect_faction_metrics(world: &mut World, faction: Faction) -> FactionMetric
     let mut disabled_drones = 0usize;
     let health_cfg = world.resource::<GameConfig>().health.clone();
 
-    for (f, d, h, p) in world
-        .query::<(&Faction, &Drone, &Health, &Power)>()
+    for (f, d, h, p, fl) in world
+        .query::<(&Faction, &Drone, &Health, Option<&Power>, Option<&Fuel>)>()
         .iter(world)
     {
         if *f == faction && !h.is_destroyed() {
             *drones.entry(format!("{:?}", d.kind)).or_insert(0) += 1;
-            if p.is_offline() {
+            if drone_is_offline(p, fl) {
                 offline_drones += 1;
             }
             if h.is_disabled(&health_cfg) {

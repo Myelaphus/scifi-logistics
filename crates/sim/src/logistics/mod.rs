@@ -14,9 +14,9 @@ use crate::config::GameConfig;
 use crate::core::SimSet;
 use crate::fog::FogOfWar;
 use crate::logistics::dispatch::{
-    pick_battery_source, pick_constructor_job, pick_harvester_job, pick_hauler_job, pick_miner_job,
-    pick_preferred_charger, pick_recharge_job, pick_repair_job, pick_self_removal_delivery,
-    pick_supply_job, pick_tanker_job, pick_worker_job,
+    pick_battery_source, pick_constructor_job, pick_fueling_station_bay, pick_harvester_job,
+    pick_hauler_job, pick_miner_job, pick_repair_job, pick_self_removal_delivery, pick_supply_job,
+    pick_tanker_job, pick_worker_job,
 };
 use crate::logistics::exec::{
     BuildingQuery, CombatQuery, ForestQuery, HubQuery, OreQuery, PileQuery, ScrapQuery, SiteQuery,
@@ -132,12 +132,12 @@ fn run_worker_logistics(
     let w_stats = &cfg.drones.worker;
     let bat_halt_rad = (w_stats.service_radius * 0.95).max(w_stats.body_radius + 32.0);
     let rem_halt_rad = w_stats.body_radius + 36.0;
-    for (_, _, d, tf, h, p, _, wt, _, _, carried, _, _) in workers_q.iter() {
+    for (_, _, d, tf, h, (p, fl), _, wt, _, _, carried, _, _) in workers_q.iter() {
         if d.kind != DroneKind::Worker
             || carried.is_some()
             || h.is_disabled(&cfg.health)
             || h.is_destroyed()
-            || p.is_offline()
+            || drone_is_offline(p, fl)
         {
             continue;
         }
@@ -170,7 +170,7 @@ fn run_worker_logistics(
         drone,
         mut tf,
         health,
-        mut power,
+        (mut power, mut fuel),
         mut inv,
         mut task,
         mut moved,
@@ -183,7 +183,7 @@ fn run_worker_logistics(
         if carried.is_some()
             || health.is_disabled(&cfg.health)
             || health.is_destroyed()
-            || power.is_offline()
+            || drone_is_offline(power.as_deref(), fuel.as_deref())
         {
             // Keep an assigned offline Transport Drone snapped on its line so a Worker can
             // bring it a Battery Pack without knocking it off the rail.
@@ -277,45 +277,48 @@ fn run_worker_logistics(
             continue;
         }
 
-        // Dynamic return-to-base power threshold.
-        // Worker-type drones use Battery Packs (and line-assigned Transport Drones cannot leave their line).
-        let base_thresh = if matches!(kind, DroneKind::Recharge | DroneKind::Repair) {
+        // Dynamic return-to-base power / fuel threshold.
+        // - Worker-class drones use Battery Packs (and line-assigned Transport Drones cannot leave their line).
+        // - Support drones (Repair, Supply, Hauler, Tanker) use Diesel and refuel at a FuelingStation bay.
+        let base_thresh = if kind.uses_diesel() {
             cfg.power
                 .worker_recharge_threshold
                 .max(cfg.power.support_return_reserve_fraction)
         } else {
             cfg.power.worker_recharge_threshold
         };
+        let preferred_fuel_bay = if kind.uses_diesel() {
+            pick_fueling_station_bay(faction, pos, &snap.bldgs, &snap.claims, &cfg)
+        } else {
+            None
+        };
         let preferred_charger = if kind.uses_battery_packs() {
             pick_battery_source(faction, pos, &snap.bldgs, &snap.hubs, &cfg)
         } else {
-            pick_preferred_charger(
-                faction,
-                pos,
-                power.current,
-                speed,
-                stats.move_power_drain,
-                &snap.bldgs,
-                &snap.hubs,
-                &cfg,
-            )
+            None
         };
-        let return_cost = preferred_charger
-            .map(|(_, cp, _)| {
+        let refuel_dest_pos = preferred_fuel_bay
+            .map(|(_, _, p)| p)
+            .or_else(|| preferred_charger.map(|(_, p, _)| p));
+        let return_cost = refuel_dest_pos
+            .map(|cp| {
                 (pos.distance(cp) / speed.max(1.0))
                     * stats.move_power_drain
                     * cfg.power.return_power_safety_margin
             })
             .unwrap_or(0.0);
+        let (energy_current, energy_max) = drone_energy(power.as_deref(), fuel.as_deref());
         let bound_to_line = kind == DroneKind::Transport && active_line_id.is_some();
         let needs_recharge = !on_powered_line
             && !bound_to_line
-            && power.current <= (power.max * base_thresh).max(return_cost);
+            && energy_current <= (energy_max * base_thresh).max(return_cost);
 
         if needs_recharge
             && !matches!(
                 task.state,
-                WorkerBehavior::SeekingRecharge(_) | WorkerBehavior::Parked(_)
+                WorkerBehavior::SeekingRecharge(_)
+                    | WorkerBehavior::SeekingFuel { .. }
+                    | WorkerBehavior::Parked(_)
             )
             && task.carrying_unit.is_none()
         {
@@ -325,15 +328,53 @@ fn run_worker_logistics(
                     worker: w_entity,
                 });
             }
-            if let Some((ch, _, _)) = preferred_charger {
+            if let Some((station, bay, _)) = preferred_fuel_bay {
+                snap.claims.claim_fuel_bay(station, bay, w_entity);
+                task.state = WorkerBehavior::SeekingFuel { station, bay };
+            } else if let Some((ch, _, _)) = preferred_charger {
                 task.state = WorkerBehavior::SeekingRecharge(ch);
             }
         }
 
-        // Active recharge / battery-pack swap handling
-        if let WorkerBehavior::SeekingRecharge(mut target) = task.state {
-            if kind.uses_battery_packs() {
-                if power.fraction() >= 0.95 {
+        // Active Diesel refueling at one of a FuelingStation's 4 traversable bays
+        if let WorkerBehavior::SeekingFuel { station, bay } = task.state {
+            if !kind.uses_diesel() || fuel.as_deref().is_none_or(|f| f.fraction() >= 0.95) {
+                task.state = WorkerBehavior::Idle;
+            } else if let Some(b) = snap.bldgs.iter().find(|b| {
+                b.entity == station
+                    && b.kind == BuildingKind::FuelingStation
+                    && !b.has_demo
+                    && b.fluid_amount_of(FluidKind::Diesel) >= 0.1
+            }) {
+                let bay_idx = bay.min(BuildingKind::FUELING_BAY_COUNT - 1);
+                let bay_pos = BuildingKind::fueling_bay_slots(b.pos, &cfg)[bay_idx];
+                if pos.distance(bay_pos) > 8.0 {
+                    pos = move_toward(
+                        &nav,
+                        &mut nav_path,
+                        pos,
+                        bay_pos,
+                        speed,
+                        dt,
+                        &cfg,
+                        stats.body_radius,
+                    );
+                    moved.moved = true;
+                }
+                tf.translation.x = pos.x;
+                tf.translation.y = pos.y;
+                continue;
+            } else {
+                task.state = WorkerBehavior::Idle;
+            }
+        }
+
+        // Active battery-pack swap handling for Worker-class drones
+        if let WorkerBehavior::SeekingRecharge(target) = task.state {
+            if kind.uses_battery_packs()
+                && let Some(ref mut p) = power
+            {
+                if p.fraction() >= 0.95 {
                     task.state = WorkerBehavior::Idle;
                 } else if let Some((spos, shalf, is_box)) = snap.source_pos_and_shape(target) {
                     if !in_source_reach(pos, spos, shalf, is_box, stats.body_radius) {
@@ -357,7 +398,7 @@ fn run_worker_logistics(
                             &mut hubs_q,
                         );
                         if taken >= 0.99 {
-                            power.current = power.max;
+                            p.current = p.max;
                         }
                         task.state = WorkerBehavior::Idle;
                     }
@@ -368,55 +409,7 @@ fn run_worker_logistics(
                     task.state = WorkerBehavior::Idle;
                 }
             } else {
-                let targeting_station = snap.bldgs.iter().any(|b| {
-                    b.entity == target
-                        && b.kind == BuildingKind::RechargeStation
-                        && b.power_eff > 0.05
-                });
-                if !targeting_station
-                    && let Some((pref_e, _, _)) = preferred_charger
-                    && pref_e != target
-                {
-                    target = pref_e;
-                    task.state = WorkerBehavior::SeekingRecharge(target);
-                }
-                let target_info = snap
-                    .bldgs
-                    .iter()
-                    .find(|b| {
-                        b.entity == target
-                            && b.kind == BuildingKind::RechargeStation
-                            && b.power_eff > 0.05
-                    })
-                    .map(|b| (b.pos, b.service_radius))
-                    .or_else(|| {
-                        snap.hubs
-                            .iter()
-                            .find(|h| h.entity == target)
-                            .map(|h| (h.pos, cfg.power.hub_service_radius))
-                    });
-                if power.fraction() >= 0.95 {
-                    task.state = WorkerBehavior::Idle;
-                } else if let Some((tpos, srad)) = target_info {
-                    if pos.distance(tpos) > srad * 0.72 {
-                        pos = move_toward(
-                            &nav,
-                            &mut nav_path,
-                            pos,
-                            tpos,
-                            speed,
-                            dt,
-                            &cfg,
-                            stats.body_radius,
-                        );
-                        moved.moved = true;
-                    }
-                    tf.translation.x = pos.x;
-                    tf.translation.y = pos.y;
-                    continue;
-                } else {
-                    task.state = WorkerBehavior::Idle;
-                }
+                task.state = WorkerBehavior::Idle;
             }
         }
 
@@ -482,7 +475,9 @@ fn run_worker_logistics(
                 | WorkerBehavior::JettisoningCargo { resource, .. } => {
                     inv.is_marked_for_removal(resource)
                 }
-                WorkerBehavior::Idle | WorkerBehavior::SeekingRecharge(_) => true,
+                WorkerBehavior::Idle
+                | WorkerBehavior::SeekingRecharge(_)
+                | WorkerBehavior::SeekingFuel { .. } => true,
                 _ => false,
             };
             if has_marked_cargo && !already_clearing {
@@ -508,7 +503,7 @@ fn run_worker_logistics(
                     pos,
                     speed,
                     stats.move_power_drain,
-                    &power,
+                    fuel.as_deref(),
                     &inv,
                     fluid_inv.as_deref(),
                     miner_assign.copied(),
@@ -577,7 +572,8 @@ fn run_worker_logistics(
             &ctx,
             &mut pos,
             &health,
-            &mut power,
+            power.as_deref_mut(),
+            fuel.as_deref_mut(),
             &mut inv,
             fluid_inv.as_deref_mut(),
             &mut task,
@@ -829,8 +825,9 @@ fn capture_world_snapshot(
     }
 
     let mut units: Vec<UnitSnap> = Vec::new();
-    for (e, f, d, tf, h, p, c, moved, carried) in combat_q.iter() {
+    for (e, f, d, tf, h, (p, fl), c, moved, carried) in combat_q.iter() {
         if !h.is_destroyed() {
+            let (cur, max) = drone_energy(p, fl);
             units.push(UnitSnap {
                 entity: e,
                 faction: *f,
@@ -838,7 +835,9 @@ fn capture_world_snapshot(
                 pos: tf.translation.truncate(),
                 health_frac: h.fraction(),
                 health_tier: h.tier(&cfg.health),
-                power_frac: p.fraction(),
+                power_frac: drone_energy_fraction(p, fl),
+                power_current: cur,
+                power_max: max,
                 is_carried: carried.is_some(),
                 is_moving: moved.is_moving(),
                 is_rail_snapped: false,
@@ -849,7 +848,7 @@ fn capture_world_snapshot(
         }
     }
     let mut active_assigned_lines: HashSet<(Faction, u64)> = HashSet::new();
-    for (e, f, d, tf, h, p, winv, _, moved, _, carried, (t_asgn, _, _, _, _), has_rail) in
+    for (e, f, d, tf, h, (p, fl), winv, _, moved, _, carried, (t_asgn, _, _, _, _), has_rail) in
         workers_q.iter()
     {
         if !h.is_destroyed() {
@@ -869,6 +868,7 @@ fn capture_world_snapshot(
                     }
                 }
             }
+            let (cur, max) = drone_energy(p, fl);
             units.push(UnitSnap {
                 entity: e,
                 faction: *f,
@@ -876,7 +876,9 @@ fn capture_world_snapshot(
                 pos: tf.translation.truncate(),
                 health_frac: h.fraction(),
                 health_tier: h.tier(&cfg.health),
-                power_frac: p.fraction(),
+                power_frac: drone_energy_fraction(p, fl),
+                power_current: cur,
+                power_max: max,
                 is_carried: carried.is_some(),
                 is_moving: moved.is_moving(),
                 is_rail_snapped: has_rail,
@@ -892,14 +894,15 @@ fn capture_world_snapshot(
     let mut in_flight_from_src: HashMap<(Entity, ResourceKind), f32> = HashMap::new();
     let mut in_flight_fluid_to_dest: HashMap<(Entity, FluidKind), f32> = HashMap::new();
     let mut in_flight_fluid_from_src: HashMap<(Entity, FluidKind), f32> = HashMap::new();
-    for (we, f, _, _, wh, wp, winv, wt, _, _, carried, (_, _, _, _, wfluid), _) in workers_q.iter()
+    for (we, f, _, _, wh, (wp, wfl), winv, wt, _, _, carried, (_, _, _, _, wfluid), _) in
+        workers_q.iter()
     {
         match wt.state {
             WorkerBehavior::SortingScrap { plant, slot } => {
                 if carried.is_none()
                     && !wh.is_destroyed()
                     && !wh.is_disabled(&cfg.health)
-                    && !wp.is_offline()
+                    && !drone_is_offline(wp, wfl)
                 {
                     claims.claim_recycling_slot(plant, slot, we);
                 }
@@ -921,8 +924,28 @@ fn capture_world_snapshot(
             | WorkerBehavior::DeliveringDisabledUnit { unit: u, .. } => {
                 claims.haul.insert(u);
             }
-            WorkerBehavior::RechargingUnit(u) => {
-                claims.recharge.insert(u);
+            WorkerBehavior::SeekingFuel { station, bay } => {
+                if carried.is_none()
+                    && !wh.is_destroyed()
+                    && !wh.is_disabled(&cfg.health)
+                    && !drone_is_offline(wp, wfl)
+                {
+                    claims.claim_fuel_bay(station, bay, we);
+                }
+            }
+            WorkerBehavior::TankerLoadFieldDiesel { source, target } => {
+                claims.refuel.insert(target);
+                let free = wfluid
+                    .map(|fl| fl.free_space_for(FluidKind::Diesel))
+                    .unwrap_or(0.0);
+                if free > 0.01 {
+                    *in_flight_fluid_from_src
+                        .entry((source, FluidKind::Diesel))
+                        .or_insert(0.0) += free;
+                }
+            }
+            WorkerBehavior::RefuelingUnit(u) => {
+                claims.refuel.insert(u);
             }
             WorkerBehavior::RepairingTarget(u) => {
                 claims.repair.insert(u);
@@ -1144,9 +1167,9 @@ fn dispatch_job_for_worker(
     faction: Faction,
     kind: DroneKind,
     pos: Vec2,
-    speed: f32,
-    move_power_drain: f32,
-    power: &Power,
+    _speed: f32,
+    _move_power_drain: f32,
+    fuel: Option<&Fuel>,
     inv: &Inventory,
     fluid_inv: Option<&FluidStorage>,
     miner_assign: Option<MinerAssignment>,
@@ -1357,18 +1380,6 @@ fn dispatch_job_for_worker(
             // legacy off-line hauling belongs to generalist Worker Drones.
             None
         }
-        DroneKind::Recharge => pick_recharge_job(
-            faction,
-            pos,
-            power,
-            speed,
-            move_power_drain,
-            cfg,
-            &snap.bldgs,
-            &snap.hubs,
-            &snap.units,
-            &mut snap.claims.recharge,
-        ),
         DroneKind::Repair => pick_repair_job(
             faction,
             pos,
@@ -1394,9 +1405,19 @@ fn dispatch_job_for_worker(
             &snap.units,
             &mut snap.claims.haul,
         ),
-        DroneKind::Tanker => {
-            fluid_inv.and_then(|finv| pick_tanker_job(faction, pos, finv, &snap.bldgs))
-        }
+        DroneKind::Tanker => fluid_inv.zip(fuel).and_then(|(finv, fl)| {
+            pick_tanker_job(
+                w_entity,
+                faction,
+                pos,
+                fl,
+                finv,
+                &snap.bldgs,
+                &snap.units,
+                &mut snap.claims,
+                cfg,
+            )
+        }),
         DroneKind::Hub | DroneKind::LightCombat | DroneKind::HeavyCombat | DroneKind::Artillery => {
             None
         }

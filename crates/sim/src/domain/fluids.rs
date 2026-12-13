@@ -449,3 +449,23 @@ impl ChemicalPlantState {
         taken
     }
 }
+
+/// Live state attached to a completed `BuildingKind::FuelingStation`.
+/// Tracks the 4 traversable refueling bay slots and Diesel pipe connectivity.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct FuelingStationState {
+    /// Up to 4 diesel-powered drones currently occupying the 4 refueling bays.
+    pub slots: [Option<Entity>; 4],
+    /// True when connected to a Diesel pipe network or adjacent Diesel StorageTank / OilRefinery.
+    pub diesel_pipe_connected: bool,
+    /// Pipe network ID supplying Diesel (0 if unconnected).
+    pub diesel_network_id: usize,
+    /// Number of drones actively refueling across the 4 bays during the most recent tick.
+    pub active_refueling: usize,
+}
+
+impl FuelingStationState {
+    pub fn occupied_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+}

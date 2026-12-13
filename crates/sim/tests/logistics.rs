@@ -142,8 +142,8 @@ fn streamed_loading_and_unloading_transfers_gradually_over_time() {
 }
 
 #[test]
-fn recharge_drone_and_station_simultaneous_charging_limits() {
-    use sim::types::{Power, WorkerBehavior, WorkerTask};
+fn fueling_station_refuels_up_to_four_bays_and_tanker_refuels_in_field() {
+    use sim::types::{FluidKind, FluidStorage, Fuel, Power, WorkerBehavior, WorkerTask};
 
     let mut app = common::build_sim_app();
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
@@ -152,20 +152,14 @@ fn recharge_drone_and_station_simultaneous_charging_limits() {
     app.update();
 
     let cfg = app.world().resource::<GameConfig>().clone();
-    assert_eq!(cfg.drones.recharge.max_simultaneous_targets, 2);
-    assert_eq!(cfg.buildings.recharge_station.max_simultaneous_drones, 3);
+    assert_eq!(cfg.buildings.fueling_station.max_simultaneous_drones, 4);
 
-    // 1. Recharge Drone with 3 low-power friendly drones in service_radius -> charges 2 at once
-    let (rc_drone, u1, u2, u3) = {
+    // 1. Tanker Drone with low-fuel support/heavy combat drones in service_radius -> refuels from its cargo tank
+    //    without spending its own separate Fuel tank on the transfer.
+    let (tanker, u1, u2) = {
         let mut commands = app.world_mut().commands();
         let base = Vec2::new(-1800.0, 1200.0);
-        let rc = sim::map::spawn_drone(
-            &mut commands,
-            &cfg,
-            Faction::Blue,
-            DroneKind::Recharge,
-            base,
-        );
+        let tk = sim::map::spawn_drone(&mut commands, &cfg, Faction::Blue, DroneKind::Tanker, base);
         let d1 = sim::map::spawn_drone(
             &mut commands,
             &cfg,
@@ -177,73 +171,76 @@ fn recharge_drone_and_station_simultaneous_charging_limits() {
             &mut commands,
             &cfg,
             Faction::Blue,
-            DroneKind::Repair,
+            DroneKind::HeavyCombat,
             base + Vec2::new(-25.0, 0.0),
         );
-        let d3 = sim::map::spawn_drone(
-            &mut commands,
-            &cfg,
-            Faction::Blue,
-            DroneKind::Repair,
-            base + Vec2::new(0.0, 25.0),
-        );
-        (rc, d1, d2, d3)
+        (tk, d1, d2)
     };
     app.world_mut().flush();
 
-    // Set staggered low power levels: u1 (20%) < u2 (35%) < u3 (60%)
+    // Diesel-powered drones carry `Fuel` and NOT `Power`
+    for e in [tanker, u1, u2] {
+        assert!(app.world().entity(e).get::<Fuel>().is_some());
+        assert!(app.world().entity(e).get::<Power>().is_none());
+    }
+
+    // Load Diesel into Tanker's cargo tank (separate from its own Fuel tank)
+    app.world_mut()
+        .entity_mut(tanker)
+        .get_mut::<FluidStorage>()
+        .unwrap()
+        .add(FluidKind::Diesel, 120.0);
     app.world_mut()
         .entity_mut(u1)
-        .get_mut::<Power>()
+        .get_mut::<Fuel>()
         .unwrap()
-        .current = 26.0;
+        .current = 10.0;
     app.world_mut()
         .entity_mut(u2)
-        .get_mut::<Power>()
+        .get_mut::<Fuel>()
         .unwrap()
-        .current = 45.0;
+        .current = 12.0;
     app.world_mut()
-        .entity_mut(u3)
-        .get_mut::<Power>()
-        .unwrap()
-        .current = 78.0;
-    app.world_mut()
-        .entity_mut(rc_drone)
+        .entity_mut(tanker)
         .get_mut::<WorkerTask>()
         .unwrap()
-        .state = WorkerBehavior::RechargingUnit(u1);
+        .state = WorkerBehavior::RefuelingUnit(u1);
 
+    let own_fuel_before = app.world().entity(tanker).get::<Fuel>().unwrap().current;
     app.update();
 
-    let p1 = app.world().entity(u1).get::<Power>().unwrap().current;
-    let p2 = app.world().entity(u2).get::<Power>().unwrap().current;
-    let p3 = app.world().entity(u3).get::<Power>().unwrap().current;
-    assert!(p1 > 27.0, "Primary target u1 should recharge (got {p1:.2})");
+    let p1 = app.world().entity(u1).get::<Fuel>().unwrap().current;
+    let cargo_after = app
+        .world()
+        .entity(tanker)
+        .get::<FluidStorage>()
+        .unwrap()
+        .amount;
+    let own_fuel_after = app.world().entity(tanker).get::<Fuel>().unwrap().current;
     assert!(
-        p2 > 46.0,
-        "Second-lowest target u2 should also recharge simultaneously (got {p2:.2})"
+        p1 > 11.0,
+        "Primary target u1 should refuel from Tanker (got {p1:.2})"
     );
     assert!(
-        p3 <= 78.0,
-        "Third target u3 should NOT be charged when max_simultaneous_targets=2 (got {p3:.2})"
+        cargo_after < 119.5,
+        "Tanker should transfer Diesel from its cargo tank (cargo={cargo_after:.2})"
+    );
+    assert!(
+        own_fuel_before - own_fuel_after < 1.0,
+        "Tanker should not drain its own separate fuel tank for transfers (before={own_fuel_before:.2}, after={own_fuel_after:.2})"
     );
 
-    // 2. Recharge Station with 4 low-power drones in service_radius -> charges 3 at once
+    // 2. Fueling Station with 4 traversable bays -> refuels all 4 parked Diesel drones simultaneously
     let base = Vec2::new(-1800.0, -1200.0);
     common::clear_procedural_terrain_near(&mut app, base, 500.0);
-    common::spawn_supplied_power_grid(
-        &mut app,
-        Faction::Blue,
-        base + Vec2::new(160.0, 0.0),
-        &[base + Vec2::new(80.0, 80.0)],
-    );
-    let (s1, s2, s3, s4) = {
+    let bays = BuildingKind::fueling_bay_slots(base, &cfg);
+    let (station, s1, s2, s3, s4) = {
         let mut commands = app.world_mut().commands();
-        sim::map::spawn_completed_building(
+        let st = sim::map::spawn_completed_building(
             &mut commands,
             &cfg,
             Faction::Blue,
-            BuildingKind::RechargeStation,
+            BuildingKind::FuelingStation,
             base,
         );
         let a = sim::map::spawn_drone(
@@ -251,66 +248,67 @@ fn recharge_drone_and_station_simultaneous_charging_limits() {
             &cfg,
             Faction::Blue,
             DroneKind::Repair,
-            base + Vec2::new(45.0, 0.0),
+            bays[0],
         );
         let b = sim::map::spawn_drone(
             &mut commands,
             &cfg,
             Faction::Blue,
-            DroneKind::Repair,
-            base + Vec2::new(-45.0, 0.0),
+            DroneKind::Supply,
+            bays[1],
         );
         let c = sim::map::spawn_drone(
             &mut commands,
             &cfg,
             Faction::Blue,
-            DroneKind::Repair,
-            base + Vec2::new(0.0, 45.0),
+            DroneKind::Artillery,
+            bays[2],
         );
         let d = sim::map::spawn_drone(
             &mut commands,
             &cfg,
             Faction::Blue,
-            DroneKind::Repair,
-            base + Vec2::new(0.0, -45.0),
+            DroneKind::HeavyCombat,
+            bays[3],
         );
-        (a, b, c, d)
+        (st, a, b, c, d)
     };
     app.world_mut().flush();
 
     app.world_mut()
-        .entity_mut(s1)
-        .get_mut::<Power>()
+        .entity_mut(station)
+        .get_mut::<FluidStorage>()
         .unwrap()
-        .current = 20.0;
-    app.world_mut()
-        .entity_mut(s2)
-        .get_mut::<Power>()
-        .unwrap()
-        .current = 35.0;
-    app.world_mut()
-        .entity_mut(s3)
-        .get_mut::<Power>()
-        .unwrap()
-        .current = 50.0;
-    app.world_mut()
-        .entity_mut(s4)
-        .get_mut::<Power>()
-        .unwrap()
-        .current = 80.0;
+        .add(FluidKind::Diesel, 150.0);
+    for (ent, lvl) in [(s1, 10.0), (s2, 12.0), (s3, 8.0), (s4, 15.0)] {
+        app.world_mut()
+            .entity_mut(ent)
+            .get_mut::<Fuel>()
+            .unwrap()
+            .current = lvl;
+    }
 
     app.update();
 
-    let sp1 = app.world().entity(s1).get::<Power>().unwrap().current;
-    let sp2 = app.world().entity(s2).get::<Power>().unwrap().current;
-    let sp3 = app.world().entity(s3).get::<Power>().unwrap().current;
-    let sp4 = app.world().entity(s4).get::<Power>().unwrap().current;
-    assert!(sp1 > 22.0, "Station should recharge s1 (got {sp1:.2})");
-    assert!(sp2 > 37.0, "Station should recharge s2 (got {sp2:.2})");
-    assert!(sp3 > 52.0, "Station should recharge s3 (got {sp3:.2})");
+    let sp1 = app.world().entity(s1).get::<Fuel>().unwrap().current;
+    let sp2 = app.world().entity(s2).get::<Fuel>().unwrap().current;
+    let sp3 = app.world().entity(s3).get::<Fuel>().unwrap().current;
+    let sp4 = app.world().entity(s4).get::<Fuel>().unwrap().current;
     assert!(
-        sp4 <= 80.0,
-        "Station should NOT recharge 4th drone s4 when max_simultaneous_drones=3 (got {sp4:.2})"
+        sp1 > 11.0,
+        "FuelingStation bay 0 should refuel s1 (got {sp1:.2})"
+    );
+    assert!(
+        sp2 > 13.0,
+        "FuelingStation bay 1 should refuel s2 (got {sp2:.2})"
+    );
+    assert!(
+        sp3 > 9.0,
+        "FuelingStation bay 2 should refuel s3 (got {sp3:.2})"
+    );
+    assert!(
+        sp4 > 16.0,
+        "FuelingStation bay 3 should refuel s4 (got {sp4:.2})"
     );
 }
 
@@ -630,8 +628,8 @@ fn fractional_hub_metal_deficit_does_not_freeze_transports_at_warehouse() {
     {
         let mut fe = app.world_mut().entity_mut(drone_fac);
         let mut fs = fe.get_mut::<FactoryState>().unwrap();
-        fs.selected = Some(FactoryRecipe::Drone(DroneKind::LightCombat));
-        fs.active = Some(FactoryRecipe::Drone(DroneKind::LightCombat));
+        fs.selected = Some(FactoryRecipe::Drone(DroneKind::Transport));
+        fs.active = Some(FactoryRecipe::Drone(DroneKind::Transport));
     }
 
     // Run ~20 seconds of 60fps ticks (generalist Workers move slower and carry 20 per trip)
@@ -669,22 +667,22 @@ fn fractional_hub_metal_deficit_does_not_freeze_transports_at_warehouse() {
             inv.amount(ResourceKind::BatteryPack),
         )
     };
-    let lights_built = app
+    let transports_built = app
         .world_mut()
         .query::<(&Faction, &Drone)>()
         .iter(app.world())
-        .filter(|(f, d)| **f == Faction::Blue && d.kind == DroneKind::LightCombat)
+        .filter(|(f, d)| **f == Faction::Blue && d.kind == DroneKind::Transport)
         .count();
-    let drone_supplied = lights_built > 0 || (drone_fac_metal > 0.0 && drone_fac_bat >= 1.0);
+    let drone_supplied = transports_built > 0 || (drone_fac_metal > 0.0 && drone_fac_bat >= 1.0);
     assert!(
         drone_supplied,
-        "Drone Factory should receive Metal and Battery Packs from Warehouse (metal={drone_fac_metal:.1}, bat={drone_fac_bat:.1}, lights={lights_built})",
+        "Drone Factory should receive Metal and Battery Packs from Warehouse (metal={drone_fac_metal:.1}, bat={drone_fac_bat:.1}, transports={transports_built})",
     );
 }
 
 #[test]
-fn supply_drone_carries_and_delivers_battery_packs_from_supply_cache() {
-    use sim::types::{CombatUnit, Inventory, Power, ResourceKind};
+fn supply_drone_delivers_battery_packs_to_light_and_tanker_refuels_heavy() {
+    use sim::types::{CombatUnit, FluidKind, FluidStorage, Fuel, Inventory, Power, ResourceKind};
 
     let mut app = common::build_sim_app();
     app.set_error_handler(bevy::ecs::error::panic);
@@ -695,8 +693,9 @@ fn supply_drone_carries_and_delivers_battery_packs_from_supply_cache() {
 
     let cfg = app.world().resource::<GameConfig>().clone();
     let base = Vec2::new(-1800.0, 1400.0);
+    common::clear_procedural_terrain_near(&mut app, base, 500.0);
 
-    let (cache, supply, light) = {
+    let (cache, tank, supply, tanker, light, heavy) = {
         let mut commands = app.world_mut().commands();
         let sc = sim::map::spawn_completed_building(
             &mut commands,
@@ -705,12 +704,26 @@ fn supply_drone_carries_and_delivers_battery_packs_from_supply_cache() {
             BuildingKind::SupplyCache,
             base,
         );
+        let tk_bldg = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::StorageTank,
+            base + Vec2::new(0.0, 140.0),
+        );
         let sd = sim::map::spawn_drone(
             &mut commands,
             &cfg,
             Faction::Blue,
             DroneKind::Supply,
             base + Vec2::new(40.0, 0.0),
+        );
+        let tk = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Tanker,
+            base + Vec2::new(40.0, 140.0),
         );
         let lc = sim::map::spawn_drone(
             &mut commands,
@@ -719,19 +732,33 @@ fn supply_drone_carries_and_delivers_battery_packs_from_supply_cache() {
             DroneKind::LightCombat,
             base + Vec2::new(260.0, 0.0),
         );
-        (sc, sd, lc)
+        let hc = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::HeavyCombat,
+            base + Vec2::new(260.0, 140.0),
+        );
+        (sc, tk_bldg, sd, tk, lc, hc)
     };
     app.world_mut().flush();
 
-    // Stock SupplyCache with BatteryPacks & LightAmmo
+    // Stock SupplyCache with BatteryPacks + LightAmmo, and StorageTank with Diesel
     {
-        let mut e = app.world_mut().entity_mut(cache);
-        let mut inv = e.get_mut::<Inventory>().unwrap();
+        let mut sc_e = app.world_mut().entity_mut(cache);
+        let mut inv = sc_e.get_mut::<Inventory>().unwrap();
         inv.add(ResourceKind::BatteryPack, 5.0);
         inv.add(ResourceKind::LightAmmo, 80.0);
     }
-    // Set LightCombat to low power (offline!) and low ammo, far outside SupplyCache's service_radius
-    let max_p = cfg.drones.light_combat.max_power;
+    app.world_mut()
+        .entity_mut(tank)
+        .get_mut::<FluidStorage>()
+        .unwrap()
+        .add(FluidKind::Diesel, 200.0);
+
+    // Offline LightCombat (Power=0) + low LightAmmo; stranded HeavyCombat (Fuel=0)
+    let max_light_p = cfg.drones.light_combat.max_power;
+    let max_heavy_f = cfg.drones.heavy_combat.max_power;
     {
         let mut e = app.world_mut().entity_mut(light);
         e.get_mut::<Power>().unwrap().current = 0.0;
@@ -739,33 +766,33 @@ fn supply_drone_carries_and_delivers_battery_packs_from_supply_cache() {
         c.ready_to_deploy = true;
         c.ammo = 4.0;
     }
+    {
+        let mut e = app.world_mut().entity_mut(heavy);
+        e.get_mut::<Fuel>().unwrap().current = 0.0;
+        let mut c = e.get_mut::<CombatUnit>().unwrap();
+        c.ready_to_deploy = true;
+        c.ammo = c.max_ammo;
+    }
 
-    // Run up to 12 seconds so Supply Drone refills at SupplyCache and delivers to LightCombat
-    for _ in 0..120 {
+    for _ in 0..160 {
         app.update();
     }
 
     let light_power = app.world().entity(light).get::<Power>().unwrap().current;
     let light_ammo = app.world().entity(light).get::<CombatUnit>().unwrap().ammo;
-    let supply_has_packs_or_delivered = app
-        .world()
-        .entity(supply)
-        .get::<Inventory>()
-        .unwrap()
-        .amount(ResourceKind::BatteryPack)
-        > 0.0
-        || light_power > max_p * 0.7;
+    let heavy_fuel = app.world().entity(heavy).get::<Fuel>().unwrap().current;
+    let _ = (supply, tanker);
     assert!(
-        supply_has_packs_or_delivered,
-        "Supply Drone should pick up Battery Packs from SupplyCache"
-    );
-    assert!(
-        light_power >= max_p * 0.75,
-        "Supply Drone should deliver 1 Battery Pack restoring offline LightCombat to full power (got {light_power:.1}/{max_p:.1})"
+        light_power >= max_light_p * 0.75,
+        "Supply Drone should deliver Battery Pack to offline LightCombat (got {light_power:.1}/{max_light_p:.1})"
     );
     assert!(
         light_ammo > 15.0,
         "Supply Drone should also resupply LightAmmo (got {light_ammo:.1})"
+    );
+    assert!(
+        heavy_fuel >= max_heavy_f * 0.75,
+        "Tanker Drone should load Diesel and refuel stranded HeavyCombat's Fuel (got {heavy_fuel:.1}/{max_heavy_f:.1})"
     );
 }
 

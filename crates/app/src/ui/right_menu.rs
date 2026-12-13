@@ -12,7 +12,7 @@ use crate::ui::{
 use crate::{PlayerControl, RightMenu};
 
 const BUILD_HOTKEYS: [&str; BuildingKind::ALL.len()] = [
-    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "[", "]", "P", "J", "T", "O", "C",
+    "1", "2", "3", "4", "6", "7", "8", "9", "0", "-", "=", "[", "]", "P", "J", "T", "O", "C", "U",
 ];
 
 #[allow(clippy::too_many_arguments)]

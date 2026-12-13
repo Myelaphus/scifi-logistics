@@ -28,7 +28,7 @@ impl Plugin for PowerPlugin {
                 (
                     update_water_pipes_and_power_plants,
                     update_building_power_network,
-                    run_station_and_hub_recharging,
+                    run_transport_line_recharging,
                 )
                     .chain()
                     .in_set(SimSet::PowerNetwork),
@@ -465,7 +465,7 @@ pub fn update_building_power_network(
     }
 }
 
-type RechargeStationQuery<'w, 's> = Query<
+type TransportLinePowerQuery<'w, 's> = Query<
     'w,
     's,
     (
@@ -473,55 +473,38 @@ type RechargeStationQuery<'w, 's> = Query<
         &'static Building,
         &'static Transform,
         &'static PowerStatus,
-        &'static Health,
         Option<&'static TransportLineTile>,
     ),
 >;
 
-type RechargeDroneQuery<'w, 's> = Query<
+type RailChargeDroneQuery<'w, 's> = Query<
     'w,
     's,
     (
-        Entity,
         &'static Faction,
         &'static Drone,
         &'static Transform,
         &'static mut Power,
-        &'static MovementFlag,
-        Option<&'static HubState>,
         Option<&'static TransportAssignment>,
     ),
 >;
 
-fn run_station_and_hub_recharging(
+fn run_transport_line_recharging(
     time: Res<Time>,
     cfg: Res<GameConfig>,
-    stations_q: RechargeStationQuery,
-    mut drones_q: RechargeDroneQuery,
+    lines_q: TransportLinePowerQuery,
+    mut drones_q: RailChargeDroneQuery,
 ) {
+    let rail_rate = cfg.buildings.transport_line.recharge_rate.max(0.0);
+    if rail_rate <= 0.0 {
+        return;
+    }
     let dt = time.delta_secs();
 
-    // Collect active recharge sources: (faction, pos, radius, rate, max_targets)
-    let mut sources: Vec<(Faction, Vec2, f32, f32, usize)> = Vec::new();
     // Collect electrified Transport Lines: (faction, line_id) -> (max_efficiency, tile_positions)
     let mut electrified_lines: HashMap<(Faction, u64), (f32, Vec<Vec2>)> = HashMap::new();
-
-    for (faction, bldg, tf, pstatus, health, line_tile) in stations_q.iter() {
-        if bldg.kind == BuildingKind::RechargeStation && pstatus.efficiency > 0.0 {
-            let stats = bldg.kind.stats(&cfg);
-            let dmg_mult = if health.tier(&cfg.health) == DamageTier::Heavy {
-                cfg.health.building_heavy_damage_prod_mult
-            } else {
-                1.0
-            };
-            sources.push((
-                *faction,
-                tf.translation.truncate(),
-                stats.service_radius,
-                stats.recharge_rate * pstatus.efficiency * dmg_mult,
-                stats.max_simultaneous_drones.max(1),
-            ));
-        } else if bldg.kind == BuildingKind::TransportLine
+    for (faction, bldg, tf, pstatus, line_tile) in lines_q.iter() {
+        if bldg.kind == BuildingKind::TransportLine
             && let Some(tile) = line_tile
             && pstatus.efficiency > 0.05
         {
@@ -533,53 +516,10 @@ fn run_station_and_hub_recharging(
         }
     }
 
-    // Deployed Hubs also recharge 1 unit in radius (design.txt L54)
-    for (_, faction, drone, tf, _, _, hub, _) in drones_q.iter() {
-        if drone.kind == DroneKind::Hub
-            && let Some(h) = hub
-            && h.mode == HubMode::Building
-        {
-            sources.push((
-                *faction,
-                tf.translation.truncate(),
-                cfg.power.hub_service_radius,
-                cfg.power.hub_recharge_rate,
-                1,
-            ));
-        }
-    }
-
-    // For each source, find lowest-power non-hub drones in radius and charge them
-    for (src_faction, src_pos, radius, rate, max_targets) in sources {
-        let mut candidates: Vec<(Entity, f32)> = Vec::new();
-        for (entity, faction, drone, tf, power, moved, _, _) in drones_q.iter() {
-            if *faction != src_faction
-                || drone.kind == DroneKind::Hub
-                || drone.kind.uses_battery_packs()
-                || (drone.kind.is_combat() && moved.is_moving())
-            {
-                continue;
-            }
-            if power.current >= power.max - 0.1 {
-                continue;
-            }
-            if tf.translation.truncate().distance(src_pos) <= radius {
-                candidates.push((entity, power.fraction()));
-            }
-        }
-        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
-        for (target, _) in candidates.into_iter().take(max_targets) {
-            if let Ok((_, _, _, _, mut power, _, _, _)) = drones_q.get_mut(target) {
-                power.current = (power.current + rate * dt).min(power.max);
-            }
-        }
-    }
-
     // Electrified Transport Lines continuously keep their snapped Transport Drone charged
-    let rail_rate = cfg.buildings.transport_line.recharge_rate.max(0.0);
-    if !electrified_lines.is_empty() && rail_rate > 0.0 {
+    if !electrified_lines.is_empty() {
         let snap_dist = cfg.map.build_grid_size * 0.85;
-        for (_, faction, drone, tf, mut power, _, _, assign) in drones_q.iter_mut() {
+        for (faction, drone, tf, mut power, assign) in drones_q.iter_mut() {
             if drone.kind != DroneKind::Transport {
                 continue;
             }
@@ -602,7 +542,8 @@ type DrainDroneQuery<'w, 's> = Query<
     's,
     (
         &'static Drone,
-        &'static mut Power,
+        Option<&'static mut Power>,
+        Option<&'static mut Fuel>,
         &'static mut MovementFlag,
         Option<&'static HubState>,
         Option<&'static WorkerTask>,
@@ -614,7 +555,7 @@ type DrainDroneQuery<'w, 's> = Query<
 fn drain_drone_power(time: Res<Time>, cfg: Res<GameConfig>, mut drones_q: DrainDroneQuery) {
     let dt = time.delta_secs();
 
-    for (drone, mut power, mut moved_flag, hub_state, worker_task, carried, unlimited) in
+    for (drone, power_opt, fuel_opt, mut moved_flag, hub_state, worker_task, carried, unlimited) in
         drones_q.iter_mut()
     {
         let was_moving = moved_flag.moved;
@@ -622,7 +563,12 @@ fn drain_drone_power(time: Res<Time>, cfg: Res<GameConfig>, mut drones_q: DrainD
         moved_flag.moved = false;
 
         if unlimited {
-            power.current = power.max;
+            if let Some(mut p) = power_opt {
+                p.current = p.max;
+            }
+            if let Some(mut f) = fuel_opt {
+                f.current = f.max;
+            }
             continue;
         }
 
@@ -630,15 +576,14 @@ fn drain_drone_power(time: Res<Time>, cfg: Res<GameConfig>, mut drones_q: DrainD
             continue;
         }
 
-        // Hub in building mode generates its own small power
+        // Deployed Hub in building mode is stationary and does not generate or drain power
         if let Some(h) = hub_state
             && h.mode == HubMode::Building
         {
-            power.current = (power.current + 15.0 * dt).min(power.max);
             continue;
         }
 
-        // Parked worker drones power down (design.txt L70)
+        // Parked worker/support drones power down (design.txt L70)
         if let Some(wt) = worker_task
             && matches!(wt.state, WorkerBehavior::Parked(_))
         {
@@ -651,7 +596,12 @@ fn drain_drone_power(time: Res<Time>, cfg: Res<GameConfig>, mut drones_q: DrainD
         } else {
             stats.idle_power_drain
         };
-        power.current = (power.current - drain * dt).max(0.0);
+        if let Some(mut p) = power_opt {
+            p.current = (p.current - drain * dt).max(0.0);
+        }
+        if let Some(mut f) = fuel_opt {
+            f.current = (f.current - drain * dt).max(0.0);
+        }
     }
 }
 
@@ -717,7 +667,7 @@ mod tests {
         // 2 exclusive to Grid A (covered by Pole A1 at -160,0; 2 * 30 = 60 demand)
         let e1 = spawn_b(
             &mut app,
-            BuildingKind::RechargeStation,
+            BuildingKind::RepairStation,
             Vec2::new(-220.0, 0.0),
         );
         let e2 = spawn_b(

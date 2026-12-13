@@ -39,7 +39,8 @@ type CombatMoveQuery<'w, 's> = Query<
         &'static Drone,
         &'static mut Transform,
         &'static Health,
-        &'static Power,
+        Option<&'static Power>,
+        Option<&'static Fuel>,
         &'static mut CombatUnit,
         &'static mut MovementFlag,
         &'static mut NavPath,
@@ -56,9 +57,10 @@ type ActiveSupplierQuery<'w, 's> = Query<
         &'static Drone,
         &'static Transform,
         &'static Health,
-        &'static Power,
+        &'static Fuel,
         &'static Inventory,
         &'static WorkerTask,
+        Option<&'static FluidStorage>,
     ),
     (Without<CombatUnit>, Without<CarriedBy>),
 >;
@@ -73,6 +75,7 @@ type SupplyBuildingQuery<'w, 's> = Query<
         &'static Health,
         &'static PowerStatus,
         &'static Inventory,
+        Option<&'static FluidStorage>,
     ),
     Without<CombatUnit>,
 >;
@@ -101,10 +104,10 @@ fn move_combat_units(
 ) {
     let dt = time.delta_secs();
 
-    // Collect Supply/Recharge drones currently servicing a target unit in range so that
-    // combat units halt cleanly to receive ammo, battery packs, or electric power.
+    // Collect Supply & Tanker drones currently servicing a target unit in range so that
+    // combat units halt cleanly to receive ammo or Diesel fuel.
     let mut active_supply_drones: Vec<(Faction, Entity, Vec2, f32, bool, Inventory)> = Vec::new();
-    for (sf, sd, stf, sh, sp, sinv, swt) in suppliers_q.iter() {
+    for (sf, sd, stf, sh, sp, sinv, swt, sfluid) in suppliers_q.iter() {
         if sh.is_disabled(&cfg.health) || sh.is_destroyed() || sp.is_offline() {
             continue;
         }
@@ -120,7 +123,10 @@ fn move_combat_units(
                     *sinv,
                 ));
             }
-            WorkerBehavior::RechargingUnit(target) if sd.kind == DroneKind::Recharge => {
+            WorkerBehavior::RefuelingUnit(target)
+                if sd.kind == DroneKind::Tanker
+                    && sfluid.is_some_and(|fl| fl.amount_of(FluidKind::Diesel) > 0.05) =>
+            {
                 let rad = sd.kind.stats(&cfg).service_radius * 0.95;
                 active_supply_drones.push((
                     *sf,
@@ -142,6 +148,7 @@ fn move_combat_units(
         mut tf,
         health,
         power,
+        fuel,
         mut combat,
         mut moved,
         mut nav_path,
@@ -153,25 +160,27 @@ fn move_combat_units(
             combat.ready_to_deploy = true;
             combat.resupplying = false;
         }
-        if health.is_disabled(&cfg.health) || health.is_destroyed() || power.is_offline() {
+        if health.is_disabled(&cfg.health) || health.is_destroyed() || drone_is_offline(power, fuel)
+        {
             combat.resupplying = false;
             continue;
         }
+        let energy_frac = drone_energy_fraction(power, fuel);
         let pos = tf.translation.truncate();
 
-        // Check if a Supply/Recharge Drone is actively servicing this unit within range
+        // Check if a Supply or Tanker Drone is actively servicing this unit within range
         let serviced_by_drone = !unlimited
             && active_supply_drones
                 .iter()
-                .any(|(sf, tgt, spos, rad, is_recharge, sinv)| {
+                .any(|(sf, tgt, spos, rad, is_tanker, sinv)| {
                     if *sf != *faction || *tgt != entity || pos.distance(*spos) > *rad {
                         return false;
                     }
-                    if *is_recharge {
-                        !drone.kind.uses_battery_packs() && power.fraction() < 0.96
+                    if *is_tanker {
+                        drone.kind.uses_diesel() && energy_frac < 0.96
                     } else {
                         let wants_bat = drone.kind.uses_battery_packs()
-                            && power.fraction() < 0.65
+                            && energy_frac < 0.65
                             && sinv.amount(ResourceKind::BatteryPack) >= 1.0;
                         let wants_ammo =
                             combat.ammo_fraction() < 0.96 && sinv.amount(combat.ammo_kind) > 0.05;
@@ -179,39 +188,43 @@ fn move_combat_units(
                     }
                 });
 
-        // Check if unit needs supplies from an in-range friendly Depot, Supply Cache, Hub, or Recharge Station
+        // Check if unit needs supplies from an in-range friendly Depot, Supply Cache, Hub (ammo only), or Fueling Station bay
         let wants_battery_now =
-            !unlimited && drone.kind.uses_battery_packs() && power.fraction() <= 0.55;
+            !unlimited && drone.kind.uses_battery_packs() && energy_frac <= 0.55;
         let wants_ammo_now = !unlimited
             && (!combat.ready_to_deploy
                 || combat.ammo_fraction() < 0.35
                 || (combat.resupplying && combat.ammo_fraction() < 0.95));
-        let wants_electric_now = !unlimited
-            && !drone.kind.uses_battery_packs()
-            && (power.fraction() <= 0.40 || (combat.resupplying && power.fraction() < 0.95));
+        let wants_diesel_now = !unlimited
+            && drone.kind.uses_diesel()
+            && (energy_frac <= 0.40 || (combat.resupplying && energy_frac < 0.95));
 
         let mut serviced_by_structure = false;
-        if wants_battery_now || wants_ammo_now || wants_electric_now {
-            for (df, db, dtf, dh, dps, dinv) in depots_q.iter() {
+        if wants_battery_now || wants_ammo_now || wants_diesel_now {
+            let bay_r = cfg.map.build_grid_size * 0.55;
+            for (df, db, dtf, dh, _dps, dinv, dfluid) in depots_q.iter() {
                 if *df != *faction || dh.is_destroyed() {
                     continue;
                 }
                 let dpos = dtf.translation.truncate();
-                let rad = db.kind.stats(&cfg).service_radius;
-                if pos.distance(dpos) > rad {
-                    continue;
-                }
                 match db.kind {
                     BuildingKind::AmmoDepot | BuildingKind::SupplyCache => {
-                        if (wants_battery_now && dinv.amount(ResourceKind::BatteryPack) >= 1.0)
-                            || (wants_ammo_now && dinv.amount(combat.ammo_kind) >= 0.2)
+                        let rad = db.kind.stats(&cfg).service_radius;
+                        if pos.distance(dpos) <= rad
+                            && ((wants_battery_now
+                                && dinv.amount(ResourceKind::BatteryPack) >= 1.0)
+                                || (wants_ammo_now && dinv.amount(combat.ammo_kind) >= 0.2))
                         {
                             serviced_by_structure = true;
                             break;
                         }
                     }
-                    BuildingKind::RechargeStation
-                        if wants_electric_now && dps.efficiency > 0.05 =>
+                    BuildingKind::FuelingStation
+                        if wants_diesel_now
+                            && dfluid.is_some_and(|fl| fl.amount_of(FluidKind::Diesel) >= 0.1)
+                            && BuildingKind::fueling_bay_slots(dpos, &cfg)
+                                .iter()
+                                .any(|&bp| pos.distance(bp) <= bay_r) =>
                     {
                         serviced_by_structure = true;
                         break;
@@ -220,14 +233,13 @@ fn move_combat_units(
                 }
             }
         }
-        if !serviced_by_structure && (wants_ammo_now || wants_electric_now) {
+        if !serviced_by_structure && wants_ammo_now {
             for (hf, htf, hh, hs, hinv) in hubs_q.iter() {
                 if *hf != *faction || hh.is_destroyed() || hs.mode != HubMode::Building {
                     continue;
                 }
                 if pos.distance(htf.translation.truncate()) <= cfg.power.hub_service_radius
-                    && ((wants_ammo_now && hinv.amount(combat.ammo_kind) >= 0.2)
-                        || wants_electric_now)
+                    && hinv.amount(combat.ammo_kind) >= 0.2
                 {
                     serviced_by_structure = true;
                     break;
@@ -335,7 +347,8 @@ type CombatShooterQuery<'w, 's> = Query<
         &'static Drone,
         &'static mut Transform,
         &'static mut Health,
-        &'static Power,
+        Option<&'static Power>,
+        Option<&'static Fuel>,
         &'static mut CombatUnit,
         Option<&'static CarriedBy>,
         Has<UnlimitedSupplies>,
@@ -393,7 +406,7 @@ fn run_combat_firing(
             });
         }
     }
-    for (_, f, _d, tf, h, _, _, _, _) in shooters_q.iter() {
+    for (_, f, _d, tf, h, _, _, _, _, _) in shooters_q.iter() {
         if !h.is_destroyed() {
             targets.push(TargetSnap {
                 faction: *f,
@@ -405,8 +418,18 @@ fn run_combat_firing(
         }
     }
 
-    for (_entity, faction, drone, mut tf, mut health, power, mut combat, carried, unlimited) in
-        shooters_q.iter_mut()
+    for (
+        _entity,
+        faction,
+        drone,
+        mut tf,
+        mut health,
+        power,
+        fuel,
+        mut combat,
+        carried,
+        unlimited,
+    ) in shooters_q.iter_mut()
     {
         if unlimited {
             combat.ammo = combat.max_ammo;
@@ -418,7 +441,7 @@ fn run_combat_firing(
         if carried.is_some()
             || health.is_disabled(&cfg.health)
             || health.is_destroyed()
-            || power.is_offline()
+            || drone_is_offline(power, fuel)
             || combat.ammo < 1.0
             || combat.fire_cooldown > 0.0
         {

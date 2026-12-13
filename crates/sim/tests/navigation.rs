@@ -58,7 +58,7 @@ fn astar_pathfinding_routes_around_building_wall() {
 
     let start = Vec2::new(-160.0, 0.0);
     let goal = Vec2::new(160.0, 0.0);
-    let large_r = cfg.drones.recharge.body_radius;
+    let large_r = cfg.drones.tanker.body_radius;
     assert!(!nav.line_of_sight_clear(start, goal, large_r));
 
     let path = nav.find_path(start, goal, large_r);

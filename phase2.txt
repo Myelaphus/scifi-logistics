@@ -20,14 +20,10 @@ artillery train cars
 
 carrier drone, launches small flying drones, which return to recharge
 
-convert recharge drone to refuel drone
-    separate fuel storage and fuel tank
-
 destroyed get converted into scrap on the map
     harvesters can collect the scrap
 haulers can bring enemy disabled drones to recycle plant
     harvesters or soemthing else turns them into scrap
-
 
 be able to rotate building before queuing?
 

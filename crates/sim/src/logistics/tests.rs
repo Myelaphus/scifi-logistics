@@ -4,10 +4,10 @@ use std::collections::HashSet;
 use crate::config::GameConfig;
 use crate::fog::{FogCellState, FogOfWar};
 use crate::logistics::dispatch::{
-    pick_constructor_job, pick_hauler_job, pick_miner_job, pick_preferred_charger,
-    pick_recharge_job, pick_repair_job, pick_supply_job,
+    pick_constructor_job, pick_fueling_station_bay, pick_hauler_job, pick_miner_job,
+    pick_repair_job, pick_supply_job,
 };
-use crate::logistics::snapshot::{BuildingSnap, HubSnap, OreSnap, SiteSnap, UnitSnap};
+use crate::logistics::snapshot::{BuildingSnap, ClaimSets, HubSnap, OreSnap, SiteSnap, UnitSnap};
 use crate::logistics::transport::pick_transport_job;
 use crate::types::*;
 
@@ -70,6 +70,7 @@ fn mk_bldg(
         needs_battery_packs: 0.0,
         needs_lead: 0.0,
         needs_sulfuric_acid: 0.0,
+        needs_diesel: 0.0,
         fluid: None,
         fluid_amount: 0.0,
         fluid_capacity: 0.0,
@@ -536,45 +537,6 @@ fn transport_pulls_metal_directly_from_smelter_when_warehouses_full_of_ore() {
 }
 
 #[test]
-fn units_prefer_recharge_station_over_closer_hub_when_available() {
-    let cfg = GameConfig::load_from_disk();
-    let mut hub = mk_hub(50, 100.0, 0.0, false);
-    hub.pos = Vec2::new(40.0, 0.0);
-    let mut rc = mk_bldg(51, BuildingKind::RechargeStation, 0.0, 0.0, false);
-    rc.pos = Vec2::new(280.0, 0.0);
-    rc.power_eff = 1.0;
-
-    let speed = cfg.drones.transport.speed;
-    let drain = cfg.drones.transport.move_power_drain;
-
-    let pick = pick_preferred_charger(
-        Faction::Blue,
-        Vec2::ZERO,
-        40.0,
-        speed,
-        drain,
-        std::slice::from_ref(&rc),
-        std::slice::from_ref(&hub),
-        &cfg,
-    );
-    assert_eq!(pick.map(|x| x.0), Some(rc.entity));
-
-    let mut unpowered_rc = rc;
-    unpowered_rc.power_eff = 0.0;
-    let fallback = pick_preferred_charger(
-        Faction::Blue,
-        Vec2::ZERO,
-        40.0,
-        speed,
-        drain,
-        std::slice::from_ref(&unpowered_rc),
-        std::slice::from_ref(&hub),
-        &cfg,
-    );
-    assert_eq!(fallback.map(|x| x.0), Some(hub.entity));
-}
-
-#[test]
 fn assigned_miner_only_mines_its_assigned_ore_deposit() {
     let fog = FogOfWar {
         cols: 4,
@@ -637,66 +599,31 @@ fn assigned_miner_only_mines_its_assigned_ore_deposit() {
 }
 
 #[test]
-fn recharge_drone_recharges_at_recharge_station_or_hub_never_power_plant() {
+fn support_drones_pick_fueling_station_bay_never_hub_or_power_plant() {
     let cfg = GameConfig::load_from_disk();
     let mut pp = mk_bldg(70, BuildingKind::PowerPlant, 0.0, 0.0, false);
     pp.pos = Vec2::new(20.0, 0.0);
-    let mut rc = mk_bldg(71, BuildingKind::RechargeStation, 0.0, 0.0, false);
-    rc.pos = Vec2::new(220.0, 0.0);
-    rc.power_eff = 1.0;
-    let mut hub = mk_hub(72, 100.0, 0.0, false);
-    hub.pos = Vec2::new(120.0, 0.0);
+    let mut fs = mk_bldg(71, BuildingKind::FuelingStation, 0.0, 0.0, false);
+    fs.pos = Vec2::new(220.0, 0.0);
+    fs.fluid = Some(FluidKind::Diesel);
+    fs.fluid_amount = 80.0;
+    fs.fluid_capacity = 200.0;
 
-    let mut low_power = Power::new(cfg.drones.recharge.max_power);
-    low_power.current = low_power.max * 0.45;
-    let speed = cfg.drones.recharge.speed;
-    let drain = cfg.drones.recharge.move_power_drain;
-    let mut claimed = HashSet::new();
+    let claims = ClaimSets::default();
+    let fs_e = fs.entity;
 
-    let rc_e = rc.entity;
-    let hub_e = hub.entity;
+    let picked =
+        pick_fueling_station_bay(Faction::Blue, Vec2::ZERO, &[pp.clone(), fs], &claims, &cfg);
+    assert!(matches!(picked, Some((e, 0, _)) if e == fs_e));
 
-    let job_rc = pick_recharge_job(
+    let picked_none = pick_fueling_station_bay(
         Faction::Blue,
         Vec2::ZERO,
-        &low_power,
-        speed,
-        drain,
-        &cfg,
-        &[pp.clone(), rc],
-        std::slice::from_ref(&hub),
-        &[],
-        &mut claimed,
-    );
-    assert!(matches!(job_rc, Some(WorkerBehavior::SeekingRecharge(e)) if e == rc_e));
-
-    let job_hub = pick_recharge_job(
-        Faction::Blue,
-        Vec2::ZERO,
-        &low_power,
-        speed,
-        drain,
-        &cfg,
         std::slice::from_ref(&pp),
-        std::slice::from_ref(&hub),
-        &[],
-        &mut claimed,
-    );
-    assert!(matches!(job_hub, Some(WorkerBehavior::SeekingRecharge(e)) if e == hub_e));
-
-    let job_none = pick_recharge_job(
-        Faction::Blue,
-        Vec2::ZERO,
-        &low_power,
-        speed,
-        drain,
+        &claims,
         &cfg,
-        std::slice::from_ref(&pp),
-        &[],
-        &[],
-        &mut claimed,
     );
-    assert!(job_none.is_none());
+    assert!(picked_none.is_none());
 }
 
 #[test]
@@ -768,6 +695,8 @@ fn hauler_ignores_disabled_unit_already_inside_repair_station_radius() {
         health_frac: 0.10,
         health_tier: DamageTier::Heavy,
         power_frac: 0.5,
+        power_current: 18.0,
+        power_max: 36.0,
         is_carried: false,
         is_moving: false,
         is_rail_snapped: false,
@@ -783,6 +712,8 @@ fn hauler_ignores_disabled_unit_already_inside_repair_station_radius() {
         health_frac: 0.10,
         health_tier: DamageTier::Heavy,
         power_frac: 0.5,
+        power_current: 18.0,
+        power_max: 36.0,
         is_carried: false,
         is_moving: false,
         is_rail_snapped: false,

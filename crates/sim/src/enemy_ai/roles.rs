@@ -220,8 +220,8 @@ fn desired_support_drone(eval: &AiWorldEval, cfg: &GameConfig) -> Option<DroneKi
     if eval.lights < 4 {
         return None;
     }
-    if eval.count_d(DroneKind::Recharge) < 1 {
-        return Some(DroneKind::Recharge);
+    if eval.count_d(DroneKind::Tanker) < 1 {
+        return Some(DroneKind::Tanker);
     }
     if has_ammo_drop && eval.count_d(DroneKind::Supply) < 1 {
         return Some(DroneKind::Supply);
@@ -246,8 +246,8 @@ fn desired_support_drone(eval: &AiWorldEval, cfg: &GameConfig) -> Option<DroneKi
     {
         return Some(DroneKind::Hauler);
     }
-    if eval.lights >= 8 && eval.count_d(DroneKind::Recharge) < target_recharge {
-        return Some(DroneKind::Recharge);
+    if eval.lights >= 8 && eval.count_d(DroneKind::Tanker) < target_recharge {
+        return Some(DroneKind::Tanker);
     }
     if eval.lights >= 8 && has_ammo_drop && eval.count_d(DroneKind::Supply) < target_supply {
         return Some(DroneKind::Supply);

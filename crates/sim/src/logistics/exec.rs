@@ -112,7 +112,7 @@ pub type CombatQuery<'w, 's> = Query<
         &'static Drone,
         &'static mut Transform,
         &'static mut Health,
-        &'static mut Power,
+        (Option<&'static mut Power>, Option<&'static mut Fuel>),
         &'static mut CombatUnit,
         &'static MovementFlag,
         Option<&'static CarriedBy>,
@@ -128,7 +128,7 @@ pub type WorkerQuery<'w, 's> = Query<
         &'static Drone,
         &'static mut Transform,
         &'static mut Health,
-        &'static mut Power,
+        (Option<&'static mut Power>, Option<&'static mut Fuel>),
         &'static mut Inventory,
         &'static mut WorkerTask,
         &'static mut MovementFlag,
@@ -235,7 +235,8 @@ pub fn execute_worker_behavior(
     ctx: &WorkerExecCtx,
     pos: &mut Vec2,
     health: &Health,
-    power: &mut Power,
+    power: Option<&mut Power>,
+    fuel: Option<&mut Fuel>,
     inv: &mut Inventory,
     fluid_inv: Option<&mut FluidStorage>,
     task: &mut WorkerTask,
@@ -472,8 +473,9 @@ pub fn execute_worker_behavior(
                         site.work_done += ctx.dt
                             * work_mult
                             * health.mobility_multiplier(&ctx.cfg.health).max(0.4);
-                        power.current =
-                            (power.current - ctx.stats.build_power_drain * ctx.dt).max(0.0);
+                        if let Some(p) = power {
+                            p.current = (p.current - ctx.stats.build_power_drain * ctx.dt).max(0.0);
+                        }
                         if site.work_done >= site.work_required {
                             task.state = WorkerBehavior::Idle;
                         }
@@ -839,7 +841,9 @@ pub fn execute_worker_behavior(
                     }
                     if !is_paused && binv.amount(ResourceKind::Scrap) >= 1.0 && out_tot < 75.0 {
                         let drain = ctx.cfg.buildings.recycling_plant.sort_power_drain;
-                        power.current = (power.current - drain * ctx.dt).max(0.0);
+                        if let Some(p) = power {
+                            p.current = (p.current - drain * ctx.dt).max(0.0);
+                        }
                     }
                 }
             } else {
@@ -873,9 +877,6 @@ pub fn execute_worker_behavior(
         }
         WorkerBehavior::DeliveringBatteryToWorker(target_e) => {
             exec_deliver_battery_to_worker(ctx, target_e, pos, inv, task, moved, nav_path, effects);
-        }
-        WorkerBehavior::RechargingUnit(target_e) => {
-            exec_recharge_unit(ctx, target_e, pos, power, task, moved, nav_path, effects);
         }
         WorkerBehavior::RefillingRepairMetal(src_e) => {
             if inv.free_space() <= 1.0 {
@@ -914,7 +915,7 @@ pub fn execute_worker_behavior(
         }
         WorkerBehavior::RepairingTarget(target_e) => {
             exec_repair_target(
-                ctx, target_e, pos, power, inv, task, moved, nav_path, effects,
+                ctx, target_e, pos, power, fuel, inv, task, moved, nav_path, effects,
             );
         }
         WorkerBehavior::RefillingSupply(src_e) => {
@@ -959,10 +960,27 @@ pub fn execute_worker_behavior(
                 task.state = WorkerBehavior::Idle;
             }
         }
+        WorkerBehavior::TankerLoadFieldDiesel { source, target } => {
+            if let Some(finv) = fluid_inv {
+                exec_tanker_load_field_diesel(
+                    ctx, source, target, pos, finv, task, moved, nav_path, bldgs_q,
+                );
+            } else {
+                task.state = WorkerBehavior::Idle;
+            }
+        }
+        WorkerBehavior::RefuelingUnit(target_e) => {
+            if let Some(finv) = fluid_inv {
+                exec_refuel_unit(ctx, target_e, pos, finv, task, moved, nav_path, effects);
+            } else {
+                task.state = WorkerBehavior::Idle;
+            }
+        }
         WorkerBehavior::Idle
         | WorkerBehavior::MovingToPark(_)
         | WorkerBehavior::Parked(_)
-        | WorkerBehavior::SeekingRecharge(_) => {}
+        | WorkerBehavior::SeekingRecharge(_)
+        | WorkerBehavior::SeekingFuel { .. } => {}
     }
 }
 
@@ -1369,23 +1387,105 @@ fn exec_transport_deliver(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn exec_recharge_unit(
+fn exec_tanker_load_field_diesel(
+    ctx: &WorkerExecCtx,
+    source: Entity,
+    target: Entity,
+    pos: &mut Vec2,
+    fluid_inv: &mut FluidStorage,
+    task: &mut WorkerTask,
+    moved: &mut MovementFlag,
+    nav_path: &mut NavPath,
+    bldgs_q: &mut BuildingQuery,
+) {
+    let fl = FluidKind::Diesel;
+    if !fluid_inv.accepts(fl) {
+        task.state = WorkerBehavior::Idle;
+        return;
+    }
+    let free = fluid_inv.free_space_for(fl);
+    if free <= 0.05 {
+        task.state = WorkerBehavior::RefuelingUnit(target);
+        return;
+    }
+    let Ok((_, _, sbldg, stf, _, _, _, _, demo, .., (mut sf_opt, _, _, _))) =
+        bldgs_q.get_mut(source)
+    else {
+        task.state = if fluid_inv.amount_of(fl) >= 1.0 {
+            WorkerBehavior::RefuelingUnit(target)
+        } else {
+            WorkerBehavior::Idle
+        };
+        return;
+    };
+    if demo.is_some() || sbldg.kind != BuildingKind::StorageTank {
+        task.state = if fluid_inv.amount_of(fl) >= 1.0 {
+            WorkerBehavior::RefuelingUnit(target)
+        } else {
+            WorkerBehavior::Idle
+        };
+        return;
+    }
+    let spos = stf.translation.truncate();
+    let shalf = sbldg.kind.half_extents(ctx.cfg);
+    if box_signed_distance(*pos, spos, shalf) > ctx.stats.body_radius + 18.0 {
+        *pos = move_toward(
+            ctx.nav,
+            nav_path,
+            *pos,
+            spos,
+            ctx.speed,
+            ctx.dt,
+            ctx.cfg,
+            ctx.stats.body_radius,
+        );
+        moved.moved = true;
+        return;
+    }
+
+    let rate = ctx.stats.service_rate.max(ctx.cfg.logistics.transfer_rate);
+    let step = free.min(rate * ctx.dt);
+    let taken = sf_opt.as_mut().map(|f| f.take(fl, step)).unwrap_or(0.0);
+    if taken > 0.0 {
+        fluid_inv.add(fl, taken);
+    }
+    if fluid_inv.free_space_for(fl) <= 0.05 || taken <= 0.001 {
+        if fluid_inv.amount_of(fl) >= 0.5 {
+            task.state = WorkerBehavior::RefuelingUnit(target);
+        } else {
+            task.state = WorkerBehavior::Idle;
+        }
+    }
+}
+
+/// Transfers Diesel from the Tanker's large transport cargo tank (`fluid_inv`) into a
+/// friendly Diesel-powered Support or Combat unit's `Fuel` tank in the field.
+/// The Tanker's own small `Fuel` tank is completely separate and untouched here.
+#[allow(clippy::too_many_arguments)]
+fn exec_refuel_unit(
     ctx: &WorkerExecCtx,
     target_e: Entity,
     pos: &mut Vec2,
-    power: &mut Power,
+    fluid_inv: &mut FluidStorage,
     task: &mut WorkerTask,
     moved: &mut MovementFlag,
     nav_path: &mut NavPath,
     effects: &mut Vec<DeferredEffect>,
 ) {
+    let avail = fluid_inv.amount_of(FluidKind::Diesel);
+    if avail <= 0.05 {
+        task.state = WorkerBehavior::Idle;
+        return;
+    }
     let Some(u) = ctx.snap.units.iter().find(|u| u.entity == target_e) else {
         task.state = WorkerBehavior::Idle;
         return;
     };
-    if u.power_frac >= 0.96 || u.is_carried {
+    if !u.kind.uses_diesel() || u.power_frac >= 0.96 || u.is_carried {
         task.state = WorkerBehavior::Idle;
-    } else if pos.distance(u.pos) > ctx.stats.service_radius * 0.85 {
+        return;
+    }
+    if pos.distance(u.pos) > ctx.stats.service_radius * 0.85 {
         *pos = move_toward(
             ctx.nav,
             nav_path,
@@ -1397,44 +1497,23 @@ fn exec_recharge_unit(
             ctx.stats.body_radius,
         );
         moved.moved = true;
-    } else {
-        let max_targets = ctx.stats.max_simultaneous_targets.max(1);
-        let mut targets: Vec<Entity> = Vec::new();
-        if !(u.kind.is_combat() && u.is_moving) {
-            targets.push(target_e);
+    } else if !(u.kind.is_combat() && u.is_moving) {
+        let need = (u.power_max - u.power_current).max(0.0);
+        if need <= 0.05 {
+            task.state = WorkerBehavior::Idle;
+            return;
         }
-        if max_targets > targets.len() {
-            let mut extras: Vec<(Entity, f32)> = ctx
-                .snap
-                .units
-                .iter()
-                .filter(|o| {
-                    o.entity != target_e
-                        && o.entity != ctx.entity
-                        && o.faction == ctx.faction
-                        && o.kind != DroneKind::Hub
-                        && !o.is_carried
-                        && !(o.kind.is_combat() && o.is_moving)
-                        && o.power_frac < 0.99
-                        && pos.distance(o.pos) <= ctx.stats.service_radius
-                })
-                .map(|o| (o.entity, o.power_frac))
-                .collect();
-            extras.sort_by(|a, b| a.1.total_cmp(&b.1));
-            for (extra_e, _) in extras.into_iter().take(max_targets - targets.len()) {
-                targets.push(extra_e);
-            }
-        }
-        for tgt in targets {
-            if power.current <= 0.01 {
-                break;
-            }
-            let give = (ctx.stats.service_rate * ctx.dt).min(power.current);
-            power.current = (power.current - give).max(0.0);
-            effects.push(DeferredEffect::PowerUnit {
-                target: tgt,
-                amount: give,
+        let rate = ctx.stats.service_rate.max(ctx.cfg.logistics.transfer_rate);
+        let give = (rate * ctx.dt).min(need).min(avail);
+        let taken = fluid_inv.take(FluidKind::Diesel, give);
+        if taken > 0.0 {
+            effects.push(DeferredEffect::RefuelUnit {
+                target: target_e,
+                amount: taken,
             });
+        }
+        if fluid_inv.amount_of(FluidKind::Diesel) <= 0.05 || need - taken <= 0.05 {
+            task.state = WorkerBehavior::Idle;
         }
     }
 }
@@ -1444,7 +1523,8 @@ fn exec_repair_target(
     ctx: &WorkerExecCtx,
     target_e: Entity,
     pos: &mut Vec2,
-    power: &mut Power,
+    power: Option<&mut Power>,
+    fuel: Option<&mut Fuel>,
     inv: &mut Inventory,
     task: &mut WorkerTask,
     moved: &mut MovementFlag,
@@ -1476,7 +1556,11 @@ fn exec_repair_target(
             let max_hp = ctx.stats.service_rate * ctx.dt;
             let metal_used = inv.take(ResourceKind::Metal, max_hp * ctx.stats.metal_per_hp);
             let hp = metal_used / ctx.stats.metal_per_hp.max(0.001);
-            power.current = (power.current - hp * ctx.stats.power_per_hp).max(0.0);
+            if let Some(f) = fuel {
+                f.current = (f.current - hp * ctx.stats.power_per_hp).max(0.0);
+            } else if let Some(p) = power {
+                p.current = (p.current - hp * ctx.stats.power_per_hp).max(0.0);
+            }
             effects.push(DeferredEffect::RepairUnit {
                 target: target_e,
                 amount: hp,
@@ -1510,7 +1594,9 @@ fn exec_repair_target(
             let max_hp = (ctx.stats.service_rate * ctx.dt).min(b.max_health - b.health);
             let metal_used = inv.take(ResourceKind::Metal, max_hp * ctx.stats.metal_per_hp);
             let hp = metal_used / ctx.stats.metal_per_hp.max(0.001);
-            power.current = (power.current - hp * ctx.stats.power_per_hp).max(0.0);
+            if let Some(p) = power {
+                p.current = (p.current - hp * ctx.stats.power_per_hp).max(0.0);
+            }
             effects.push(DeferredEffect::RepairBuilding {
                 target: target_e,
                 amount: hp,
@@ -2087,8 +2173,9 @@ fn exec_tanker_pickup(
                     BuildingKind::Factory => {
                         let wants = dfac
                             .and_then(|f| f.effective_recipe())
-                            .is_some_and(|r| r.sulfuric_acid_input_needed(ctx.cfg) > 0.0);
-                        if wants && fluid == FluidKind::SulfuricAcid {
+                            .and_then(|r| r.required_fluid(ctx.cfg))
+                            .is_some_and(|(fk, _)| fk == fluid);
+                        if wants {
                             df_opt.map(|f| f.free_space_for(fluid)).unwrap_or(0.0)
                         } else {
                             0.0
@@ -2210,8 +2297,9 @@ fn exec_tanker_deliver(
         BuildingKind::Factory => {
             let wants = dfac
                 .and_then(|f| f.effective_recipe())
-                .is_some_and(|r| r.sulfuric_acid_input_needed(ctx.cfg) > 0.0);
-            if wants && fluid == FluidKind::SulfuricAcid {
+                .and_then(|r| r.required_fluid(ctx.cfg))
+                .is_some_and(|(fk, _)| fk == fluid);
+            if wants {
                 df_opt.as_mut().map(|f| f.add(fluid, step)).unwrap_or(0.0)
             } else {
                 0.0
@@ -2248,13 +2336,13 @@ pub fn apply_deferred_effects(
     let mut pending_new_piles: HashMap<((i32, i32), ResourceKind), f32> = HashMap::new();
     for eff in effects {
         match eff {
-            DeferredEffect::PowerUnit { target, amount } => {
-                if let Ok((_, _, _, _, _, mut p, _, _, _)) = combat_q.get_mut(target) {
-                    p.current = (p.current + amount).min(p.max);
-                } else if let Ok((_, _, _, _, _, mut p, _, _, _, _, _, _, _)) =
+            DeferredEffect::RefuelUnit { target, amount } => {
+                if let Ok((_, _, _, _, _, (_, Some(mut fl)), _, _, _)) = combat_q.get_mut(target) {
+                    fl.current = (fl.current + amount).min(fl.max);
+                } else if let Ok((_, _, _, _, _, (_, Some(mut fl)), _, _, _, _, _, _, _)) =
                     workers_q.get_mut(target)
                 {
-                    p.current = (p.current + amount).min(p.max);
+                    fl.current = (fl.current + amount).min(fl.max);
                 }
             }
             DeferredEffect::RepairUnit { target, amount } => {
@@ -2281,12 +2369,14 @@ pub fn apply_deferred_effects(
                 }
             }
             DeferredEffect::GiveBatteryPack { target } => {
-                if let Ok((_, _, _, _, _, mut p, _, _, _)) = combat_q.get_mut(target) {
+                if let Ok((_, _, _, _, _, (Some(mut p), _), _, _, _)) = combat_q.get_mut(target) {
                     p.current = p.max;
                 }
             }
             DeferredEffect::GiveWorkerBatteryPack { target } => {
-                if let Ok((_, _, _, _, _, mut p, _, _, _, _, _, _, _)) = workers_q.get_mut(target) {
+                if let Ok((_, _, _, _, _, (Some(mut p), _), _, _, _, _, _, _, _)) =
+                    workers_q.get_mut(target)
+                {
                     p.current = p.max;
                 }
             }

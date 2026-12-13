@@ -960,7 +960,8 @@ type NavGridDroneQuery<'w, 's> = Query<
         &'static Transform,
         &'static BodyRadius,
         &'static Health,
-        &'static Power,
+        Option<&'static Power>,
+        Option<&'static Fuel>,
         Option<&'static HubState>,
         Option<&'static WorkerTask>,
         Option<&'static CarriedBy>,
@@ -991,9 +992,15 @@ pub(crate) fn update_nav_grid(
     let mut box_obstacles: Vec<(Vec2, Vec2)> = Vec::new();
     for (bldg, tf, br, half_opt) in bldgs_q.iter() {
         // Trenches, Transport Lines, and Pipes are passable ground structures, not solid walls.
-        // RecyclingPlants have a solid impassable 2x2 left structure and a passable 2x2 sorting bay on the right.
+        // RecyclingPlants and FuelingStations have a solid impassable 2x2 left structure
+        // and 4 passable 1x1 bays on the right.
         if bldg.kind == BuildingKind::RecyclingPlant {
             box_obstacles.push(BuildingKind::recycling_solid_box(
+                tf.translation.truncate(),
+                &cfg,
+            ));
+        } else if bldg.kind == BuildingKind::FuelingStation {
+            box_obstacles.push(BuildingKind::fueling_solid_box(
                 tf.translation.truncate(),
                 &cfg,
             ));
@@ -1008,12 +1015,12 @@ pub(crate) fn update_nav_grid(
             }
         }
     }
-    for (tf, br, health, power, hub, worker, carried, is_rail_snapped) in drones_q.iter() {
+    for (tf, br, health, power, fuel, hub, worker, carried, is_rail_snapped) in drones_q.iter() {
         if carried.is_some() || health.is_destroyed() {
             continue;
         }
         let is_building_hub = hub.is_some_and(|h| h.mode == HubMode::Building);
-        let is_immobile_drone = power.is_offline()
+        let is_immobile_drone = drone_is_offline(power, fuel)
             || health.is_disabled(&cfg.health)
             || worker.is_some_and(|w| matches!(w.state, WorkerBehavior::Parked(_)));
 
@@ -1064,7 +1071,8 @@ type CollisionDroneQuery<'w, 's> = Query<
         &'static mut Transform,
         &'static BodyRadius,
         &'static Health,
-        &'static Power,
+        Option<&'static Power>,
+        Option<&'static Fuel>,
         &'static MovementFlag,
         Option<&'static HubState>,
         Option<&'static WorkerTask>,
@@ -1092,6 +1100,11 @@ fn resolve_collisions(
                 tf.translation.truncate(),
                 &cfg,
             ));
+        } else if bldg.kind == BuildingKind::FuelingStation {
+            solid_boxes.push(BuildingKind::fueling_solid_box(
+                tf.translation.truncate(),
+                &cfg,
+            ));
         } else if !matches!(
             bldg.kind,
             BuildingKind::Trench | BuildingKind::TransportLine | BuildingKind::Pipe
@@ -1115,8 +1128,20 @@ fn resolve_collisions(
     }
 
     let mut mobiles: Vec<MobileUnit> = Vec::new();
-    for (entity, drone, tf, br, health, power, mflag, hub, worker, carried, is_rail_snapped) in
-        drones_q.iter()
+    for (
+        entity,
+        drone,
+        tf,
+        br,
+        health,
+        power,
+        fuel,
+        mflag,
+        hub,
+        worker,
+        carried,
+        is_rail_snapped,
+    ) in drones_q.iter()
     {
         if carried.is_some() || health.is_destroyed() {
             continue;
@@ -1126,8 +1151,8 @@ fn resolve_collisions(
             solid_boxes.push((pos, hub_half_extents(&cfg)));
             continue;
         }
-        let rail_locked =
-            is_rail_snapped && !health.is_disabled(&cfg.health) && !power.is_offline();
+        let offline = drone_is_offline(power, fuel);
+        let rail_locked = is_rail_snapped && !health.is_disabled(&cfg.health) && !offline;
         // Rail-locked Transport Drones cannot be pushed off their Transport Line (`inv_mass = 0.0`).
         // Offline/disabled/parked units resist being shoved heavily, but yield a tiny bit
         // so live drones can never permanently wedge in a doorway.
@@ -1141,7 +1166,7 @@ fn resolve_collisions(
             || is_stationed_sorter
         {
             0.03
-        } else if power.is_offline() {
+        } else if offline {
             0.08
         } else {
             1.0 / size_weight(drone.kind.size_class())
@@ -1298,7 +1323,7 @@ fn resolve_collisions(
     }
 
     for u in mobiles {
-        if let Ok((_, _, mut tf, _, _, _, _, _, _, _, _)) = drones_q.get_mut(u.entity) {
+        if let Ok((_, _, mut tf, _, _, _, _, _, _, _, _, _)) = drones_q.get_mut(u.entity) {
             tf.translation.x = u.pos.x;
             tf.translation.y = u.pos.y;
         }
@@ -1423,8 +1448,8 @@ mod tests {
     fn recharge_drone_escapes_narrow_smelter_pocket_for_near_and_far_targets() {
         let cfg = GameConfig::load_from_disk();
         let sm_r = cfg.buildings.smelter.radius;
-        let rc_r = cfg.drones.recharge.body_radius;
-        let rc_speed = cfg.drones.recharge.speed;
+        let rc_r = cfg.drones.tanker.body_radius;
+        let rc_speed = cfg.drones.tanker.speed;
 
         // Two Smelters placed 80u apart on the 40u grid (gap = 24u, too narrow for body_radius 18u)
         let buildings = vec![(Vec2::new(-40.0, 0.0), sm_r), (Vec2::new(40.0, 0.0), sm_r)];

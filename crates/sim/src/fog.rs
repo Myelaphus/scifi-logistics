@@ -129,11 +129,23 @@ fn on_match_reset_fog(
     fog.rebuild(&cfg);
 }
 
+type FogSensorQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Transform,
+        &'static VisionRadius,
+        Option<&'static Power>,
+        Option<&'static Fuel>,
+    ),
+>;
+
 fn update_fog_of_war(
     time: Res<Time>,
     cfg: Res<GameConfig>,
     mut fog: ResMut<FogOfWar>,
-    sensors_q: Query<(&Faction, &Transform, &VisionRadius, Option<&Power>)>,
+    sensors_q: FogSensorQuery,
 ) {
     fog.timer += time.delta_secs();
     if fog.timer < cfg.fog_of_war.update_interval {
@@ -159,11 +171,9 @@ fn update_fog_of_war(
     let half_w = fog.map_width * 0.5;
     let half_h = fog.map_height * 0.5;
 
-    for (faction, tf, vision, power) in sensors_q.iter() {
-        // Offline drones cannot sense the environment (design.txt L92)
-        if let Some(p) = power
-            && p.is_offline()
-        {
+    for (faction, tf, vision, power, fuel) in sensors_q.iter() {
+        // Offline / out-of-fuel drones cannot sense the environment (design.txt L92)
+        if drone_is_offline(power, fuel) {
             continue;
         }
         let pos = tf.translation.truncate();

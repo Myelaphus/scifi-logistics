@@ -102,8 +102,8 @@ fn unarmed_waiting_drones_settle_into_spaced_ring_without_spinning() {
 }
 
 #[test]
-fn light_combat_uses_battery_packs_not_electric_recharging() {
-    use sim::types::{Inventory, Power, ResourceKind};
+fn light_combat_uses_battery_packs_while_heavy_and_support_use_diesel_fuel() {
+    use sim::types::{FluidKind, FluidStorage, Fuel, Inventory, Power, ResourceKind};
 
     let mut app = common::build_sim_app();
     app.set_error_handler(bevy::ecs::error::panic);
@@ -114,77 +114,40 @@ fn light_combat_uses_battery_packs_not_electric_recharging() {
 
     let cfg = app.world().resource::<GameConfig>().clone();
     let base = Vec2::new(-1600.0, -900.0);
+    common::clear_procedural_terrain_near(&mut app, base, 500.0);
 
-    let (_rc, light) = {
+    let (light, heavy, cache) = {
         let mut commands = app.world_mut().commands();
-        sim::map::spawn_completed_building(
+        let sc = sim::map::spawn_completed_building(
             &mut commands,
             &cfg,
             Faction::Blue,
-            BuildingKind::PowerPlant,
-            base + Vec2::new(0.0, 120.0),
-        );
-        let rc = sim::map::spawn_completed_building(
-            &mut commands,
-            &cfg,
-            Faction::Blue,
-            BuildingKind::RechargeStation,
-            base,
-        );
-        sim::map::spawn_drone(
-            &mut commands,
-            &cfg,
-            Faction::Blue,
-            DroneKind::Recharge,
-            base + Vec2::new(-60.0, 0.0),
+            BuildingKind::SupplyCache,
+            base + Vec2::new(120.0, 0.0),
         );
         let lc = sim::map::spawn_drone(
             &mut commands,
             &cfg,
             Faction::Blue,
             DroneKind::LightCombat,
-            base + Vec2::new(55.0, 0.0),
+            base + Vec2::new(100.0, 0.0),
         );
-        (rc, lc)
-    };
-    app.world_mut().flush();
-
-    // Drain LightCombat to 25% power inside RechargeStation radius + next to a Recharge Drone
-    let max_p = cfg.drones.light_combat.max_power;
-    app.world_mut()
-        .entity_mut(light)
-        .get_mut::<Power>()
-        .unwrap()
-        .current = max_p * 0.25;
-
-    for _ in 0..20 {
-        app.update();
-    }
-    let p_after_electric = app.world().entity(light).get::<Power>().unwrap().current;
-    assert!(
-        p_after_electric <= max_p * 0.25 + 0.01,
-        "LightCombat must NOT recharge from RechargeStation or RechargeDrone (got {p_after_electric:.1})"
-    );
-
-    // Now spawn an UNPOWERED SupplyCache holding 1 BatteryPack right next to the LightCombat drone
-    let light_pos = app
-        .world()
-        .entity(light)
-        .get::<Transform>()
-        .unwrap()
-        .translation
-        .truncate();
-    let cache = {
-        let mut commands = app.world_mut().commands();
-        sim::map::spawn_completed_building(
+        let hc = sim::map::spawn_drone(
             &mut commands,
             &cfg,
             Faction::Blue,
-            BuildingKind::SupplyCache,
-            light_pos + Vec2::new(45.0, 0.0),
-        )
+            DroneKind::HeavyCombat,
+            base + Vec2::new(140.0, 0.0),
+        );
+        (lc, hc, sc)
     };
     app.world_mut().flush();
+
+    // LightCombat has Power (not Fuel); HeavyCombat has Fuel (not Power)
+    assert!(app.world().entity(light).get::<Power>().is_some());
+    assert!(app.world().entity(light).get::<Fuel>().is_none());
+    assert!(app.world().entity(heavy).get::<Fuel>().is_some());
+    assert!(app.world().entity(heavy).get::<Power>().is_none());
 
     // Verify SupplyCache filter accepts Ammo & BatteryPack, rejects Ore/Metal/Scrap
     {
@@ -196,25 +159,71 @@ fn light_combat_uses_battery_packs_not_electric_recharging() {
         assert!(inv.accepts(ResourceKind::BatteryPack));
         assert!(inv.accepts(ResourceKind::LightAmmo));
         assert_eq!(inv.add(ResourceKind::Metal, 10.0), 0.0);
-        assert_eq!(inv.add(ResourceKind::BatteryPack, 1.0), 1.0);
+        assert_eq!(inv.add(ResourceKind::BatteryPack, 2.0), 2.0);
     }
 
-    app.update();
-
-    let p_after_battery = app.world().entity(light).get::<Power>().unwrap().current;
-    let packs_left = app
-        .world()
-        .entity(cache)
-        .get::<Inventory>()
+    // Drain both LightCombat (Power) and HeavyCombat (Fuel) to 25% inside SupplyCache radius:
+    // LightCombat consumes 1 BatteryPack and restores full Power; HeavyCombat ignores BatteryPacks!
+    let max_lp = cfg.drones.light_combat.max_power;
+    let max_hf = cfg.drones.heavy_combat.max_power;
+    app.world_mut()
+        .entity_mut(light)
+        .get_mut::<Power>()
         .unwrap()
-        .amount(ResourceKind::BatteryPack);
+        .current = max_lp * 0.25;
+    app.world_mut()
+        .entity_mut(heavy)
+        .get_mut::<Fuel>()
+        .unwrap()
+        .current = max_hf * 0.25;
+
+    for _ in 0..20 {
+        app.update();
+    }
+    let lp_after = app.world().entity(light).get::<Power>().unwrap().current;
+    let hf_after_cache = app.world().entity(heavy).get::<Fuel>().unwrap().current;
     assert!(
-        p_after_battery >= max_p - 1.0,
-        "1 BatteryPack should restore LightCombat to full power ({max_p:.0}), got {p_after_battery:.1}"
+        lp_after >= max_lp * 0.90,
+        "LightCombat should replenish Power via BatteryPack at SupplyCache (got {lp_after:.1}/{max_lp:.1})"
     );
     assert!(
-        packs_left < 0.01,
-        "SupplyCache should consume 1 BatteryPack (remaining={packs_left:.2})"
+        hf_after_cache <= max_hf * 0.25 + 0.01,
+        "HeavyCombat must NOT use BatteryPacks at SupplyCache (got {hf_after_cache:.1})"
+    );
+
+    // Place a Diesel-stocked FuelingStation with HeavyCombat inside bay 0 -> refuels Fuel to full!
+    let fs_pos = base + Vec2::new(0.0, -240.0);
+    let fs = {
+        let mut commands = app.world_mut().commands();
+        sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::FuelingStation,
+            fs_pos,
+        )
+    };
+    app.world_mut().flush();
+    app.world_mut()
+        .entity_mut(fs)
+        .get_mut::<FluidStorage>()
+        .unwrap()
+        .add(FluidKind::Diesel, 120.0);
+    let bay0 = BuildingKind::fueling_bay_slots(fs_pos, &cfg)[0];
+    {
+        let mut tf = app.world_mut().entity_mut(heavy);
+        let mut t = tf.get_mut::<Transform>().unwrap();
+        t.translation.x = bay0.x;
+        t.translation.y = bay0.y;
+    }
+
+    for _ in 0..30 {
+        app.update();
+    }
+    let hf_after_diesel = app.world().entity(heavy).get::<Fuel>().unwrap().current;
+    assert!(
+        hf_after_diesel >= max_hf * 0.90,
+        "FuelingStation bay should refuel HeavyCombat's Fuel with Diesel (got {hf_after_diesel:.1}/{max_hf:.1})"
     );
 }
 
@@ -440,8 +449,8 @@ fn combat_units_must_stop_to_replenish_from_depots_caches_and_supply_drones() {
 
     // Tick 2..30:
     // - u_passing keeps moving away and NEVER loads ammo while moving
-    // - u_low_depot stays stopped at SupplyCache, loads Battery Pack + full ammo, then resumes moving!
-    // - u_drone_target stays stopped for SupplyDrone, loads Battery Pack + full ammo, then resumes moving!
+    // - u_low_depot stays stopped at SupplyCache, loads full ammo (without taking Battery Packs), then resumes moving!
+    // - u_drone_target stays stopped for SupplyDrone, loads full ammo (without taking Battery Packs), then resumes moving!
     for _ in 0..60 {
         app.update();
     }

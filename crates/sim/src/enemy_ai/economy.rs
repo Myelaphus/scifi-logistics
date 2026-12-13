@@ -196,8 +196,8 @@ pub fn pick_next_building(
         // Dedicated BatteryPack staging cache for worker-class + LightCombat drones
         return Some(BuildingKind::SupplyCache);
     }
-    if eval.count_b(BuildingKind::RechargeStation) == 0 {
-        return Some(BuildingKind::RechargeStation);
+    if eval.count_b(BuildingKind::FuelingStation) == 0 {
+        return Some(BuildingKind::FuelingStation);
     }
 
     // 2. Dynamic storage & processing scaling (no caps; driven by gatherers & actual saturation).
@@ -305,14 +305,15 @@ pub fn pick_next_building(
     }
 
     // 4. Unbounded scaling of support stations, depots, trenches, and additional specialized Factories
-    let electric_drones = eval.count_d(DroneKind::Recharge)
+    let diesel_drones = eval.count_d(DroneKind::Tanker)
         + eval.count_d(DroneKind::Supply)
         + eval.count_d(DroneKind::Repair)
         + eval.count_d(DroneKind::Hauler)
+        + eval.lights
         + eval.heavies
         + eval.artys;
-    if eval.count_b(BuildingKind::RechargeStation) < 1 + electric_drones / 14 {
-        return Some(BuildingKind::RechargeStation);
+    if eval.count_b(BuildingKind::FuelingStation) < 1 + diesel_drones / 14 {
+        return Some(BuildingKind::FuelingStation);
     }
     if eval.count_b(BuildingKind::SupplyCache) < 1 + (eval.lights + eval.total_workers) / 25 {
         return Some(BuildingKind::SupplyCache);

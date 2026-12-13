@@ -7,7 +7,7 @@ use bevy::prelude::*;
 
 use crate::config::GameConfig;
 use crate::core::SimSet;
-use crate::fluids::update_industrial_fluids;
+use crate::fluids::{update_fueling_stations, update_industrial_fluids};
 use crate::types::{DamageTier, Health, PowerStatus};
 
 pub struct BuildingsPlugin;
@@ -19,6 +19,7 @@ impl Plugin for BuildingsPlugin {
             (
                 hub::update_hub_vehicle_and_production,
                 update_industrial_fluids,
+                update_fueling_stations,
                 production::update_oil_refineries,
                 production::update_chemical_plants,
                 production::update_smelters,

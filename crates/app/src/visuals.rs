@@ -251,7 +251,6 @@ pub fn drone_mesh_and_mat(
         DroneKind::Harvester => (assets.hex.clone(), faction_material(assets, faction, 1)),
         DroneKind::Miner => (assets.diamond.clone(), faction_material(assets, faction, 1)),
         DroneKind::Transport => (assets.circle.clone(), faction_material(assets, faction, 1)),
-        DroneKind::Recharge => (assets.hex.clone(), faction_material(assets, faction, 1)),
         DroneKind::Repair => (assets.rect.clone(), faction_material(assets, faction, 2)),
         DroneKind::Supply => (assets.diamond.clone(), faction_material(assets, faction, 2)),
         DroneKind::Hauler => (assets.rect.clone(), faction_material(assets, faction, 0)),
@@ -278,7 +277,6 @@ pub fn building_mesh_and_mat(
         BuildingKind::PowerPlant
         | BuildingKind::WaterPump
         | BuildingKind::Pumpjack
-        | BuildingKind::RechargeStation
         | BuildingKind::ParkingStation => {
             (assets.rect.clone(), faction_material(assets, faction, 1))
         }
@@ -291,7 +289,8 @@ pub fn building_mesh_and_mat(
         | BuildingKind::Factory
         | BuildingKind::RecyclingPlant
         | BuildingKind::OilRefinery
-        | BuildingKind::ChemicalPlant => {
+        | BuildingKind::ChemicalPlant
+        | BuildingKind::FuelingStation => {
             (assets.rect.clone(), faction_material(assets, faction, 0))
         }
     }

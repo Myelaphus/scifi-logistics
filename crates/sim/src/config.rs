@@ -131,10 +131,7 @@ pub struct PowerConfig {
     pub worker_recharge_threshold: f32,
     pub return_power_safety_margin: f32,
     pub support_return_reserve_fraction: f32,
-    pub hub_recharge_rate: f32,
     pub hub_service_radius: f32,
-    #[allow(dead_code)]
-    pub power_plant_dock_charge_rate: f32,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -273,7 +270,6 @@ pub struct BuildingsConfig {
     pub water_pump: BuildingStats,
     pub pipe: BuildingStats,
     pub power_pole: BuildingStats,
-    pub recharge_station: BuildingStats,
     pub repair_station: BuildingStats,
     pub ammo_depot: BuildingStats,
     pub parking_station: BuildingStats,
@@ -283,6 +279,7 @@ pub struct BuildingsConfig {
     pub storage_tank: BuildingStats,
     pub oil_refinery: BuildingStats,
     pub chemical_plant: BuildingStats,
+    pub fueling_station: BuildingStats,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -298,6 +295,8 @@ pub struct DroneStats {
     pub armor_plate_cost: f32,
     #[serde(default)]
     pub battery_pack_cost: f32,
+    #[serde(default)]
+    pub diesel_cost: f32,
     pub build_time: f32,
     pub storage_capacity: f32,
     #[serde(default)]
@@ -351,7 +350,6 @@ pub struct DronesConfig {
     pub harvester: DroneStats,
     pub miner: DroneStats,
     pub transport: DroneStats,
-    pub recharge: DroneStats,
     pub repair: DroneStats,
     pub supply: DroneStats,
     pub hauler: DroneStats,
@@ -539,25 +537,53 @@ mod tests {
             "Heavy Combat drones must require Armor Plates"
         );
         assert!(
-            cfg.drones.light_combat.battery_pack_cost >= 1.0,
-            "Light Combat drones must require Battery Packs"
-        );
-        assert!(
             cfg.drones.supply.battery_pack_capacity >= 1.0,
             "Supply Drones must have dedicated Battery Pack storage capacity"
         );
-        assert!(DroneKind::LightCombat.uses_battery_packs());
+        // Worker-class + LightCombat drones use Battery Packs; Support & Heavy/Artillery Combat drones use Diesel Fuel!
+        assert!(
+            DroneKind::LightCombat.uses_battery_packs() && !DroneKind::LightCombat.uses_diesel()
+        );
+        assert!(cfg.drones.light_combat.battery_pack_cost >= 1.0);
+        assert_eq!(cfg.drones.light_combat.diesel_cost, 0.0);
         assert!(!DroneKind::HeavyCombat.uses_battery_packs());
+        assert!(!DroneKind::Artillery.uses_battery_packs());
         for &wk in &DroneKind::FACTORY_WORKER_DRONES {
             assert!(
-                wk.uses_battery_packs(),
-                "{wk:?} must use Battery Packs instead of electric recharging"
+                wk.uses_battery_packs() && !wk.uses_diesel(),
+                "{wk:?} must use Battery Packs instead of Diesel"
             );
             assert!(
                 wk.stats(&cfg).battery_pack_cost >= 1.0,
                 "{wk:?} must cost at least 1 Battery Pack to build"
             );
         }
+        for dk in DroneKind::FACTORY_SUPPORT_DRONES
+            .into_iter()
+            .chain([DroneKind::HeavyCombat, DroneKind::Artillery])
+        {
+            assert!(
+                dk.uses_diesel() && !dk.uses_battery_packs(),
+                "{dk:?} must use Diesel fuel instead of electric/Battery Packs"
+            );
+            let st = dk.stats(&cfg);
+            assert!(
+                st.diesel_cost > 0.0 && st.diesel_cost <= st.max_power,
+                "{dk:?} must require positive initial diesel_cost <= max_power"
+            );
+        }
+        assert!(
+            cfg.drones.tanker.fluid_capacity >= cfg.drones.tanker.max_power * 3.0,
+            "Tanker cargo tank must be much larger than its own fuel tank"
+        );
+        assert!(
+            cfg.buildings.fueling_station.grid_w == 4
+                && cfg.buildings.fueling_station.grid_h == 2
+                && cfg.buildings.fueling_station.fluid_capacity >= 100.0
+                && cfg.buildings.fueling_station.transfer_rate > 0.0
+                && !BuildingKind::FuelingStation.requires_power(),
+            "FuelingStation must be a 4x2 passive Diesel refueling structure with 4 bays"
+        );
         assert!(
             cfg.drones.transport.storage_capacity > cfg.drones.worker.storage_capacity,
             "Transport Drone must have larger cargo capacity than generalist Worker Drone"
@@ -675,10 +701,10 @@ mod tests {
             );
         }
         for &sk in &[
-            DroneKind::Recharge,
             DroneKind::Repair,
             DroneKind::Supply,
             DroneKind::Hauler,
+            DroneKind::Tanker,
             DroneKind::LightCombat,
             DroneKind::HeavyCombat,
             DroneKind::Artillery,
@@ -686,8 +712,6 @@ mod tests {
             assert!(DroneKind::FACTORY_BUILDABLE.contains(&sk));
             assert!(!DroneKind::HUB_BUILDABLE.contains(&sk));
         }
-        // Recharge Station must recharge faster than the Hub's emergency bay
-        assert!(cfg.buildings.recharge_station.recharge_rate > cfg.power.hub_recharge_rate);
         // Hauler size limits match design.txt L61-L66
         assert!(DroneKind::LightCombat.size_class() <= SizeClass::Medium);
         assert!(DroneKind::HeavyCombat.size_class() <= SizeClass::Medium);

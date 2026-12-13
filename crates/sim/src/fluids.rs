@@ -158,11 +158,12 @@ pub fn solve_pipe_topology(
         })
         .collect();
 
-    // Pass 1: Hard single-fluid endpoints (WaterPump, PowerPlant, Pumpjack, non-empty/filtered StorageTank)
+    // Pass 1: Hard single-fluid endpoints (WaterPump, PowerPlant, Pumpjack, FuelingStation, non-empty/filtered StorageTank)
     for (i, ep) in endpoints.iter().enumerate() {
         let hard_fluid = match ep.kind {
             BuildingKind::WaterPump | BuildingKind::PowerPlant => Some(FluidKind::Water),
             BuildingKind::Pumpjack => Some(FluidKind::CrudeOil),
+            BuildingKind::FuelingStation => Some(FluidKind::Diesel),
             BuildingKind::StorageTank => ep.bound_fluid,
             _ => None,
         };
@@ -303,6 +304,7 @@ type IndustrialFluidQuery<'w, 's> = Query<
             Option<&'static mut OilRefineryState>,
             Option<&'static mut ChemicalPlantState>,
             Option<&'static FactoryState>,
+            Option<&'static mut FuelingStationState>,
         ),
     ),
 >;
@@ -353,7 +355,7 @@ pub fn update_industrial_fluids(
         half_opt,
         demo,
         pipe_tile,
-        (wp_opt, pj_opt, fluid_opt, _, _, chem_opt, _),
+        (wp_opt, pj_opt, fluid_opt, _, _, chem_opt, _, _),
     ) in bldgs_q.iter()
     {
         if health.is_destroyed() || demo.is_some() {
@@ -488,6 +490,21 @@ pub fn update_industrial_fluids(
                     active_pumpjack: false,
                 });
             }
+            BuildingKind::FuelingStation => {
+                let half = half_opt
+                    .map(|h| h.0)
+                    .unwrap_or_else(|| bldg.kind.half_extents(&cfg));
+                endpoints.push(FluidEndpointInfo {
+                    entity,
+                    faction: *faction,
+                    kind: bldg.kind,
+                    cells: footprint_grid_cells(pos, half, &cfg),
+                    bound_fluid: Some(FluidKind::Diesel),
+                    output_fluid: None,
+                    active_water_pump: false,
+                    active_pumpjack: false,
+                });
+            }
             _ => {}
         }
     }
@@ -506,6 +523,7 @@ pub fn update_industrial_fluids(
     let mut net_to_refineries: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut net_to_chem_plants: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut net_to_factories: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut net_to_fueling_stations: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut net_has_producer: HashMap<(usize, FluidKind), bool> = HashMap::new();
 
     for (i, ep) in endpoints.iter().enumerate() {
@@ -553,6 +571,11 @@ pub fn update_industrial_fluids(
                     if nf == NetFluid::Typed(FluidKind::Water) {
                         net_has_producer.insert((nid, FluidKind::Water), true);
                     }
+                }
+            }
+            BuildingKind::FuelingStation => {
+                for &(nid, _) in &ep_nets[i] {
+                    net_to_fueling_stations.entry(nid).or_default().push(i);
                 }
             }
             _ => {}
@@ -920,7 +943,24 @@ pub fn update_industrial_fluids(
                             }
                         }
                     }
-                    FluidKind::Diesel => {}
+                    FluidKind::Diesel => {
+                        if let Some(fslist) = net_to_fueling_stations.get(&nid) {
+                            for &fsi in fslist {
+                                let fse = endpoints[fsi].entity;
+                                if !target_entities.iter().any(|&(e, _)| e == fse) {
+                                    target_entities.push((fse, BuildingKind::FuelingStation));
+                                }
+                            }
+                        }
+                        if let Some(flist) = net_to_factories.get(&nid) {
+                            for &fi in flist {
+                                let fe = endpoints[fi].entity;
+                                if !target_entities.iter().any(|&(e, _)| e == fe) {
+                                    target_entities.push((fe, BuildingKind::Factory));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             // Direct adjacency
@@ -936,7 +976,12 @@ pub fn update_industrial_fluids(
                     || (tank_fluid == FluidKind::Water
                         && other.kind == BuildingKind::ChemicalPlant)
                     || (tank_fluid == FluidKind::SulfuricAcid
-                        && other.kind == BuildingKind::Factory);
+                        && other.kind == BuildingKind::Factory)
+                    || (tank_fluid == FluidKind::Diesel
+                        && matches!(
+                            other.kind,
+                            BuildingKind::FuelingStation | BuildingKind::Factory
+                        ));
                 if matches_consumer && !target_entities.iter().any(|&(e, _)| e == other.entity) {
                     target_entities.push((other.entity, other.kind));
                 }
@@ -963,17 +1008,27 @@ pub fn update_industrial_fluids(
                             })
                             .map(|cs| cs.add_fluid_in(budget))
                             .unwrap_or(0.0),
+                        BuildingKind::FuelingStation => {
+                            let step =
+                                budget.min(cfg.buildings.fueling_station.pump_rate.max(10.0) * dt);
+                            trow.9
+                                .2
+                                .as_mut()
+                                .map(|fs| fs.add(FluidKind::Diesel, step))
+                                .unwrap_or(0.0)
+                        }
                         BuildingKind::Factory => {
-                            let wants_acid = trow
+                            let wants_fluid = trow
                                 .9
                                 .6
                                 .and_then(|f| f.effective_recipe())
-                                .is_some_and(|r| r.sulfuric_acid_input_needed(&cfg) > 0.0);
-                            if wants_acid {
+                                .and_then(|r| r.required_fluid(&cfg))
+                                .is_some_and(|(fk, _)| fk == tank_fluid);
+                            if wants_fluid {
                                 trow.9
                                     .2
                                     .as_mut()
-                                    .map(|fs| fs.add(FluidKind::SulfuricAcid, budget))
+                                    .map(|fs| fs.add(tank_fluid, budget))
                                     .unwrap_or(0.0)
                             } else {
                                 0.0
@@ -1190,6 +1245,49 @@ pub fn update_industrial_fluids(
         }
     }
 
+    // 7b. Fueling Stations: update Diesel pipe connectivity metadata
+    for (i, ep) in endpoints.iter().enumerate() {
+        if ep.kind != BuildingKind::FuelingStation {
+            continue;
+        }
+        let mut diesel_connected = false;
+        let mut diesel_net_id = 0usize;
+        for &(nid, nf) in &ep_nets[i] {
+            if nf == NetFluid::Typed(FluidKind::Diesel) {
+                if diesel_net_id == 0 {
+                    diesel_net_id = nid;
+                }
+                if active_net_fluids.get(&nid) == Some(&FluidKind::Diesel)
+                    || net_to_tanks
+                        .get(&nid)
+                        .is_some_and(|tlist| !tlist.is_empty())
+                {
+                    diesel_connected = true;
+                }
+            }
+        }
+        for other in &endpoints {
+            if other.faction != ep.faction || other.entity == ep.entity {
+                continue;
+            }
+            if !PipeTopology::cells_touch_any(&ep.cells, &other.cells) {
+                continue;
+            }
+            if (other.kind == BuildingKind::StorageTank
+                && other.bound_fluid == Some(FluidKind::Diesel))
+                || other.kind == BuildingKind::OilRefinery
+            {
+                diesel_connected = true;
+            }
+        }
+        if let Ok(mut row) = bldgs_q.get_mut(ep.entity)
+            && let Some(ref mut fst) = row.9.7
+        {
+            fst.diesel_pipe_connected = diesel_connected;
+            fst.diesel_network_id = diesel_net_id;
+        }
+    }
+
     // 8. Publish PipeNetworkState for crisp fluid-colored pipe rendering & selection panel
     pipe_net.pressurized_cells.clear();
     pipe_net.cell_fluids.clear();
@@ -1209,6 +1307,108 @@ pub fn update_industrial_fluids(
                 }
             }
             NetFluid::Empty => {}
+        }
+    }
+}
+
+type FuelingStationQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Building,
+        &'static Transform,
+        &'static Health,
+        &'static mut FluidStorage,
+        &'static mut FuelingStationState,
+    ),
+    (Without<Drone>, Without<DemolitionOrder>),
+>;
+
+type FuelingDroneQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Faction,
+        &'static Drone,
+        &'static Transform,
+        &'static Health,
+        &'static mut Fuel,
+        &'static MovementFlag,
+    ),
+    (Without<Building>, Without<CarriedBy>),
+>;
+
+/// Refuels up to 4 Diesel-powered drones (Support or Combat) simultaneously across the 4
+/// traversable refueling bays of each `BuildingKind::FuelingStation`.
+pub fn update_fueling_stations(
+    time: Res<Time>,
+    cfg: Res<GameConfig>,
+    mut stations_q: FuelingStationQuery,
+    mut drones_q: FuelingDroneQuery,
+) {
+    let dt = time.delta_secs();
+    if dt <= 0.0 {
+        return;
+    }
+    let bay_r = cfg.map.build_grid_size * 0.55;
+    let base_rate = cfg.buildings.fueling_station.transfer_rate.max(1.0);
+
+    for (sfaction, bldg, stf, shealth, mut fluid, mut state) in stations_q.iter_mut() {
+        if bldg.kind != BuildingKind::FuelingStation || shealth.is_destroyed() {
+            continue;
+        }
+        let dmg_mult = if shealth.tier(&cfg.health) == DamageTier::Heavy {
+            cfg.health.building_heavy_damage_prod_mult
+        } else {
+            1.0
+        };
+        let rate = base_rate * dmg_mult;
+        let bays = BuildingKind::fueling_bay_slots(stf.translation.truncate(), &cfg);
+        state.slots = [None; BuildingKind::FUELING_BAY_COUNT];
+        state.active_refueling = 0;
+
+        let mut claimed_here: Vec<Entity> = Vec::with_capacity(BuildingKind::FUELING_BAY_COUNT);
+        for (bay_idx, &bay_pos) in bays.iter().enumerate() {
+            let best_drone = drones_q
+                .iter()
+                .filter(|(de, df, d, dtf, dh, _, _)| {
+                    *df == sfaction
+                        && d.kind.uses_diesel()
+                        && !dh.is_destroyed()
+                        && !claimed_here.contains(de)
+                        && dtf.translation.truncate().distance(bay_pos) <= bay_r
+                })
+                .min_by(|a, b| {
+                    a.3.translation
+                        .truncate()
+                        .distance(bay_pos)
+                        .total_cmp(&b.3.translation.truncate().distance(bay_pos))
+                })
+                .map(|(de, ..)| de);
+
+            let Some(de) = best_drone else {
+                continue;
+            };
+            claimed_here.push(de);
+            state.slots[bay_idx] = Some(de);
+
+            if let Ok((_, _, drone, _, _, mut fuel, moved)) = drones_q.get_mut(de) {
+                if drone.kind.is_combat() && moved.is_moving() {
+                    continue;
+                }
+                let need = (fuel.max - fuel.current).max(0.0);
+                if need <= 0.05 || fluid.amount_of(FluidKind::Diesel) <= 0.001 {
+                    continue;
+                }
+                let want = (rate * dt).min(need);
+                let taken = fluid.take(FluidKind::Diesel, want);
+                if taken > 0.0 {
+                    fuel.current = (fuel.current + taken).min(fuel.max);
+                    state.active_refueling += 1;
+                }
+            }
         }
     }
 }

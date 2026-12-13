@@ -136,18 +136,14 @@ pocket_decay_time = 2.0
 transfer_rate = 25.0
 
 [power]
-# Worker drones seek a recharge station at or below this power fraction (higher if far away)
+# Drones seek a battery pack or fueling station at or below this fraction (higher if far away)
 worker_recharge_threshold = 0.30
-# Safety multiplier applied to estimated return-trip power cost
+# Safety multiplier applied to estimated return-trip power/fuel cost
 return_power_safety_margin = 1.35
-# Fraction of max power reserved by mobile Recharge & Repair drones to return to base
+# Fraction of max fuel reserved by mobile Support drones to return to base
 support_return_reserve_fraction = 0.25
-# Rate at which the deployed Hub recharges 1 nearby unit (power/sec; slower than Recharge Station)
-hub_recharge_rate = 14.0
-# Radius around deployed Hub for its single recharge bay and ammo/metal transfers
+# Radius around deployed Hub for ammo/metal transfers
 hub_service_radius = 95.0
-# Legacy setting (Recharge Drones now recharge at Recharge Stations or the Hub Drone)
-power_plant_dock_charge_rate = 45.0
 
 [health]
 # Damage tier upper thresholds (as fraction of max health remaining)
@@ -352,22 +348,6 @@ service_radius = 190.0
 wire_max_distance = 280.0
 production_time = 0.0
 
-[buildings.recharge_station]
-metal_cost = 35.0
-build_time = 4.0
-max_health = 260.0
-storage_capacity = 0.0
-power_draw = 30.0
-grid_w = 2
-grid_h = 1
-radius = 40.0
-vision_radius = 180.0
-service_radius = 110.0
-production_time = 0.0
-# Power/sec delivered to each drone in radius (scaled by power efficiency; faster than Hub)
-recharge_rate = 42.0
-max_simultaneous_drones = 3
-
 [buildings.repair_station]
 metal_cost = 55.0
 build_time = 5.5
@@ -522,6 +502,27 @@ sulfur_per_batch = 2.0
 sulfuric_acid_per_batch = 10.0
 pump_rate = 15.0
 
+[buildings.fueling_station]
+metal_cost = 55.0
+build_time = 5.0
+max_health = 340.0
+storage_capacity = 0.0
+# Internal Diesel buffer supplied via Pipes connected to a Storage Tank
+fluid_capacity = 200.0
+power_draw = 0.0
+# 4x2 footprint: left 2x2 is solid pipe/pump manifold, right 2x2 is 4 traversable refueling bays
+grid_w = 4
+grid_h = 2
+radius = 60.0
+vision_radius = 180.0
+service_radius = 0.0
+production_time = 0.0
+# Diesel intake rate (units/sec) from connected Diesel pipes / Storage Tank
+pump_rate = 25.0
+# Diesel refueling rate (units/sec) per bay for drones refueling in the 4 bays
+transfer_rate = 18.0
+max_simultaneous_drones = 4
+
 # ==============================================================================
 # Drones (Workers & Combat)
 # ==============================================================================
@@ -637,30 +638,17 @@ build_time = 4.0
 storage_capacity = 90.0
 body_radius = 11.0
 
-[drones.recharge]
-speed = 68.0
-max_health = 180.0
-max_power = 360.0
-move_power_drain = 1.1
-idle_power_drain = 0.04
-vision_radius = 190.0
-metal_cost = 45.0
-build_time = 6.5
-storage_capacity = 0.0
-body_radius = 18.0
-service_radius = 65.0
-# Power/sec transferred from reserve to each friendly unit in radius
-service_rate = 28.0
-max_simultaneous_targets = 2
-
 [drones.repair]
 speed = 66.0
 max_health = 190.0
-max_power = 260.0
-move_power_drain = 1.1
-idle_power_drain = 0.04
+# Own Diesel fuel tank capacity
+max_power = 48.0
+move_power_drain = 0.24
+idle_power_drain = 0.01
 vision_radius = 190.0
 metal_cost = 50.0
+# Initial Diesel fuel required at Factory to construct this drone
+diesel_cost = 18.0
 build_time = 7.0
 storage_capacity = 60.0
 body_radius = 18.0
@@ -668,35 +656,41 @@ service_radius = 65.0
 # Health/sec restored (minor/moderate units)
 service_rate = 18.0
 metal_per_hp = 0.10
-power_per_hp = 0.35
+power_per_hp = 0.08
 max_simultaneous_targets = 1
 
 [drones.supply]
 speed = 70.0
 max_health = 180.0
-max_power = 240.0
-move_power_drain = 1.1
-idle_power_drain = 0.04
+# Own Diesel fuel tank capacity
+max_power = 48.0
+move_power_drain = 0.24
+idle_power_drain = 0.01
 vision_radius = 190.0
 metal_cost = 45.0
+# Initial Diesel fuel required at Factory to construct this drone
+diesel_cost = 18.0
 build_time = 6.5
 storage_capacity = 120.0
 # Dedicated storage capacity reserved exclusively for Battery Packs (independent of ammo cargo)
 battery_pack_capacity = 12.0
 body_radius = 18.0
 service_radius = 65.0
-# Ammo units/sec transferred to friendly combat units (and 1 Battery Pack -> full power for Light Combat)
+# Ammo units/sec transferred to friendly combat units
 service_rate = 26.0
 max_simultaneous_targets = 1
 
 [drones.hauler]
 speed = 72.0
 max_health = 210.0
-max_power = 250.0
-move_power_drain = 1.3
-idle_power_drain = 0.04
+# Own Diesel fuel tank capacity
+max_power = 50.0
+move_power_drain = 0.28
+idle_power_drain = 0.01
 vision_radius = 200.0
 metal_cost = 45.0
+# Initial Diesel fuel required at Factory to construct this drone
+diesel_cost = 18.0
 build_time = 6.5
 storage_capacity = 0.0
 body_radius = 19.0
@@ -706,28 +700,32 @@ carry_speed_mult = 0.72
 [drones.tanker]
 speed = 74.0
 max_health = 185.0
-max_power = 250.0
-move_power_drain = 1.1
-idle_power_drain = 0.04
+# Comparatively small own Diesel fuel tank (separate from large fluid transport tank)
+max_power = 40.0
+move_power_drain = 0.22
+idle_power_drain = 0.01
 vision_radius = 190.0
 metal_cost = 48.0
+# Initial Diesel fuel required at Factory to construct this drone
+diesel_cost = 16.0
 build_time = 6.5
 storage_capacity = 0.0
-# Single-fluid tank capacity (Crude Oil, Diesel, or Sulfuric Acid — one fluid type at a time)
-fluid_capacity = 100.0
+# Large single-fluid transport tank (Crude Oil, Diesel, or Sulfuric Acid — one fluid type at a time)
+fluid_capacity = 160.0
 body_radius = 18.0
-# Fluid transfer rate (units/sec) when loading from Storage Tanks or delivering to buildings
-service_rate = 30.0
+# Field refueling radius for refueling Support & Combat drones in the field
+service_radius = 65.0
+# Fluid transfer rate (units/sec) when loading, delivering, or refueling drones in the field
+service_rate = 28.0
 
 [drones.light_combat]
 speed = 115.0
 max_health = 110.0
-max_power = 150.0
-move_power_drain = 1.2
-idle_power_drain = 0.05
+max_power = 90.0
+move_power_drain = 0.7
+idle_power_drain = 0.03
 vision_radius = 230.0
 metal_cost = 24.0
-# Additional Battery Packs required to construct a Light Combat Drone
 battery_pack_cost = 1.0
 build_time = 4.2
 storage_capacity = 36.0
@@ -736,13 +734,15 @@ body_radius = 11.0
 [drones.heavy_combat]
 speed = 64.0
 max_health = 320.0
-max_power = 220.0
-move_power_drain = 1.6
-idle_power_drain = 0.07
+# Own Diesel fuel tank capacity
+max_power = 60.0
+move_power_drain = 0.42
+idle_power_drain = 0.018
 vision_radius = 250.0
 metal_cost = 65.0
-# Additional Armor Plates required to construct a Heavy Combat Drone
+# Additional Armor Plates & initial Diesel fuel required to construct a Heavy Combat Drone
 armor_plate_cost = 6.0
+diesel_cost = 22.0
 build_time = 8.0
 storage_capacity = 24.0
 body_radius = 16.0
@@ -750,11 +750,14 @@ body_radius = 16.0
 [drones.artillery]
 speed = 48.0
 max_health = 200.0
-max_power = 220.0
-move_power_drain = 1.5
-idle_power_drain = 0.07
+# Own Diesel fuel tank capacity
+max_power = 55.0
+move_power_drain = 0.38
+idle_power_drain = 0.018
 vision_radius = 220.0
 metal_cost = 85.0
+# Initial Diesel fuel required at Factory to construct an Artillery Drone
+diesel_cost = 20.0
 build_time = 10.0
 storage_capacity = 16.0
 body_radius = 17.0

@@ -561,12 +561,26 @@ fn ray_box_distance(origin: Vec2, dir: Vec2, half_w: f32, half_h: f32) -> f32 {
     t_max
 }
 
+type TerritoryUpdateCombatQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Drone,
+        &'static Transform,
+        &'static Health,
+        Option<&'static Power>,
+        Option<&'static Fuel>,
+        &'static CombatUnit,
+    ),
+>;
+
 fn update_territory_and_frontline(
     time: Res<Time>,
     cfg: Res<GameConfig>,
     mut territory: ResMut<TerritoryState>,
     hubs_q: Query<(&Faction, &Transform, &HubState, &Health)>,
-    combat_q: Query<(&Faction, &Drone, &Transform, &Health, &Power, &CombatUnit)>,
+    combat_q: TerritoryUpdateCombatQuery,
 ) {
     let dt_step = time.delta_secs();
     territory.timer += dt_step;
@@ -618,8 +632,9 @@ fn update_territory_and_frontline(
     let mut blue_armed_combat: Vec<Vec2> = Vec::new();
     let mut red_armed_combat: Vec<Vec2> = Vec::new();
 
-    for (faction, drone, tf, health, power, combat) in combat_q.iter() {
-        if health.is_disabled(&cfg.health) || health.is_destroyed() || power.is_offline() {
+    for (faction, drone, tf, health, power, fuel, combat) in combat_q.iter() {
+        if health.is_disabled(&cfg.health) || health.is_destroyed() || drone_is_offline(power, fuel)
+        {
             continue;
         }
         let pos = tf.translation.truncate();
@@ -1046,10 +1061,24 @@ type TerritoryCombatQuery<'w, 's> = Query<
         &'static Drone,
         &'static Transform,
         &'static Health,
-        &'static Power,
+        (Option<&'static Power>, Option<&'static Fuel>),
         &'static mut CombatUnit,
         Option<&'static CarriedBy>,
+        Has<UnlimitedSupplies>,
     ),
+>;
+
+type DepotSupplyQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Building,
+        &'static Transform,
+        &'static Inventory,
+        Option<&'static FluidStorage>,
+    ),
+    Without<CombatUnit>,
 >;
 
 fn assign_combat_positions(
@@ -1061,12 +1090,12 @@ fn assign_combat_positions(
         (Entity, &Faction, &Building, &Transform, &mut TrenchState),
         Without<CombatUnit>,
     >,
-    depots_q: Query<(&Faction, &Building, &Transform, &Inventory), Without<CombatUnit>>,
+    depots_q: DepotSupplyQuery,
     mut combat_q: TerritoryCombatQuery,
 ) {
     // Prune dead/disabled occupants from trenches
     let mut active_combat_set: HashSet<Entity> = HashSet::new();
-    for (e, _, _, _, h, _, _, carried) in combat_q.iter() {
+    for (e, _, _, _, h, _, _, carried, _) in combat_q.iter() {
         if !h.is_destroyed() && !h.is_disabled(&cfg.health) && carried.is_none() {
             active_combat_set.insert(e);
         }
@@ -1085,11 +1114,11 @@ fn assign_combat_positions(
         // Gather ammo depots, supply caches & hub for initial pre-deployment ammo loading (design.txt L95)
         let ammo_sources: Vec<(Vec2, ResourceKind)> = depots_q
             .iter()
-            .filter(|(f, b, _, _)| {
+            .filter(|(f, b, _, _, _)| {
                 **f == faction
                     && matches!(b.kind, BuildingKind::AmmoDepot | BuildingKind::SupplyCache)
             })
-            .flat_map(|(_, _, tf, inv)| {
+            .flat_map(|(_, _, tf, inv, _)| {
                 let p = tf.translation.truncate();
                 ResourceKind::ACTIVE_AMMO_TYPES
                     .iter()
@@ -1113,30 +1142,54 @@ fn assign_combat_positions(
         // Also collect friendly AmmoDepot / SupplyCache positions as preferred staging anchors when ammo is empty
         let depot_positions: Vec<Vec2> = depots_q
             .iter()
-            .filter(|(f, b, _, _)| {
+            .filter(|(f, b, _, _, _)| {
                 **f == faction
                     && matches!(b.kind, BuildingKind::AmmoDepot | BuildingKind::SupplyCache)
             })
-            .map(|(_, _, tf, _)| tf.translation.truncate())
+            .map(|(_, _, tf, _, _)| tf.translation.truncate())
             .collect();
 
-        // Collect deployed units by class, and un-armed waiting units separately so they get
-        // distinct, non-overlapping staging slots instead of piling onto one point and spinning!
+        // Collect all 4 traversable refueling bay positions from fueled friendly FuelingStations
+        let mut fuel_bay_positions: Vec<Vec2> = Vec::new();
+        for (f, b, tf, _, fluid_opt) in depots_q.iter() {
+            if *f == faction
+                && b.kind == BuildingKind::FuelingStation
+                && fluid_opt.is_some_and(|fl| fl.amount_of(FluidKind::Diesel) >= 1.0)
+            {
+                fuel_bay_positions.extend(BuildingKind::fueling_bay_slots(
+                    tf.translation.truncate(),
+                    &cfg,
+                ));
+            }
+        }
+
+        // Collect deployed units by class, un-armed waiting units, and low-fuel units seeking a FuelingStation bay
         let mut lights: Vec<(Entity, Vec2, Option<Entity>)> = Vec::new();
         let mut heavies: Vec<(Entity, Vec2)> = Vec::new();
         let mut artys: Vec<(Entity, Vec2)> = Vec::new();
         let mut waiting_ammo: Vec<(Entity, Vec2, ResourceKind, f32)> = Vec::new();
+        let mut seeking_fuel: Vec<(Entity, Vec2)> = Vec::new();
 
-        for (e, f, d, tf, h, p, mut c, carried) in combat_q.iter_mut() {
+        for (e, f, d, tf, h, (p, fl), mut c, carried, unlimited) in combat_q.iter_mut() {
             if *f != faction
                 || h.is_disabled(&cfg.health)
                 || h.is_destroyed()
-                || p.is_offline()
+                || drone_is_offline(p, fl)
                 || carried.is_some()
             {
                 continue;
             }
             let pos = tf.translation.truncate();
+            // Low-fuel Diesel combat units route to an open FuelingStation bay when one has Diesel
+            if !unlimited
+                && d.kind.uses_diesel()
+                && !fuel_bay_positions.is_empty()
+                && let Some(fuel) = fl
+                && (fuel.fraction() <= 0.30 || (c.resupplying && fuel.fraction() < 0.95))
+            {
+                seeking_fuel.push((e, pos));
+                continue;
+            }
             // Pre-deployment ammo fetch (design.txt L95)
             if !c.ready_to_deploy {
                 if c.ammo >= c.max_ammo * 0.5 {
@@ -1152,6 +1205,37 @@ fn assign_combat_positions(
                 DroneKind::HeavyCombat => heavies.push((e, pos)),
                 DroneKind::Artillery => artys.push((e, pos)),
                 _ => {}
+            }
+        }
+
+        // Assign each low-fuel combat unit to a distinct open FuelingStation bay
+        if !seeking_fuel.is_empty() {
+            seeking_fuel.sort_by_key(|(e, _)| e.index());
+            let mut used_bays = vec![false; fuel_bay_positions.len()];
+            for (e, pos) in seeking_fuel {
+                let best_bay = fuel_bay_positions
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !used_bays[*idx])
+                    .min_by(|(_, a), (_, b)| pos.distance(**a).total_cmp(&pos.distance(**b)))
+                    .or_else(|| {
+                        fuel_bay_positions
+                            .iter()
+                            .enumerate()
+                            .min_by(|(_, a), (_, b)| {
+                                pos.distance(**a).total_cmp(&pos.distance(**b))
+                            })
+                    });
+                if let Some((idx, &bay_pos)) = best_bay {
+                    used_bays[idx] = true;
+                    if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                        if pos.distance(bay_pos) <= 8.0 {
+                            c.move_target = None;
+                        } else {
+                            c.move_target = Some(bay_pos);
+                        }
+                    }
+                }
             }
         }
 
@@ -1200,7 +1284,7 @@ fn assign_combat_positions(
                     clamp_to_map(anchor + Vec2::from_angle(angle) * r, &cfg, body_r + 12.0);
                 let slot = nav.nearest_clear_point(raw_slot, body_r, Some(pos));
 
-                if let Ok((_, _, _, _, _, _, mut c, _)) = combat_q.get_mut(e) {
+                if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
                     // Once settled near our unique staging slot, clear move_target so we idle calmly!
                     if pos.distance(slot) <= 14.0 {
                         c.move_target = None;
@@ -1334,7 +1418,7 @@ fn assign_combat_positions(
                     }
                 }
 
-                if let Ok((_, _, _, _, _, _, mut c, _)) = combat_q.get_mut(e) {
+                if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
                     if let Some((te, tpos)) = chosen_trench {
                         c.trench = Some(te);
                         c.move_target = Some(tpos);
@@ -1395,7 +1479,7 @@ fn assign_combat_positions(
                     }
                 }
                 used_slots[best_slot] = true;
-                if let Ok((_, _, _, _, _, _, mut c, _)) = combat_q.get_mut(e) {
+                if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
                     c.move_target = Some(slots[best_slot]);
                 }
             }
@@ -1464,7 +1548,7 @@ fn assign_combat_positions(
                 }
                 used_slots[best_slot] = true;
                 let (pos_pt, sector_aim) = slots[best_slot];
-                if let Ok((_, _, _, _, _, _, mut c, _)) = combat_q.get_mut(e) {
+                if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
                     c.move_target = Some(pos_pt);
                     c.artillery_sector_target = Some(sector_aim);
                 }
@@ -2108,7 +2192,7 @@ mod tests {
                     },
                     Transform::from_translation(Vec3::new(800.0, -700.0 + i as f32 * 150.0, 2.0)),
                     Health::new(cfg.drones.heavy_combat.max_health),
-                    Power::new(cfg.drones.heavy_combat.max_power),
+                    Fuel::new(cfg.drones.heavy_combat.max_power),
                     c,
                 ))
                 .id();
@@ -2130,7 +2214,7 @@ mod tests {
                     },
                     Transform::from_translation(Vec3::new(650.0, -700.0 + i as f32 * 190.0, 2.0)),
                     Health::new(cfg.drones.artillery.max_health),
-                    Power::new(cfg.drones.artillery.max_power),
+                    Fuel::new(cfg.drones.artillery.max_power),
                     c,
                 ))
                 .id();

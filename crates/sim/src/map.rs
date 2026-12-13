@@ -938,6 +938,18 @@ pub fn spawn_drone(
     kind: DroneKind,
     pos: Vec2,
 ) -> Entity {
+    let max_p = kind.stats(cfg).max_power;
+    spawn_drone_with_initial_power(commands, cfg, faction, kind, pos, max_p)
+}
+
+pub fn spawn_drone_with_initial_power(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    faction: Faction,
+    kind: DroneKind,
+    pos: Vec2,
+    initial_power: f32,
+) -> Entity {
     let stats = kind.stats(cfg);
     let z = if kind == DroneKind::Hub {
         4.0
@@ -995,7 +1007,6 @@ pub fn spawn_drone(
         faction,
         Drone { kind },
         Health::new(stats.max_health),
-        Power::new(stats.max_power),
         inv,
         VisionRadius(stats.vision_radius),
         BodyRadius(body_radius),
@@ -1003,6 +1014,18 @@ pub fn spawn_drone(
         NavPath::default(),
         Transform::from_xyz(spawn_pos.x, spawn_pos.y, z).with_scale(scale),
     ));
+
+    if kind.uses_diesel() {
+        entity_cmd.insert(Fuel {
+            current: initial_power.clamp(0.0, stats.max_power),
+            max: stats.max_power,
+        });
+    } else {
+        entity_cmd.insert(Power {
+            current: initial_power.clamp(0.0, stats.max_power),
+            max: stats.max_power,
+        });
+    }
 
     if kind == DroneKind::Hub {
         entity_cmd.insert((
@@ -1414,10 +1437,20 @@ pub fn spawn_completed_building_with_rotation(
             cmd.insert((RecyclingPlantState::default(), ProductionPaused::default()));
         }
         BuildingKind::Factory => {
+            let init_filter = FactoryState::default()
+                .effective_recipe()
+                .and_then(|r| r.required_fluid(cfg))
+                .map(|(fk, _)| fk);
             cmd.insert((
                 FactoryState::default(),
                 ProductionPaused::default(),
-                FluidStorage::new_filtered(stats.fluid_capacity, Some(FluidKind::SulfuricAcid)),
+                FluidStorage::new_filtered(stats.fluid_capacity, init_filter),
+            ));
+        }
+        BuildingKind::FuelingStation => {
+            cmd.insert((
+                FluidStorage::new_filtered(stats.fluid_capacity, Some(FluidKind::Diesel)),
+                FuelingStationState::default(),
             ));
         }
         BuildingKind::PowerPlant => {

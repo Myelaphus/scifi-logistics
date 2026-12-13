@@ -70,7 +70,7 @@ type RenderDroneQuery<'w, 's> = Query<
         &'static Transform,
         &'static BodyRadius,
         &'static Health,
-        &'static Power,
+        (Option<&'static Power>, Option<&'static Fuel>),
         Option<&'static HubState>,
         Option<&'static CombatUnit>,
         Option<&'static WorkerTask>,
@@ -97,6 +97,7 @@ type RenderBuildingExtrasQuery<'w, 's> = Query<
             Option<&'static FluidStorage>,
             Option<&'static OilRefineryState>,
             Option<&'static ChemicalPlantState>,
+            Option<&'static FuelingStationState>,
         ),
     ),
     With<Building>,
@@ -643,7 +644,8 @@ fn draw_world_overlays(
             | BuildingKind::Pumpjack
             | BuildingKind::StorageTank
             | BuildingKind::OilRefinery
-            | BuildingKind::ChemicalPlant => {
+            | BuildingKind::ChemicalPlant
+            | BuildingKind::FuelingStation => {
                 let half = extras
                     .and_then(|e| e.0)
                     .map(|h| h.0)
@@ -922,6 +924,59 @@ fn draw_world_overlays(
                     acid_col,
                 );
             }
+            BuildingKind::FuelingStation => {
+                let diesel_col = fluid_color(FluidKind::Diesel);
+                let (solid_center, solid_half) = BuildingKind::fueling_solid_box(pos, &cfg);
+                let sr = solid_half.x.min(solid_half.y);
+                let tank = extras.and_then(|e| e.6.1);
+                let fst = extras.and_then(|e| e.6.4);
+                let has_diesel =
+                    tank.is_some_and(|t| t.amount_of(FluidKind::Diesel) > FLUID_EMPTY_EPS);
+                let pump_col = if has_diesel {
+                    diesel_col
+                } else {
+                    Color::srgb(0.65, 0.55, 0.42)
+                };
+                // Solid impassable 2x2 pump/manifold half on the left
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(solid_center),
+                    (solid_half * 2.0 - Vec2::splat(4.0)).max(Vec2::splat(8.0)),
+                    pump_col.with_alpha(0.75),
+                );
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(solid_center),
+                    sr * 0.48,
+                    pump_col,
+                );
+                if let Some(t) = tank
+                    && t.amount_of(FluidKind::Diesel) > FLUID_EMPTY_EPS
+                {
+                    let frac = (t.amount / t.capacity.max(1.0)).clamp(0.18, 1.0);
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(solid_center),
+                        sr * 0.36 * frac,
+                        diesel_col.lighter(0.20),
+                    );
+                }
+                // 4 traversable refueling bays on the right half
+                let g = cfg.map.build_grid_size.max(8.0);
+                let bays = BuildingKind::fueling_bay_slots(pos, &cfg);
+                for (idx, &bay_pos) in bays.iter().enumerate() {
+                    let occupied = fst.is_some_and(|st| st.slots[idx].is_some());
+                    let pad_col = if occupied {
+                        diesel_col.lighter(0.22)
+                    } else if has_diesel {
+                        diesel_col.with_alpha(0.55)
+                    } else {
+                        Color::srgba(0.65, 0.52, 0.38, 0.38)
+                    };
+                    gizmos.rect_2d(
+                        Isometry2d::from_translation(bay_pos),
+                        Vec2::splat((g - 6.0).max(8.0)),
+                        pad_col,
+                    );
+                }
+            }
             BuildingKind::PowerPole => {
                 let energized = extras.and_then(|e| e.4).is_some_and(|pn| pn.energized);
                 let col = if energized {
@@ -944,20 +999,6 @@ fn draw_world_overlays(
                         Isometry2d::from_translation(pos),
                         bldg.kind.stats(&cfg).service_radius,
                         ring_col,
-                    );
-                }
-            }
-            BuildingKind::RechargeStation => {
-                gizmos.circle_2d(
-                    Isometry2d::from_translation(pos),
-                    r * 0.55,
-                    Color::srgb(0.35, 0.95, 1.0),
-                );
-                if selected {
-                    gizmos.circle_2d(
-                        Isometry2d::from_translation(pos),
-                        bldg.kind.stats(&cfg).service_radius,
-                        Color::srgba(0.35, 0.95, 1.0, 0.4),
                     );
                 }
             }
@@ -1312,7 +1353,7 @@ fn draw_world_overlays(
         tf,
         br,
         health,
-        power,
+        (power, fuel),
         hub,
         combat,
         worker,
@@ -1357,13 +1398,6 @@ fn draw_world_overlays(
                     gizmos.line_2d(pos + Vec2::new(-dx, -h), pos + Vec2::new(-dx, h), col);
                     gizmos.line_2d(pos + Vec2::new(dx, -h), pos + Vec2::new(dx, h), col);
                 }
-                if selected {
-                    gizmos.circle_2d(
-                        Isometry2d::from_translation(pos),
-                        cfg.power.hub_service_radius,
-                        Color::srgba(0.4, 0.9, 1.0, 0.4),
-                    );
-                }
             } else if let Some(target) = hs.move_target
                 && *faction == Faction::Blue
             {
@@ -1388,14 +1422,20 @@ fn draw_world_overlays(
             );
         }
 
-        // Power bar (show when below 70% or selected)
-        if power.fraction() < 0.70 || selected {
+        // Power / Diesel fuel bar (show when below 70% or selected)
+        let energy_frac = drone_energy_fraction(power, fuel);
+        if energy_frac < 0.70 || selected {
+            let energy_col = if fuel.is_some() {
+                fluid_color(FluidKind::Diesel)
+            } else {
+                Color::srgb(0.3, 0.85, 1.0)
+            };
             draw_mini_bar(
                 &mut gizmos,
                 pos + Vec2::new(0.0, r + 9.0),
                 r * 2.0,
-                power.fraction(),
-                Color::srgb(0.3, 0.85, 1.0),
+                energy_frac,
+                energy_col,
             );
         }
 
@@ -1431,8 +1471,8 @@ fn draw_world_overlays(
                 Color::srgb(1.0, 0.35, 0.1),
             );
         }
-        // Offline (0% power) indicator
-        if power.is_offline() {
+        // Offline (0% power / out of fuel) indicator
+        if drone_is_offline(power, fuel) {
             gizmos.circle_2d(
                 Isometry2d::from_translation(pos),
                 r + 5.0,
@@ -2502,6 +2542,20 @@ fn draw_world_overlays(
                 for slot_pos in BuildingKind::recycling_work_slots(bpos, &cfg) {
                     gizmos.circle_2d(
                         Isometry2d::from_translation(slot_pos),
+                        6.0,
+                        ghost_col.with_alpha(0.75),
+                    );
+                }
+            } else if kind == BuildingKind::FuelingStation {
+                let (solid_c, solid_h) = BuildingKind::fueling_solid_box(bpos, &cfg);
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(solid_c),
+                    (solid_h * 2.0 - Vec2::splat(6.0)).max(Vec2::splat(8.0)),
+                    ghost_col,
+                );
+                for bay_pos in BuildingKind::fueling_bay_slots(bpos, &cfg) {
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(bay_pos),
                         6.0,
                         ghost_col.with_alpha(0.75),
                     );

@@ -557,11 +557,15 @@ fn bottom_taskbar_opens_right_side_buildings_and_army_menus() {
         );
     }
 
-    // Clicking a building entry selects it for placement
-    click_button_with_text(&mut app, "Recharge Station");
+    // Clicking a building entry selects it for placement (and Recharge Station is no longer offered)
+    assert!(
+        !all_texts.iter().any(|t| t.contains("Recharge Station")),
+        "Buildings menu must not list removed Recharge Station"
+    );
+    click_button_with_text(&mut app, "Fueling Station");
     assert_eq!(
         app.world().resource::<PlayerControl>().placing,
-        Some(BuildingKind::RechargeStation)
+        Some(BuildingKind::FuelingStation)
     );
 
     // 3. Click "Army [G]" -> switches right-side panel to Army Controls (Formation + Stance)
@@ -1933,5 +1937,68 @@ fn oil_well_pumpjack_chemical_plant_tanker_and_factory_battery_ui_work() {
             .unwrap()
             .is_empty(),
         "Flush Tank button should empty the StorageTank"
+    );
+
+    // 6. Recharge Drone is removed from Factory Support Drones, FuelingStation displays 4-bay Diesel UI,
+    //    and Tanker Drone displays separate Own Fuel (Diesel) + Cargo Fluid Tank.
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(fac_e);
+    app.update();
+    let fac_labels2 = button_labels(&mut app);
+    assert!(
+        !fac_labels2.iter().any(|l| l.starts_with("Recharge Drone")),
+        "Recharge Drone must be removed from Factory menu, got {fac_labels2:?}"
+    );
+
+    let fuel_st_e = {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::FuelingStation,
+            Vec2::new(4.0 * g, -14.0 * g),
+        )
+    };
+    let tanker_e = {
+        let mut commands = app.world_mut().commands();
+        sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Tanker,
+            Vec2::new(8.0 * g, -14.0 * g),
+        )
+    };
+    app.world_mut().flush();
+    app.update();
+    assert!(
+        app.world().entity(fuel_st_e).get::<Mesh2d>().is_some(),
+        "FuelingStation must receive visual mesh via observer"
+    );
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(fuel_st_e);
+    app.update();
+    let fs_texts: Vec<String> = app
+        .world_mut()
+        .query::<&Text>()
+        .iter(app.world())
+        .map(|t| t.0.clone())
+        .collect();
+    assert!(
+        fs_texts.iter().any(|t| t.contains("Refueling Bays: 0/4")),
+        "Selecting FuelingStation should display 4-bay refueling status, got {fs_texts:?}"
+    );
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(tanker_e);
+    app.update();
+    let tk_texts: Vec<String> = app
+        .world_mut()
+        .query::<&Text>()
+        .iter(app.world())
+        .map(|t| t.0.clone())
+        .collect();
+    assert!(
+        tk_texts
+            .iter()
+            .any(|t| t.contains("Own Fuel (Diesel):") && t.contains("Cargo Fluid Tank:")),
+        "Selecting Tanker Drone should display separate Own Fuel and Cargo Fluid Tank, got {tk_texts:?}"
     );
 }

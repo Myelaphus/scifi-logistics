@@ -16,7 +16,6 @@ pub enum BuildingKind {
     WaterPump,
     Pipe,
     PowerPole,
-    RechargeStation,
     RepairStation,
     AmmoDepot,
     ParkingStation,
@@ -28,6 +27,7 @@ pub enum BuildingKind {
     StorageTank,
     OilRefinery,
     ChemicalPlant,
+    FuelingStation,
 }
 
 impl BuildingKind {
@@ -36,7 +36,6 @@ impl BuildingKind {
         BuildingKind::Smelter,
         BuildingKind::Factory,
         BuildingKind::PowerPlant,
-        BuildingKind::RechargeStation,
         BuildingKind::RepairStation,
         BuildingKind::AmmoDepot,
         BuildingKind::ParkingStation,
@@ -51,6 +50,7 @@ impl BuildingKind {
         BuildingKind::StorageTank,
         BuildingKind::OilRefinery,
         BuildingKind::ChemicalPlant,
+        BuildingKind::FuelingStation,
     ];
 
     pub fn label(self) -> &'static str {
@@ -63,7 +63,6 @@ impl BuildingKind {
             BuildingKind::WaterPump => "Water Pump",
             BuildingKind::Pipe => "Pipe",
             BuildingKind::PowerPole => "Power Line",
-            BuildingKind::RechargeStation => "Recharge Station",
             BuildingKind::RepairStation => "Repair Station",
             BuildingKind::AmmoDepot => "Ammo Depot",
             BuildingKind::ParkingStation => "Parking Station",
@@ -74,6 +73,7 @@ impl BuildingKind {
             BuildingKind::StorageTank => "Storage Tank",
             BuildingKind::OilRefinery => "Oil Refinery",
             BuildingKind::ChemicalPlant => "Chemical Plant",
+            BuildingKind::FuelingStation => "Fueling Station",
         }
     }
 
@@ -87,7 +87,6 @@ impl BuildingKind {
             BuildingKind::WaterPump => "WP",
             BuildingKind::Pipe => "PI",
             BuildingKind::PowerPole => "PL",
-            BuildingKind::RechargeStation => "RC",
             BuildingKind::RepairStation => "RP",
             BuildingKind::AmmoDepot => "AD",
             BuildingKind::ParkingStation => "PK",
@@ -98,6 +97,7 @@ impl BuildingKind {
             BuildingKind::StorageTank => "ST",
             BuildingKind::OilRefinery => "OR",
             BuildingKind::ChemicalPlant => "CP",
+            BuildingKind::FuelingStation => "FS",
         }
     }
 
@@ -115,6 +115,7 @@ impl BuildingKind {
                 | BuildingKind::RecyclingPlant
                 | BuildingKind::Trench
                 | BuildingKind::StorageTank
+                | BuildingKind::FuelingStation
         )
     }
 
@@ -129,7 +130,6 @@ impl BuildingKind {
             BuildingKind::WaterPump => &cfg.buildings.water_pump,
             BuildingKind::Pipe => &cfg.buildings.pipe,
             BuildingKind::PowerPole => &cfg.buildings.power_pole,
-            BuildingKind::RechargeStation => &cfg.buildings.recharge_station,
             BuildingKind::RepairStation => &cfg.buildings.repair_station,
             BuildingKind::AmmoDepot => &cfg.buildings.ammo_depot,
             BuildingKind::ParkingStation => &cfg.buildings.parking_station,
@@ -139,6 +139,7 @@ impl BuildingKind {
             BuildingKind::StorageTank => &cfg.buildings.storage_tank,
             BuildingKind::OilRefinery => &cfg.buildings.oil_refinery,
             BuildingKind::ChemicalPlant => &cfg.buildings.chemical_plant,
+            BuildingKind::FuelingStation => &cfg.buildings.fueling_station,
         }
     }
 
@@ -171,6 +172,35 @@ impl BuildingKind {
     pub fn recycling_work_slots(center: Vec2, cfg: &GameConfig) -> [Vec2; 4] {
         let g = cfg.map.build_grid_size.max(8.0);
         let full_half = BuildingKind::RecyclingPlant.half_extents(cfg);
+        let bay_left = center.x + full_half.x - 2.0 * g;
+        let bay_bottom = center.y - full_half.y;
+        [
+            Vec2::new(bay_left + 0.5 * g, bay_bottom + 1.5 * g),
+            Vec2::new(bay_left + 0.5 * g, bay_bottom + 0.5 * g),
+            Vec2::new(bay_left + 1.5 * g, bay_bottom + 1.5 * g),
+            Vec2::new(bay_left + 1.5 * g, bay_bottom + 0.5 * g),
+        ]
+    }
+
+    /// Number of traversable refueling bays inside a `FuelingStation` footprint.
+    pub const FUELING_BAY_COUNT: usize = 4;
+
+    /// Returns `(center, half_extents)` of the impassable solid pump/manifold section of a
+    /// `FuelingStation` (the left `2x2` portion of its `4x2` footprint). The right `2x2` portion
+    /// consists of 4 traversable 1x1 refueling bays.
+    pub fn fueling_solid_box(center: Vec2, cfg: &GameConfig) -> (Vec2, Vec2) {
+        let g = cfg.map.build_grid_size.max(8.0);
+        let full_half = BuildingKind::FuelingStation.half_extents(cfg);
+        let solid_half_w = (full_half.x - g).max(g * 0.5);
+        let solid_center = Vec2::new(center.x - full_half.x + solid_half_w, center.y);
+        (solid_center, Vec2::new(solid_half_w, full_half.y))
+    }
+
+    /// Returns the world-space center of each of the 4 traversable 1x1 refueling bays
+    /// inside a `FuelingStation` footprint (the right `2x2` section).
+    pub fn fueling_bay_slots(center: Vec2, cfg: &GameConfig) -> [Vec2; 4] {
+        let g = cfg.map.build_grid_size.max(8.0);
+        let full_half = BuildingKind::FuelingStation.half_extents(cfg);
         let bay_left = center.x + full_half.x - 2.0 * g;
         let bay_bottom = center.y - full_half.y;
         [
@@ -353,6 +383,29 @@ impl FactoryRecipe {
             FactoryRecipe::BatteryPack => cfg.buildings.factory.battery_pack_acid_per_batch,
             FactoryRecipe::Drone(_) | FactoryRecipe::Ammo(_) | FactoryRecipe::ArmorPlate => 0.0,
         }
+    }
+
+    pub fn diesel_input_needed(self, cfg: &GameConfig) -> f32 {
+        match self {
+            FactoryRecipe::Drone(dk) if dk.uses_diesel() => dk.stats(cfg).diesel_cost,
+            FactoryRecipe::Drone(_)
+            | FactoryRecipe::Ammo(_)
+            | FactoryRecipe::ArmorPlate
+            | FactoryRecipe::BatteryPack => 0.0,
+        }
+    }
+
+    /// The single fluid kind and volume required per batch/unit by this recipe, if any.
+    pub fn required_fluid(self, cfg: &GameConfig) -> Option<(FluidKind, f32)> {
+        let acid = self.sulfuric_acid_input_needed(cfg);
+        if acid > 0.0 {
+            return Some((FluidKind::SulfuricAcid, acid));
+        }
+        let diesel = self.diesel_input_needed(cfg);
+        if diesel > 0.0 {
+            return Some((FluidKind::Diesel, diesel));
+        }
+        None
     }
 
     /// Resource produced into the Factory's inventory by this recipe (`None` for Drones, which spawn in-world).
