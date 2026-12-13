@@ -8,8 +8,9 @@ use crate::map::{MatchEntity, build_grid_to_world, world_to_build_grid};
 use crate::nav::{NavGrid, update_nav_grid};
 use crate::types::{
     BodyHalfExtents, BodyRadius, Building, BuildingKind, DamageTier, DemolitionOrder, Faction,
-    Health, Inventory, PipeNetworkState, PipeTile, PowerPlantState, ProductionPaused, ResourceKind,
-    WATER_DRY_EPS, WaterBodies, WaterPumpState, WaterTile, compute_water_basin_profile,
+    FluidKind, FluidStorage, Health, Inventory, PipeNetworkState, PipeTile, PowerPlantState,
+    ProductionPaused, PumpjackState, ResourceKind, WATER_DRY_EPS, WaterBodies, WaterPumpState,
+    WaterTile, compute_water_basin_profile,
 };
 
 pub struct WaterPlugin;
@@ -118,6 +119,8 @@ type FluidBuildingQuery<'w, 's> = Query<
         Option<&'static PipeTile>,
         Option<&'static mut WaterPumpState>,
         Option<&'static mut PowerPlantState>,
+        Option<&'static PumpjackState>,
+        Option<&'static FluidStorage>,
     ),
 >;
 
@@ -146,12 +149,34 @@ pub fn update_water_pipes_and_power_plants(
     // 2. Collect completed, non-demolishing Pipes and build 4-connected pipe network IDs per faction
     let mut pipe_cells: HashMap<(Faction, (i32, i32)), usize> = HashMap::new();
     let mut all_pipes: Vec<(Faction, (i32, i32))> = Vec::new();
-    for (_, faction, bldg, tf, health, _, _, demo, _, pipe_tile, _, _) in bldgs_q.iter() {
-        if bldg.kind == BuildingKind::Pipe && !health.is_destroyed() && demo.is_none() {
+    let mut non_water_cells: Vec<(Faction, Vec<(i32, i32)>)> = Vec::new();
+    for (_, faction, bldg, tf, health, _, half_opt, demo, _, pipe_tile, _, _, pj_opt, fluid_opt) in
+        bldgs_q.iter()
+    {
+        if health.is_destroyed() || demo.is_some() {
+            continue;
+        }
+        if bldg.kind == BuildingKind::Pipe {
             let cell = pipe_tile
                 .map(|p| p.cell)
                 .unwrap_or_else(|| world_to_build_grid(tf.translation.truncate(), &cfg));
             all_pipes.push((*faction, cell));
+        } else if bldg.kind == BuildingKind::Pumpjack {
+            let cell = pj_opt
+                .map(|p| p.cell)
+                .unwrap_or_else(|| world_to_build_grid(tf.translation.truncate(), &cfg));
+            non_water_cells.push((*faction, vec![cell]));
+        } else if bldg.kind == BuildingKind::StorageTank
+            && let Some(fs) = fluid_opt
+            && fs.bound_fluid().is_some_and(|f| f != FluidKind::Water)
+        {
+            let half = half_opt
+                .map(|h| h.0)
+                .unwrap_or_else(|| bldg.kind.half_extents(&cfg));
+            non_water_cells.push((
+                *faction,
+                footprint_grid_cells(tf.translation.truncate(), half, &cfg),
+            ));
         }
     }
     let pipe_set: HashSet<(Faction, (i32, i32))> = all_pipes.iter().copied().collect();
@@ -175,6 +200,18 @@ pub fn update_water_pipes_and_power_plants(
             }
         }
     }
+    // Any pipe network touching a non-water fluid source/storage (e.g. Pumpjack or CrudeOil tank)
+    // cannot carry Water (single fluid type per pipe network).
+    let mut non_water_nets: HashSet<(Faction, usize)> = HashSet::new();
+    for (faction, cells) in &non_water_cells {
+        for &(cx, cy) in cells {
+            for (dx, dy) in DIRS {
+                if let Some(&nid) = pipe_cells.get(&(*faction, (cx + dx, cy + dy))) {
+                    non_water_nets.insert((*faction, nid));
+                }
+            }
+        }
+    }
 
     // 3. Evaluate all completed WaterPumps: verify water under water_cell & map to pipe networks
     struct ActivePump {
@@ -190,7 +227,9 @@ pub fn update_water_pipes_and_power_plants(
     let mut net_to_pumps: HashMap<(Faction, usize), Vec<usize>> = HashMap::new();
     let mut pressurized_nets: HashSet<(Faction, usize)> = HashSet::new();
 
-    for (entity, faction, bldg, _, health, _, _, demo, _, _, pump_opt, _) in bldgs_q.iter_mut() {
+    for (entity, faction, bldg, _, health, _, _, demo, _, _, pump_opt, _, _, _) in
+        bldgs_q.iter_mut()
+    {
         if bldg.kind != BuildingKind::WaterPump {
             continue;
         }
@@ -232,6 +271,7 @@ pub fn update_water_pipes_and_power_plants(
             for (dx, dy) in DIRS {
                 let nb = (c.0 + dx, c.1 + dy);
                 if let Some(&nid) = pipe_cells.get(&(*faction, nb))
+                    && !non_water_nets.contains(&(*faction, nid))
                     && !nets.contains(&nid)
                 {
                     nets.push(nid);
@@ -256,15 +296,18 @@ pub fn update_water_pipes_and_power_plants(
 
     // Record pressurized pipe cells for crisp flowing-water rendering
     pipe_net.pressurized_cells.clear();
+    pipe_net.cell_fluids.clear();
+    pipe_net.conflicted_cells.clear();
     for (&(faction, cell), &nid) in &pipe_cells {
         if pressurized_nets.contains(&(faction, nid)) {
             pipe_net.pressurized_cells.insert(cell);
+            pipe_net.cell_fluids.insert(cell, FluidKind::Water);
         }
     }
 
     // 4. Evaluate all completed PowerPlants: check pipe water supply + Wood fuel, consume & generate
     let pp_stats = &cfg.buildings.power_plant;
-    for (_, faction, bldg, tf, health, mut inv, half_opt, demo, paused, _, _, plant_opt) in
+    for (_, faction, bldg, tf, health, mut inv, half_opt, demo, paused, _, _, plant_opt, _, _) in
         bldgs_q.iter_mut()
     {
         if bldg.kind != BuildingKind::PowerPlant {
@@ -413,7 +456,9 @@ pub fn update_water_pipes_and_power_plants(
     if dt > 0.0 {
         for p in active_pumps {
             let _ = &p.networks;
-            if let Ok((_, _, _, _, _, _, _, _, _, _, Some(mut wp), _)) = bldgs_q.get_mut(p.entity) {
+            if let Ok((_, _, _, _, _, _, _, _, _, _, Some(mut wp), _, _, _)) =
+                bldgs_q.get_mut(p.entity)
+            {
                 wp.last_pumped_rate = p.pumped_this_tick / dt;
             }
         }

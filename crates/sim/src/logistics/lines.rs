@@ -342,6 +342,7 @@ fn receiver_demand(
             | BuildingKind::Smelter
             | BuildingKind::RecyclingPlant
             | BuildingKind::PowerPlant
+            | BuildingKind::ChemicalPlant
             | BuildingKind::RepairStation => {
                 if b.is_paused {
                     6
@@ -357,7 +358,10 @@ fn receiver_demand(
             | BuildingKind::RechargeStation
             | BuildingKind::ParkingStation
             | BuildingKind::Trench
-            | BuildingKind::TransportLine => return None,
+            | BuildingKind::TransportLine
+            | BuildingKind::Pumpjack
+            | BuildingKind::StorageTank
+            | BuildingKind::OilRefinery => return None,
         };
         return Some((tier, space));
     }

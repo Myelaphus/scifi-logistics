@@ -1,0 +1,798 @@
+mod common;
+
+use std::collections::HashMap;
+
+use bevy::prelude::*;
+use sim::config::GameConfig;
+use sim::map::{
+    build_grid_to_world, spawn_completed_building, spawn_completed_pipe, spawn_completed_pumpjack,
+    spawn_completed_water_pump, spawn_drone, spawn_oil_field,
+};
+use sim::types::*;
+use sim::water::spawn_water_body;
+
+fn step(app: &mut App, ticks: usize) {
+    for _ in 0..ticks {
+        app.update();
+    }
+}
+
+#[test]
+fn oil_wells_spawn_in_non_contiguous_clusters_sharing_reservoirs() {
+    let mut app = common::build_sim_app();
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let mut clusters: HashMap<u32, Vec<(i32, i32)>> = HashMap::new();
+    for well in app.world_mut().query::<&OilWell>().iter(app.world()) {
+        clusters
+            .entry(well.reservoir_id)
+            .or_default()
+            .push(well.cell);
+    }
+
+    assert!(
+        !clusters.is_empty(),
+        "Match map must spawn oil well clusters"
+    );
+
+    let reservoirs = app.world().resource::<OilReservoirs>();
+    for (&res_id, cells) in &clusters {
+        assert!(
+            cells.len() >= cfg.map.oil_wells_per_patch_min,
+            "Oil cluster #{res_id} should have at least {} wells, got {}",
+            cfg.map.oil_wells_per_patch_min,
+            cells.len()
+        );
+        let res = reservoirs
+            .get(res_id)
+            .expect("Every OilWell cluster must have a registered shared OilReservoir");
+        assert_eq!(res.well_count, cells.len());
+        assert!(res.remaining > 0.0);
+
+        // Verify wells in the cluster are NOT visually contiguous (Chebyshev distance >= 2)
+        // yet remain clustered near each other.
+        for i in 0..cells.len() {
+            for j in (i + 1)..cells.len() {
+                let cheb = (cells[i].0 - cells[j].0)
+                    .abs()
+                    .max((cells[i].1 - cells[j].1).abs());
+                assert!(
+                    cheb >= 2,
+                    "Oil wells {:?} and {:?} in cluster #{res_id} must not be contiguous (cheb={cheb})",
+                    cells[i],
+                    cells[j]
+                );
+                assert!(
+                    cheb <= 14,
+                    "Oil wells {:?} and {:?} in cluster #{res_id} should remain clustered (cheb={cheb})",
+                    cells[i],
+                    cells[j]
+                );
+            }
+        }
+    }
+
+    // Two Pumpjacks on two different wells of the SAME cluster drain the exact same OilReservoir
+    let origin = Vec2::new(-160.0, -400.0);
+    common::clear_procedural_terrain_near(&mut app, origin, 420.0);
+    let well_a = (-4, -10);
+    let well_b = (-2, -10); // non-contiguous (Chebyshev distance 2)
+    let mut oil_res_copy = app.world().resource::<OilReservoirs>().clone();
+    let res_id = {
+        let mut commands = app.world_mut().commands();
+        spawn_oil_field(
+            &mut commands,
+            &cfg,
+            &mut oil_res_copy,
+            &[well_a, well_b],
+            2000.0,
+        )
+    };
+    *app.world_mut().resource_mut::<OilReservoirs>() = oil_res_copy;
+
+    // Power grid covering both pumpjacks
+    common::spawn_supplied_power_grid(
+        &mut app,
+        Faction::Blue,
+        build_grid_to_world(-10, -10, &cfg),
+        &[build_grid_to_world(-4, -8, &cfg)],
+    );
+
+    let tank_e = {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_pumpjack(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            PumpjackState::new(well_a, res_id),
+        );
+        spawn_completed_pumpjack(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            PumpjackState::new(well_b, res_id),
+        );
+        // Connect both pumpjacks via pipes into a shared 2x2 StorageTank at (-3.5, -12.5)
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (-4, -11));
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (-3, -11));
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (-2, -11));
+        // StorageTank is 2x2; center at grid intersection (-3, -12) covers (-4,-12), (-3,-12), (-4,-13), (-3,-13)
+        let g = cfg.map.build_grid_size;
+        spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::StorageTank,
+            Vec2::new(-3.0 * g, -12.0 * g),
+        )
+    };
+    app.world_mut().flush();
+
+    let initial_oil = app
+        .world()
+        .resource::<OilReservoirs>()
+        .get(res_id)
+        .unwrap()
+        .remaining;
+    step(&mut app, 60); // 3.0s
+
+    let after_oil = app
+        .world()
+        .resource::<OilReservoirs>()
+        .get(res_id)
+        .unwrap()
+        .remaining;
+    let extracted = initial_oil - after_oil;
+    let tank = app.world().entity(tank_e).get::<FluidStorage>().unwrap();
+    assert_eq!(tank.fluid, Some(FluidKind::CrudeOil));
+    assert!(
+        tank.amount > cfg.buildings.pumpjack.pump_rate * 2.5,
+        "Two powered pumpjacks should pump faster than one into shared tank (got {:.1}, extracted {:.1})",
+        tank.amount,
+        extracted
+    );
+    assert!(
+        (extracted - tank.amount).abs() < 1.0,
+        "Shared reservoir drawdown ({extracted:.1}) should match CrudeOil delivered to tank ({:.1})",
+        tank.amount
+    );
+}
+
+#[test]
+fn pipe_network_enforces_single_fluid_and_rejects_mixing() {
+    let mut app = common::build_sim_app();
+    app.update();
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let g = cfg.map.build_grid_size;
+    let origin = Vec2::new(200.0, -400.0);
+    common::clear_procedural_terrain_near(&mut app, origin, 420.0);
+
+    let mut oil_res_copy = app.world().resource::<OilReservoirs>().clone();
+    let res_id = {
+        let mut commands = app.world_mut().commands();
+        spawn_oil_field(&mut commands, &cfg, &mut oil_res_copy, &[(5, -10)], 1500.0)
+    };
+    *app.world_mut().resource_mut::<OilReservoirs>() = oil_res_copy;
+
+    common::spawn_supplied_power_grid(
+        &mut app,
+        Faction::Blue,
+        build_grid_to_world(12, -10, &cfg),
+        &[build_grid_to_world(6, -10, &cfg)],
+    );
+
+    let tank_e = {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_pumpjack(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            PumpjackState::new((5, -10), res_id),
+        );
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (6, -10));
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (7, -10));
+        // 2x2 tank covering (8,-10),(9,-10),(8,-11),(9,-11) -> center (9*g, -10*g)
+        spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::StorageTank,
+            Vec2::new(9.0 * g, -10.0 * g),
+        )
+    };
+    app.world_mut().flush();
+
+    step(&mut app, 30);
+    let crude_before = app
+        .world()
+        .entity(tank_e)
+        .get::<FluidStorage>()
+        .unwrap()
+        .amount_of(FluidKind::CrudeOil);
+    assert!(crude_before > 5.0, "Tank should fill with CrudeOil first");
+    assert_eq!(
+        app.world()
+            .resource::<PipeNetworkState>()
+            .cell_fluids
+            .get(&(6, -10)),
+        Some(&FluidKind::CrudeOil)
+    );
+
+    // Now tie a WaterPump directly into the SAME pipe network at (6, -9) -> conflict!
+    let mut wb = app.world().resource::<WaterBodies>().clone();
+    {
+        let mut commands = app.world_mut().commands();
+        let body_id = spawn_water_body(&mut commands, &cfg, &mut wb, &[(6, -8)], 20_000.0);
+        spawn_completed_water_pump(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            WaterPumpState::new((6, -9), (6, -8), body_id),
+        );
+    }
+    *app.world_mut().resource_mut::<WaterBodies>() = wb;
+    app.world_mut().flush();
+
+    step(&mut app, 20);
+    let pipe_net = app.world().resource::<PipeNetworkState>();
+    assert!(
+        pipe_net.conflicted_cells.contains(&(6, -10))
+            && pipe_net.conflicted_cells.contains(&(7, -10)),
+        "Mixing Water and CrudeOil on one pipe network must flag conflicted_cells"
+    );
+    let tank = app.world().entity(tank_e).get::<FluidStorage>().unwrap();
+    assert_eq!(
+        tank.fluid,
+        Some(FluidKind::CrudeOil),
+        "StorageTank must never mix fluid types"
+    );
+    assert!(
+        (tank.amount - crude_before).abs() < 0.1,
+        "Conflicted pipe network must halt fluid flow (before={crude_before:.1}, now={:.1})",
+        tank.amount
+    );
+}
+
+#[test]
+fn oil_refinery_produces_diesel_via_separate_pipe_and_sulfur_for_workers() {
+    let mut app = common::build_sim_app();
+    app.update();
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let g = cfg.map.build_grid_size;
+    let origin = Vec2::new(-400.0, 200.0);
+    common::clear_procedural_terrain_near(&mut app, origin, 480.0);
+
+    let mut oil_res_copy = app.world().resource::<OilReservoirs>().clone();
+    let res_id = {
+        let mut commands = app.world_mut().commands();
+        spawn_oil_field(&mut commands, &cfg, &mut oil_res_copy, &[(-14, 5)], 2000.0)
+    };
+    *app.world_mut().resource_mut::<OilReservoirs>() = oil_res_copy;
+
+    common::spawn_supplied_power_grid(
+        &mut app,
+        Faction::Blue,
+        build_grid_to_world(-14, 11, &cfg),
+        &[build_grid_to_world(-11, 7, &cfg)],
+    );
+
+    // OilRefinery is 3x3 centered at cell (-10, 5) -> occupies x in [-11..-9], y in [4..6].
+    // Crude pipe on west side: (-14, 5) [Pumpjack] -> (-13, 5) -> (-12, 5) [touches (-11, 5)].
+    // Separate Diesel pipe on east side: (-8, 5) [touches (-9, 5)] -> (-7, 5) -> StorageTank at (-5.5, 5.5) covering (-6..=-5, 5..=6).
+    let (refinery_e, diesel_tank_e, warehouse_e) = {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_pumpjack(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            PumpjackState::new((-14, 5), res_id),
+        );
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (-13, 5));
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (-12, 5));
+
+        let refinery = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::OilRefinery,
+            build_grid_to_world(-10, 5, &cfg),
+        );
+
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (-8, 5));
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (-7, 5));
+        let diesel_tank = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::StorageTank,
+            Vec2::new(-5.0 * g, 6.0 * g),
+        );
+
+        let warehouse = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            Vec2::new(-10.0 * g, 1.0 * g),
+        );
+        let worker = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Worker,
+            build_grid_to_world(-10, 3, &cfg),
+        );
+        commands.entity(worker).insert(WorkerFocus {
+            harvest: false,
+            transport: true,
+            construction: false,
+        });
+        (refinery, diesel_tank, warehouse)
+    };
+    app.world_mut().flush();
+
+    // Run 12 seconds of sim time
+    step(&mut app, 240);
+
+    let pipe_net = app.world().resource::<PipeNetworkState>();
+    assert_eq!(
+        pipe_net.cell_fluids.get(&(-12, 5)),
+        Some(&FluidKind::CrudeOil)
+    );
+    assert_eq!(pipe_net.cell_fluids.get(&(-8, 5)), Some(&FluidKind::Diesel));
+    assert!(pipe_net.conflicted_cells.is_empty());
+
+    let diesel_tank = app
+        .world()
+        .entity(diesel_tank_e)
+        .get::<FluidStorage>()
+        .unwrap();
+    assert_eq!(diesel_tank.fluid, Some(FluidKind::Diesel));
+    assert!(
+        diesel_tank.amount > 10.0,
+        "OilRefinery should pump Diesel via separate pipe into StorageTank (got {:.1})",
+        diesel_tank.amount
+    );
+
+    let ref_sulfur = app
+        .world()
+        .entity(refinery_e)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::Sulfur);
+    let wh_sulfur = app
+        .world()
+        .entity(warehouse_e)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::Sulfur);
+    assert!(
+        wh_sulfur > 0.5,
+        "Worker should pick up solid Sulfur from OilRefinery and deliver to Warehouse (wh={wh_sulfur:.1}, ref={ref_sulfur:.1})"
+    );
+}
+
+#[test]
+fn chemical_plant_produces_sulfuric_acid_from_water_and_sulfur_into_storage_tank() {
+    let mut app = common::build_sim_app();
+    app.update();
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let g = cfg.map.build_grid_size;
+    let origin = Vec2::new(400.0, 200.0);
+    common::clear_procedural_terrain_near(&mut app, origin, 480.0);
+
+    common::spawn_supplied_power_grid(
+        &mut app,
+        Faction::Blue,
+        build_grid_to_world(10, 12, &cfg),
+        &[build_grid_to_world(10, 7, &cfg)],
+    );
+
+    // ChemicalPlant is 3x3 at (10, 5) -> occupies x in [9..11], y in [4..6].
+    // WaterPump on west side: water (6, 5), land (7, 5) -> pipe (8, 5) -> touches (9, 5).
+    let mut wb = app.world().resource::<WaterBodies>().clone();
+    let chem_e = {
+        let mut commands = app.world_mut().commands();
+        let body_id = spawn_water_body(&mut commands, &cfg, &mut wb, &[(6, 5)], 50_000.0);
+        spawn_completed_water_pump(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            WaterPumpState::new((7, 5), (6, 5), body_id),
+        );
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (8, 5));
+        spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::ChemicalPlant,
+            build_grid_to_world(10, 5, &cfg),
+        )
+    };
+    *app.world_mut().resource_mut::<WaterBodies>() = wb;
+    app.world_mut().flush();
+
+    // Load solid Sulfur into the ChemicalPlant
+    app.world_mut()
+        .get_mut::<Inventory>(chem_e)
+        .unwrap()
+        .add_unfiltered(ResourceKind::Sulfur, 40.0);
+
+    // Before connecting an output pipe + StorageTank, SulfuricAcid cannot be produced
+    step(&mut app, 60);
+    {
+        let st = app
+            .world()
+            .entity(chem_e)
+            .get::<ChemicalPlantState>()
+            .unwrap();
+        assert!(
+            st.water_connected,
+            "ChemicalPlant should receive Water via pipe"
+        );
+        assert!(
+            !st.output_pipe_connected,
+            "ChemicalPlant should not report output_pipe_connected without output pipes & tank"
+        );
+        assert!(
+            st.fluid_out < 0.01,
+            "ChemicalPlant must require connected output pipe/tank to produce SulfuricAcid"
+        );
+    }
+
+    // Now connect a SEPARATE output pipe on the east side: (12, 5) -> (13, 5) -> StorageTank covering (14..=15, 5..=6)
+    let acid_tank_e = {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (12, 5));
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (13, 5));
+        spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::StorageTank,
+            Vec2::new(15.0 * g, 6.0 * g),
+        )
+    };
+    app.world_mut().flush();
+
+    step(&mut app, 140);
+
+    let pipe_net = app.world().resource::<PipeNetworkState>();
+    assert_eq!(pipe_net.cell_fluids.get(&(8, 5)), Some(&FluidKind::Water));
+    assert_eq!(
+        pipe_net.cell_fluids.get(&(12, 5)),
+        Some(&FluidKind::SulfuricAcid)
+    );
+
+    let acid_tank = app
+        .world()
+        .entity(acid_tank_e)
+        .get::<FluidStorage>()
+        .unwrap();
+    assert_eq!(acid_tank.fluid, Some(FluidKind::SulfuricAcid));
+    assert!(
+        acid_tank.amount > 10.0,
+        "ChemicalPlant should produce SulfuricAcid into connected StorageTank (got {:.1})",
+        acid_tank.amount
+    );
+
+    // Switching recipe to None (Idle) stops further production
+    let acid_before_idle = acid_tank.amount;
+    app.world_mut()
+        .get_mut::<ChemicalPlantState>(chem_e)
+        .unwrap()
+        .selected = None;
+    step(&mut app, 80);
+    let acid_after_idle = app
+        .world()
+        .entity(acid_tank_e)
+        .get::<FluidStorage>()
+        .unwrap()
+        .amount;
+    assert!(
+        acid_after_idle <= acid_before_idle + cfg.buildings.chemical_plant.sulfuric_acid_per_batch,
+        "Idle ChemicalPlant must stop producing new SulfuricAcid"
+    );
+}
+
+#[test]
+fn tanker_drone_hauls_fluids_and_enables_factory_battery_pack_production() {
+    assert!(
+        DroneKind::FACTORY_SUPPORT_DRONES.contains(&DroneKind::Tanker),
+        "Tanker Drone must be classified under Factory Support Drones"
+    );
+
+    let mut app = common::build_sim_app();
+    app.update();
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let g = cfg.map.build_grid_size;
+    let origin = Vec2::new(0.0, 400.0);
+    common::clear_procedural_terrain_near(&mut app, origin, 520.0);
+
+    common::spawn_supplied_power_grid(
+        &mut app,
+        Faction::Blue,
+        build_grid_to_world(-2, 13, &cfg),
+        &[
+            build_grid_to_world(0, 10, &cfg),
+            build_grid_to_world(3, 10, &cfg),
+        ],
+    );
+
+    // 1) SulfuricAcid StorageTank + Lead Warehouse + BatteryPack Factory + Tanker + Worker
+    let (acid_tank_e, lead_wh_e, factory_e, tanker_e) = {
+        let mut commands = app.world_mut().commands();
+        let acid_tank = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::StorageTank,
+            Vec2::new(-4.0 * g, 10.0 * g),
+        );
+        let lead_wh = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            Vec2::new(1.0 * g, 14.0 * g),
+        );
+        let factory = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Factory,
+            Vec2::new(4.0 * g, 10.0 * g),
+        );
+        let tanker = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Tanker,
+            Vec2::new(0.0, 10.0 * g),
+        );
+        let worker = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Worker,
+            Vec2::new(2.0 * g, 12.0 * g),
+        );
+        commands.entity(worker).insert(WorkerFocus {
+            harvest: false,
+            transport: true,
+            construction: false,
+        });
+        (acid_tank, lead_wh, factory, tanker)
+    };
+    app.world_mut().flush();
+
+    app.world_mut()
+        .get_mut::<FluidStorage>(acid_tank_e)
+        .unwrap()
+        .add(FluidKind::SulfuricAcid, 120.0);
+    app.world_mut()
+        .get_mut::<Inventory>(lead_wh_e)
+        .unwrap()
+        .add_unfiltered(ResourceKind::Lead, 40.0);
+    {
+        let mut fstate = app.world_mut().get_mut::<FactoryState>(factory_e).unwrap();
+        fstate.selected = Some(FactoryRecipe::BatteryPack);
+        fstate.active = Some(FactoryRecipe::BatteryPack);
+        fstate.switch_timer = 0.0;
+    }
+
+    step(&mut app, 320); // 16s
+
+    let total_batteries = app
+        .world()
+        .entity(factory_e)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::BatteryPack)
+        + app
+            .world()
+            .entity(lead_wh_e)
+            .get::<Inventory>()
+            .unwrap()
+            .amount(ResourceKind::BatteryPack);
+    let acid_left = app
+        .world()
+        .entity(acid_tank_e)
+        .get::<FluidStorage>()
+        .unwrap()
+        .amount_of(FluidKind::SulfuricAcid);
+    assert!(
+        acid_left < 115.0,
+        "Tanker should draw SulfuricAcid from StorageTank (still {acid_left:.1})"
+    );
+    assert!(
+        total_batteries >= 1.9,
+        "Factory should produce BatteryPacks using Lead + Tanker-delivered SulfuricAcid (got {total_batteries:.1})"
+    );
+
+    // 2) Tanker also transports Diesel between StorageTanks (single fluid at a time)
+    // Pause factory so Tanker picks up the Diesel transfer job next.
+    app.world_mut()
+        .get_mut::<FactoryState>(factory_e)
+        .unwrap()
+        .selected = None;
+    app.world_mut()
+        .get_mut::<FactoryState>(factory_e)
+        .unwrap()
+        .active = None;
+    let (src_diesel_e, dst_diesel_e) = {
+        let mut commands = app.world_mut().commands();
+        let src = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::StorageTank,
+            Vec2::new(-4.0 * g, 6.0 * g),
+        );
+        let dst = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::StorageTank,
+            Vec2::new(4.0 * g, 6.0 * g),
+        );
+        (src, dst)
+    };
+    app.world_mut().flush();
+    app.world_mut()
+        .get_mut::<FluidStorage>(src_diesel_e)
+        .unwrap()
+        .add(FluidKind::Diesel, 120.0);
+    // Mark source as producer_fed (as if connected to an OilRefinery) and destination filtered for Diesel
+    app.world_mut()
+        .get_mut::<StorageTankState>(src_diesel_e)
+        .unwrap()
+        .producer_fed = true;
+    app.world_mut()
+        .get_mut::<FluidStorage>(dst_diesel_e)
+        .unwrap()
+        .filter = Some(FluidKind::Diesel);
+    // Clear any leftover SulfuricAcid on the Tanker so it can switch fluids cleanly
+    app.world_mut()
+        .get_mut::<FluidStorage>(tanker_e)
+        .unwrap()
+        .flush();
+    app.world_mut()
+        .get_mut::<WorkerTask>(tanker_e)
+        .unwrap()
+        .state = WorkerBehavior::Idle;
+
+    // Step in small increments while verifying producer_fed stays set (no pipe connected in this synthetic setup)
+    for _ in 0..240 {
+        app.world_mut()
+            .get_mut::<StorageTankState>(src_diesel_e)
+            .unwrap()
+            .producer_fed = true;
+        app.update();
+    }
+
+    let delivered_diesel = app
+        .world()
+        .entity(dst_diesel_e)
+        .get::<FluidStorage>()
+        .unwrap()
+        .amount_of(FluidKind::Diesel);
+    assert!(
+        delivered_diesel > 10.0,
+        "Tanker should transfer Diesel from source StorageTank to filtered destination StorageTank (got {delivered_diesel:.1})"
+    );
+
+    // 3) Tanker also delivers CrudeOil from a StorageTank to an OilRefinery
+    app.world_mut()
+        .get_mut::<FluidStorage>(src_diesel_e)
+        .unwrap()
+        .flush();
+    let (crude_tank_e, refinery_e) = {
+        let mut commands = app.world_mut().commands();
+        let ct = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::StorageTank,
+            Vec2::new(-4.0 * g, 2.0 * g),
+        );
+        let rf = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::OilRefinery,
+            build_grid_to_world(4, 2, &cfg),
+        );
+        (ct, rf)
+    };
+    app.world_mut().flush();
+    app.world_mut()
+        .get_mut::<FluidStorage>(crude_tank_e)
+        .unwrap()
+        .add(FluidKind::CrudeOil, 120.0);
+    app.world_mut()
+        .get_mut::<FluidStorage>(tanker_e)
+        .unwrap()
+        .flush();
+    app.world_mut()
+        .get_mut::<WorkerTask>(tanker_e)
+        .unwrap()
+        .state = WorkerBehavior::Idle;
+
+    step(&mut app, 240);
+    let ref_crude = app
+        .world()
+        .entity(refinery_e)
+        .get::<OilRefineryState>()
+        .unwrap()
+        .crude_in;
+    assert!(
+        ref_crude > 10.0,
+        "Tanker should deliver CrudeOil from StorageTank to OilRefinery (got {ref_crude:.1})"
+    );
+}
+
+#[test]
+fn recycling_plant_recovers_lead_from_scrap_at_low_probability() {
+    let mut app = common::build_sim_app();
+    app.update();
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let origin = Vec2::new(0.0, -450.0);
+    common::clear_procedural_terrain_near(&mut app, origin, 320.0);
+
+    let (plant_e, worker_e) = {
+        let mut commands = app.world_mut().commands();
+        let plant = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::RecyclingPlant,
+            origin,
+        );
+        let slot0 = BuildingKind::recycling_work_slots(origin, &cfg)[0];
+        let worker = spawn_drone(&mut commands, &cfg, Faction::Blue, DroneKind::Worker, slot0);
+        commands
+            .entity(worker)
+            .insert(RecyclingAssignment { plant });
+        (plant, worker)
+    };
+    app.world_mut().flush();
+
+    // Give large output capacity and plenty of Scrap so we can observe stochastic Lead recovery
+    {
+        let mut inv = app.world_mut().get_mut::<Inventory>(plant_e).unwrap();
+        inv.input_cap = Some(5000.0);
+        inv.output_cap = Some(5000.0);
+        inv.capacity = 10000.0;
+        inv.add_unfiltered(ResourceKind::Scrap, 2000.0);
+    }
+    app.world_mut()
+        .get_mut::<WorkerTask>(worker_e)
+        .unwrap()
+        .state = WorkerBehavior::SortingScrap {
+        plant: plant_e,
+        slot: 0,
+    };
+
+    // Keep Worker powered while sorting many Scrap batches (~100 batches over 50s)
+    for _ in 0..1000 {
+        if let Some(mut p) = app.world_mut().get_mut::<Power>(worker_e) {
+            p.current = p.max;
+        }
+        app.update();
+    }
+
+    let inv = app.world().entity(plant_e).get::<Inventory>().unwrap();
+    let lead = inv.amount(ResourceKind::Lead);
+    let scrap_metal = inv.amount(ResourceKind::ScrapMetal);
+    assert!(
+        lead > 0.0,
+        "RecyclingPlant should recover Lead from Scrap over many batches (lead={lead:.1}, scrap_metal={scrap_metal:.1})"
+    );
+    assert!(
+        lead < scrap_metal,
+        "Lead recovery chance ({}) should yield significantly less Lead ({lead:.1}) than ScrapMetal ({scrap_metal:.1})",
+        cfg.buildings.recycling_plant.lead_chance
+    );
+}

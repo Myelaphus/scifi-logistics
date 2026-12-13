@@ -1718,3 +1718,220 @@ fn water_pump_pipe_and_power_line_interactive_drawing_and_overhead_wire_layer() 
     }
     let _ = g;
 }
+
+#[test]
+fn oil_well_pumpjack_chemical_plant_tanker_and_factory_battery_ui_work() {
+    use sim::map::spawn_completed_building;
+    use sim::types::{
+        ChemicalPlantState, ChemicalRecipe, ConstructionSite, FactoryRecipe, FactoryState,
+        FluidKind, FluidStorage, OilReservoirs, OilWell, PumpjackState,
+    };
+
+    let mut app = build_app_headless();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
+    app.update();
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let g = cfg.map.build_grid_size;
+
+    // 1. Procedural OilWells receive visual mesh/material via observer and display shared reservoir info
+    let well_e = app
+        .world_mut()
+        .query_filtered::<Entity, With<OilWell>>()
+        .iter(app.world())
+        .next()
+        .expect("Procedural OilWells should exist on match startup");
+    assert!(
+        app.world().entity(well_e).get::<Mesh2d>().is_some()
+            && app
+                .world()
+                .entity(well_e)
+                .get::<MeshMaterial2d<ColorMaterial>>()
+                .is_some(),
+        "OilWell must receive visual mesh & material via observer"
+    );
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(well_e);
+    app.update();
+    let well_texts: Vec<String> = app
+        .world_mut()
+        .query::<&Text>()
+        .iter(app.world())
+        .map(|t| t.0.clone())
+        .collect();
+    assert!(
+        well_texts
+            .iter()
+            .any(|t| t.starts_with("Oil Well (Reservoir #")),
+        "Selecting an OilWell should display reservoir header, got {well_texts:?}"
+    );
+
+    // 2. Pumpjack placement succeeds on an OilWell cell and is rejected on empty ground
+    let mut oil_res = app.world().resource::<OilReservoirs>().clone();
+    let test_cell = (-16, -20);
+    let res_id = {
+        let mut commands = app.world_mut().commands();
+        sim::map::spawn_oil_field(&mut commands, &cfg, &mut oil_res, &[test_cell], 1500.0)
+    };
+    *app.world_mut().resource_mut::<OilReservoirs>() = oil_res;
+    app.world_mut().flush();
+    app.update();
+
+    let click_cell = |app: &mut App, cell: (i32, i32)| {
+        let wp = sim::map::build_grid_to_world(cell.0, cell.1, &cfg);
+        {
+            let mut ctrl = app.world_mut().resource_mut::<PlayerControl>();
+            ctrl.pointer_over_ui = false;
+            ctrl.cursor_world = Some(wp);
+        }
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear_just_pressed(MouseButton::Left);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        app.update();
+    };
+
+    app.world_mut().resource_mut::<PlayerControl>().placing = Some(BuildingKind::Pumpjack);
+    click_cell(&mut app, (-15, -20)); // not an OilWell -> rejected
+    assert_eq!(
+        app.world_mut()
+            .query::<(&ConstructionSite, &PumpjackState)>()
+            .iter(app.world())
+            .count(),
+        0,
+        "Pumpjack placement on empty ground must be rejected"
+    );
+    click_cell(&mut app, test_cell); // valid OilWell -> accepted!
+    let pj_sites: Vec<PumpjackState> = app
+        .world_mut()
+        .query::<(&ConstructionSite, &PumpjackState)>()
+        .iter(app.world())
+        .map(|(_, pj)| *pj)
+        .collect();
+    assert_eq!(pj_sites.len(), 1);
+    assert_eq!(pj_sites[0].cell, test_cell);
+    assert_eq!(pj_sites[0].reservoir_id, res_id);
+
+    // 3. Factory menu exposes Tanker Drone (Support Drones) and Battery Pack (Components)
+    let fac_e = {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Factory,
+            Vec2::new(-12.0 * g, -14.0 * g),
+        )
+    };
+    app.world_mut().flush();
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(fac_e);
+    app.update();
+    let fac_labels = button_labels(&mut app);
+    let tanker_btn = fac_labels
+        .iter()
+        .find(|l| l.starts_with("Tanker Drone"))
+        .expect("Factory menu must include Tanker Drone under Support Drones")
+        .clone();
+    click_button(&mut app, &tanker_btn);
+    assert_eq!(
+        app.world()
+            .entity(fac_e)
+            .get::<FactoryState>()
+            .unwrap()
+            .selected,
+        Some(FactoryRecipe::Drone(DroneKind::Tanker))
+    );
+    click_button(&mut app, "Battery Pack (Lead+Acid)");
+    assert_eq!(
+        app.world()
+            .entity(fac_e)
+            .get::<FactoryState>()
+            .unwrap()
+            .selected,
+        Some(FactoryRecipe::BatteryPack)
+    );
+
+    // 4. ChemicalPlant menu switches between Sulfuric Acid and Idle
+    let chem_e = {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::ChemicalPlant,
+            Vec2::new(-8.0 * g, -14.0 * g),
+        )
+    };
+    app.world_mut().flush();
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(chem_e);
+    app.update();
+    assert_eq!(
+        app.world()
+            .entity(chem_e)
+            .get::<ChemicalPlantState>()
+            .unwrap()
+            .selected,
+        Some(ChemicalRecipe::SulfuricAcid)
+    );
+    click_button(&mut app, "Idle");
+    assert_eq!(
+        app.world()
+            .entity(chem_e)
+            .get::<ChemicalPlantState>()
+            .unwrap()
+            .selected,
+        None
+    );
+    click_button(&mut app, "Sulfuric Acid");
+    assert_eq!(
+        app.world()
+            .entity(chem_e)
+            .get::<ChemicalPlantState>()
+            .unwrap()
+            .selected,
+        Some(ChemicalRecipe::SulfuricAcid)
+    );
+
+    // 5. StorageTank filter and Flush Tank controls work via UI
+    let tank_e = {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::StorageTank,
+            Vec2::new(-4.0 * g, -14.0 * g),
+        )
+    };
+    app.world_mut().flush();
+    app.world_mut()
+        .get_mut::<FluidStorage>(tank_e)
+        .unwrap()
+        .add(FluidKind::Diesel, 50.0);
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(tank_e);
+    app.update();
+    click_button(&mut app, "Diesel");
+    assert_eq!(
+        app.world()
+            .entity(tank_e)
+            .get::<FluidStorage>()
+            .unwrap()
+            .filter,
+        Some(FluidKind::Diesel)
+    );
+    click_button(&mut app, "Flush Tank");
+    assert!(
+        app.world()
+            .entity(tank_e)
+            .get::<FluidStorage>()
+            .unwrap()
+            .is_empty(),
+        "Flush Tank button should empty the StorageTank"
+    );
+}

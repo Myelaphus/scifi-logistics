@@ -56,6 +56,34 @@ type RecyclingWorkerQuery<'w, 's> = Query<
     Without<Building>,
 >;
 
+type OilRefineryQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Building,
+        &'static Health,
+        &'static PowerStatus,
+        &'static ProductionPaused,
+        &'static mut Inventory,
+        &'static mut OilRefineryState,
+    ),
+    Without<DemolitionOrder>,
+>;
+
+type ChemicalPlantQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Building,
+        &'static Health,
+        &'static PowerStatus,
+        &'static ProductionPaused,
+        &'static mut Inventory,
+        &'static mut ChemicalPlantState,
+    ),
+    Without<DemolitionOrder>,
+>;
+
 type FactoryQuery<'w, 's> = Query<
     'w,
     's,
@@ -68,6 +96,7 @@ type FactoryQuery<'w, 's> = Query<
         &'static ProductionPaused,
         &'static mut Inventory,
         &'static mut FactoryState,
+        Option<&'static mut FluidStorage>,
     ),
     Without<DemolitionOrder>,
 >;
@@ -120,6 +149,7 @@ pub fn update_recycling_plants(
         RecipeOutput::per_unit_chance(ResourceKind::BatteryPack, units, stats.battery_pack_chance),
         RecipeOutput::per_unit_chance(ResourceKind::LightAmmo, units, stats.light_ammo_chance),
         RecipeOutput::per_unit_chance(ResourceKind::CopperWire, units, stats.copper_wire_chance),
+        RecipeOutput::per_unit_chance(ResourceKind::Lead, units, stats.lead_chance),
     ];
     let recipe = ProductionRecipe {
         inputs: &inputs,
@@ -187,6 +217,92 @@ pub fn update_recycling_plants(
     }
 }
 
+pub fn update_oil_refineries(time: Res<Time>, cfg: Res<GameConfig>, mut q: OilRefineryQuery) {
+    let dt = time.delta_secs();
+    let stats = &cfg.buildings.oil_refinery;
+    let dur = stats.production_time.max(0.05);
+    let crude_need = stats.crude_per_batch.max(0.1);
+    let diesel_out = stats.diesel_per_batch.max(0.0);
+    let sulfur_out = stats.sulfur_per_batch.max(0.0);
+
+    for (bldg, health, power, paused, mut inv, mut state) in q.iter_mut() {
+        if bldg.kind != BuildingKind::OilRefinery || paused.0 {
+            continue;
+        }
+        let mult = building_prod_mult(health, power, &cfg);
+        if mult <= 0.0 {
+            continue;
+        }
+        let can_run = |st: &OilRefineryState, iv: &Inventory| -> bool {
+            st.diesel_pipe_connected
+                && st.crude_in >= crude_need
+                && (st.diesel_cap - st.diesel_out) >= diesel_out
+                && iv.free_space_for(ResourceKind::Sulfur) >= sulfur_out
+        };
+        if !can_run(&state, &inv) {
+            continue;
+        }
+        state.progress += dt * mult;
+        while state.progress >= dur {
+            if !can_run(&state, &inv) {
+                state.progress = 0.0;
+                break;
+            }
+            state.progress -= dur;
+            state.crude_in = (state.crude_in - crude_need).max(0.0);
+            state.diesel_out = (state.diesel_out + diesel_out).min(state.diesel_cap);
+            inv.add_unfiltered(ResourceKind::Sulfur, sulfur_out);
+        }
+    }
+}
+
+pub fn update_chemical_plants(time: Res<Time>, cfg: Res<GameConfig>, mut q: ChemicalPlantQuery) {
+    let dt = time.delta_secs();
+    let stats = &cfg.buildings.chemical_plant;
+    let dur = stats.production_time.max(0.05);
+    let water_need = stats.water_per_batch.max(0.1);
+    let sulfur_need = stats.sulfur_per_batch.max(0.1);
+    let acid_out = stats.sulfuric_acid_per_batch.max(0.0);
+
+    for (bldg, health, power, paused, mut inv, mut state) in q.iter_mut() {
+        if bldg.kind != BuildingKind::ChemicalPlant || paused.0 {
+            continue;
+        }
+        let Some(recipe) = state.selected else {
+            state.progress = 0.0;
+            continue;
+        };
+        let mult = building_prod_mult(health, power, &cfg);
+        if mult <= 0.0 {
+            continue;
+        }
+        match recipe {
+            ChemicalRecipe::SulfuricAcid => {
+                let can_run = |st: &ChemicalPlantState, iv: &Inventory| -> bool {
+                    st.output_pipe_connected
+                        && st.fluid_in >= water_need
+                        && iv.amount(ResourceKind::Sulfur) >= sulfur_need
+                        && (st.fluid_out_cap - st.fluid_out) >= acid_out
+                };
+                if !can_run(&state, &inv) {
+                    continue;
+                }
+                state.progress += dt * mult;
+                while state.progress >= dur {
+                    if !can_run(&state, &inv) {
+                        state.progress = 0.0;
+                        break;
+                    }
+                    state.progress -= dur;
+                    state.fluid_in = (state.fluid_in - water_need).max(0.0);
+                    inv.take(ResourceKind::Sulfur, sulfur_need);
+                    state.fluid_out = (state.fluid_out + acid_out).min(state.fluid_out_cap);
+                }
+            }
+        }
+    }
+}
+
 pub fn update_factories(
     mut commands: Commands,
     time: Res<Time>,
@@ -198,7 +314,9 @@ pub fn update_factories(
     let dt = time.delta_secs();
     let fstats = &cfg.buildings.factory;
 
-    for (faction, bldg, tf, health, power, paused, mut inv, mut state) in q.iter_mut() {
+    for (faction, bldg, tf, health, power, paused, mut inv, mut state, mut fluid_opt) in
+        q.iter_mut()
+    {
         if bldg.kind != BuildingKind::Factory {
             continue;
         }
@@ -311,6 +429,34 @@ pub fn update_factories(
                     duration: fstats.armor_plate_time,
                 };
                 recipe.tick(&mut state.progress, &mut inv, dt, mult, &mut sim_rng);
+            }
+            Some(FactoryRecipe::BatteryPack) => {
+                let lead_need = fstats.battery_pack_lead_per_batch.max(0.1);
+                let acid_need = fstats.battery_pack_acid_per_batch.max(0.1);
+                let out_amt = fstats.battery_pack_per_batch.max(1.0);
+                let dur = fstats.battery_pack_time.max(0.05);
+                let Some(ref mut fluid) = fluid_opt else {
+                    continue;
+                };
+                let can_run = |iv: &Inventory, fl: &FluidStorage| -> bool {
+                    iv.amount(ResourceKind::Lead) >= lead_need
+                        && fl.amount_of(FluidKind::SulfuricAcid) >= acid_need
+                        && iv.free_space_for(ResourceKind::BatteryPack) >= out_amt
+                };
+                if !can_run(&inv, fluid) {
+                    continue;
+                }
+                state.progress += dt * mult;
+                while state.progress >= dur {
+                    if !can_run(&inv, fluid) {
+                        state.progress = 0.0;
+                        break;
+                    }
+                    state.progress -= dur;
+                    inv.take(ResourceKind::Lead, lead_need);
+                    fluid.take(FluidKind::SulfuricAcid, acid_need);
+                    inv.add_unfiltered(ResourceKind::BatteryPack, out_amt);
+                }
             }
         }
     }

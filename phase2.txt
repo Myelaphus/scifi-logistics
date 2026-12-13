@@ -3,9 +3,7 @@ roads?
 grid-based movement?
 isometric camera?
 more resources
-    oil
     methane?
-    wood
 more complicated supply chain
     wood pulp
     nitrocellulose
@@ -16,29 +14,19 @@ more complicated supply chain
     gunpowder
     armor plate
     explosives
-    battery
 train tracks
 trains
 artillery train cars
 
 carrier drone, launches small flying drones, which return to recharge
 
-
-
-separate power generator from power emitter
-oil nodes, oil pump/drill/jack
-oil refinery
-oil storage
-barrel
-oil barrel
 convert recharge drone to refuel drone
     separate fuel storage and fuel tank
+
 destroyed get converted into scrap on the map
     harvesters can collect the scrap
 haulers can bring enemy disabled drones to recycle plant
     harvesters or soemthing else turns them into scrap
-
-combat front advancement controls
 
 
 be able to rotate building before queuing?

@@ -3,13 +3,14 @@ use bevy::prelude::*;
 use std::collections::HashMap;
 
 use sim::config::GameConfig;
+use sim::fluids::resolve_pumpjack_placement;
 use sim::fog::FogOfWar;
 use sim::map::{
     build_grid_to_world, build_transport_line_cells, compute_best_transport_line_segment,
     compute_trench_line, is_trench_cell_blocked, overlaps_box_footprint, snap_building_to_grid,
     snap_to_build_grid, spawn_construction_site, spawn_construction_site_with_rotation,
-    spawn_pipe_site, spawn_power_pole_site, spawn_transport_line_site, spawn_water_pump_site,
-    world_to_build_grid,
+    spawn_pipe_site, spawn_power_pole_site, spawn_pumpjack_site, spawn_transport_line_site,
+    spawn_water_pump_site, world_to_build_grid,
 };
 use sim::types::*;
 use sim::water::resolve_water_pump_placement;
@@ -92,6 +93,10 @@ pub(crate) fn handle_hotkeys(
         (KeyCode::BracketLeft, BuildingKind::WaterPump),
         (KeyCode::BracketRight, BuildingKind::Pipe),
         (KeyCode::KeyP, BuildingKind::PowerPole),
+        (KeyCode::KeyJ, BuildingKind::Pumpjack),
+        (KeyCode::KeyT, BuildingKind::StorageTank),
+        (KeyCode::KeyO, BuildingKind::OilRefinery),
+        (KeyCode::KeyC, BuildingKind::ChemicalPlant),
     ];
     for (kc, kind) in build_keys {
         if keys.just_pressed(kc) {
@@ -174,6 +179,16 @@ pub(crate) struct InputWorldNodes<'w, 's> {
         ),
     >,
     waters_q: Query<'w, 's, (Entity, &'static Transform, &'static WaterTile)>,
+    oil_wells_q: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static Transform,
+            &'static BodyRadius,
+            &'static OilWell,
+        ),
+    >,
     piles_q: Query<'w, 's, (Entity, &'static Transform, &'static BodyRadius), With<ResourcePile>>,
 }
 
@@ -227,6 +242,12 @@ pub(crate) fn handle_world_mouse_input(
                     .iter()
                     .filter(|(_, _, _, f)| f.remaining > 0.05)
                     .map(|(_, tf, _, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
+            )
+            .chain(
+                nodes
+                    .oil_wells_q
+                    .iter()
+                    .map(|(_, tf, _, _)| (tf.translation.truncate(), cfg.map.oil_well_radius)),
             )
             .collect();
         let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
@@ -491,6 +512,12 @@ pub(crate) fn handle_world_mouse_input(
                     .filter(|(_, _, _, f)| f.remaining > 0.05)
                     .map(|(_, tf, _, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
             )
+            .chain(
+                nodes
+                    .oil_wells_q
+                    .iter()
+                    .map(|(_, tf, _, _)| (tf.translation.truncate(), cfg.map.oil_well_radius)),
+            )
             .collect();
         let mut existing_blue_pipes: std::collections::HashSet<(i32, i32)> =
             std::collections::HashSet::new();
@@ -641,6 +668,12 @@ pub(crate) fn handle_world_mouse_input(
                     .iter()
                     .filter(|(_, _, _, f)| f.remaining > 0.05)
                     .map(|(_, tf, _, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
+            )
+            .chain(
+                nodes
+                    .oil_wells_q
+                    .iter()
+                    .map(|(_, tf, _, _)| (tf.translation.truncate(), cfg.map.oil_well_radius)),
             )
             .collect();
         let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
@@ -914,6 +947,9 @@ pub(crate) fn handle_world_mouse_input(
                                 .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
                                 .map(|(_, tf, _)| (tf.translation.truncate(), water_trench_r)),
                         )
+                        .chain(nodes.oil_wells_q.iter().map(|(_, tf, _, _)| {
+                            (tf.translation.truncate(), cfg.map.oil_well_radius)
+                        }))
                         .chain(bldgs_q.iter().filter_map(|(_, _, b, tf, br, ..)| {
                             if b.kind != BuildingKind::Trench {
                                 Some((tf.translation.truncate(), br.0))
@@ -1170,6 +1206,63 @@ pub(crate) fn handle_world_mouse_input(
         }
 
         if let Some(kind) = control.placing {
+            if kind == BuildingKind::Pumpjack {
+                let g = cfg.map.build_grid_size.max(8.0);
+                let tile_half = Vec2::splat(g * 0.5);
+                let hub_half = hub_half_extents(&cfg);
+                let oil_well_map: HashMap<(i32, i32), u32> = nodes
+                    .oil_wells_q
+                    .iter()
+                    .map(|(_, _, _, w)| (w.cell, w.reservoir_id))
+                    .collect();
+                let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
+                    .iter()
+                    .map(|(_, _, b, tf, _, half_opt, ..)| {
+                        (
+                            tf.translation.truncate(),
+                            half_opt
+                                .map(|h| h.0)
+                                .unwrap_or_else(|| b.kind.half_extents(&cfg)),
+                        )
+                    })
+                    .chain(sites_q.iter().map(|(_, _, s, tf, _, half_opt, ..)| {
+                        (
+                            tf.translation.truncate(),
+                            half_opt
+                                .map(|h| h.0)
+                                .unwrap_or_else(|| s.kind.half_extents(&cfg)),
+                        )
+                    }))
+                    .chain(hubs_q.iter().filter_map(|(_, _, tf, _, hs)| {
+                        if hs.mode == HubMode::Building {
+                            Some((tf.translation.truncate(), hub_half))
+                        } else {
+                            None
+                        }
+                    }))
+                    .collect();
+                let is_blocked = |cell: (i32, i32)| -> bool {
+                    let pos = build_grid_to_world(cell.0, cell.1, &cfg);
+                    overlaps_box_footprint(pos, tile_half, [], box_obstacles.iter().copied())
+                };
+                if let Some((well_cell, reservoir_id)) =
+                    resolve_pumpjack_placement(wpos, &oil_well_map, is_blocked, &cfg)
+                {
+                    spawn_pumpjack_site(
+                        &mut commands,
+                        &cfg,
+                        &mut queue_counter,
+                        Faction::Blue,
+                        PumpjackState::new(well_cell, reservoir_id),
+                    );
+                    let keep_placing =
+                        keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+                    if !keep_placing {
+                        control.placing = None;
+                    }
+                }
+                return;
+            }
             if kind == BuildingKind::WaterPump {
                 let g = cfg.map.build_grid_size.max(8.0);
                 let tile_half = Vec2::splat(g * 0.5);
@@ -1197,6 +1290,9 @@ pub(crate) fn handle_world_mouse_input(
                                     (tf.translation.truncate(), cfg.map.forest_tile_radius)
                                 }),
                         )
+                        .chain(nodes.oil_wells_q.iter().map(|(_, tf, _, _)| {
+                            (tf.translation.truncate(), cfg.map.oil_well_radius)
+                        }))
                         .collect();
                 let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
                     .iter()
@@ -1263,25 +1359,30 @@ pub(crate) fn handle_world_mouse_input(
             let half = kind.half_extents(&cfg);
             let hub_half = hub_half_extents(&cfg);
             let water_half = Vec2::splat(cfg.map.build_grid_size * 0.5);
-            let circle_obstacles = nodes
-                .ores_q
-                .iter()
-                .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
-                .chain(
-                    nodes
-                        .scraps_q
-                        .iter()
-                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
-                )
-                .chain(
-                    nodes
-                        .forests_q
-                        .iter()
-                        .filter(|(_, _, _, f)| f.remaining > 0.05)
-                        .map(|(_, tf, _, _)| {
-                            (tf.translation.truncate(), cfg.map.forest_tile_radius)
+            let circle_obstacles =
+                nodes
+                    .ores_q
+                    .iter()
+                    .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+                    .chain(
+                        nodes.scraps_q.iter().map(|(_, tf, _)| {
+                            (tf.translation.truncate(), cfg.map.scrap_heap_radius)
                         }),
-                );
+                    )
+                    .chain(
+                        nodes
+                            .forests_q
+                            .iter()
+                            .filter(|(_, _, _, f)| f.remaining > 0.05)
+                            .map(|(_, tf, _, _)| {
+                                (tf.translation.truncate(), cfg.map.forest_tile_radius)
+                            }),
+                    )
+                    .chain(
+                        nodes.oil_wells_q.iter().map(|(_, tf, _, _)| {
+                            (tf.translation.truncate(), cfg.map.oil_well_radius)
+                        }),
+                    );
             let box_obstacles = bldgs_q
                 .iter()
                 .map(|(_, _, b, tf, _, half_opt, ..)| {
@@ -1438,6 +1539,15 @@ pub(crate) fn handle_world_mouse_input(
             }
         }
         for (e, tf, br) in nodes.piles_q.iter() {
+            let pos = tf.translation.truncate();
+            if fog.is_revealed(Faction::Blue, pos) {
+                let d = pos.distance(wpos);
+                if d <= br.0 + 10.0 {
+                    consider_ranked(e, 1, d);
+                }
+            }
+        }
+        for (e, tf, br, _) in nodes.oil_wells_q.iter() {
             let pos = tf.translation.truncate();
             if fog.is_revealed(Faction::Blue, pos) {
                 let d = pos.distance(wpos);

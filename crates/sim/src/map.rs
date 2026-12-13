@@ -32,8 +32,15 @@ fn setup_match(
     cfg: Res<GameConfig>,
     mut sim_rng: ResMut<SimRng>,
     mut water_bodies: ResMut<WaterBodies>,
+    mut oil_reservoirs: ResMut<OilReservoirs>,
 ) {
-    spawn_initial_match_entities(&mut commands, &cfg, &mut sim_rng, &mut water_bodies);
+    spawn_initial_match_entities(
+        &mut commands,
+        &cfg,
+        &mut sim_rng,
+        &mut water_bodies,
+        &mut oil_reservoirs,
+    );
 }
 
 fn on_match_reset_map(
@@ -42,8 +49,15 @@ fn on_match_reset_map(
     cfg: Res<GameConfig>,
     mut sim_rng: ResMut<SimRng>,
     mut water_bodies: ResMut<WaterBodies>,
+    mut oil_reservoirs: ResMut<OilReservoirs>,
 ) {
-    spawn_initial_match_entities(&mut commands, &cfg, &mut sim_rng, &mut water_bodies);
+    spawn_initial_match_entities(
+        &mut commands,
+        &cfg,
+        &mut sim_rng,
+        &mut water_bodies,
+        &mut oil_reservoirs,
+    );
 }
 
 pub fn spawn_initial_match_entities(
@@ -51,8 +65,10 @@ pub fn spawn_initial_match_entities(
     cfg: &GameConfig,
     sim_rng: &mut SimRng,
     water_bodies: &mut WaterBodies,
+    oil_reservoirs: &mut OilReservoirs,
 ) {
     water_bodies.reset();
+    oil_reservoirs.reset();
     let rng = &mut sim_rng.rng;
 
     let start_x = effective_start_x_offset(cfg);
@@ -537,6 +553,74 @@ pub fn spawn_initial_match_entities(
             }
         }
     }
+
+    // Procedurally generated clustered Oil Well patches (mirrored pairs; individual 1x1 well
+    // tiles are non-contiguous within each cluster and share a single underground OilReservoir)
+    let oil_pairs = cfg.map.oil_patches;
+    let oil_min_w = cfg.map.oil_wells_per_patch_min.max(2);
+    let oil_max_w = cfg.map.oil_wells_per_patch_max.max(oil_min_w);
+    let oil_hub_keep_clear = [(blue_start, 340.0), (red_start, 340.0)];
+    for _ in 0..oil_pairs {
+        let well_count = rng.random_range(oil_min_w..=oil_max_w);
+        for _attempt in 0..32 {
+            let x = rng.random_range(-half_w * 0.85..=-180.0);
+            let y = rng.random_range(-half_h * 0.88..=half_h * 0.88);
+            let c1 = world_to_build_grid(Vec2::new(x, y), cfg);
+            let p1 = build_grid_to_world(c1.0, c1.1, cfg);
+            let raw2 = clamp_to_map(
+                Vec2::new(
+                    -x + rng.random_range(-100.0..=100.0),
+                    -y + rng.random_range(-100.0..=100.0),
+                ),
+                cfg,
+                160.0,
+            );
+            let c2 = world_to_build_grid(raw2, cfg);
+            let p2 = build_grid_to_world(c2.0, c2.1, cfg);
+
+            let too_close = patch_centers
+                .iter()
+                .any(|p| p.distance(p1) < 300.0 || p.distance(p2) < 300.0)
+                || p1.distance(p2) < 340.0
+                || p1.distance(blue_start) < 360.0
+                || p2.distance(red_start) < 360.0
+                || occupied_cells.contains(&c1)
+                || occupied_cells.contains(&c2);
+            if !too_close {
+                let cells1 = generate_oil_well_cluster_cells(
+                    c1,
+                    well_count,
+                    &occupied_cells,
+                    &oil_hub_keep_clear,
+                    cfg,
+                    rng,
+                );
+                if cells1.len() < 2 {
+                    continue;
+                }
+                let mut temp_occ = occupied_cells.clone();
+                reserve_patch_cells(&cells1, &mut temp_occ);
+                let cells2 = generate_oil_well_cluster_cells(
+                    c2,
+                    well_count,
+                    &temp_occ,
+                    &oil_hub_keep_clear,
+                    cfg,
+                    rng,
+                );
+                if cells2.len() < 2 {
+                    continue;
+                }
+                reserve_patch_cells(&cells1, &mut occupied_cells);
+                reserve_patch_cells(&cells2, &mut occupied_cells);
+                patch_centers.push(p1);
+                patch_centers.push(p2);
+                spawn_oil_field(commands, cfg, oil_reservoirs, &cells1, cfg.map.oil_per_well);
+                spawn_oil_field(commands, cfg, oil_reservoirs, &cells2, cfg.map.oil_per_well);
+                break;
+            }
+        }
+    }
 }
 
 fn reserve_patch_cells(cells: &[(i32, i32)], occupied: &mut HashSet<(i32, i32)>) {
@@ -617,6 +701,119 @@ pub fn generate_patch_cells(
     }
 
     cells
+}
+
+/// Generates a deterministic cluster of `target_wells` non-contiguous 1x1 oil well cells
+/// anchored near `anchor_cell`. No two wells in the cluster share an edge or corner
+/// (Chebyshev distance >= 2), while staying loosely clustered within a few tiles of each other.
+pub fn generate_oil_well_cluster_cells(
+    anchor_cell: (i32, i32),
+    target_wells: usize,
+    occupied_cells: &HashSet<(i32, i32)>,
+    keep_clear: &[(Vec2, f32)],
+    cfg: &GameConfig,
+    rng: &mut impl rand::Rng,
+) -> Vec<(i32, i32)> {
+    let target = target_wells.max(1);
+    let margin = 120.0_f32;
+    let hw = (cfg.map.width * 0.5 - margin).max(cfg.map.build_grid_size);
+    let hh = (cfg.map.height * 0.5 - margin).max(cfg.map.build_grid_size);
+
+    let is_valid = |cell: (i32, i32), selected: &[(i32, i32)]| -> bool {
+        if occupied_cells.contains(&cell) {
+            return false;
+        }
+        // Strictly non-contiguous: Chebyshev distance >= 2 from every other well in the cluster
+        if selected
+            .iter()
+            .any(|&(sx, sy)| (cell.0 - sx).abs().max((cell.1 - sy).abs()) < 2)
+        {
+            return false;
+        }
+        let wpos = build_grid_to_world(cell.0, cell.1, cfg);
+        if wpos.x.abs() > hw || wpos.y.abs() > hh {
+            return false;
+        }
+        keep_clear.iter().all(|&(cp, cr)| wpos.distance(cp) >= cr)
+    };
+
+    let mut cells = Vec::with_capacity(target);
+    if !is_valid(anchor_cell, &cells) {
+        return cells;
+    }
+    cells.push(anchor_cell);
+
+    while cells.len() < target {
+        let mut candidates: Vec<(i32, i32)> = Vec::new();
+        let mut seen: HashSet<(i32, i32)> = HashSet::new();
+        for &(cx, cy) in &cells {
+            for dx in -4..=4_i32 {
+                for dy in -4..=4_i32 {
+                    let cheb = dx.abs().max(dy.abs());
+                    if !(2..=4).contains(&cheb) {
+                        continue;
+                    }
+                    let cand = (cx + dx, cy + dy);
+                    // Stay within a cohesive cluster radius of the anchor
+                    if (cand.0 - anchor_cell.0)
+                        .abs()
+                        .max((cand.1 - anchor_cell.1).abs())
+                        > 6
+                    {
+                        continue;
+                    }
+                    if !seen.insert(cand) || !is_valid(cand, &cells) {
+                        continue;
+                    }
+                    // Prefer compact 2-3 tile gaps over stretched 4-tile outliers
+                    let weight = if cheb <= 3 { 3 } else { 1 };
+                    for _ in 0..weight {
+                        candidates.push(cand);
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            break;
+        }
+        let pick = candidates[rng.random_range(0..candidates.len())];
+        cells.push(pick);
+    }
+
+    cells
+}
+
+/// Spawns a cluster of 1x1 `OilWell` entities sharing one underground `OilReservoir`.
+/// Returns the allocated `reservoir_id` (`0` if `cells` is empty).
+pub fn spawn_oil_field(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    oil_reservoirs: &mut OilReservoirs,
+    cells: &[(i32, i32)],
+    oil_per_well: f32,
+) -> u32 {
+    if cells.is_empty() {
+        return 0;
+    }
+    let reservoir_id = oil_reservoirs.allocate_id();
+    let total_oil = (cells.len() as f32 * oil_per_well).max(0.0);
+    oil_reservoirs.register(OilReservoir {
+        id: reservoir_id,
+        remaining: total_oil,
+        max_oil: total_oil,
+        well_count: cells.len(),
+    });
+    let r = cfg.map.oil_well_radius;
+    for &cell in cells {
+        let pos = build_grid_to_world(cell.0, cell.1, cfg);
+        commands.spawn((
+            MatchEntity,
+            OilWell { reservoir_id, cell },
+            BodyRadius(r),
+            Transform::from_xyz(pos.x, pos.y, 0.5).with_scale(Vec3::splat(r)),
+        ));
+    }
+    reservoir_id
 }
 
 pub fn spawn_scrap_heap(
@@ -814,6 +1011,11 @@ pub fn spawn_drone(
         entity_cmd.insert(CombatUnit::new(kind, stats.storage_capacity));
     } else if kind == DroneKind::Worker {
         entity_cmd.insert((WorkerTask::default(), WorkerFocus::default()));
+    } else if kind == DroneKind::Tanker {
+        entity_cmd.insert((
+            WorkerTask::default(),
+            FluidStorage::new(stats.fluid_capacity),
+        ));
     } else {
         entity_cmd.insert(WorkerTask::default());
     }
@@ -1072,6 +1274,46 @@ pub fn spawn_completed_power_pole(
     e
 }
 
+pub fn spawn_pumpjack_site(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    queue_counter: &mut BuildQueueCounter,
+    faction: Faction,
+    pumpjack: PumpjackState,
+) -> Entity {
+    let pos = build_grid_to_world(pumpjack.cell.0, pumpjack.cell.1, cfg);
+    let e = spawn_construction_site_with_rotation(
+        commands,
+        cfg,
+        queue_counter,
+        faction,
+        BuildingKind::Pumpjack,
+        pos,
+        0.0,
+    );
+    commands.entity(e).try_insert(pumpjack);
+    e
+}
+
+pub fn spawn_completed_pumpjack(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    faction: Faction,
+    pumpjack: PumpjackState,
+) -> Entity {
+    let pos = build_grid_to_world(pumpjack.cell.0, pumpjack.cell.1, cfg);
+    let e = spawn_completed_building_with_rotation(
+        commands,
+        cfg,
+        faction,
+        BuildingKind::Pumpjack,
+        pos,
+        0.0,
+    );
+    commands.entity(e).try_insert(pumpjack);
+    e
+}
+
 pub fn spawn_completed_building(
     commands: &mut Commands,
     cfg: &GameConfig,
@@ -1118,8 +1360,8 @@ pub fn spawn_completed_building_with_rotation(
             stats.input_capacity,
             stats.output_capacity,
         ),
-        BuildingKind::Factory => Inventory::new_producer(
-            ResourceKind::Metal,
+        BuildingKind::Factory => Inventory::new_multi_input_producer(
+            &[ResourceKind::Metal, ResourceKind::Lead],
             stats.input_capacity,
             stats.output_capacity,
         ),
@@ -1127,6 +1369,16 @@ pub fn spawn_completed_building_with_rotation(
             let mut pp_inv = Inventory::new(stats.storage_capacity);
             pp_inv.set_allowed_slice(&[ResourceKind::Wood]);
             pp_inv
+        }
+        BuildingKind::OilRefinery => {
+            let mut or_inv = Inventory::new(stats.output_capacity.max(stats.storage_capacity));
+            or_inv.set_domain_slice(&[ResourceKind::Sulfur]);
+            or_inv
+        }
+        BuildingKind::ChemicalPlant => {
+            let mut cp_inv = Inventory::new(stats.input_capacity.max(stats.storage_capacity));
+            cp_inv.set_domain_slice(&[ResourceKind::Sulfur]);
+            cp_inv
         }
         _ => Inventory::new(stats.storage_capacity),
     };
@@ -1159,10 +1411,35 @@ pub fn spawn_completed_building_with_rotation(
             cmd.insert((RecyclingPlantState::default(), ProductionPaused::default()));
         }
         BuildingKind::Factory => {
-            cmd.insert((FactoryState::default(), ProductionPaused::default()));
+            cmd.insert((
+                FactoryState::default(),
+                ProductionPaused::default(),
+                FluidStorage::new_filtered(stats.fluid_capacity, Some(FluidKind::SulfuricAcid)),
+            ));
         }
         BuildingKind::PowerPlant => {
             cmd.insert((PowerPlantState::default(), ProductionPaused::default()));
+        }
+        BuildingKind::Pumpjack => {
+            cmd.insert(PumpjackState::new(world_to_build_grid(pos, cfg), 0));
+        }
+        BuildingKind::StorageTank => {
+            cmd.insert((
+                FluidStorage::new(stats.fluid_capacity),
+                StorageTankState::default(),
+            ));
+        }
+        BuildingKind::OilRefinery => {
+            cmd.insert((
+                OilRefineryState::new(stats.fluid_capacity, stats.fluid_capacity),
+                ProductionPaused::default(),
+            ));
+        }
+        BuildingKind::ChemicalPlant => {
+            cmd.insert((
+                ChemicalPlantState::new(stats.fluid_capacity, stats.fluid_capacity),
+                ProductionPaused::default(),
+            ));
         }
         BuildingKind::Pipe => {
             cmd.insert(PipeTile {

@@ -1,0 +1,1214 @@
+use bevy::prelude::*;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use crate::buildings::building_prod_mult;
+use crate::config::GameConfig;
+use crate::core::MatchResetWorld;
+use crate::map::world_to_build_grid;
+use crate::types::*;
+use crate::water::footprint_grid_cells;
+
+pub struct FluidsPlugin;
+
+impl Plugin for FluidsPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<OilReservoirs>()
+            .add_observer(on_match_reset_fluids);
+    }
+}
+
+fn on_match_reset_fluids(_trigger: On<MatchResetWorld>, mut pipe_net: ResMut<PipeNetworkState>) {
+    pipe_net.pressurized_cells.clear();
+    pipe_net.cell_fluids.clear();
+    pipe_net.conflicted_cells.clear();
+}
+
+/// Resolves a valid 1x1 `Pumpjack` placement `(cell, reservoir_id)` on an `OilWell` under `cursor_world`.
+pub fn resolve_pumpjack_placement(
+    cursor_world: Vec2,
+    oil_well_cells: &HashMap<(i32, i32), u32>,
+    is_blocked: impl Fn((i32, i32)) -> bool,
+    cfg: &GameConfig,
+) -> Option<((i32, i32), u32)> {
+    let cell = world_to_build_grid(cursor_world, cfg);
+    let &reservoir_id = oil_well_cells.get(&cell)?;
+    if is_blocked(cell) {
+        return None;
+    }
+    Some((cell, reservoir_id))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NetFluid {
+    Empty,
+    Typed(FluidKind),
+    Conflict,
+}
+
+/// Resolved 4-connected pipe network topology for a single simulation tick.
+pub struct PipeTopology {
+    pub pipe_cells: HashMap<(Faction, (i32, i32)), usize>,
+    pub net_faction: HashMap<usize, Faction>,
+    pub net_fluid: HashMap<usize, NetFluid>,
+}
+
+impl PipeTopology {
+    pub fn adjacent_networks(
+        &self,
+        faction: Faction,
+        cells: &[(i32, i32)],
+    ) -> Vec<(usize, NetFluid)> {
+        const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+        let mut out = Vec::new();
+        for &(cx, cy) in cells {
+            for (dx, dy) in DIRS {
+                if let Some(&nid) = self.pipe_cells.get(&(faction, (cx + dx, cy + dy)))
+                    && !out.iter().any(|&(id, _)| id == nid)
+                {
+                    let nf = self.net_fluid.get(&nid).copied().unwrap_or(NetFluid::Empty);
+                    out.push((nid, nf));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn cells_touch_any(a: &[(i32, i32)], b: &[(i32, i32)]) -> bool {
+        for &(ax, ay) in a {
+            for &(bx, by) in b {
+                if (ax - bx).abs() + (ay - by).abs() == 1 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Lightweight building record collected for pipe fluid typing.
+pub struct FluidEndpointInfo {
+    pub entity: Entity,
+    pub faction: Faction,
+    pub kind: BuildingKind,
+    pub cells: Vec<(i32, i32)>,
+    pub bound_fluid: Option<FluidKind>,
+    pub output_fluid: Option<FluidKind>,
+    pub active_water_pump: bool,
+    pub active_pumpjack: bool,
+}
+
+/// Builds 4-connected pipe components and solves each component's single `FluidKind` (or conflict).
+pub fn solve_pipe_topology(
+    pipes: &[(Faction, (i32, i32))],
+    endpoints: &[FluidEndpointInfo],
+) -> PipeTopology {
+    const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+    let pipe_set: HashSet<(Faction, (i32, i32))> = pipes.iter().copied().collect();
+    let mut pipe_cells: HashMap<(Faction, (i32, i32)), usize> = HashMap::new();
+    let mut net_faction: HashMap<usize, Faction> = HashMap::new();
+    let mut next_net_id = 1usize;
+
+    for &(faction, start_cell) in pipes {
+        if pipe_cells.contains_key(&(faction, start_cell)) {
+            continue;
+        }
+        let nid = next_net_id;
+        next_net_id += 1;
+        net_faction.insert(nid, faction);
+        let mut q = VecDeque::new();
+        q.push_back(start_cell);
+        pipe_cells.insert((faction, start_cell), nid);
+        while let Some(c) = q.pop_front() {
+            for (dx, dy) in DIRS {
+                let nb = (c.0 + dx, c.1 + dy);
+                if pipe_set.contains(&(faction, nb)) && !pipe_cells.contains_key(&(faction, nb)) {
+                    pipe_cells.insert((faction, nb), nid);
+                    q.push_back(nb);
+                }
+            }
+        }
+    }
+
+    let mut net_fluid: HashMap<usize, NetFluid> =
+        (1..next_net_id).map(|nid| (nid, NetFluid::Empty)).collect();
+
+    let merge_fluid = |cur: NetFluid, incoming: FluidKind| -> NetFluid {
+        match cur {
+            NetFluid::Empty => NetFluid::Typed(incoming),
+            NetFluid::Typed(existing) if existing == incoming => NetFluid::Typed(existing),
+            NetFluid::Typed(_) | NetFluid::Conflict => NetFluid::Conflict,
+        }
+    };
+
+    // Precompute adjacent networks for each endpoint
+    let ep_nets: Vec<Vec<usize>> = endpoints
+        .iter()
+        .map(|ep| {
+            let mut nets = Vec::new();
+            for &(cx, cy) in &ep.cells {
+                for (dx, dy) in DIRS {
+                    if let Some(&nid) = pipe_cells.get(&(ep.faction, (cx + dx, cy + dy)))
+                        && !nets.contains(&nid)
+                    {
+                        nets.push(nid);
+                    }
+                }
+            }
+            nets
+        })
+        .collect();
+
+    // Pass 1: Hard single-fluid endpoints (WaterPump, PowerPlant, Pumpjack, non-empty/filtered StorageTank)
+    for (i, ep) in endpoints.iter().enumerate() {
+        let hard_fluid = match ep.kind {
+            BuildingKind::WaterPump | BuildingKind::PowerPlant => Some(FluidKind::Water),
+            BuildingKind::Pumpjack => Some(FluidKind::CrudeOil),
+            BuildingKind::StorageTank => ep.bound_fluid,
+            _ => None,
+        };
+        if let Some(f) = hard_fluid {
+            for &nid in &ep_nets[i] {
+                if let Some(slot) = net_fluid.get_mut(&nid) {
+                    *slot = merge_fluid(*slot, f);
+                }
+            }
+        }
+    }
+
+    // Pass 2: Propagate resolved fluid types through empty, unfiltered StorageTanks
+    // (e.g., Pumpjack --Net1-- EmptyTankA --Net2-- OilRefinery resolves Net2 as CrudeOil immediately)
+    let mut tank_inferred: Vec<Option<FluidKind>> = vec![None; endpoints.len()];
+    for _ in 0..4 {
+        let mut changed = false;
+        for (i, ep) in endpoints.iter().enumerate() {
+            if ep.kind != BuildingKind::StorageTank || ep.bound_fluid.is_some() {
+                continue;
+            }
+            let mut seen: Option<FluidKind> = tank_inferred[i];
+            let mut mixed = false;
+            for &nid in &ep_nets[i] {
+                match net_fluid.get(&nid).copied().unwrap_or(NetFluid::Empty) {
+                    NetFluid::Typed(f) => {
+                        if let Some(prev) = seen {
+                            if prev != f {
+                                mixed = true;
+                            }
+                        } else {
+                            seen = Some(f);
+                        }
+                    }
+                    NetFluid::Conflict => mixed = true,
+                    NetFluid::Empty => {}
+                }
+            }
+            if !mixed && let Some(f) = seen {
+                if tank_inferred[i] != Some(f) {
+                    tank_inferred[i] = Some(f);
+                    changed = true;
+                }
+                for &nid in &ep_nets[i] {
+                    if net_fluid.get(&nid) == Some(&NetFluid::Empty) {
+                        net_fluid.insert(nid, NetFluid::Typed(f));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Pass 3: Untyped networks touching a dual-fluid producer (OilRefinery -> Diesel,
+    // ChemicalPlant -> SulfuricAcid) adopt that producer's output fluid!
+    // (Networks already typed as CrudeOil or Water in Pass 1/2 stay CrudeOil or Water.)
+    let mut output_claims: HashMap<usize, NetFluid> = HashMap::new();
+    for (i, ep) in endpoints.iter().enumerate() {
+        if let Some(out_f) = ep.output_fluid {
+            for &nid in &ep_nets[i] {
+                if net_fluid.get(&nid) == Some(&NetFluid::Empty) {
+                    let entry = output_claims.entry(nid).or_insert(NetFluid::Empty);
+                    *entry = merge_fluid(*entry, out_f);
+                }
+            }
+        }
+    }
+    for (nid, claimed) in output_claims {
+        net_fluid.insert(nid, claimed);
+    }
+
+    // Pass 4: Propagate newly claimed output fluids through chained empty StorageTanks
+    for _ in 0..3 {
+        let mut changed = false;
+        for (i, ep) in endpoints.iter().enumerate() {
+            if ep.kind != BuildingKind::StorageTank || ep.bound_fluid.is_some() {
+                continue;
+            }
+            let mut seen: Option<FluidKind> = None;
+            let mut mixed = false;
+            for &nid in &ep_nets[i] {
+                match net_fluid.get(&nid).copied().unwrap_or(NetFluid::Empty) {
+                    NetFluid::Typed(f) => {
+                        if let Some(prev) = seen {
+                            if prev != f {
+                                mixed = true;
+                            }
+                        } else {
+                            seen = Some(f);
+                        }
+                    }
+                    NetFluid::Conflict => mixed = true,
+                    NetFluid::Empty => {}
+                }
+            }
+            if !mixed && let Some(f) = seen {
+                for &nid in &ep_nets[i] {
+                    if net_fluid.get(&nid) == Some(&NetFluid::Empty) {
+                        net_fluid.insert(nid, NetFluid::Typed(f));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    PipeTopology {
+        pipe_cells,
+        net_faction,
+        net_fluid,
+    }
+}
+
+type IndustrialFluidQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Faction,
+        &'static Building,
+        &'static Transform,
+        &'static Health,
+        &'static PowerStatus,
+        Option<&'static BodyHalfExtents>,
+        Option<&'static DemolitionOrder>,
+        Option<&'static PipeTile>,
+        (
+            Option<&'static mut WaterPumpState>,
+            Option<&'static mut PumpjackState>,
+            Option<&'static mut FluidStorage>,
+            Option<&'static mut StorageTankState>,
+            Option<&'static mut OilRefineryState>,
+            Option<&'static mut ChemicalPlantState>,
+            Option<&'static FactoryState>,
+        ),
+    ),
+>;
+
+/// Runs in `SimSet::Production` (after `PowerNetwork` has computed `PowerStatus.efficiency`):
+/// - Resolves single-fluid pipe networks across all fluid buildings (Water, CrudeOil, Diesel, SulfuricAcid)
+/// - Extracts Crude Oil via powered Pumpjacks from shared `OilReservoirs` into Storage Tanks & Oil Refineries
+/// - Supplies Water from active Water Pumps / Water Storage Tanks to Chemical Plants & Water Storage Tanks
+/// - Supplies Crude Oil from Storage Tanks to connected Oil Refineries
+/// - Pumps Diesel out of Oil Refineries via separate pipes into Storage Tanks
+/// - Pumps Sulfuric Acid out of Chemical Plants via separate pipes into Storage Tanks
+/// - Publishes `PipeNetworkState` (pressurized cells, per-cell fluid type, and mixed-fluid conflicts)
+#[allow(clippy::too_many_arguments)]
+pub fn update_industrial_fluids(
+    time: Res<Time>,
+    cfg: Res<GameConfig>,
+    mut water_bodies: ResMut<WaterBodies>,
+    mut oil_reservoirs: ResMut<OilReservoirs>,
+    mut pipe_net: ResMut<PipeNetworkState>,
+    water_tiles_q: Query<&WaterTile>,
+    oil_wells_q: Query<&OilWell>,
+    mut bldgs_q: IndustrialFluidQuery,
+) {
+    let dt = time.delta_secs();
+
+    let mut active_water_cells: HashMap<(i32, i32), u32> = HashMap::new();
+    for wt in water_tiles_q.iter() {
+        if wt.remaining > WATER_DRY_EPS {
+            active_water_cells.insert(wt.cell, wt.body_id);
+        }
+    }
+    let mut oil_well_cells: HashMap<(i32, i32), u32> = HashMap::new();
+    for ow in oil_wells_q.iter() {
+        oil_well_cells.insert(ow.cell, ow.reservoir_id);
+    }
+
+    // 1. Collect completed Pipes and all fluid-capable buildings
+    let mut pipes: Vec<(Faction, (i32, i32))> = Vec::new();
+    let mut endpoints: Vec<FluidEndpointInfo> = Vec::new();
+
+    for (
+        entity,
+        faction,
+        bldg,
+        tf,
+        health,
+        _pstatus,
+        half_opt,
+        demo,
+        pipe_tile,
+        (wp_opt, pj_opt, fluid_opt, _, _, chem_opt, _),
+    ) in bldgs_q.iter()
+    {
+        if health.is_destroyed() || demo.is_some() {
+            continue;
+        }
+        let pos = tf.translation.truncate();
+        if bldg.kind == BuildingKind::Pipe {
+            let cell = pipe_tile
+                .map(|p| p.cell)
+                .unwrap_or_else(|| world_to_build_grid(pos, &cfg));
+            pipes.push((*faction, cell));
+            continue;
+        }
+        match bldg.kind {
+            BuildingKind::WaterPump => {
+                if let Some(wp) = wp_opt {
+                    let active = active_water_cells.contains_key(&wp.water_cell)
+                        && water_bodies
+                            .get(wp.body_id)
+                            .is_some_and(|b| b.remaining > WATER_DRY_EPS);
+                    endpoints.push(FluidEndpointInfo {
+                        entity,
+                        faction: *faction,
+                        kind: bldg.kind,
+                        cells: vec![wp.land_cell, wp.water_cell],
+                        bound_fluid: Some(FluidKind::Water),
+                        output_fluid: None,
+                        active_water_pump: active,
+                        active_pumpjack: false,
+                    });
+                }
+            }
+            BuildingKind::PowerPlant => {
+                let half = half_opt
+                    .map(|h| h.0)
+                    .unwrap_or_else(|| bldg.kind.half_extents(&cfg));
+                endpoints.push(FluidEndpointInfo {
+                    entity,
+                    faction: *faction,
+                    kind: bldg.kind,
+                    cells: footprint_grid_cells(pos, half, &cfg),
+                    bound_fluid: Some(FluidKind::Water),
+                    output_fluid: None,
+                    active_water_pump: false,
+                    active_pumpjack: false,
+                });
+            }
+            BuildingKind::Pumpjack => {
+                let cell = pj_opt
+                    .map(|p| p.cell)
+                    .unwrap_or_else(|| world_to_build_grid(pos, &cfg));
+                let res_id = pj_opt
+                    .map(|p| p.reservoir_id)
+                    .filter(|&id| id != 0)
+                    .or_else(|| oil_well_cells.get(&cell).copied())
+                    .unwrap_or(0);
+                let has_oil = res_id != 0
+                    && oil_reservoirs
+                        .get(res_id)
+                        .is_some_and(|r| r.remaining > FLUID_EMPTY_EPS);
+                endpoints.push(FluidEndpointInfo {
+                    entity,
+                    faction: *faction,
+                    kind: bldg.kind,
+                    cells: vec![cell],
+                    bound_fluid: Some(FluidKind::CrudeOil),
+                    output_fluid: None,
+                    active_water_pump: false,
+                    active_pumpjack: has_oil,
+                });
+            }
+            BuildingKind::StorageTank => {
+                let half = half_opt
+                    .map(|h| h.0)
+                    .unwrap_or_else(|| bldg.kind.half_extents(&cfg));
+                endpoints.push(FluidEndpointInfo {
+                    entity,
+                    faction: *faction,
+                    kind: bldg.kind,
+                    cells: footprint_grid_cells(pos, half, &cfg),
+                    bound_fluid: fluid_opt.and_then(|fs| fs.bound_fluid()),
+                    output_fluid: None,
+                    active_water_pump: false,
+                    active_pumpjack: false,
+                });
+            }
+            BuildingKind::OilRefinery => {
+                let half = half_opt
+                    .map(|h| h.0)
+                    .unwrap_or_else(|| bldg.kind.half_extents(&cfg));
+                endpoints.push(FluidEndpointInfo {
+                    entity,
+                    faction: *faction,
+                    kind: bldg.kind,
+                    cells: footprint_grid_cells(pos, half, &cfg),
+                    bound_fluid: None,
+                    output_fluid: Some(FluidKind::Diesel),
+                    active_water_pump: false,
+                    active_pumpjack: false,
+                });
+            }
+            BuildingKind::ChemicalPlant => {
+                let half = half_opt
+                    .map(|h| h.0)
+                    .unwrap_or_else(|| bldg.kind.half_extents(&cfg));
+                let out_f = chem_opt
+                    .and_then(|c| c.selected)
+                    .and_then(|r| r.fluid_output());
+                endpoints.push(FluidEndpointInfo {
+                    entity,
+                    faction: *faction,
+                    kind: bldg.kind,
+                    cells: footprint_grid_cells(pos, half, &cfg),
+                    bound_fluid: None,
+                    output_fluid: out_f,
+                    active_water_pump: false,
+                    active_pumpjack: false,
+                });
+            }
+            BuildingKind::Factory => {
+                let half = half_opt
+                    .map(|h| h.0)
+                    .unwrap_or_else(|| bldg.kind.half_extents(&cfg));
+                endpoints.push(FluidEndpointInfo {
+                    entity,
+                    faction: *faction,
+                    kind: bldg.kind,
+                    cells: footprint_grid_cells(pos, half, &cfg),
+                    bound_fluid: None,
+                    output_fluid: None,
+                    active_water_pump: false,
+                    active_pumpjack: false,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let topo = solve_pipe_topology(&pipes, &endpoints);
+
+    // Map each endpoint entity -> index in `endpoints` and its adjacent networks
+    let ep_nets: Vec<Vec<(usize, NetFluid)>> = endpoints
+        .iter()
+        .map(|ep| topo.adjacent_networks(ep.faction, &ep.cells))
+        .collect();
+
+    // Index Storage Tanks by (faction, net_id) and list all tank indices
+    let mut tank_indices: Vec<usize> = Vec::new();
+    let mut net_to_tanks: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut net_to_refineries: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut net_to_chem_plants: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut net_to_factories: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut net_has_producer: HashMap<(usize, FluidKind), bool> = HashMap::new();
+
+    for (i, ep) in endpoints.iter().enumerate() {
+        match ep.kind {
+            BuildingKind::StorageTank => {
+                tank_indices.push(i);
+                for &(nid, _) in &ep_nets[i] {
+                    net_to_tanks.entry(nid).or_default().push(i);
+                }
+            }
+            BuildingKind::OilRefinery => {
+                for &(nid, nf) in &ep_nets[i] {
+                    net_to_refineries.entry(nid).or_default().push(i);
+                    if nf == NetFluid::Typed(FluidKind::Diesel) {
+                        net_has_producer.insert((nid, FluidKind::Diesel), true);
+                    }
+                }
+            }
+            BuildingKind::ChemicalPlant => {
+                for &(nid, nf) in &ep_nets[i] {
+                    net_to_chem_plants.entry(nid).or_default().push(i);
+                    if let Some(out_f) = ep.output_fluid
+                        && nf == NetFluid::Typed(out_f)
+                    {
+                        net_has_producer.insert((nid, out_f), true);
+                    }
+                }
+            }
+            BuildingKind::Factory => {
+                for &(nid, _) in &ep_nets[i] {
+                    net_to_factories.entry(nid).or_default().push(i);
+                }
+            }
+            BuildingKind::Pumpjack => {
+                if ep.active_pumpjack {
+                    for &(nid, nf) in &ep_nets[i] {
+                        if nf == NetFluid::Typed(FluidKind::CrudeOil) {
+                            net_has_producer.insert((nid, FluidKind::CrudeOil), true);
+                        }
+                    }
+                }
+            }
+            BuildingKind::WaterPump if ep.active_water_pump => {
+                for &(nid, nf) in &ep_nets[i] {
+                    if nf == NetFluid::Typed(FluidKind::Water) {
+                        net_has_producer.insert((nid, FluidKind::Water), true);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Track which networks have active fluid presence for rendering
+    let mut active_net_fluids: HashMap<usize, FluidKind> = HashMap::new();
+    for (&nid, &nf) in &topo.net_fluid {
+        if let NetFluid::Typed(f) = nf {
+            // Pressurized if it has an active producer OR a non-empty StorageTank
+            let has_prod = net_has_producer.get(&(nid, f)).copied().unwrap_or(false);
+            let has_tank_stock = net_to_tanks.get(&nid).is_some_and(|tlist| {
+                tlist.iter().any(|&ti| {
+                    bldgs_q
+                        .get(endpoints[ti].entity)
+                        .ok()
+                        .and_then(|row| row.9.2)
+                        .is_some_and(|fs| fs.amount_of(f) > FLUID_EMPTY_EPS)
+                })
+            });
+            if has_prod || has_tank_stock {
+                active_net_fluids.insert(nid, f);
+            }
+        }
+    }
+
+    // 2. Update StorageTankState metadata (producer_fed + connected_network_id)
+    for &ti in &tank_indices {
+        let ep = &endpoints[ti];
+        let mut prod_fed = false;
+        let mut primary_net = 0usize;
+        let tank_fluid = bldgs_q
+            .get(ep.entity)
+            .ok()
+            .and_then(|row| row.9.2)
+            .and_then(|fs| fs.bound_fluid());
+        for &(nid, nf) in &ep_nets[ti] {
+            if let NetFluid::Typed(f) = nf {
+                if primary_net == 0 {
+                    primary_net = nid;
+                }
+                if tank_fluid.is_none_or(|tf| tf == f)
+                    && net_has_producer.get(&(nid, f)).copied().unwrap_or(false)
+                {
+                    prod_fed = true;
+                }
+            }
+        }
+        // Also check direct adjacency to producers
+        if !prod_fed {
+            for other in &endpoints {
+                if other.faction != ep.faction || other.entity == ep.entity {
+                    continue;
+                }
+                if !PipeTopology::cells_touch_any(&ep.cells, &other.cells) {
+                    continue;
+                }
+                let direct_prod = match other.kind {
+                    BuildingKind::Pumpjack if other.active_pumpjack => Some(FluidKind::CrudeOil),
+                    BuildingKind::WaterPump if other.active_water_pump => Some(FluidKind::Water),
+                    BuildingKind::OilRefinery => Some(FluidKind::Diesel),
+                    BuildingKind::ChemicalPlant => other.output_fluid,
+                    _ => None,
+                };
+                if let Some(df) = direct_prod
+                    && tank_fluid.is_none_or(|tf| tf == df)
+                {
+                    prod_fed = true;
+                    break;
+                }
+            }
+        }
+        if let Ok(mut row) = bldgs_q.get_mut(ep.entity)
+            && let Some(ref mut st) = row.9.3
+        {
+            st.producer_fed = prod_fed;
+            st.connected_network_id = primary_net;
+        }
+    }
+
+    // 3. Pumpjacks extract CrudeOil -> connected CrudeOil StorageTanks & OilRefineries
+    for (i, ep) in endpoints.iter().enumerate() {
+        if ep.kind != BuildingKind::Pumpjack {
+            continue;
+        }
+        let Ok(row) = bldgs_q.get(ep.entity) else {
+            continue;
+        };
+        let mult = building_prod_mult(row.4, row.5, &cfg);
+        let cell = row.9.1.map(|p| p.cell).unwrap_or(ep.cells[0]);
+        let res_id = row
+            .9
+            .1
+            .map(|p| p.reservoir_id)
+            .filter(|&id| id != 0)
+            .or_else(|| oil_well_cells.get(&cell).copied())
+            .unwrap_or(0);
+        let rem_oil = if res_id != 0 {
+            oil_reservoirs
+                .get(res_id)
+                .map(|r| r.remaining)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let has_oil = res_id != 0 && rem_oil > FLUID_EMPTY_EPS;
+
+        let mut pumped = 0.0_f32;
+        if has_oil && mult > 0.0 && dt > 0.0 {
+            let max_pull = (cfg.buildings.pumpjack.pump_rate * mult * dt).min(rem_oil);
+            let mut budget = max_pull;
+
+            // Collect reachable CrudeOil sinks: OilRefineries first, then StorageTanks
+            let mut ref_targets: Vec<Entity> = Vec::new();
+            let mut tank_targets: Vec<Entity> = Vec::new();
+            for &(nid, nf) in &ep_nets[i] {
+                if nf != NetFluid::Typed(FluidKind::CrudeOil) {
+                    continue;
+                }
+                if let Some(rlist) = net_to_refineries.get(&nid) {
+                    for &ri in rlist {
+                        let re = endpoints[ri].entity;
+                        if !ref_targets.contains(&re) {
+                            ref_targets.push(re);
+                        }
+                    }
+                }
+                if let Some(tlist) = net_to_tanks.get(&nid) {
+                    for &ti in tlist {
+                        let te = endpoints[ti].entity;
+                        if !tank_targets.contains(&te) {
+                            tank_targets.push(te);
+                        }
+                    }
+                }
+            }
+            // Direct adjacency
+            for other in &endpoints {
+                if other.faction != ep.faction || other.entity == ep.entity {
+                    continue;
+                }
+                if !PipeTopology::cells_touch_any(&ep.cells, &other.cells) {
+                    continue;
+                }
+                if other.kind == BuildingKind::OilRefinery && !ref_targets.contains(&other.entity) {
+                    ref_targets.push(other.entity);
+                } else if other.kind == BuildingKind::StorageTank
+                    && !tank_targets.contains(&other.entity)
+                {
+                    tank_targets.push(other.entity);
+                }
+            }
+
+            for re in ref_targets {
+                if budget <= 0.0001 {
+                    break;
+                }
+                if let Ok(mut rrow) = bldgs_q.get_mut(re)
+                    && let Some(ref mut ref_state) = rrow.9.4
+                {
+                    let space = ref_state.crude_free_space();
+                    let want = budget.min(space);
+                    if want > 0.0001 {
+                        let got = oil_reservoirs.extract(res_id, want);
+                        let added = ref_state.add_crude(got);
+                        budget = (budget - added).max(0.0);
+                        pumped += added;
+                    }
+                }
+            }
+            for te in tank_targets {
+                if budget <= 0.0001 {
+                    break;
+                }
+                if let Ok(mut trow) = bldgs_q.get_mut(te)
+                    && let Some(ref mut fs) = trow.9.2
+                {
+                    let space = fs.free_space_for(FluidKind::CrudeOil);
+                    let want = budget.min(space);
+                    if want > 0.0001 {
+                        let got = oil_reservoirs.extract(res_id, want);
+                        let added = fs.add(FluidKind::CrudeOil, got);
+                        budget = (budget - added).max(0.0);
+                        pumped += added;
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut row) = bldgs_q.get_mut(ep.entity)
+            && let Some(ref mut pj) = row.9.1
+        {
+            if res_id != 0 {
+                pj.reservoir_id = res_id;
+            }
+            pj.has_oil = has_oil;
+            pj.last_pumped_rate = if dt > 0.0 { pumped / dt } else { 0.0 };
+        }
+    }
+
+    // 4. WaterPumps supply Water -> connected ChemicalPlants & Water StorageTanks
+    for (i, ep) in endpoints.iter().enumerate() {
+        if ep.kind != BuildingKind::WaterPump || !ep.active_water_pump || dt <= 0.0 {
+            continue;
+        }
+        let Ok(row) = bldgs_q.get(ep.entity) else {
+            continue;
+        };
+        let Some(wp) = row.9.0 else {
+            continue;
+        };
+        let body_id = wp.body_id;
+        let dmg_mult = if row.4.tier(&cfg.health) == DamageTier::Heavy {
+            cfg.health.building_heavy_damage_prod_mult
+        } else {
+            1.0
+        };
+        let used_rate = wp.last_pumped_rate;
+        let rem_rate = (cfg.buildings.water_pump.pump_rate * dmg_mult - used_rate).max(0.0);
+        let body_rem = water_bodies
+            .get(body_id)
+            .map(|b| b.remaining)
+            .unwrap_or(0.0);
+        let mut budget = (rem_rate * dt).min(body_rem);
+        if budget <= 0.0001 {
+            continue;
+        }
+
+        let mut chem_targets: Vec<Entity> = Vec::new();
+        let mut tank_targets: Vec<Entity> = Vec::new();
+        for &(nid, nf) in &ep_nets[i] {
+            if nf != NetFluid::Typed(FluidKind::Water) {
+                continue;
+            }
+            if let Some(clist) = net_to_chem_plants.get(&nid) {
+                for &ci in clist {
+                    let ce = endpoints[ci].entity;
+                    if !chem_targets.contains(&ce) {
+                        chem_targets.push(ce);
+                    }
+                }
+            }
+            if let Some(tlist) = net_to_tanks.get(&nid) {
+                for &ti in tlist {
+                    let te = endpoints[ti].entity;
+                    if !tank_targets.contains(&te) {
+                        tank_targets.push(te);
+                    }
+                }
+            }
+        }
+        for other in &endpoints {
+            if other.faction != ep.faction || other.entity == ep.entity {
+                continue;
+            }
+            if !PipeTopology::cells_touch_any(&ep.cells, &other.cells) {
+                continue;
+            }
+            if other.kind == BuildingKind::ChemicalPlant && !chem_targets.contains(&other.entity) {
+                chem_targets.push(other.entity);
+            } else if other.kind == BuildingKind::StorageTank
+                && !tank_targets.contains(&other.entity)
+            {
+                tank_targets.push(other.entity);
+            }
+        }
+
+        let mut extra_pumped = 0.0_f32;
+        for ce in chem_targets {
+            if budget <= 0.0001 {
+                break;
+            }
+            if let Ok(mut crow) = bldgs_q.get_mut(ce)
+                && let Some(ref mut cs) = crow.9.5
+                && cs.selected.and_then(|r| r.fluid_input()) == Some(FluidKind::Water)
+            {
+                let want = budget.min(cs.fluid_in_free_space());
+                if want > 0.0001 {
+                    let got = water_bodies.drain(body_id, want);
+                    let added = cs.add_fluid_in(got);
+                    budget = (budget - added).max(0.0);
+                    extra_pumped += added;
+                }
+            }
+        }
+        for te in tank_targets {
+            if budget <= 0.0001 {
+                break;
+            }
+            if let Ok(mut trow) = bldgs_q.get_mut(te)
+                && let Some(ref mut fs) = trow.9.2
+            {
+                let want = budget.min(fs.free_space_for(FluidKind::Water));
+                if want > 0.0001 {
+                    let got = water_bodies.drain(body_id, want);
+                    let added = fs.add(FluidKind::Water, got);
+                    budget = (budget - added).max(0.0);
+                    extra_pumped += added;
+                }
+            }
+        }
+
+        if extra_pumped > 0.0
+            && let Ok(mut row) = bldgs_q.get_mut(ep.entity)
+            && let Some(ref mut wp) = row.9.0
+        {
+            wp.last_pumped_rate += extra_pumped / dt;
+        }
+    }
+
+    // 5. Storage Tanks feed connected fluid consumers (CrudeOil -> OilRefinery, Water -> ChemicalPlant,
+    //    SulfuricAcid -> Factory producing BatteryPack)
+    if dt > 0.0 {
+        let tank_rate = cfg.buildings.storage_tank.pump_rate.max(10.0) * dt;
+        for &ti in &tank_indices {
+            let ep = &endpoints[ti];
+            let Some((tank_fluid, mut avail)) = bldgs_q
+                .get(ep.entity)
+                .ok()
+                .and_then(|row| row.9.2)
+                .and_then(|fs| fs.fluid.map(|f| (f, fs.amount)))
+            else {
+                continue;
+            };
+            if avail <= FLUID_EMPTY_EPS {
+                continue;
+            }
+            let mut budget = avail.min(tank_rate);
+            let mut total_sent = 0.0_f32;
+
+            let mut target_entities: Vec<(Entity, BuildingKind)> = Vec::new();
+            for &(nid, nf) in &ep_nets[ti] {
+                if nf != NetFluid::Typed(tank_fluid) {
+                    continue;
+                }
+                match tank_fluid {
+                    FluidKind::CrudeOil => {
+                        if let Some(rlist) = net_to_refineries.get(&nid) {
+                            for &ri in rlist {
+                                let re = endpoints[ri].entity;
+                                if !target_entities.iter().any(|&(e, _)| e == re) {
+                                    target_entities.push((re, BuildingKind::OilRefinery));
+                                }
+                            }
+                        }
+                    }
+                    FluidKind::Water => {
+                        if let Some(clist) = net_to_chem_plants.get(&nid) {
+                            for &ci in clist {
+                                let ce = endpoints[ci].entity;
+                                if !target_entities.iter().any(|&(e, _)| e == ce) {
+                                    target_entities.push((ce, BuildingKind::ChemicalPlant));
+                                }
+                            }
+                        }
+                    }
+                    FluidKind::SulfuricAcid => {
+                        if let Some(flist) = net_to_factories.get(&nid) {
+                            for &fi in flist {
+                                let fe = endpoints[fi].entity;
+                                if !target_entities.iter().any(|&(e, _)| e == fe) {
+                                    target_entities.push((fe, BuildingKind::Factory));
+                                }
+                            }
+                        }
+                    }
+                    FluidKind::Diesel => {}
+                }
+            }
+            // Direct adjacency
+            for other in &endpoints {
+                if other.faction != ep.faction || other.entity == ep.entity {
+                    continue;
+                }
+                if !PipeTopology::cells_touch_any(&ep.cells, &other.cells) {
+                    continue;
+                }
+                let matches_consumer = (tank_fluid == FluidKind::CrudeOil
+                    && other.kind == BuildingKind::OilRefinery)
+                    || (tank_fluid == FluidKind::Water
+                        && other.kind == BuildingKind::ChemicalPlant)
+                    || (tank_fluid == FluidKind::SulfuricAcid
+                        && other.kind == BuildingKind::Factory);
+                if matches_consumer && !target_entities.iter().any(|&(e, _)| e == other.entity) {
+                    target_entities.push((other.entity, other.kind));
+                }
+            }
+
+            for (te, tkind) in target_entities {
+                if budget <= 0.0001 {
+                    break;
+                }
+                if let Ok(mut trow) = bldgs_q.get_mut(te) {
+                    let added = match tkind {
+                        BuildingKind::OilRefinery => trow
+                            .9
+                            .4
+                            .as_mut()
+                            .map(|rs| rs.add_crude(budget))
+                            .unwrap_or(0.0),
+                        BuildingKind::ChemicalPlant => trow
+                            .9
+                            .5
+                            .as_mut()
+                            .filter(|cs| {
+                                cs.selected.and_then(|r| r.fluid_input()) == Some(FluidKind::Water)
+                            })
+                            .map(|cs| cs.add_fluid_in(budget))
+                            .unwrap_or(0.0),
+                        BuildingKind::Factory => {
+                            let wants_acid = trow
+                                .9
+                                .6
+                                .and_then(|f| f.effective_recipe())
+                                .is_some_and(|r| r.sulfuric_acid_input_needed(&cfg) > 0.0);
+                            if wants_acid {
+                                trow.9
+                                    .2
+                                    .as_mut()
+                                    .map(|fs| fs.add(FluidKind::SulfuricAcid, budget))
+                                    .unwrap_or(0.0)
+                            } else {
+                                0.0
+                            }
+                        }
+                        _ => 0.0,
+                    };
+                    if added > 0.0 {
+                        budget = (budget - added).max(0.0);
+                        avail = (avail - added).max(0.0);
+                        total_sent += added;
+                    }
+                }
+            }
+
+            if total_sent > 0.0
+                && let Ok(mut row) = bldgs_q.get_mut(ep.entity)
+                && let Some(ref mut fs) = row.9.2
+            {
+                fs.take(tank_fluid, total_sent);
+            }
+        }
+    }
+
+    // 6. Oil Refineries: update connectivity flags & pump Diesel output into connected Storage Tanks
+    for (i, ep) in endpoints.iter().enumerate() {
+        if ep.kind != BuildingKind::OilRefinery {
+            continue;
+        }
+        let mut crude_connected = false;
+        let mut crude_net_id = 0usize;
+        let mut diesel_tanks: Vec<Entity> = Vec::new();
+        for &(nid, nf) in &ep_nets[i] {
+            if nf == NetFluid::Typed(FluidKind::CrudeOil) {
+                if active_net_fluids.get(&nid) == Some(&FluidKind::CrudeOil) {
+                    crude_connected = true;
+                }
+                if crude_net_id == 0 {
+                    crude_net_id = nid;
+                }
+            } else if nf == NetFluid::Typed(FluidKind::Diesel)
+                && let Some(tlist) = net_to_tanks.get(&nid)
+            {
+                for &ti in tlist {
+                    let te = endpoints[ti].entity;
+                    if !diesel_tanks.contains(&te) {
+                        diesel_tanks.push(te);
+                    }
+                }
+            }
+        }
+        // Check direct adjacency for CrudeOil source or Diesel StorageTank
+        for other in &endpoints {
+            if other.faction != ep.faction || other.entity == ep.entity {
+                continue;
+            }
+            if !PipeTopology::cells_touch_any(&ep.cells, &other.cells) {
+                continue;
+            }
+            if other.kind == BuildingKind::Pumpjack && other.active_pumpjack {
+                crude_connected = true;
+            } else if other.kind == BuildingKind::StorageTank {
+                if other.bound_fluid == Some(FluidKind::CrudeOil) {
+                    crude_connected = true;
+                } else if (other.bound_fluid.is_none()
+                    || other.bound_fluid == Some(FluidKind::Diesel))
+                    && !diesel_tanks.contains(&other.entity)
+                {
+                    diesel_tanks.push(other.entity);
+                }
+            }
+        }
+        // Filter diesel_tanks to tanks that actually accept Diesel
+        let mut valid_diesel_tanks: Vec<Entity> = Vec::new();
+        for te in diesel_tanks {
+            if let Ok(trow) = bldgs_q.get(te)
+                && trow.9.2.is_some_and(|fs| fs.accepts(FluidKind::Diesel))
+            {
+                valid_diesel_tanks.push(te);
+            }
+        }
+
+        let mut diesel_to_send = if dt > 0.0 {
+            bldgs_q
+                .get(ep.entity)
+                .ok()
+                .and_then(|r| r.9.4)
+                .map(|rs| {
+                    rs.diesel_out
+                        .min(cfg.buildings.oil_refinery.pump_rate.max(10.0) * dt)
+                })
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let mut diesel_sent = 0.0_f32;
+        for &te in &valid_diesel_tanks {
+            if diesel_to_send <= 0.0001 {
+                break;
+            }
+            if let Ok(mut trow) = bldgs_q.get_mut(te)
+                && let Some(ref mut fs) = trow.9.2
+            {
+                let added = fs.add(FluidKind::Diesel, diesel_to_send);
+                diesel_to_send = (diesel_to_send - added).max(0.0);
+                diesel_sent += added;
+            }
+        }
+
+        if let Ok(mut row) = bldgs_q.get_mut(ep.entity)
+            && let Some(ref mut rs) = row.9.4
+        {
+            rs.crude_pipe_connected = crude_connected;
+            rs.crude_network_id = crude_net_id;
+            rs.diesel_pipe_connected = !valid_diesel_tanks.is_empty();
+            if diesel_sent > 0.0 {
+                rs.take_diesel(diesel_sent);
+            }
+        }
+    }
+
+    // 7. Chemical Plants: update connectivity flags & pump SulfuricAcid output into connected Storage Tanks
+    for (i, ep) in endpoints.iter().enumerate() {
+        if ep.kind != BuildingKind::ChemicalPlant {
+            continue;
+        }
+        let out_fluid = ep.output_fluid;
+        let mut water_connected = false;
+        let mut out_tanks: Vec<Entity> = Vec::new();
+        for &(nid, nf) in &ep_nets[i] {
+            if nf == NetFluid::Typed(FluidKind::Water)
+                && active_net_fluids.get(&nid) == Some(&FluidKind::Water)
+            {
+                water_connected = true;
+            } else if let Some(of) = out_fluid
+                && nf == NetFluid::Typed(of)
+                && let Some(tlist) = net_to_tanks.get(&nid)
+            {
+                for &ti in tlist {
+                    let te = endpoints[ti].entity;
+                    if !out_tanks.contains(&te) {
+                        out_tanks.push(te);
+                    }
+                }
+            }
+        }
+        for other in &endpoints {
+            if other.faction != ep.faction || other.entity == ep.entity {
+                continue;
+            }
+            if !PipeTopology::cells_touch_any(&ep.cells, &other.cells) {
+                continue;
+            }
+            if other.kind == BuildingKind::WaterPump && other.active_water_pump {
+                water_connected = true;
+            } else if other.kind == BuildingKind::StorageTank {
+                if other.bound_fluid == Some(FluidKind::Water) {
+                    water_connected = true;
+                } else if let Some(of) = out_fluid
+                    && (other.bound_fluid.is_none() || other.bound_fluid == Some(of))
+                    && !out_tanks.contains(&other.entity)
+                {
+                    out_tanks.push(other.entity);
+                }
+            }
+        }
+
+        let mut valid_out_tanks: Vec<Entity> = Vec::new();
+        if let Some(of) = out_fluid {
+            for te in out_tanks {
+                if let Ok(trow) = bldgs_q.get(te)
+                    && trow.9.2.is_some_and(|fs| fs.accepts(of))
+                {
+                    valid_out_tanks.push(te);
+                }
+            }
+        }
+
+        let mut acid_sent = 0.0_f32;
+        if let Some(of) = out_fluid
+            && dt > 0.0
+        {
+            let mut to_send = bldgs_q
+                .get(ep.entity)
+                .ok()
+                .and_then(|r| r.9.5)
+                .map(|cs| {
+                    cs.fluid_out
+                        .min(cfg.buildings.chemical_plant.pump_rate.max(10.0) * dt)
+                })
+                .unwrap_or(0.0);
+            for &te in &valid_out_tanks {
+                if to_send <= 0.0001 {
+                    break;
+                }
+                if let Ok(mut trow) = bldgs_q.get_mut(te)
+                    && let Some(ref mut fs) = trow.9.2
+                {
+                    let added = fs.add(of, to_send);
+                    to_send = (to_send - added).max(0.0);
+                    acid_sent += added;
+                }
+            }
+        }
+
+        if let Ok(mut row) = bldgs_q.get_mut(ep.entity)
+            && let Some(ref mut cs) = row.9.5
+        {
+            cs.water_connected = water_connected;
+            cs.output_pipe_connected = !valid_out_tanks.is_empty();
+            if acid_sent > 0.0 {
+                cs.take_fluid_out(acid_sent);
+            }
+        }
+    }
+
+    // 8. Publish PipeNetworkState for crisp fluid-colored pipe rendering & selection panel
+    pipe_net.pressurized_cells.clear();
+    pipe_net.cell_fluids.clear();
+    pipe_net.conflicted_cells.clear();
+    for (&(_faction, cell), &nid) in &topo.pipe_cells {
+        match topo.net_fluid.get(&nid).copied().unwrap_or(NetFluid::Empty) {
+            NetFluid::Conflict => {
+                pipe_net.conflicted_cells.insert(cell);
+            }
+            NetFluid::Typed(f) => {
+                if active_net_fluids.contains_key(&nid) {
+                    pipe_net.pressurized_cells.insert(cell);
+                    pipe_net.cell_fluids.insert(cell, f);
+                } else {
+                    // Also record typed (connected) fluid even before stock builds up so pipes show fluid color
+                    pipe_net.cell_fluids.insert(cell, f);
+                }
+            }
+            NetFluid::Empty => {}
+        }
+    }
+}

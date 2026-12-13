@@ -56,6 +56,11 @@ fn mk_bldg(
         } else {
             None
         },
+        chemical_recipe: if kind == BuildingKind::ChemicalPlant {
+            Some(ChemicalRecipe::SulfuricAcid)
+        } else {
+            None
+        },
         needs_metal: if kind == BuildingKind::Factory {
             24.0
         } else {
@@ -63,6 +68,18 @@ fn mk_bldg(
         },
         needs_armor_plates: 0.0,
         needs_battery_packs: 0.0,
+        needs_lead: 0.0,
+        needs_sulfuric_acid: 0.0,
+        fluid: None,
+        fluid_amount: 0.0,
+        fluid_capacity: 0.0,
+        fluid_filter: None,
+        fluid_producer_fed: false,
+        fluid_network_id: 0,
+        refinery_crude_in: 0.0,
+        refinery_crude_cap: 0.0,
+        refinery_crude_piped: false,
+        refinery_crude_network_id: 0,
         parking_free: false,
         parking_allowed: None,
     }

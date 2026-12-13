@@ -47,7 +47,7 @@ starting_forest_tiles_max = 20
 forest_patches = 6
 # Number of grid tiles in each forest patch (randomized min..=max; much larger than scrap/ore patches)
 forest_tiles_min = 48
-forest_tiles_max = 96
+forest_tiles_max = 128
 # Amount of harvestable wood per tile in each forest patch
 forest_tile_wood = 200.0
 # Visual & harvesting interaction radius of each forest tile (fits inside build_grid_size)
@@ -67,6 +67,15 @@ water_tiles_min = 100
 water_tiles_max = 520
 # Average water volume per tile when a water body is completely full
 water_per_tile = 500.0
+# Number of procedurally generated clustered oil well patches scattered across the map (mirrored pairs)
+oil_patches = 2
+# Number of non-contiguous 1x1 oil well tiles per cluster (all wells in a patch share one reservoir)
+oil_wells_per_patch_min = 3
+oil_wells_per_patch_max = 6
+# Crude oil contributed to the shared reservoir per well tile in the cluster
+oil_per_well = 1500.0
+# Visual interaction radius of each 1x1 oil well tile (fits inside build_grid_size)
+oil_well_radius = 18.0
 # Grid cell size in world units for grid-based building & trench placement
 build_grid_size = 40.0
 
@@ -235,6 +244,7 @@ scrap_metal_chance = 1.0
 battery_pack_chance = 0.1
 light_ammo_chance = 0.05
 copper_wire_chance = 0.20
+lead_chance = 0.08
 # Max Worker/Harvester drones that can sort scrap simultaneously (occupying the 4 passable sorting tiles)
 max_workers = 4
 # Sorting speed multiplier contributed per drone occupying a sorting tile (Harvesters sort faster than Workers)
@@ -265,6 +275,12 @@ ammo_per_batch = 20.0
 armor_plate_time = 2.5
 armor_plate_metal_per_batch = 8.0
 armor_plate_per_batch = 2.0
+# Components section: Battery Pack batch timing & inputs (Lead + Sulfuric Acid delivered by Tanker Drone)
+fluid_capacity = 60.0
+battery_pack_time = 3.0
+battery_pack_lead_per_batch = 4.0
+battery_pack_acid_per_batch = 10.0
+battery_pack_per_batch = 2.0
 # Retooling downtime (seconds) when switching within the same section vs across sections
 switch_downtime = 4.0
 section_switch_downtime = 12.0
@@ -432,6 +448,77 @@ service_radius = 0.0
 production_time = 0.0
 # Power/sec delivered by an electrified track (0.0 for default unpowered lines)
 recharge_rate = 0.0
+
+[buildings.pumpjack]
+metal_cost = 45.0
+build_time = 4.5
+max_health = 280.0
+storage_capacity = 0.0
+power_draw = 15.0
+grid_w = 1
+grid_h = 1
+radius = 20.0
+vision_radius = 160.0
+service_radius = 0.0
+production_time = 0.0
+# Maximum crude oil units/sec extracted from the underlying Oil Well's shared reservoir into connected Pipes
+pump_rate = 5.0
+
+[buildings.storage_tank]
+metal_cost = 40.0
+build_time = 4.0
+max_health = 340.0
+storage_capacity = 0.0
+fluid_capacity = 600.0
+power_draw = 0.0
+grid_w = 2
+grid_h = 2
+radius = 40.0
+vision_radius = 160.0
+service_radius = 0.0
+production_time = 0.0
+# Max fluid units/sec exchanged with connected pipes
+pump_rate = 20.0
+
+[buildings.oil_refinery]
+metal_cost = 75.0
+build_time = 6.5
+max_health = 400.0
+storage_capacity = 60.0
+output_capacity = 60.0
+fluid_capacity = 60.0
+power_draw = 25.0
+grid_w = 3
+grid_h = 2
+radius = 60.0
+vision_radius = 200.0
+service_radius = 0.0
+# Seconds to refine 1 batch of Crude Oil -> Diesel (fluid) + Sulfur (solid)
+production_time = 2.5
+crude_per_batch = 10.0
+diesel_per_batch = 8.0
+sulfur_per_batch = 2.0
+pump_rate = 15.0
+
+[buildings.chemical_plant]
+metal_cost = 70.0
+build_time = 6.0
+max_health = 360.0
+storage_capacity = 60.0
+input_capacity = 60.0
+fluid_capacity = 60.0
+power_draw = 25.0
+grid_w = 3
+grid_h = 2
+radius = 60.0
+vision_radius = 200.0
+service_radius = 0.0
+# Seconds to synthesize 1 batch of Sulfuric Acid from Water (via Pipe) + Sulfur (solid)
+production_time = 2.5
+water_per_batch = 10.0
+sulfur_per_batch = 2.0
+sulfuric_acid_per_batch = 10.0
+pump_rate = 15.0
 
 # ==============================================================================
 # Drones (Workers & Combat)
@@ -613,6 +700,22 @@ storage_capacity = 0.0
 body_radius = 19.0
 # Speed multiplier when carrying a disabled unit
 carry_speed_mult = 0.72
+
+[drones.tanker]
+speed = 74.0
+max_health = 185.0
+max_power = 250.0
+move_power_drain = 1.1
+idle_power_drain = 0.04
+vision_radius = 190.0
+metal_cost = 48.0
+build_time = 6.5
+storage_capacity = 0.0
+# Single-fluid tank capacity (Crude Oil, Diesel, or Sulfuric Acid — one fluid type at a time)
+fluid_capacity = 100.0
+body_radius = 18.0
+# Fluid transfer rate (units/sec) when loading from Storage Tanks or delivering to buildings
+service_rate = 30.0
 
 [drones.light_combat]
 speed = 115.0

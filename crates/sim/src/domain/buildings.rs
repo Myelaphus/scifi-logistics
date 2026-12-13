@@ -1,9 +1,10 @@
 use bevy::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::config::{BuildingStats, GameConfig};
 use crate::domain::drones::DroneKind;
 use crate::domain::faction::Faction;
+use crate::domain::fluids::FluidKind;
 use crate::domain::resources::{ResourceKind, ResourceMask};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -23,10 +24,14 @@ pub enum BuildingKind {
     Trench,
     SupplyCache,
     TransportLine,
+    Pumpjack,
+    StorageTank,
+    OilRefinery,
+    ChemicalPlant,
 }
 
 impl BuildingKind {
-    pub const ALL: [BuildingKind; 15] = [
+    pub const ALL: [BuildingKind; 19] = [
         BuildingKind::Warehouse,
         BuildingKind::Smelter,
         BuildingKind::Factory,
@@ -42,6 +47,10 @@ impl BuildingKind {
         BuildingKind::WaterPump,
         BuildingKind::Pipe,
         BuildingKind::PowerPole,
+        BuildingKind::Pumpjack,
+        BuildingKind::StorageTank,
+        BuildingKind::OilRefinery,
+        BuildingKind::ChemicalPlant,
     ];
 
     pub fn label(self) -> &'static str {
@@ -61,6 +70,10 @@ impl BuildingKind {
             BuildingKind::RecyclingPlant => "Recycling Plant",
             BuildingKind::Trench => "Trench",
             BuildingKind::TransportLine => "Transport Line",
+            BuildingKind::Pumpjack => "Pumpjack",
+            BuildingKind::StorageTank => "Storage Tank",
+            BuildingKind::OilRefinery => "Oil Refinery",
+            BuildingKind::ChemicalPlant => "Chemical Plant",
         }
     }
 
@@ -81,6 +94,10 @@ impl BuildingKind {
             BuildingKind::RecyclingPlant => "RY",
             BuildingKind::Trench => "TR",
             BuildingKind::TransportLine => "TL",
+            BuildingKind::Pumpjack => "PJ",
+            BuildingKind::StorageTank => "ST",
+            BuildingKind::OilRefinery => "OR",
+            BuildingKind::ChemicalPlant => "CP",
         }
     }
 
@@ -97,6 +114,7 @@ impl BuildingKind {
                 | BuildingKind::PowerPole
                 | BuildingKind::RecyclingPlant
                 | BuildingKind::Trench
+                | BuildingKind::StorageTank
         )
     }
 
@@ -117,6 +135,10 @@ impl BuildingKind {
             BuildingKind::ParkingStation => &cfg.buildings.parking_station,
             BuildingKind::Trench => &cfg.buildings.trench,
             BuildingKind::TransportLine => &cfg.buildings.transport_line,
+            BuildingKind::Pumpjack => &cfg.buildings.pumpjack,
+            BuildingKind::StorageTank => &cfg.buildings.storage_tank,
+            BuildingKind::OilRefinery => &cfg.buildings.oil_refinery,
+            BuildingKind::ChemicalPlant => &cfg.buildings.chemical_plant,
         }
     }
 
@@ -244,6 +266,7 @@ pub enum FactorySection {
     CombatDrones,
     Ammo,
     Metals,
+    Components,
 }
 
 impl FactorySection {
@@ -254,16 +277,18 @@ impl FactorySection {
             FactorySection::CombatDrones => "Combat Drones",
             FactorySection::Ammo => "Ammo",
             FactorySection::Metals => "Metals",
+            FactorySection::Components => "Components",
         }
     }
 }
 
-/// Recipe selectable inside a unified Factory (divided across Worker, Support, Combat Drones, Ammo, and Metals).
+/// Recipe selectable inside a unified Factory (divided across Worker, Support, Combat Drones, Ammo, Metals, and Components).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FactoryRecipe {
     Drone(DroneKind),
     Ammo(ResourceKind),
     ArmorPlate,
+    BatteryPack,
 }
 
 impl FactoryRecipe {
@@ -280,6 +305,7 @@ impl FactoryRecipe {
             }
             FactoryRecipe::Ammo(_) => FactorySection::Ammo,
             FactoryRecipe::ArmorPlate => FactorySection::Metals,
+            FactoryRecipe::BatteryPack => FactorySection::Components,
         }
     }
 
@@ -288,6 +314,7 @@ impl FactoryRecipe {
             FactoryRecipe::Drone(dk) => dk.label(),
             FactoryRecipe::Ammo(rk) => rk.label(),
             FactoryRecipe::ArmorPlate => ResourceKind::ArmorPlate.label(),
+            FactoryRecipe::BatteryPack => ResourceKind::BatteryPack.label(),
         }
     }
 
@@ -296,20 +323,35 @@ impl FactoryRecipe {
             FactoryRecipe::Drone(dk) => dk.stats(cfg).metal_cost,
             FactoryRecipe::Ammo(_) => cfg.buildings.factory.metal_per_batch,
             FactoryRecipe::ArmorPlate => cfg.buildings.factory.armor_plate_metal_per_batch,
+            FactoryRecipe::BatteryPack => 0.0,
         }
     }
 
     pub fn armor_plate_input_needed(self, cfg: &GameConfig) -> f32 {
         match self {
             FactoryRecipe::Drone(dk) => dk.stats(cfg).armor_plate_cost,
-            FactoryRecipe::Ammo(_) | FactoryRecipe::ArmorPlate => 0.0,
+            FactoryRecipe::Ammo(_) | FactoryRecipe::ArmorPlate | FactoryRecipe::BatteryPack => 0.0,
         }
     }
 
     pub fn battery_pack_input_needed(self, cfg: &GameConfig) -> f32 {
         match self {
             FactoryRecipe::Drone(dk) => dk.stats(cfg).battery_pack_cost,
-            FactoryRecipe::Ammo(_) | FactoryRecipe::ArmorPlate => 0.0,
+            FactoryRecipe::Ammo(_) | FactoryRecipe::ArmorPlate | FactoryRecipe::BatteryPack => 0.0,
+        }
+    }
+
+    pub fn lead_input_needed(self, cfg: &GameConfig) -> f32 {
+        match self {
+            FactoryRecipe::BatteryPack => cfg.buildings.factory.battery_pack_lead_per_batch,
+            FactoryRecipe::Drone(_) | FactoryRecipe::Ammo(_) | FactoryRecipe::ArmorPlate => 0.0,
+        }
+    }
+
+    pub fn sulfuric_acid_input_needed(self, cfg: &GameConfig) -> f32 {
+        match self {
+            FactoryRecipe::BatteryPack => cfg.buildings.factory.battery_pack_acid_per_batch,
+            FactoryRecipe::Drone(_) | FactoryRecipe::Ammo(_) | FactoryRecipe::ArmorPlate => 0.0,
         }
     }
 
@@ -319,10 +361,11 @@ impl FactoryRecipe {
             FactoryRecipe::Drone(_) => None,
             FactoryRecipe::Ammo(rk) => Some(rk),
             FactoryRecipe::ArmorPlate => Some(ResourceKind::ArmorPlate),
+            FactoryRecipe::BatteryPack => Some(ResourceKind::BatteryPack),
         }
     }
 
-    /// Bitmask of all resources required as inputs by this recipe.
+    /// Bitmask of all solid resources required as inputs by this recipe.
     pub fn required_inputs(self, cfg: &GameConfig) -> ResourceMask {
         let mut mask = ResourceMask::EMPTY;
         if self.metal_input_needed(cfg) > 0.0 {
@@ -333,6 +376,9 @@ impl FactoryRecipe {
         }
         if self.battery_pack_input_needed(cfg) > 0.0 {
             mask.insert(ResourceKind::BatteryPack);
+        }
+        if self.lead_input_needed(cfg) > 0.0 {
+            mask.insert(ResourceKind::Lead);
         }
         mask
     }
@@ -573,10 +619,15 @@ impl PowerPoleNode {
     }
 }
 
-/// Snapshot of pipe cells currently pressurized with water from an active Water Pump.
+/// Snapshot of pipe cells currently pressurized with fluid (single fluid type per connected network).
 #[derive(Resource, Default, Clone, Debug)]
 pub struct PipeNetworkState {
+    /// Pipe cells carrying any pressurized fluid (retained for compatibility with existing water checks).
     pub pressurized_cells: HashSet<(i32, i32)>,
+    /// Fluid type currently occupying each active pipe cell (`None` if dry or conflicted).
+    pub cell_fluids: HashMap<(i32, i32), FluidKind>,
+    /// Pipe cells belonging to a mixed/conflicted network (two incompatible fluid types connected).
+    pub conflicted_cells: HashSet<(i32, i32)>,
 }
 
 /// Single visual power wire connecting a Power Plant or Power Pole to another Power Pole.

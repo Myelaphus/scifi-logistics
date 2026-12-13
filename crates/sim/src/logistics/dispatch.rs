@@ -65,12 +65,12 @@ pub fn pick_battery_source(
         .iter()
         .filter(|b| {
             b.faction == faction
-                && matches!(
+                && (matches!(
                     b.kind,
                     BuildingKind::SupplyCache
                         | BuildingKind::Warehouse
                         | BuildingKind::RecyclingPlant
-                )
+                ) || (b.kind == BuildingKind::Factory && b.needs_battery_packs <= 0.0))
                 && b.amount(ResourceKind::BatteryPack) >= 1.0
         })
         .min_by(|a, b| from.distance(a.pos).total_cmp(&from.distance(b.pos)))
@@ -287,6 +287,7 @@ pub fn pick_recycling_sort_job(
             + b.amount(ResourceKind::BatteryPack)
             + b.amount(ResourceKind::LightAmmo)
             + b.amount(ResourceKind::CopperWire)
+            + b.amount(ResourceKind::Lead)
     };
     let plant = bldgs
         .iter()
@@ -500,7 +501,8 @@ pub fn pick_worker_job(
                     let out_total = b.amount(ResourceKind::ScrapMetal)
                         + b.amount(ResourceKind::BatteryPack)
                         + b.amount(ResourceKind::LightAmmo)
-                        + b.amount(ResourceKind::CopperWire);
+                        + b.amount(ResourceKind::CopperWire)
+                        + b.amount(ResourceKind::Lead);
                     b.amount(ResourceKind::Scrap) < 20.0 && out_total < 45.0
                 }
                 BuildingKind::Smelter => {
@@ -1693,13 +1695,13 @@ pub fn pick_supply_job(
             .iter()
             .filter(|b| {
                 b.faction == faction
-                    && matches!(
+                    && (matches!(
                         b.kind,
                         BuildingKind::SupplyCache
                             | BuildingKind::AmmoDepot
                             | BuildingKind::Warehouse
                             | BuildingKind::RecyclingPlant
-                    )
+                    ) || (b.kind == BuildingKind::Factory && b.needs_battery_packs <= 0.0))
                     && b.amount(ResourceKind::BatteryPack) >= 1.0
             })
             .min_by(|a, b| {
@@ -1736,10 +1738,10 @@ pub fn pick_supply_job(
                 .iter()
                 .filter(|b| {
                     b.faction == faction
-                        && matches!(
+                        && (matches!(
                             b.kind,
                             BuildingKind::Warehouse | BuildingKind::RecyclingPlant
-                        )
+                        ) || (b.kind == BuildingKind::Factory && b.needs_battery_packs <= 0.0))
                         && b.amount(ResourceKind::BatteryPack) >= 1.0
                 })
                 .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
@@ -1805,5 +1807,261 @@ pub fn pick_hauler_job(
         claimed.insert(u.entity);
         return Some(WorkerBehavior::FetchingDisabledUnit(u.entity));
     }
+    None
+}
+
+/// Dispatches a `DroneKind::Tanker` support drone to haul `CrudeOil`, `Diesel`, or `SulfuricAcid`
+/// (strictly one fluid type at a time) from friendly `StorageTank`s to consumers or receiving tanks.
+pub fn pick_tanker_job(
+    faction: Faction,
+    pos: Vec2,
+    fluid_inv: &FluidStorage,
+    bldgs: &[BuildingSnap],
+) -> Option<WorkerBehavior> {
+    // Helper: best destination for an already-loaded fluid cargo
+    let find_fluid_dest = |fl: FluidKind, exclude: Option<Entity>| -> Option<Entity> {
+        if !fl.is_tanker_fluid() {
+            return None;
+        }
+        match fl {
+            FluidKind::SulfuricAcid => {
+                // 1. Factory actively producing Battery Packs (highest priority)
+                if let Some(fac) = bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && !b.has_demo
+                            && exclude != Some(b.entity)
+                            && b.kind == BuildingKind::Factory
+                            && b.needs_sulfuric_acid > 0.0
+                            && b.fluid_free_space_for(fl) >= 0.5
+                    })
+                    .min_by(|a, b| {
+                        (a.is_paused as u8)
+                            .cmp(&(b.is_paused as u8))
+                            .then_with(|| a.fluid_amount_of(fl).total_cmp(&b.fluid_amount_of(fl)))
+                            .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+                    })
+                {
+                    return Some(fac.entity);
+                }
+            }
+            FluidKind::CrudeOil => {
+                // 1. Oil Refinery needing Crude Oil
+                if let Some(rf) = bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && !b.has_demo
+                            && exclude != Some(b.entity)
+                            && b.kind == BuildingKind::OilRefinery
+                            && b.fluid_free_space_for(fl) >= 0.5
+                    })
+                    .min_by(|a, b| {
+                        (a.is_paused as u8)
+                            .cmp(&(b.is_paused as u8))
+                            .then_with(|| {
+                                (a.refinery_crude_piped as u8).cmp(&(b.refinery_crude_piped as u8))
+                            })
+                            .then_with(|| a.refinery_crude_in.total_cmp(&b.refinery_crude_in))
+                            .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+                    })
+                {
+                    return Some(rf.entity);
+                }
+            }
+            FluidKind::Diesel | FluidKind::Water => {}
+        }
+
+        // 2. Receiving StorageTank explicitly filtered to `fl` and not producer-fed
+        if let Some(tk) = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && !b.has_demo
+                    && exclude != Some(b.entity)
+                    && b.kind == BuildingKind::StorageTank
+                    && b.fluid_filter == Some(fl)
+                    && !b.fluid_producer_fed
+                    && b.fluid_free_space_for(fl) >= 0.5
+            })
+            .min_by(|a, b| {
+                a.fluid_amount_of(fl)
+                    .total_cmp(&b.fluid_amount_of(fl))
+                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            })
+        {
+            return Some(tk.entity);
+        }
+
+        // 3. Fallback: any non-producer-fed StorageTank accepting `fl` (e.g. if tanker has leftover cargo)
+        bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && !b.has_demo
+                    && exclude != Some(b.entity)
+                    && b.kind == BuildingKind::StorageTank
+                    && !b.fluid_producer_fed
+                    && b.fluid_free_space_for(fl) >= 0.5
+            })
+            .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            .map(|b| b.entity)
+    };
+
+    // 0. Deliver any already-carried fluid first
+    if !fluid_inv.is_empty()
+        && let Some(carried) = fluid_inv.fluid
+    {
+        if let Some(dest) = find_fluid_dest(carried, None) {
+            return Some(WorkerBehavior::TankerDeliver {
+                dest,
+                fluid: carried,
+            });
+        }
+        return None;
+    }
+
+    let cap = fluid_inv.free_space();
+    if cap < 1.0 {
+        return None;
+    }
+
+    let allows = |fl: FluidKind| -> bool { fl.is_tanker_fluid() && fluid_inv.accepts(fl) };
+
+    // Helper: pick best friendly StorageTank holding at least `min_amt` of `fl`
+    let pick_tank_source = |fl: FluidKind,
+                            exclude_net: usize,
+                            exclude_ent: Option<Entity>,
+                            prefer_producer_fed: bool|
+     -> Option<&BuildingSnap> {
+        bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && !b.has_demo
+                    && exclude_ent != Some(b.entity)
+                    && b.kind == BuildingKind::StorageTank
+                    && b.fluid_amount_of(fl) >= 1.0
+                    && (exclude_net == 0 || b.fluid_network_id != exclude_net)
+                    && (!prefer_producer_fed || b.fluid_producer_fed || b.fluid_filter != Some(fl))
+            })
+            .min_by(|a, b| {
+                let a_pf = (!a.fluid_producer_fed) as u8;
+                let b_pf = (!b.fluid_producer_fed) as u8;
+                a_pf.cmp(&b_pf)
+                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            })
+    };
+
+    // 1. Highest priority: Deliver Sulfuric Acid from Storage Tank -> Factory producing Battery Packs
+    if allows(FluidKind::SulfuricAcid) {
+        let fl = FluidKind::SulfuricAcid;
+        if let Some(fac) = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && !b.has_demo
+                    && b.kind == BuildingKind::Factory
+                    && b.needs_sulfuric_acid > 0.0
+                    && b.fluid_free_space_for(fl) >= 1.0
+            })
+            .min_by(|a, b| {
+                (a.is_paused as u8)
+                    .cmp(&(b.is_paused as u8))
+                    .then_with(|| a.fluid_amount_of(fl).total_cmp(&b.fluid_amount_of(fl)))
+                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            })
+            && let Some(src) = pick_tank_source(fl, 0, Some(fac.entity), false)
+        {
+            let amt = cap
+                .min(src.fluid_amount_of(fl))
+                .min(fac.fluid_free_space_for(fl));
+            if amt >= 0.5 {
+                return Some(WorkerBehavior::TankerPickup {
+                    source: src.entity,
+                    dest: fac.entity,
+                    fluid: fl,
+                    amount: amt,
+                });
+            }
+        }
+    }
+
+    // 2. Deliver Crude Oil from Storage Tank -> Oil Refinery needing Crude Oil
+    if allows(FluidKind::CrudeOil) {
+        let fl = FluidKind::CrudeOil;
+        if let Some(rf) = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && !b.has_demo
+                    && b.kind == BuildingKind::OilRefinery
+                    && b.fluid_free_space_for(fl) >= 5.0
+                    && (!b.refinery_crude_piped || b.refinery_crude_in < b.refinery_crude_cap * 0.5)
+            })
+            .min_by(|a, b| {
+                (a.is_paused as u8)
+                    .cmp(&(b.is_paused as u8))
+                    .then_with(|| {
+                        (a.refinery_crude_piped as u8).cmp(&(b.refinery_crude_piped as u8))
+                    })
+                    .then_with(|| a.refinery_crude_in.total_cmp(&b.refinery_crude_in))
+                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            })
+            && let Some(src) =
+                pick_tank_source(fl, rf.refinery_crude_network_id, Some(rf.entity), false)
+        {
+            let amt = cap
+                .min(src.fluid_amount_of(fl))
+                .min(rf.fluid_free_space_for(fl));
+            if amt >= 0.5 {
+                return Some(WorkerBehavior::TankerPickup {
+                    source: src.entity,
+                    dest: rf.entity,
+                    fluid: fl,
+                    amount: amt,
+                });
+            }
+        }
+    }
+
+    // 3. Tank-to-Tank transfer: haul CrudeOil, Diesel, or SulfuricAcid from a supply StorageTank
+    //    to a filtered, non-producer-fed receiving StorageTank!
+    for &fl in &FluidKind::TANKER_FLUIDS {
+        if !allows(fl) {
+            continue;
+        }
+        if let Some(dst) = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && !b.has_demo
+                    && b.kind == BuildingKind::StorageTank
+                    && b.fluid_filter == Some(fl)
+                    && !b.fluid_producer_fed
+                    && b.fluid_free_space_for(fl) >= 5.0
+            })
+            .min_by(|a, b| {
+                a.fluid_amount_of(fl)
+                    .total_cmp(&b.fluid_amount_of(fl))
+                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            })
+            && let Some(src) = pick_tank_source(fl, dst.fluid_network_id, Some(dst.entity), true)
+        {
+            let amt = cap
+                .min(src.fluid_amount_of(fl))
+                .min(dst.fluid_free_space_for(fl));
+            if amt >= 0.5 {
+                return Some(WorkerBehavior::TankerPickup {
+                    source: src.entity,
+                    dest: dst.entity,
+                    fluid: fl,
+                    amount: amt,
+                });
+            }
+        }
+    }
+
     None
 }

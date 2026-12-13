@@ -62,6 +62,13 @@ pub fn clear_procedural_terrain_near(app: &mut App, center: Vec2, radius: f32) {
             .filter(|(_, tf)| tf.translation.truncate().distance(center) < radius)
             .map(|(e, _)| e),
     );
+    to_despawn.extend(
+        app.world_mut()
+            .query_filtered::<(Entity, &Transform), With<OilWell>>()
+            .iter(app.world())
+            .filter(|(_, tf)| tf.translation.truncate().distance(center) < radius)
+            .map(|(e, _)| e),
+    );
     for e in to_despawn {
         app.world_mut().entity_mut(e).despawn();
     }

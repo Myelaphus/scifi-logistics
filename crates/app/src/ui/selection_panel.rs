@@ -191,6 +191,7 @@ type PanelDroneQuery<'w, 's> = Query<
         Option<&'static MinerAssignment>,
         Option<&'static RecyclingAssignment>,
         Option<&'static WorkerFocus>,
+        Option<&'static FluidStorage>,
     ),
     Without<HubState>,
 >;
@@ -205,6 +206,12 @@ type PanelBuildingInfraQuery<'w, 's> = Query<
         Option<&'static PowerPlantState>,
         Option<&'static PowerPoleNode>,
         Option<&'static RecyclingPlantState>,
+        (
+            Option<&'static PumpjackState>,
+            Option<&'static FluidStorage>,
+            Option<&'static OilRefineryState>,
+            Option<&'static ChemicalPlantState>,
+        ),
     ),
     With<Building>,
 >;
@@ -215,7 +222,9 @@ pub(crate) struct PanelWorldNodes<'w, 's> {
     scraps_q: Query<'w, 's, (&'static Transform, &'static ScrapHeap)>,
     forests_q: Query<'w, 's, (&'static Transform, &'static ForestTile)>,
     waters_q: Query<'w, 's, (&'static Transform, &'static WaterTile)>,
+    oil_wells_q: Query<'w, 's, (&'static Transform, &'static OilWell)>,
     water_bodies: Res<'w, WaterBodies>,
+    oil_reservoirs: Res<'w, OilReservoirs>,
     pipe_net: Res<'w, PipeNetworkState>,
     bldg_infra_q: PanelBuildingInfraQuery<'w, 's>,
     piles_q: Query<'w, 's, &'static ResourcePile>,
@@ -269,6 +278,12 @@ pub(crate) fn sync_selection_panel(
                     .iter()
                     .filter(|(_, f)| f.remaining > 0.05)
                     .map(|(tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
+            )
+            .chain(
+                nodes
+                    .oil_wells_q
+                    .iter()
+                    .map(|(tf, _)| (tf.translation.truncate(), cfg.map.oil_well_radius)),
             );
         let water_half = Vec2::splat(cfg.map.build_grid_size * 0.5);
         let box_obstacles = bldg_q
@@ -313,7 +328,7 @@ pub(crate) fn sync_selection_panel(
             {
                 let mut s = 1000 + b.kind as u64;
                 if let Some(lt) = line_tile {
-                    let has_drone = drone_q.iter().any(|(df, _, _, _, _, _, _, a, _, _, _)| {
+                    let has_drone = drone_q.iter().any(|(df, _, _, _, _, _, _, a, ..)| {
                         *df == Faction::Blue && a.is_some_and(|asgn| asgn.line_id == lt.line_id)
                     });
                     s = s.wrapping_mul(31) ^ (lt.line_id << 1) ^ (has_drone as u64);
@@ -324,8 +339,27 @@ pub(crate) fn sync_selection_panel(
                         Some(FactoryRecipe::Drone(dk)) => 100 + dk as u64,
                         Some(FactoryRecipe::Ammo(rk)) => 200 + rk as u64,
                         Some(FactoryRecipe::ArmorPlate) => 300,
+                        Some(FactoryRecipe::BatteryPack) => 400,
                     };
                     s = s.wrapping_mul(31) ^ recipe_code;
+                }
+                if let Ok((_, _, _, _, _, _, (_, tank_opt, _, chem_opt))) =
+                    nodes.bldg_infra_q.get(e)
+                {
+                    if let Some(chem) = chem_opt {
+                        let ccode: u64 = match chem.selected {
+                            None => 0,
+                            Some(ChemicalRecipe::SulfuricAcid) => 1,
+                        };
+                        s = s.wrapping_mul(31) ^ (ccode << 8);
+                    }
+                    if b.kind == BuildingKind::StorageTank
+                        && let Some(tank) = tank_opt
+                    {
+                        let fcode: u64 = tank.filter.map(|fk| fk as u64 + 1).unwrap_or(0);
+                        let non_empty = (!tank.is_empty()) as u64;
+                        s = s.wrapping_mul(31) ^ (fcode << 12) ^ (non_empty << 16);
+                    }
                 }
                 if let Some(p) = park {
                     let mask = DroneKind::WORKER_TYPES
@@ -365,9 +399,17 @@ pub(crate) fn sync_selection_panel(
                 miner_assign,
                 recycling_assign,
                 wfocus,
+                fluid_opt,
             )) = drone_q.get(e)
             {
                 let mut s = 3000 + d.kind as u64;
+                if d.kind == DroneKind::Tanker
+                    && let Some(fs) = fluid_opt
+                {
+                    let fcode = fs.filter.map(|fk| fk as u64 + 1).unwrap_or(0);
+                    let non_empty = (!fs.is_empty()) as u64;
+                    s = s.wrapping_mul(31) ^ (fcode << 20) ^ (non_empty << 23);
+                }
                 if d.kind == DroneKind::Transport {
                     s = s.wrapping_mul(31)
                         ^ whitelist_ui_signature(inv, &ResourceKind::ACTIVE_CARGO_TYPES);
@@ -416,6 +458,8 @@ pub(crate) fn sync_selection_panel(
                 4200
             } else if nodes.waters_q.get(e).is_ok() {
                 4300
+            } else if nodes.oil_wells_q.get(e).is_ok() {
+                4400
             } else if nodes.piles_q.get(e).is_ok() {
                 4500
             } else {
@@ -683,6 +727,10 @@ pub(crate) fn sync_selection_panel(
                             1.0
                         } else {
                             0.0
+                        }) + (if cfg.buildings.recycling_plant.lead_chance > 0.0 {
+                            1.0
+                        } else {
+                            0.0
                         })),
                 ),
                 BuildingKind::Factory => match fac.and_then(|f| f.active) {
@@ -690,8 +738,12 @@ pub(crate) fn sync_selection_panel(
                     Some(FactoryRecipe::ArmorPlate) => {
                         Some(cfg.buildings.factory.armor_plate_per_batch)
                     }
+                    Some(FactoryRecipe::BatteryPack) => {
+                        Some(cfg.buildings.factory.battery_pack_per_batch)
+                    }
                     _ => None,
                 },
+                BuildingKind::OilRefinery => Some(cfg.buildings.oil_refinery.sulfur_per_batch),
                 _ => None,
             };
             if let Some(bo) = batch_out
@@ -736,8 +788,15 @@ pub(crate) fn sync_selection_panel(
                 append_whitelist_status(&mut lines, inv, "All ammo accepted", "accepting nothing");
             }
         }
-        if let Ok((_, pump_opt, pipe_opt, plant_opt, pole_opt, rp_opt)) =
-            nodes.bldg_infra_q.get(entity)
+        if let Ok((
+            _,
+            pump_opt,
+            pipe_opt,
+            plant_opt,
+            pole_opt,
+            rp_opt,
+            (pumpjack_opt, tank_opt, refinery_opt, chem_opt),
+        )) = nodes.bldg_infra_q.get(entity)
         {
             if let Some(rp) = rp_opt {
                 let max_w = cfg
@@ -784,13 +843,129 @@ pub(crate) fn sync_selection_panel(
                     wp.body_id, status_lbl
                 ));
             }
-            if let Some(pt) = pipe_opt {
-                let wet = nodes.pipe_net.pressurized_cells.contains(&pt.cell);
-                lines.push_str(if wet {
-                    "\nFlow: Pressurized (Water flowing)"
+            if let Some(pj) = pumpjack_opt {
+                let res_lbl = if let Some(res) = nodes.oil_reservoirs.get(pj.reservoir_id) {
+                    format!(
+                        "Reservoir #{}: {:.0}/{:.0} ({:.0}%)",
+                        pj.reservoir_id,
+                        res.remaining,
+                        res.max_oil,
+                        res.fill_fraction() * 100.0
+                    )
                 } else {
-                    "\nFlow: Dry (connect to an active Water Pump)"
-                });
+                    format!("Reservoir #{}", pj.reservoir_id)
+                };
+                let status_lbl = if pj.has_oil {
+                    format!(
+                        "Active ({:.1}/s, max {:.0}/s)",
+                        pj.last_pumped_rate, cfg.buildings.pumpjack.pump_rate
+                    )
+                } else {
+                    "DEPLETED (reservoir dry)".to_string()
+                };
+                lines.push_str(&format!("\n{}\nPump: {}", res_lbl, status_lbl));
+            }
+            if bldg.kind == BuildingKind::StorageTank
+                && let Some(tank) = tank_opt
+            {
+                let contents = match tank.fluid {
+                    Some(fk) if !tank.is_empty() => {
+                        format!("{}: {:.0}/{:.0}", fk.label(), tank.amount, tank.capacity)
+                    }
+                    _ => format!("Empty (0/{:.0})", tank.capacity),
+                };
+                let filter_lbl = tank
+                    .filter
+                    .map(|fk| fk.label())
+                    .unwrap_or("Any (single fluid at a time)");
+                lines.push_str(&format!("\nTank: {}\nFilter: {}", contents, filter_lbl));
+            }
+            if let Some(ref_st) = refinery_opt {
+                let pct = (ref_st.progress / cfg.buildings.oil_refinery.production_time.max(0.1)
+                    * 100.0)
+                    .min(100.0);
+                let crude_lbl = if ref_st.crude_pipe_connected {
+                    "Pipe"
+                } else {
+                    "Tanker / No Pipe"
+                };
+                let diesel_lbl = if ref_st.diesel_pipe_connected {
+                    "Connected"
+                } else {
+                    "NO DIESEL PIPE"
+                };
+                lines.push_str(&format!(
+                    "\nCrude Oil In: {:.0}/{:.0} ({})\nDiesel Out: {:.0}/{:.0} ({})\nRefining: {:.0}% | Solid Output: Sulfur",
+                    ref_st.crude_in,
+                    ref_st.crude_cap,
+                    crude_lbl,
+                    ref_st.diesel_out,
+                    ref_st.diesel_cap,
+                    diesel_lbl,
+                    pct
+                ));
+            }
+            if let Some(chem) = chem_opt {
+                let rec_lbl = chem.selected.map(|r| r.label()).unwrap_or("Idle");
+                let pct = (chem.progress / cfg.buildings.chemical_plant.production_time.max(0.1)
+                    * 100.0)
+                    .min(100.0);
+                let water_lbl = if chem.water_connected {
+                    "Connected"
+                } else {
+                    "NO WATER PIPE"
+                };
+                let out_lbl = if chem.output_pipe_connected {
+                    "Connected"
+                } else {
+                    "NO ACID PIPE/TANK"
+                };
+                lines.push_str(&format!(
+                    "\nRecipe: {} ({:.0}%)\nWater In: {:.0}/{:.0} ({})\nAcid Out: {:.0}/{:.0} ({})",
+                    rec_lbl,
+                    pct,
+                    chem.fluid_in,
+                    chem.fluid_in_cap,
+                    water_lbl,
+                    chem.fluid_out,
+                    chem.fluid_out_cap,
+                    out_lbl
+                ));
+            }
+            if bldg.kind == BuildingKind::Factory
+                && let Some(tank) = tank_opt
+                && (fac.and_then(|f| f.effective_recipe()) == Some(FactoryRecipe::BatteryPack)
+                    || !tank.is_empty())
+            {
+                lines.push_str(&format!(
+                    "\nInternal Fluid (Sulfuric Acid): {:.0}/{:.0}",
+                    tank.amount_of(FluidKind::SulfuricAcid),
+                    tank.capacity
+                ));
+            }
+            if let Some(pt) = pipe_opt {
+                if nodes.pipe_net.conflicted_cells.contains(&pt.cell) {
+                    lines.push_str(
+                        "\nFlow: CONFLICT (separate pipe networks required per fluid type!)",
+                    );
+                } else {
+                    let wet = nodes.pipe_net.pressurized_cells.contains(&pt.cell);
+                    let fk = nodes.pipe_net.cell_fluids.get(&pt.cell).copied();
+                    match (fk, wet) {
+                        (Some(f), true) => {
+                            lines.push_str(&format!("\nFlow: Pressurized ({} flowing)", f.label()));
+                        }
+                        (Some(f), false) => {
+                            lines.push_str(&format!("\nFluid: {} (not pressurized)", f.label()));
+                        }
+                        (None, true) => {
+                            lines.push_str("\nFlow: Pressurized (Water flowing)");
+                        }
+                        (None, false) => {
+                            lines.push_str("\nFlow: Empty (single fluid per pipe network)");
+                        }
+                    }
+                }
             }
             if let Some(pn) = pole_opt {
                 let status_lbl = if pn.energized {
@@ -822,6 +997,7 @@ pub(crate) fn sync_selection_panel(
                     FactoryRecipe::Drone(dk) => dk.stats(&cfg).build_time.max(0.1),
                     FactoryRecipe::Ammo(_) => cfg.buildings.factory.production_time.max(0.1),
                     FactoryRecipe::ArmorPlate => cfg.buildings.factory.armor_plate_time.max(0.1),
+                    FactoryRecipe::BatteryPack => cfg.buildings.factory.battery_pack_time.max(0.1),
                 };
                 lines.push_str(&format!(
                     "\n[{}] {}: {:.0}%",
@@ -829,6 +1005,22 @@ pub(crate) fn sync_selection_panel(
                     act.label(),
                     (f.progress / total_t * 100.0).min(100.0)
                 ));
+                if act == FactoryRecipe::BatteryPack {
+                    let acid_have = nodes
+                        .bldg_infra_q
+                        .get(entity)
+                        .ok()
+                        .and_then(|e| e.6.1)
+                        .map(|t| t.amount_of(FluidKind::SulfuricAcid))
+                        .unwrap_or(0.0);
+                    lines.push_str(&format!(
+                        "\nRequires: {:.0} Lead (have {:.0}) + {:.0} Sulfuric Acid (have {:.0}, via Tanker)",
+                        act.lead_input_needed(&cfg),
+                        inv.amount(ResourceKind::Lead),
+                        act.sulfuric_acid_input_needed(&cfg),
+                        acid_have
+                    ));
+                }
                 let plate_req = act.armor_plate_input_needed(&cfg);
                 let bat_req = act.battery_pack_input_needed(&cfg);
                 if plate_req > 0.0 || bat_req > 0.0 {
@@ -880,7 +1072,7 @@ pub(crate) fn sync_selection_panel(
             ));
         }
         let assigned_line_drone = line_tile.is_some_and(|lt| {
-            drone_q.iter().any(|(df, _, _, _, _, _, _, a, _, _, _)| {
+            drone_q.iter().any(|(df, _, _, _, _, _, _, a, ..)| {
                 *df == Faction::Blue && a.is_some_and(|asgn| asgn.line_id == lt.line_id)
             })
         });
@@ -1029,12 +1221,61 @@ pub(crate) fn sync_selection_panel(
                         UiAction::SetFactoryRecipe(Some(FactoryRecipe::ArmorPlate)),
                         f.selected == Some(FactoryRecipe::ArmorPlate),
                     );
+                    // Section 4: Components
+                    spawn_section_hdr(a, "Components:", Color::srgb(0.55, 0.96, 0.65));
+                    spawn_styled_button(
+                        a,
+                        "Battery Pack (Lead+Acid)",
+                        UiAction::SetFactoryRecipe(Some(FactoryRecipe::BatteryPack)),
+                        f.selected == Some(FactoryRecipe::BatteryPack),
+                    );
                     spawn_styled_button(
                         a,
                         "Idle",
                         UiAction::SetFactoryRecipe(None),
                         f.selected.is_none(),
                     );
+                }
+                if let Ok((_, _, _, _, _, _, (_, tank_opt, _, chem_opt))) =
+                    nodes.bldg_infra_q.get(entity)
+                {
+                    if let Some(chem) = chem_opt {
+                        for &rec in &ChemicalRecipe::ALL {
+                            spawn_styled_button(
+                                a,
+                                rec.label(),
+                                UiAction::SetChemicalRecipe(Some(rec)),
+                                chem.selected == Some(rec),
+                            );
+                        }
+                        spawn_styled_button(
+                            a,
+                            "Idle",
+                            UiAction::SetChemicalRecipe(None),
+                            chem.selected.is_none(),
+                        );
+                    }
+                    if bldg.kind == BuildingKind::StorageTank
+                        && let Some(tank) = tank_opt
+                    {
+                        spawn_styled_button(
+                            a,
+                            "Any Fluid",
+                            UiAction::SetFluidFilter(None),
+                            tank.filter.is_none(),
+                        );
+                        for &fk in &FluidKind::ALL {
+                            spawn_styled_button(
+                                a,
+                                fk.label(),
+                                UiAction::SetFluidFilter(Some(fk)),
+                                tank.filter == Some(fk),
+                            );
+                        }
+                        if !tank.is_empty() {
+                            spawn_styled_button(a, "Flush Tank", UiAction::FlushFluidTank, false);
+                        }
+                    }
                 }
                 if let Some(pp) = prod_paused {
                     let lbl = if pp.0 {
@@ -1312,6 +1553,24 @@ pub(crate) fn sync_selection_panel(
         return;
     }
 
+    // Oil Well (shared underground reservoir)
+    if let Ok((_, well)) = nodes.oil_wells_q.get(entity) {
+        header.0 = format!("Oil Well (Reservoir #{})", well.reservoir_id);
+        let mut lines = String::new();
+        if let Some(res) = nodes.oil_reservoirs.get(well.reservoir_id) {
+            let rem = sanitize_non_neg(res.remaining);
+            let pct = res.fill_fraction() * 100.0;
+            lines.push_str(&format!(
+                "Shared Reservoir: {:.0}/{:.0} Crude Oil ({:.0}%)\nCluster Wells: {} (all draw from this reservoir)\nBuild a Pumpjack [J] on this well to extract Crude Oil.",
+                rem, res.max_oil, pct, res.well_count
+            ));
+        } else {
+            lines.push_str("Shared Reservoir: Depleted");
+        }
+        body.0 = lines;
+        return;
+    }
+
     // Loose Jettisoned Resource Pile
     if let Ok(pile) = nodes.piles_q.get(entity) {
         header.0 = "Resource Pile".into();
@@ -1336,6 +1595,7 @@ pub(crate) fn sync_selection_panel(
         miner_assign,
         recycling_assign,
         wfocus,
+        fluid_opt,
     )) = drone_q.get(entity)
     {
         header.0 = drone.kind.label().to_string();
@@ -1401,6 +1661,24 @@ pub(crate) fn sync_selection_panel(
                     }
                 }
             }
+        }
+        if drone.kind == DroneKind::Tanker
+            && let Some(fs) = fluid_opt
+        {
+            let contents = match fs.fluid {
+                Some(fk) if !fs.is_empty() => {
+                    format!("{}: {:.0}/{:.0}", fk.label(), fs.amount, fs.capacity)
+                }
+                _ => format!("Empty (0/{:.0})", fs.capacity),
+            };
+            let filter_lbl = fs
+                .filter
+                .map(|fk| fk.label())
+                .unwrap_or("Any (Crude Oil / Diesel / Sulfuric Acid)");
+            lines.push_str(&format!(
+                "\nFluid Tank: {}\nFilter: {}",
+                contents, filter_lbl
+            ));
         }
         if drone.kind == DroneKind::Worker
             && let Some(wf) = wfocus
@@ -1545,6 +1823,27 @@ pub(crate) fn sync_selection_panel(
                             UiAction::ClearRecyclingAssignment,
                             false,
                         );
+                    }
+                }
+                if drone.kind == DroneKind::Tanker
+                    && let Some(fs) = fluid_opt
+                {
+                    spawn_styled_button(
+                        a,
+                        "Any Fluid",
+                        UiAction::SetFluidFilter(None),
+                        fs.filter.is_none(),
+                    );
+                    for &fk in &FluidKind::TANKER_FLUIDS {
+                        spawn_styled_button(
+                            a,
+                            fk.label(),
+                            UiAction::SetFluidFilter(Some(fk)),
+                            fs.filter == Some(fk),
+                        );
+                    }
+                    if !fs.is_empty() {
+                        spawn_styled_button(a, "Flush Tank", UiAction::FlushFluidTank, false);
                     }
                 }
                 if drone.kind == DroneKind::Supply {

@@ -75,6 +75,11 @@ pub struct MapConfig {
     pub water_tiles_min: usize,
     pub water_tiles_max: usize,
     pub water_per_tile: f32,
+    pub oil_patches: usize,
+    pub oil_wells_per_patch_min: usize,
+    pub oil_wells_per_patch_max: usize,
+    pub oil_per_well: f32,
+    pub oil_well_radius: f32,
     pub build_grid_size: f32,
 }
 
@@ -183,6 +188,8 @@ pub struct BuildingStats {
     #[serde(default)]
     pub copper_wire_chance: f32,
     #[serde(default)]
+    pub lead_chance: f32,
+    #[serde(default)]
     pub max_workers: usize,
     #[serde(default)]
     pub worker_sort_mult: f32,
@@ -200,6 +207,26 @@ pub struct BuildingStats {
     pub armor_plate_metal_per_batch: f32,
     #[serde(default)]
     pub armor_plate_per_batch: f32,
+    #[serde(default)]
+    pub fluid_capacity: f32,
+    #[serde(default)]
+    pub battery_pack_time: f32,
+    #[serde(default)]
+    pub battery_pack_lead_per_batch: f32,
+    #[serde(default)]
+    pub battery_pack_acid_per_batch: f32,
+    #[serde(default)]
+    pub battery_pack_per_batch: f32,
+    #[serde(default)]
+    pub crude_per_batch: f32,
+    #[serde(default)]
+    pub diesel_per_batch: f32,
+    #[serde(default)]
+    pub sulfur_per_batch: f32,
+    #[serde(default)]
+    pub water_per_batch: f32,
+    #[serde(default)]
+    pub sulfuric_acid_per_batch: f32,
     #[serde(default)]
     pub switch_downtime: f32,
     #[serde(default)]
@@ -251,6 +278,10 @@ pub struct BuildingsConfig {
     pub parking_station: BuildingStats,
     pub trench: BuildingStats,
     pub transport_line: BuildingStats,
+    pub pumpjack: BuildingStats,
+    pub storage_tank: BuildingStats,
+    pub oil_refinery: BuildingStats,
+    pub chemical_plant: BuildingStats,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -268,6 +299,8 @@ pub struct DroneStats {
     pub battery_pack_cost: f32,
     pub build_time: f32,
     pub storage_capacity: f32,
+    #[serde(default)]
+    pub fluid_capacity: f32,
     #[serde(default)]
     pub battery_pack_capacity: f32,
     #[serde(default)]
@@ -321,6 +354,7 @@ pub struct DronesConfig {
     pub repair: DroneStats,
     pub supply: DroneStats,
     pub hauler: DroneStats,
+    pub tanker: DroneStats,
     pub light_combat: DroneStats,
     pub heavy_combat: DroneStats,
     pub artillery: DroneStats,
@@ -530,6 +564,58 @@ mod tests {
         assert!(
             cfg.buildings.recycling_plant.light_ammo_chance > 0.0,
             "Recycling Plant must have a positive chance to recover Light Ammo"
+        );
+        assert!(
+            cfg.buildings.recycling_plant.lead_chance > 0.0
+                && cfg.buildings.recycling_plant.lead_chance <= 0.25,
+            "Recycling Plant must have a low positive chance to recover Lead"
+        );
+        assert!(!BuildingKind::StorageTank.requires_power());
+        assert!(BuildingKind::Pumpjack.requires_power());
+        assert!(BuildingKind::OilRefinery.requires_power());
+        assert!(BuildingKind::ChemicalPlant.requires_power());
+        assert!(
+            cfg.map.oil_patches > 0
+                && cfg.map.oil_wells_per_patch_min >= 2
+                && cfg.map.oil_wells_per_patch_max >= cfg.map.oil_wells_per_patch_min
+                && cfg.map.oil_per_well > 0.0
+                && cfg.map.oil_well_radius <= cfg.map.build_grid_size * 0.5,
+            "Oil well patches must be configured with positive clusters and valid tile radius"
+        );
+        assert!(
+            cfg.buildings.pumpjack.grid_w == 1
+                && cfg.buildings.pumpjack.grid_h == 1
+                && cfg.buildings.pumpjack.pump_rate > 0.0,
+            "Pumpjack must be 1x1 and extract Crude Oil"
+        );
+        assert!(
+            cfg.buildings.storage_tank.fluid_capacity >= 400.0,
+            "Storage Tank must hold large volumes of fluid"
+        );
+        assert!(
+            cfg.buildings.oil_refinery.crude_per_batch > 0.0
+                && cfg.buildings.oil_refinery.diesel_per_batch > 0.0
+                && cfg.buildings.oil_refinery.sulfur_per_batch > 0.0,
+            "Oil Refinery must consume Crude Oil and output Diesel + Sulfur"
+        );
+        assert!(
+            cfg.buildings.chemical_plant.water_per_batch > 0.0
+                && cfg.buildings.chemical_plant.sulfur_per_batch > 0.0
+                && cfg.buildings.chemical_plant.sulfuric_acid_per_batch > 0.0,
+            "Chemical Plant must consume Water + Sulfur and output Sulfuric Acid"
+        );
+        assert!(
+            cfg.buildings.factory.fluid_capacity > 0.0
+                && cfg.buildings.factory.battery_pack_lead_per_batch > 0.0
+                && cfg.buildings.factory.battery_pack_acid_per_batch > 0.0
+                && cfg.buildings.factory.battery_pack_per_batch > 0.0,
+            "Factory must have internal fluid storage and Battery Pack recipe inputs"
+        );
+        assert!(
+            DroneKind::FACTORY_SUPPORT_DRONES.contains(&DroneKind::Tanker)
+                && cfg.drones.tanker.fluid_capacity > 0.0
+                && !DroneKind::Tanker.uses_battery_packs(),
+            "Tanker Drone must be classified as a Support Drone with positive fluid capacity"
         );
         assert!(
             cfg.buildings.transport_line.power_draw == 0.0

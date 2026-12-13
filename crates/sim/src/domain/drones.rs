@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 
 use crate::config::{DroneStats, GameConfig, WeaponStats};
 use crate::domain::faction::{Faction, SizeClass};
+use crate::domain::fluids::FluidKind;
 use crate::domain::resources::ResourceKind;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -17,6 +18,7 @@ pub enum DroneKind {
     Repair,
     Supply,
     Hauler,
+    Tanker,
     LightCombat,
     HeavyCombat,
     Artillery,
@@ -33,11 +35,12 @@ impl DroneKind {
         DroneKind::Transport,
     ];
 
-    pub const FACTORY_SUPPORT_DRONES: [DroneKind; 4] = [
+    pub const FACTORY_SUPPORT_DRONES: [DroneKind; 5] = [
         DroneKind::Recharge,
         DroneKind::Repair,
         DroneKind::Supply,
         DroneKind::Hauler,
+        DroneKind::Tanker,
     ];
 
     pub const FACTORY_COMBAT_DRONES: [DroneKind; 3] = [
@@ -46,7 +49,7 @@ impl DroneKind {
         DroneKind::Artillery,
     ];
 
-    pub const FACTORY_BUILDABLE: [DroneKind; 12] = [
+    pub const FACTORY_BUILDABLE: [DroneKind; 13] = [
         DroneKind::Worker,
         DroneKind::Constructor,
         DroneKind::Harvester,
@@ -56,12 +59,13 @@ impl DroneKind {
         DroneKind::Repair,
         DroneKind::Supply,
         DroneKind::Hauler,
+        DroneKind::Tanker,
         DroneKind::LightCombat,
         DroneKind::HeavyCombat,
         DroneKind::Artillery,
     ];
 
-    pub const WORKER_TYPES: [DroneKind; 9] = [
+    pub const WORKER_TYPES: [DroneKind; 10] = [
         DroneKind::Worker,
         DroneKind::Constructor,
         DroneKind::Harvester,
@@ -71,6 +75,7 @@ impl DroneKind {
         DroneKind::Repair,
         DroneKind::Supply,
         DroneKind::Hauler,
+        DroneKind::Tanker,
     ];
 
     pub fn label(self) -> &'static str {
@@ -85,6 +90,7 @@ impl DroneKind {
             DroneKind::Repair => "Repair Drone",
             DroneKind::Supply => "Supply Drone",
             DroneKind::Hauler => "Hauler",
+            DroneKind::Tanker => "Tanker Drone",
             DroneKind::LightCombat => "Light Combat",
             DroneKind::HeavyCombat => "Heavy Combat",
             DroneKind::Artillery => "Artillery",
@@ -100,9 +106,11 @@ impl DroneKind {
             | DroneKind::Transport
             | DroneKind::LightCombat => SizeClass::Small,
             DroneKind::HeavyCombat | DroneKind::Artillery => SizeClass::Medium,
-            DroneKind::Recharge | DroneKind::Repair | DroneKind::Supply | DroneKind::Hauler => {
-                SizeClass::Large
-            }
+            DroneKind::Recharge
+            | DroneKind::Repair
+            | DroneKind::Supply
+            | DroneKind::Hauler
+            | DroneKind::Tanker => SizeClass::Large,
             DroneKind::Hub => SizeClass::VeryLarge,
         }
     }
@@ -137,6 +145,7 @@ impl DroneKind {
             | DroneKind::Repair
             | DroneKind::Supply
             | DroneKind::Hauler
+            | DroneKind::Tanker
             | DroneKind::LightCombat
             | DroneKind::HeavyCombat
             | DroneKind::Artillery => true,
@@ -184,6 +193,7 @@ impl DroneKind {
             DroneKind::Repair => &cfg.drones.repair,
             DroneKind::Supply => &cfg.drones.supply,
             DroneKind::Hauler => &cfg.drones.hauler,
+            DroneKind::Tanker => &cfg.drones.tanker,
             DroneKind::LightCombat => &cfg.drones.light_combat,
             DroneKind::HeavyCombat => &cfg.drones.heavy_combat,
             DroneKind::Artillery => &cfg.drones.artillery,
@@ -383,6 +393,17 @@ pub enum WorkerBehavior {
     DeliveringDisabledUnit {
         unit: Entity,
         station: Entity,
+    },
+    // Tanker drone
+    TankerPickup {
+        source: Entity,
+        dest: Entity,
+        fluid: FluidKind,
+        amount: f32,
+    },
+    TankerDeliver {
+        dest: Entity,
+        fluid: FluidKind,
     },
 }
 

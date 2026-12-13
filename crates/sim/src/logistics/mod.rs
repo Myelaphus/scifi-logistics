@@ -16,7 +16,7 @@ use crate::fog::FogOfWar;
 use crate::logistics::dispatch::{
     pick_battery_source, pick_constructor_job, pick_harvester_job, pick_hauler_job, pick_miner_job,
     pick_preferred_charger, pick_recharge_job, pick_repair_job, pick_self_removal_delivery,
-    pick_supply_job, pick_worker_job,
+    pick_supply_job, pick_tanker_job, pick_worker_job,
 };
 use crate::logistics::exec::{
     BuildingQuery, CombatQuery, ForestQuery, HubQuery, OreQuery, PileQuery, ScrapQuery, SiteQuery,
@@ -176,7 +176,7 @@ fn run_worker_logistics(
         mut moved,
         mut nav_path,
         carried,
-        (transport_assign, miner_assign, recycling_assign, worker_focus),
+        (transport_assign, miner_assign, recycling_assign, worker_focus, mut fluid_inv),
         has_rail_snapped,
     ) in workers_q.iter_mut()
     {
@@ -510,6 +510,7 @@ fn run_worker_logistics(
                     stats.move_power_drain,
                     &power,
                     &inv,
+                    fluid_inv.as_deref(),
                     miner_assign.copied(),
                     recycling_assign.copied(),
                     worker_focus.copied().unwrap_or_default(),
@@ -526,7 +527,7 @@ fn run_worker_logistics(
                         worker: w_entity,
                     });
                 }
-                snap.record_new_booking(&job, &inv);
+                snap.record_new_booking(&job, &inv, fluid_inv.as_deref());
                 task.state = job;
             } else if active_line_id.is_some() {
                 // Stay snapped on the Transport Line when idle (never wander off to park)
@@ -578,6 +579,7 @@ fn run_worker_logistics(
             &health,
             &mut power,
             &mut inv,
+            fluid_inv.as_deref_mut(),
             &mut task,
             &mut moved,
             &mut nav_path,
@@ -624,8 +626,22 @@ fn capture_world_snapshot(
 ) -> WorldSnapshot {
     let mut bldgs: Vec<BuildingSnap> = Vec::new();
     let mut raw_line_tiles: Vec<(Faction, u64, usize, Vec2, f32)> = Vec::new();
-    for (e, f, b, tf, br, h, ps, inv, demo, park, paused, factory_state, line_tile) in
-        bldgs_q.iter_mut()
+    for (
+        e,
+        f,
+        b,
+        tf,
+        br,
+        h,
+        ps,
+        inv,
+        demo,
+        park,
+        paused,
+        factory_state,
+        line_tile,
+        (fluid_storage, tank_state, refinery_state, chemical_state),
+    ) in bldgs_q.iter_mut()
     {
         if h.is_destroyed() {
             continue;
@@ -660,6 +676,10 @@ fn capture_world_snapshot(
             demo.as_deref(),
             paused.is_some_and(|p| p.0),
             factory_state,
+            chemical_state,
+            fluid_storage.as_deref(),
+            tank_state,
+            refinery_state.as_deref(),
             parking_free,
             parking_allowed,
             cfg,
@@ -829,7 +849,7 @@ fn capture_world_snapshot(
         }
     }
     let mut active_assigned_lines: HashSet<(Faction, u64)> = HashSet::new();
-    for (e, f, d, tf, h, p, winv, _, moved, _, carried, (t_asgn, _, _, _), has_rail) in
+    for (e, f, d, tf, h, p, winv, _, moved, _, carried, (t_asgn, _, _, _, _), has_rail) in
         workers_q.iter()
     {
         if !h.is_destroyed() {
@@ -870,7 +890,10 @@ fn capture_world_snapshot(
     let mut claims = ClaimSets::default();
     let mut in_flight_to_dest: HashMap<(Entity, ResourceKind), f32> = HashMap::new();
     let mut in_flight_from_src: HashMap<(Entity, ResourceKind), f32> = HashMap::new();
-    for (we, f, _, _, wh, wp, winv, wt, _, _, carried, _, _) in workers_q.iter() {
+    let mut in_flight_fluid_to_dest: HashMap<(Entity, FluidKind), f32> = HashMap::new();
+    let mut in_flight_fluid_from_src: HashMap<(Entity, FluidKind), f32> = HashMap::new();
+    for (we, f, _, _, wh, wp, winv, wt, _, _, carried, (_, _, _, _, wfluid), _) in workers_q.iter()
+    {
         match wt.state {
             WorkerBehavior::SortingScrap { plant, slot } => {
                 if carried.is_none()
@@ -1005,6 +1028,24 @@ fn capture_world_snapshot(
             WorkerBehavior::TransportDeliver { dest, resource } => {
                 *in_flight_to_dest.entry((dest, resource)).or_insert(0.0) += winv.amount(resource);
             }
+            WorkerBehavior::TankerPickup {
+                source,
+                dest,
+                fluid,
+                amount,
+            } => {
+                let already = wfluid.map(|fl| fl.amount_of(fluid)).unwrap_or(0.0);
+                *in_flight_fluid_to_dest.entry((dest, fluid)).or_insert(0.0) += amount + already;
+                *in_flight_fluid_from_src
+                    .entry((source, fluid))
+                    .or_insert(0.0) += amount;
+            }
+            WorkerBehavior::TankerDeliver { dest, fluid } => {
+                let carried_fl = wfluid.map(|fl| fl.amount_of(fluid)).unwrap_or(0.0);
+                if carried_fl > 0.01 {
+                    *in_flight_fluid_to_dest.entry((dest, fluid)).or_insert(0.0) += carried_fl;
+                }
+            }
             _ => {}
         }
     }
@@ -1016,6 +1057,8 @@ fn capture_world_snapshot(
         &mut piles,
         &in_flight_to_dest,
         &in_flight_from_src,
+        &in_flight_fluid_to_dest,
+        &in_flight_fluid_from_src,
     );
 
     let lines = build_transport_line_snaps(&raw_line_tiles, &bldgs, &hubs, &sites, cfg);
@@ -1043,13 +1086,15 @@ fn capture_world_snapshot(
     // on its own line, let it handle delivery itself instead of summoning a Worker.
     let transport_lines_by_drone: HashMap<Entity, (Faction, u64)> = workers_q
         .iter()
-        .filter_map(|(e, f, d, _, _, _, _, _, _, _, _, (t_asgn, _, _, _), _)| {
-            if d.kind == DroneKind::Transport {
-                t_asgn.map(|a| (e, (*f, a.line_id)))
-            } else {
-                None
-            }
-        })
+        .filter_map(
+            |(e, f, d, _, _, _, _, _, _, _, _, (t_asgn, _, _, _, _), _)| {
+                if d.kind == DroneKind::Transport {
+                    t_asgn.map(|a| (e, (*f, a.line_id)))
+                } else {
+                    None
+                }
+            },
+        )
         .collect();
     for u in &mut units {
         if u.kind != DroneKind::Transport || u.marked_removal_cargo.is_empty() {
@@ -1103,6 +1148,7 @@ fn dispatch_job_for_worker(
     move_power_drain: f32,
     power: &Power,
     inv: &Inventory,
+    fluid_inv: Option<&FluidStorage>,
     miner_assign: Option<MinerAssignment>,
     recycling_assign: Option<RecyclingAssignment>,
     worker_focus: WorkerFocus,
@@ -1348,6 +1394,9 @@ fn dispatch_job_for_worker(
             &snap.units,
             &mut snap.claims.haul,
         ),
+        DroneKind::Tanker => {
+            fluid_inv.and_then(|finv| pick_tanker_job(faction, pos, finv, &snap.bldgs))
+        }
         DroneKind::Hub | DroneKind::LightCombat | DroneKind::HeavyCombat | DroneKind::Artillery => {
             None
         }

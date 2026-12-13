@@ -3,6 +3,7 @@ use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 use sim::config::GameConfig;
+use sim::fluids::resolve_pumpjack_placement;
 use sim::fog::FogOfWar;
 use sim::map::{
     build_grid_to_world, build_transport_line_cells, compute_best_transport_line_segment,
@@ -13,7 +14,7 @@ use sim::territory::TerritoryState;
 use sim::types::*;
 use sim::water::{footprint_grid_cells, resolve_water_pump_placement};
 
-use crate::visuals::FactionColors;
+use crate::visuals::{FactionColors, fluid_color};
 use crate::{PlayerControl, TransportLineEndpoints, TransportLineExtendEnd};
 
 pub struct RenderOverlayPlugin;
@@ -77,6 +78,7 @@ type RenderDroneQuery<'w, 's> = Query<
         Option<&'static TransportAssignment>,
         Option<&'static MinerAssignment>,
         Option<&'static RecyclingAssignment>,
+        Option<&'static FluidStorage>,
     ),
 >;
 
@@ -90,6 +92,12 @@ type RenderBuildingExtrasQuery<'w, 's> = Query<
         Option<&'static PowerPlantState>,
         Option<&'static PowerPoleNode>,
         Option<&'static RecyclingPlantState>,
+        (
+            Option<&'static PumpjackState>,
+            Option<&'static FluidStorage>,
+            Option<&'static OilRefineryState>,
+            Option<&'static ChemicalPlantState>,
+        ),
     ),
     With<Building>,
 >;
@@ -100,6 +108,8 @@ struct RenderWorldNodes<'w, 's> {
     scraps_q: Query<'w, 's, (Entity, &'static Transform, &'static ScrapHeap)>,
     forests_q: Query<'w, 's, (Entity, &'static Transform, &'static ForestTile)>,
     waters_q: Query<'w, 's, (Entity, &'static Transform, &'static WaterTile)>,
+    oil_wells_q: Query<'w, 's, (Entity, &'static Transform, &'static OilWell)>,
+    oil_reservoirs: Res<'w, OilReservoirs>,
     piles_q: Query<
         'w,
         's,
@@ -460,6 +470,65 @@ fn draw_world_overlays(
         }
     }
 
+    // 3b4. Clustered non-contiguous Oil Wells (1x1 seep rings + shared-reservoir highlight)
+    {
+        let g = cfg.map.build_grid_size.max(8.0);
+        let half = g * 0.5;
+        let selected_reservoir_id: Option<u32> = control.selected.and_then(|sel| {
+            nodes
+                .oil_wells_q
+                .get(sel)
+                .ok()
+                .map(|(_, _, w)| w.reservoir_id)
+        });
+        for (entity, tf, well) in nodes.oil_wells_q.iter() {
+            let pos = tf.translation.truncate();
+            if !fog.is_revealed(Faction::Blue, pos) {
+                continue;
+            }
+            let frac = nodes
+                .oil_reservoirs
+                .get(well.reservoir_id)
+                .map(|r| r.fill_fraction())
+                .unwrap_or(0.0);
+            let same_reservoir = selected_reservoir_id == Some(well.reservoir_id);
+            let outer_col = if same_reservoir {
+                Color::srgba(1.0, 0.92, 0.32, 0.92)
+            } else if frac > 0.01 {
+                Color::srgba(0.32, 0.28, 0.42, 0.85)
+            } else {
+                Color::srgba(0.28, 0.25, 0.25, 0.45)
+            };
+            let sheen_col = if frac > 0.01 {
+                Color::srgba(0.58, 0.46, 0.72, 0.35 + 0.45 * frac)
+            } else {
+                Color::srgba(0.30, 0.28, 0.28, 0.25)
+            };
+            gizmos.rect_2d(
+                Isometry2d::from_translation(pos),
+                Vec2::splat(g - 4.0),
+                outer_col,
+            );
+            gizmos.circle_2d(
+                Isometry2d::from_translation(pos),
+                half * (0.42 + 0.28 * frac),
+                sheen_col,
+            );
+            gizmos.circle_2d(
+                Isometry2d::from_translation(pos),
+                half * 0.24,
+                Color::srgba(0.18, 0.16, 0.22, 0.92),
+            );
+            if control.selected == Some(entity) {
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(pos),
+                    Vec2::splat(g - 1.0),
+                    Color::srgb(1.0, 0.95, 0.3),
+                );
+            }
+        }
+    }
+
     // 3c. Loose jettisoned resource piles (color-coded crate outline + inner diamond/stack icon)
     for (entity, tf, br, pile) in nodes.piles_q.iter() {
         let pos = tf.translation.truncate();
@@ -570,7 +639,11 @@ fn draw_world_overlays(
                     fluid_connect_cells.insert((*faction, wp.water_cell));
                 }
             }
-            BuildingKind::PowerPlant => {
+            BuildingKind::PowerPlant
+            | BuildingKind::Pumpjack
+            | BuildingKind::StorageTank
+            | BuildingKind::OilRefinery
+            | BuildingKind::ChemicalPlant => {
                 let half = extras
                     .and_then(|e| e.0)
                     .map(|h| h.0)
@@ -684,11 +757,22 @@ fn draw_world_overlays(
                     .and_then(|e| e.2)
                     .map(|p| p.cell)
                     .unwrap_or_else(|| world_to_build_grid(pos, &cfg));
+                let conflicted = nodes.pipe_net.conflicted_cells.contains(&cell);
                 let wet = nodes.pipe_net.pressurized_cells.contains(&cell);
-                let pipe_col = if wet {
-                    Color::srgb(0.32, 0.82, 1.0)
+                let fluid_opt = nodes.pipe_net.cell_fluids.get(&cell).copied();
+                let pipe_col = if conflicted {
+                    Color::srgb(0.98, 0.25, 0.20)
+                } else if let Some(fk) = fluid_opt {
+                    fluid_color(fk)
+                } else if wet {
+                    fluid_color(FluidKind::Water)
                 } else {
                     Color::srgb(0.54, 0.62, 0.70)
+                };
+                let flow_col = if let Some(fk) = fluid_opt {
+                    fluid_color(fk).lighter(0.22)
+                } else {
+                    Color::srgba(0.62, 0.94, 1.0, 0.85)
                 };
                 let half_g = cfg.map.build_grid_size * 0.5;
                 gizmos.circle_2d(Isometry2d::from_translation(pos), 5.5, pipe_col);
@@ -698,11 +782,145 @@ fn draw_world_overlays(
                         let perp = Vec2::new(-dy as f32, dx as f32) * 3.5;
                         gizmos.line_2d(pos + perp, edge + perp, pipe_col);
                         gizmos.line_2d(pos - perp, edge - perp, pipe_col);
-                        if wet {
-                            gizmos.line_2d(pos, edge, Color::srgba(0.62, 0.94, 1.0, 0.85));
+                        if wet && !conflicted {
+                            gizmos.line_2d(pos, edge, flow_col);
                         }
                     }
                 }
+                if conflicted {
+                    let s = 6.5;
+                    gizmos.line_2d(pos + Vec2::new(-s, -s), pos + Vec2::new(s, s), pipe_col);
+                    gizmos.line_2d(pos + Vec2::new(-s, s), pos + Vec2::new(s, -s), pipe_col);
+                }
+            }
+            BuildingKind::Pumpjack => {
+                let pj = extras.and_then(|e| e.6.0);
+                let pumping = pj.is_some_and(|p| p.last_pumped_rate > 0.05);
+                let has_oil = pj.is_none_or(|p| p.has_oil);
+                let beam_col = if pumping {
+                    Color::srgb(0.95, 0.76, 0.25)
+                } else if has_oil {
+                    Color::srgb(0.68, 0.66, 0.74)
+                } else {
+                    Color::srgb(0.75, 0.32, 0.28)
+                };
+                let s = r * 0.62;
+                gizmos.line_2d(
+                    pos + Vec2::new(-s, -s * 0.6),
+                    pos + Vec2::new(0.0, s * 0.6),
+                    beam_col,
+                );
+                gizmos.line_2d(
+                    pos + Vec2::new(s, -s * 0.6),
+                    pos + Vec2::new(0.0, s * 0.6),
+                    beam_col,
+                );
+                gizmos.line_2d(
+                    pos + Vec2::new(-s * 0.85, s * 0.35),
+                    pos + Vec2::new(s * 0.85, -s * 0.05),
+                    beam_col,
+                );
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(pos),
+                    r * 0.26,
+                    if has_oil {
+                        fluid_color(FluidKind::CrudeOil)
+                    } else {
+                        Color::srgb(0.65, 0.25, 0.25)
+                    },
+                );
+            }
+            BuildingKind::StorageTank => {
+                let tank = extras.and_then(|e| e.6.1);
+                let bound = tank.and_then(|t| t.bound_fluid());
+                let fill_frac = tank
+                    .map(|t| (t.amount / t.capacity.max(1.0)).clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+                let ring_col = bound
+                    .map(fluid_color)
+                    .unwrap_or_else(|| Color::srgb(0.72, 0.78, 0.86));
+                gizmos.circle_2d(Isometry2d::from_translation(pos), r * 0.78, ring_col);
+                if fill_frac > 0.01 {
+                    let inner_r = (r * 0.20 + r * 0.50 * fill_frac).min(r * 0.72);
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(pos),
+                        inner_r,
+                        ring_col.lighter(0.18),
+                    );
+                } else if bound.is_some() {
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(pos),
+                        r * 0.26,
+                        ring_col.with_alpha(0.55),
+                    );
+                }
+            }
+            BuildingKind::OilRefinery => {
+                let ref_st = extras.and_then(|e| e.6.2);
+                let crude_col = if ref_st
+                    .is_some_and(|st| st.crude_pipe_connected || st.crude_in > FLUID_EMPTY_EPS)
+                {
+                    fluid_color(FluidKind::CrudeOil).lighter(0.20)
+                } else {
+                    Color::srgb(0.45, 0.45, 0.50)
+                };
+                let diesel_col = if ref_st
+                    .is_some_and(|st| st.diesel_pipe_connected || st.diesel_out > FLUID_EMPTY_EPS)
+                {
+                    fluid_color(FluidKind::Diesel)
+                } else {
+                    Color::srgb(0.55, 0.48, 0.35)
+                };
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(pos + Vec2::new(-r * 0.36, 0.0)),
+                    r * 0.30,
+                    crude_col,
+                );
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(pos + Vec2::new(r * 0.36, 0.0)),
+                    r * 0.30,
+                    diesel_col,
+                );
+                gizmos.line_2d(
+                    pos + Vec2::new(-r * 0.10, r * 0.18),
+                    pos + Vec2::new(r * 0.10, r * 0.18),
+                    Color::srgb(0.95, 0.85, 0.30),
+                );
+                gizmos.line_2d(
+                    pos + Vec2::new(-r * 0.10, -r * 0.18),
+                    pos + Vec2::new(r * 0.10, -r * 0.18),
+                    diesel_col,
+                );
+            }
+            BuildingKind::ChemicalPlant => {
+                let chem = extras.and_then(|e| e.6.3);
+                let water_col =
+                    if chem.is_some_and(|st| st.water_connected || st.fluid_in > FLUID_EMPTY_EPS) {
+                        fluid_color(FluidKind::Water)
+                    } else {
+                        Color::srgb(0.45, 0.52, 0.58)
+                    };
+                let acid_col =
+                    if chem.is_some_and(|st| st.selected.is_some() && st.output_pipe_connected) {
+                        fluid_color(FluidKind::SulfuricAcid)
+                    } else {
+                        Color::srgb(0.52, 0.60, 0.38)
+                    };
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(pos + Vec2::new(-r * 0.32, -r * 0.15)),
+                    r * 0.26,
+                    water_col,
+                );
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(pos + Vec2::new(r * 0.32, r * 0.15)),
+                    r * 0.26,
+                    acid_col,
+                );
+                gizmos.line_2d(
+                    pos + Vec2::new(-r * 0.15, -r * 0.05),
+                    pos + Vec2::new(r * 0.15, r * 0.05),
+                    acid_col,
+                );
             }
             BuildingKind::PowerPole => {
                 let energized = extras.and_then(|e| e.4).is_some_and(|pn| pn.energized);
@@ -897,6 +1115,13 @@ fn draw_world_overlays(
                             Color::srgb(0.76, 0.82, 0.88),
                         );
                     }
+                    Some(FactorySection::Components) => {
+                        gizmos.rect_2d(
+                            Isometry2d::from_translation(pos),
+                            Vec2::new(r * 0.44, r * 0.32),
+                            Color::srgb(0.42, 0.98, 0.52),
+                        );
+                    }
                     None => {}
                 }
             }
@@ -1018,7 +1243,7 @@ fn draw_world_overlays(
     // 5b. Continuous Transport Line rail overlays (connecting consecutive tiles per line_id)
     let assigned_blue_lines: HashSet<u64> = drones_q
         .iter()
-        .filter_map(|(_, f, _, _, _, _, _, _, _, _, _, a, _, _)| {
+        .filter_map(|(_, f, _, _, _, _, _, _, _, _, _, a, _, _, _)| {
             (*f == Faction::Blue)
                 .then_some(a)
                 .flatten()
@@ -1029,7 +1254,7 @@ fn draw_world_overlays(
         drones_q
             .get(sel)
             .ok()
-            .and_then(|(_, _, _, _, _, _, _, _, _, _, _, a, _, _)| a.map(|x| x.line_id))
+            .and_then(|(_, _, _, _, _, _, _, _, _, _, _, a, _, _, _)| a.map(|x| x.line_id))
     });
     let max_rail_step = cfg.map.build_grid_size * 1.25;
     for ((faction, line_id), mut pts) in line_tracks {
@@ -1095,6 +1320,7 @@ fn draw_world_overlays(
         assign,
         miner_assign,
         recycling_assign,
+        fluid_opt,
     ) in drones_q.iter()
     {
         let pos = tf.translation.truncate();
@@ -1222,6 +1448,27 @@ fn draw_world_overlays(
                 r * 0.45,
                 Color::srgb(0.55, 0.6, 0.65),
             );
+        }
+        // Tanker Drone fluid cargo indicator
+        if drone.kind == DroneKind::Tanker
+            && let Some(fs) = fluid_opt
+        {
+            if let Some(fk) = fs.fluid
+                && fs.amount > FLUID_EMPTY_EPS
+            {
+                let frac = (fs.amount / fs.capacity.max(1.0)).clamp(0.2, 1.0);
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(pos),
+                    r * 0.58 * frac,
+                    fluid_color(fk).lighter(0.15),
+                );
+            } else if let Some(fk) = fs.filter {
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(pos),
+                    r * 0.42,
+                    fluid_color(fk).with_alpha(0.55),
+                );
+            }
         }
 
         if selected {
@@ -1388,6 +1635,12 @@ fn draw_world_overlays(
                         .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
                         .map(|(_, tf, _)| (tf.translation.truncate(), water_trench_r)),
                 )
+                .chain(
+                    nodes
+                        .oil_wells_q
+                        .iter()
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.oil_well_radius)),
+                )
                 .chain(bldgs_q.iter().filter_map(|(_, _, b, tf, br, ..)| {
                     if b.kind != BuildingKind::Trench {
                         Some((tf.translation.truncate(), br.0))
@@ -1488,6 +1741,12 @@ fn draw_world_overlays(
                         .filter(|(_, _, f)| f.remaining > 0.05)
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
                 )
+                .chain(
+                    nodes
+                        .oil_wells_q
+                        .iter()
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.oil_well_radius)),
+                )
                 .collect();
             let hub_half = hub_half_extents(&cfg);
             let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
@@ -1517,12 +1776,14 @@ fn draw_world_overlays(
                         .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
                         .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
                 )
-                .chain(drones_q.iter().filter_map(
-                    |(_, _, _, tf, _, _, _, hs, _, _, _, _, _, _)| {
-                        hs.filter(|h| h.mode == HubMode::Building)
-                            .map(|_| (tf.translation.truncate(), hub_half))
-                    },
-                ))
+                .chain(
+                    drones_q
+                        .iter()
+                        .filter_map(|(_, _, _, tf, _, _, _, hs, ..)| {
+                            hs.filter(|h| h.mode == HubMode::Building)
+                                .map(|_| (tf.translation.truncate(), hub_half))
+                        }),
+                )
                 .collect();
             let is_blocked = |cell: (i32, i32)| -> bool {
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
@@ -1640,6 +1901,78 @@ fn draw_world_overlays(
                 }
                 prev_live = Some(p);
             }
+        } else if kind == BuildingKind::Pumpjack {
+            let tile_half = Vec2::splat(g * 0.5);
+            let hub_half = hub_half_extents(&cfg);
+            let oil_well_map: HashMap<(i32, i32), u32> = nodes
+                .oil_wells_q
+                .iter()
+                .map(|(_, _, w)| (w.cell, w.reservoir_id))
+                .collect();
+            let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
+                .iter()
+                .map(|(be, _, b, tf, ..)| {
+                    let bh = nodes
+                        .bldg_extras_q
+                        .get(be)
+                        .ok()
+                        .and_then(|e| e.0)
+                        .map(|h| h.0)
+                        .unwrap_or_else(|| b.kind.half_extents(&cfg));
+                    (tf.translation.truncate(), bh)
+                })
+                .chain(sites_q.iter().map(|(_, _, tf, _, s, half_opt, ..)| {
+                    (
+                        tf.translation.truncate(),
+                        half_opt
+                            .map(|h| h.0)
+                            .unwrap_or_else(|| s.kind.half_extents(&cfg)),
+                    )
+                }))
+                .chain(
+                    drones_q
+                        .iter()
+                        .filter_map(|(_, _, _, tf, _, _, _, hs, ..)| {
+                            hs.filter(|h| h.mode == HubMode::Building)
+                                .map(|_| (tf.translation.truncate(), hub_half))
+                        }),
+                )
+                .collect();
+            let is_blocked = |cell: (i32, i32)| -> bool {
+                let p = build_grid_to_world(cell.0, cell.1, &cfg);
+                overlaps_box_footprint(p, tile_half, [], box_obstacles.iter().copied())
+            };
+            if let Some((well_cell, _)) =
+                resolve_pumpjack_placement(raw_cpos, &oil_well_map, is_blocked, &cfg)
+            {
+                let wp = build_grid_to_world(well_cell.0, well_cell.1, &cfg);
+                let col = Color::srgba(0.45, 0.95, 0.55, 0.95);
+                gizmos.rect_2d(Isometry2d::from_translation(wp), Vec2::splat(g - 3.0), col);
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(wp),
+                    g * 0.25,
+                    fluid_color(FluidKind::CrudeOil).lighter(0.25),
+                );
+            } else {
+                let half = kind.half_extents(&cfg);
+                let bpos = snap_building_to_grid(raw_cpos, kind, &cfg);
+                let col = Color::srgba(1.0, 0.25, 0.22, 0.95);
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(bpos),
+                    half * 2.0 - Vec2::splat(4.0),
+                    col,
+                );
+                gizmos.line_2d(
+                    bpos + Vec2::new(-half.x * 0.65, -half.y * 0.65),
+                    bpos + Vec2::new(half.x * 0.65, half.y * 0.65),
+                    col,
+                );
+                gizmos.line_2d(
+                    bpos + Vec2::new(-half.x * 0.65, half.y * 0.65),
+                    bpos + Vec2::new(half.x * 0.65, -half.y * 0.65),
+                    col,
+                );
+            }
         } else if kind == BuildingKind::WaterPump {
             let tile_half = Vec2::splat(g * 0.5);
             let hub_half = hub_half_extents(&cfg);
@@ -1666,6 +1999,12 @@ fn draw_world_overlays(
                         .filter(|(_, _, f)| f.remaining > 0.05)
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
                 )
+                .chain(
+                    nodes
+                        .oil_wells_q
+                        .iter()
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.oil_well_radius)),
+                )
                 .collect();
             let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
                 .iter()
@@ -1687,12 +2026,14 @@ fn draw_world_overlays(
                             .unwrap_or_else(|| s.kind.half_extents(&cfg)),
                     )
                 }))
-                .chain(drones_q.iter().filter_map(
-                    |(_, _, _, tf, _, _, _, hs, _, _, _, _, _, _)| {
-                        hs.filter(|h| h.mode == HubMode::Building)
-                            .map(|_| (tf.translation.truncate(), hub_half))
-                    },
-                ))
+                .chain(
+                    drones_q
+                        .iter()
+                        .filter_map(|(_, _, _, tf, _, _, _, hs, ..)| {
+                            hs.filter(|h| h.mode == HubMode::Building)
+                                .map(|_| (tf.translation.truncate(), hub_half))
+                        }),
+                )
                 .collect();
             let is_land_blocked = |cell: (i32, i32)| -> bool {
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
@@ -1783,6 +2124,12 @@ fn draw_world_overlays(
                         .filter(|(_, _, f)| f.remaining > 0.05)
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
                 )
+                .chain(
+                    nodes
+                        .oil_wells_q
+                        .iter()
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.oil_well_radius)),
+                )
                 .collect();
             let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
                 .iter()
@@ -1819,12 +2166,14 @@ fn draw_world_overlays(
                         .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
                         .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
                 )
-                .chain(drones_q.iter().filter_map(
-                    |(_, _, _, tf, _, _, _, hs, _, _, _, _, _, _)| {
-                        hs.filter(|h| h.mode == HubMode::Building)
-                            .map(|_| (tf.translation.truncate(), hub_half))
-                    },
-                ))
+                .chain(
+                    drones_q
+                        .iter()
+                        .filter_map(|(_, _, _, tf, _, _, _, hs, ..)| {
+                            hs.filter(|h| h.mode == HubMode::Building)
+                                .map(|_| (tf.translation.truncate(), hub_half))
+                        }),
+                )
                 .collect();
             let is_blocked = |cell: (i32, i32)| -> bool {
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
@@ -1905,6 +2254,12 @@ fn draw_world_overlays(
                         .filter(|(_, _, f)| f.remaining > 0.05)
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
                 )
+                .chain(
+                    nodes
+                        .oil_wells_q
+                        .iter()
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.oil_well_radius)),
+                )
                 .collect();
             let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
                 .iter()
@@ -1933,12 +2288,14 @@ fn draw_world_overlays(
                         .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
                         .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
                 )
-                .chain(drones_q.iter().filter_map(
-                    |(_, _, _, tf, _, _, _, hs, _, _, _, _, _, _)| {
-                        hs.filter(|h| h.mode == HubMode::Building)
-                            .map(|_| (tf.translation.truncate(), hub_half))
-                    },
-                ))
+                .chain(
+                    drones_q
+                        .iter()
+                        .filter_map(|(_, _, _, tf, _, _, _, hs, ..)| {
+                            hs.filter(|h| h.mode == HubMode::Building)
+                                .map(|_| (tf.translation.truncate(), hub_half))
+                        }),
+                )
                 .collect();
             let mut existing_poles: HashSet<(i32, i32)> = HashSet::new();
             let mut plant_positions: Vec<Vec2> = Vec::new();
@@ -2067,6 +2424,12 @@ fn draw_world_overlays(
                         .iter()
                         .filter(|(_, _, f)| f.remaining > 0.05)
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
+                )
+                .chain(
+                    nodes
+                        .oil_wells_q
+                        .iter()
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.oil_well_radius)),
                 );
             let hub_half = hub_half_extents(&cfg);
             let box_obstacles = bldgs_q
@@ -2096,12 +2459,14 @@ fn draw_world_overlays(
                         .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
                         .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
                 )
-                .chain(drones_q.iter().filter_map(
-                    |(_, _, _, tf, _, _, _, hs, _, _, _, _, _, _)| {
-                        hs.filter(|h| h.mode == HubMode::Building)
-                            .map(|_| (tf.translation.truncate(), hub_half))
-                    },
-                ));
+                .chain(
+                    drones_q
+                        .iter()
+                        .filter_map(|(_, _, _, tf, _, _, _, hs, ..)| {
+                            hs.filter(|h| h.mode == HubMode::Building)
+                                .map(|_| (tf.translation.truncate(), hub_half))
+                        }),
+                );
             let blocked = overlaps_box_footprint(bpos, half, circle_obstacles, box_obstacles);
             let ghost_col = if blocked {
                 Color::srgba(1.0, 0.25, 0.22, 0.95)

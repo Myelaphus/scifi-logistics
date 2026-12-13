@@ -67,6 +67,8 @@ pub struct VisualAssets {
     pub water_shallow_mat: Handle<ColorMaterial>,
     pub water_mid_mat: Handle<ColorMaterial>,
     pub water_deep_mat: Handle<ColorMaterial>,
+    pub oil_well_mat: Handle<ColorMaterial>,
+    pub oil_well_low_mat: Handle<ColorMaterial>,
     pub ghost_blue_mat: Handle<ColorMaterial>,
     pub ghost_red_mat: Handle<ColorMaterial>,
     pub trench_mat: Handle<ColorMaterial>,
@@ -94,6 +96,18 @@ pub fn resource_pile_color(kind: ResourceKind) -> Color {
         ResourceKind::ExplodingShell => Color::srgb(1.0, 0.28, 0.28),
         ResourceKind::Wood => Color::srgb(0.56, 0.38, 0.22),
         ResourceKind::CopperWire => Color::srgb(0.88, 0.48, 0.20),
+        ResourceKind::Sulfur => Color::srgb(0.94, 0.90, 0.24),
+        ResourceKind::Lead => Color::srgb(0.46, 0.50, 0.58),
+    }
+}
+
+/// Distinct visual color per `FluidKind` for pipes, Storage Tanks, and Tanker Drones.
+pub fn fluid_color(kind: FluidKind) -> Color {
+    match kind {
+        FluidKind::Water => Color::srgb(0.32, 0.82, 1.0),
+        FluidKind::CrudeOil => Color::srgb(0.32, 0.24, 0.42),
+        FluidKind::Diesel => Color::srgb(0.94, 0.68, 0.18),
+        FluidKind::SulfuricAcid => Color::srgb(0.76, 0.96, 0.22),
     }
 }
 
@@ -135,6 +149,7 @@ impl Plugin for VisualsPlugin {
             .add_observer(on_scrap_heap_added)
             .add_observer(on_forest_tile_added)
             .add_observer(on_water_tile_added)
+            .add_observer(on_oil_well_added)
             .add_observer(on_resource_pile_added)
             .add_observer(on_match_entity_removed)
             .add_observer(on_match_reset_visuals)
@@ -187,6 +202,8 @@ fn init_visual_assets(
         water_shallow_mat: materials.add(Color::srgb(0.22, 0.54, 0.78)),
         water_mid_mat: materials.add(Color::srgb(0.13, 0.38, 0.68)),
         water_deep_mat: materials.add(Color::srgb(0.08, 0.25, 0.52)),
+        oil_well_mat: materials.add(Color::srgb(0.11, 0.09, 0.15)),
+        oil_well_low_mat: materials.add(Color::srgb(0.20, 0.18, 0.22)),
         ghost_blue_mat: materials.add(Color::srgba(0.25, 0.58, 0.96, 0.45)),
         ghost_red_mat: materials.add(Color::srgba(0.92, 0.30, 0.28, 0.45)),
         trench_mat: materials.add(Color::srgb(0.36, 0.28, 0.19)),
@@ -238,6 +255,7 @@ pub fn drone_mesh_and_mat(
         DroneKind::Repair => (assets.rect.clone(), faction_material(assets, faction, 2)),
         DroneKind::Supply => (assets.diamond.clone(), faction_material(assets, faction, 2)),
         DroneKind::Hauler => (assets.rect.clone(), faction_material(assets, faction, 0)),
+        DroneKind::Tanker => (assets.circle.clone(), faction_material(assets, faction, 2)),
         DroneKind::LightCombat => (
             assets.triangle.clone(),
             faction_material(assets, faction, 0),
@@ -259,15 +277,21 @@ pub fn building_mesh_and_mat(
         BuildingKind::PowerPole => (assets.circle.clone(), faction_material(assets, faction, 1)),
         BuildingKind::PowerPlant
         | BuildingKind::WaterPump
+        | BuildingKind::Pumpjack
         | BuildingKind::RechargeStation
         | BuildingKind::ParkingStation => {
             (assets.rect.clone(), faction_material(assets, faction, 1))
         }
+        BuildingKind::StorageTank => (assets.circle.clone(), faction_material(assets, faction, 2)),
         BuildingKind::RepairStation
         | BuildingKind::AmmoDepot
         | BuildingKind::SupplyCache
         | BuildingKind::Warehouse => (assets.rect.clone(), faction_material(assets, faction, 2)),
-        BuildingKind::Smelter | BuildingKind::Factory | BuildingKind::RecyclingPlant => {
+        BuildingKind::Smelter
+        | BuildingKind::Factory
+        | BuildingKind::RecyclingPlant
+        | BuildingKind::OilRefinery
+        | BuildingKind::ChemicalPlant => {
             (assets.rect.clone(), faction_material(assets, faction, 0))
         }
     }
@@ -540,6 +564,24 @@ fn on_water_tile_added(
     ));
 }
 
+fn on_oil_well_added(
+    trigger: On<Add<OilWell>>,
+    mut commands: Commands,
+    cfg: Res<GameConfig>,
+    assets: Res<VisualAssets>,
+    mut q: Query<&mut Transform, With<OilWell>>,
+) {
+    let half = cfg.map.build_grid_size * 0.5;
+    if let Ok(mut tf) = q.get_mut(trigger.entity) {
+        tf.scale = Vec3::splat(half);
+    }
+    commands.entity(trigger.entity).try_insert((
+        Mesh2d(assets.rect.clone()),
+        MeshMaterial2d(assets.oil_well_mat.clone()),
+        Visibility::Visible,
+    ));
+}
+
 fn sync_water_tile_materials(
     assets: Res<VisualAssets>,
     mut q: Query<(&WaterTile, &mut MeshMaterial2d<ColorMaterial>), Changed<WaterTile>>,
@@ -804,6 +846,7 @@ type FogOreQuery<'w, 's> = Query<
         Without<ScrapHeap>,
         Without<ForestTile>,
         Without<WaterTile>,
+        Without<OilWell>,
         Without<ResourcePile>,
         Without<Faction>,
     ),
@@ -817,6 +860,7 @@ type FogScrapQuery<'w, 's> = Query<
         Without<OreDeposit>,
         Without<ForestTile>,
         Without<WaterTile>,
+        Without<OilWell>,
         Without<ResourcePile>,
         Without<Faction>,
     ),
@@ -830,6 +874,7 @@ type FogForestQuery<'w, 's> = Query<
         Without<OreDeposit>,
         Without<ScrapHeap>,
         Without<WaterTile>,
+        Without<OilWell>,
         Without<ResourcePile>,
         Without<Faction>,
     ),
@@ -843,6 +888,21 @@ type FogWaterQuery<'w, 's> = Query<
         Without<OreDeposit>,
         Without<ScrapHeap>,
         Without<ForestTile>,
+        Without<OilWell>,
+        Without<ResourcePile>,
+        Without<Faction>,
+    ),
+>;
+type FogOilWellQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static Transform, &'static mut Visibility),
+    (
+        With<OilWell>,
+        Without<OreDeposit>,
+        Without<ScrapHeap>,
+        Without<ForestTile>,
+        Without<WaterTile>,
         Without<ResourcePile>,
         Without<Faction>,
     ),
@@ -857,6 +917,7 @@ type FogPileQuery<'w, 's> = Query<
         Without<ScrapHeap>,
         Without<ForestTile>,
         Without<WaterTile>,
+        Without<OilWell>,
         Without<Faction>,
     ),
 >;
@@ -876,6 +937,7 @@ type FogDroneQuery<'w, 's> = Query<
         Without<ScrapHeap>,
         Without<ForestTile>,
         Without<WaterTile>,
+        Without<OilWell>,
         Without<ResourcePile>,
         Without<Building>,
         Without<ConstructionSite>,
@@ -897,6 +959,7 @@ type FogBuildingQuery<'w, 's> = Query<
         Without<ScrapHeap>,
         Without<ForestTile>,
         Without<WaterTile>,
+        Without<OilWell>,
         Without<ResourcePile>,
         Without<Drone>,
         Without<ConstructionSite>,
@@ -916,6 +979,7 @@ type FogSiteQuery<'w, 's> = Query<
         Without<ScrapHeap>,
         Without<ForestTile>,
         Without<WaterTile>,
+        Without<OilWell>,
         Without<ResourcePile>,
         Without<Drone>,
         Without<Building>,
@@ -930,12 +994,13 @@ fn apply_fog_visibility(
     mut scrap_q: FogScrapQuery,
     mut forest_q: FogForestQuery,
     mut water_q: FogWaterQuery,
+    mut oil_well_q: FogOilWellQuery,
     mut pile_q: FogPileQuery,
     mut drone_q: FogDroneQuery,
     mut bldg_q: FogBuildingQuery,
     mut site_q: FogSiteQuery,
 ) {
-    // Ore deposits, Scrap heaps, Forest tiles, Water tiles, and loose Resource piles: hidden until revealed by Blue
+    // Ore deposits, Scrap heaps, Forest tiles, Water tiles, Oil wells, and loose Resource piles: hidden until revealed by Blue
     for (tf, mut vis) in ore_q.iter_mut() {
         let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
         *vis = if revealed {
@@ -961,6 +1026,14 @@ fn apply_fog_visibility(
         };
     }
     for (tf, mut vis) in water_q.iter_mut() {
+        let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
+        *vis = if revealed {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+    for (tf, mut vis) in oil_well_q.iter_mut() {
         let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
         *vis = if revealed {
             Visibility::Visible

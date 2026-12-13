@@ -4,6 +4,7 @@ pub mod config;
 pub mod core;
 pub mod domain;
 pub mod enemy_ai;
+pub mod fluids;
 pub mod fog;
 pub mod logistics;
 pub mod map;
@@ -24,6 +25,7 @@ use crate::buildings::BuildingsPlugin;
 use crate::combat::CombatPlugin;
 use crate::core::CoreSimPlugin;
 use crate::enemy_ai::EnemyAiPlugin;
+use crate::fluids::FluidsPlugin;
 use crate::fog::FogPlugin;
 use crate::logistics::LogisticsPlugin;
 use crate::map::MapPlugin;
@@ -42,6 +44,7 @@ impl Plugin for SimPlugins {
             CoreSimPlugin,
             MapPlugin,
             WaterPlugin,
+            FluidsPlugin,
             SpatialPlugin,
             NavPlugin,
             FogPlugin,

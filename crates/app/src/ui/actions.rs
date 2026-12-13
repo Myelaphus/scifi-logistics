@@ -68,6 +68,7 @@ type ActionHubQuery<'w, 's> = Query<
         Without<ScrapHeap>,
         Without<ForestTile>,
         Without<WaterTile>,
+        Without<OilWell>,
         Without<ConstructionSite>,
         Without<Building>,
     ),
@@ -80,7 +81,10 @@ pub(crate) struct UiEntityQueries<'w, 's> {
     scraps_q: Query<'w, 's, &'static Transform, With<ScrapHeap>>,
     forests_q: Query<'w, 's, (&'static Transform, &'static ForestTile)>,
     waters_q: Query<'w, 's, (&'static Transform, &'static WaterTile)>,
+    oil_wells_q: Query<'w, 's, &'static Transform, With<OilWell>>,
     factory_q: Query<'w, 's, &'static mut FactoryState>,
+    chemical_q: Query<'w, 's, &'static mut ChemicalPlantState>,
+    fluid_q: Query<'w, 's, &'static mut FluidStorage>,
     inv_q: Query<'w, 's, &'static mut Inventory>,
     park_q: Query<'w, 's, &'static mut ParkingStationState>,
     combat_q: Query<'w, 's, &'static mut CombatUnit>,
@@ -209,7 +213,10 @@ pub(crate) fn process_pending_ui_actions(
                                             state.cfg.map.forest_tile_radius,
                                         )
                                     }),
-                            );
+                            )
+                            .chain(queries.oil_wells_q.iter().map(|tf| {
+                                (tf.translation.truncate(), state.cfg.map.oil_well_radius)
+                            }));
                         let water_half = Vec2::splat(state.cfg.map.build_grid_size * 0.5);
                         let box_obstacles = queries
                             .bldgs_q
@@ -287,6 +294,40 @@ pub(crate) fn process_pending_ui_actions(
                         fac.switching_to = None;
                         fac.switch_timer = 0.0;
                         fac.progress = 0.0;
+                    }
+                }
+            }
+            UiAction::SetChemicalRecipe(opt) => {
+                if let Some(sel) = state.control.selected
+                    && let Ok(mut chem) = queries.chemical_q.get_mut(sel)
+                    && chem.selected != opt
+                {
+                    chem.selected = opt;
+                    chem.progress = 0.0;
+                }
+            }
+            UiAction::SetFluidFilter(opt) => {
+                if let Some(sel) = state.control.selected
+                    && let Ok(mut fl) = queries.fluid_q.get_mut(sel)
+                {
+                    fl.filter = opt;
+                    if let Ok(mut wt) = queries.worker_q.get_mut(sel)
+                        && let WorkerBehavior::TankerPickup { fluid, .. } = wt.state
+                        && opt.is_some_and(|f| f != fluid)
+                    {
+                        wt.state = WorkerBehavior::Idle;
+                    }
+                }
+            }
+            UiAction::FlushFluidTank => {
+                if let Some(sel) = state.control.selected
+                    && let Ok(mut fl) = queries.fluid_q.get_mut(sel)
+                {
+                    fl.flush();
+                    if let Ok(mut wt) = queries.worker_q.get_mut(sel)
+                        && matches!(wt.state, WorkerBehavior::TankerDeliver { .. })
+                    {
+                        wt.state = WorkerBehavior::Idle;
                     }
                 }
             }

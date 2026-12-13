@@ -12,7 +12,7 @@ use crate::ui::{
 use crate::{PlayerControl, RightMenu};
 
 const BUILD_HOTKEYS: [&str; BuildingKind::ALL.len()] = [
-    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "[", "]", "P",
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "[", "]", "P", "J", "T", "O", "C",
 ];
 
 #[allow(clippy::too_many_arguments)]
@@ -129,6 +129,9 @@ pub(crate) fn sync_right_menu_panel(
                     BuildingKind::PowerPole => {
                         "LMB: place poles within wire range | LMB last or Enter: build | RMB: cancel"
                     }
+                    BuildingKind::Pumpjack => {
+                        "Place directly on a 1x1 Oil Well tile | RMB/Esc: cancel"
+                    }
                     _ => "Left-click to place (Shift: multi) | RMB/Esc: cancel",
                 };
                 let stats = kind.stats(&cfg);
@@ -139,7 +142,7 @@ pub(crate) fn sync_right_menu_panel(
                 };
                 body.0 = format!("Placing: {} ({})\n{}", kind.label(), cost_str, hint);
             } else {
-                body.0 = "Select a structure to place (1-9, 0, -, =, [, ], P).".into();
+                body.0 = "Select a structure to place (1-9, 0, -, =, [, ], P, J, T, O, C).".into();
             }
 
             if needs_rebuild {

@@ -2,7 +2,9 @@ use bevy::prelude::*;
 
 use crate::buildings::building_prod_mult;
 use crate::config::GameConfig;
-use crate::map::{spawn_completed_building_with_rotation, spawn_completed_water_pump};
+use crate::map::{
+    spawn_completed_building_with_rotation, spawn_completed_pumpjack, spawn_completed_water_pump,
+};
 use crate::types::*;
 
 type DepotQuery<'w, 's> = Query<
@@ -204,6 +206,7 @@ type FinishedSiteQuery<'w, 's> = Query<
         Option<&'static WaterPumpState>,
         Option<&'static PipeTile>,
         Option<&'static PowerPoleNode>,
+        Option<&'static PumpjackState>,
     ),
 >;
 
@@ -212,8 +215,18 @@ pub fn complete_finished_constructions(
     cfg: Res<GameConfig>,
     sites_q: FinishedSiteQuery,
 ) {
-    for (entity, faction, tf, health, site, line_tile, pump_state, pipe_tile, pole_node) in
-        sites_q.iter()
+    for (
+        entity,
+        faction,
+        tf,
+        health,
+        site,
+        line_tile,
+        pump_state,
+        pipe_tile,
+        pole_node,
+        pumpjack_state,
+    ) in sites_q.iter()
     {
         if health.is_destroyed() {
             continue;
@@ -232,11 +245,16 @@ pub fn complete_finished_constructions(
             let pump_copy = pump_state.copied();
             let pipe_copy = pipe_tile.copied();
             let pole_copy = pole_node.cloned();
+            let pj_copy = pumpjack_state.copied();
             commands.entity(entity).try_despawn();
             let completed = if kind == BuildingKind::WaterPump
                 && let Some(pump) = pump_copy
             {
                 spawn_completed_water_pump(&mut commands, &cfg, *faction, pump)
+            } else if kind == BuildingKind::Pumpjack
+                && let Some(pj) = pj_copy
+            {
+                spawn_completed_pumpjack(&mut commands, &cfg, *faction, pj)
             } else {
                 spawn_completed_building_with_rotation(
                     &mut commands,

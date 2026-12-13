@@ -33,6 +33,7 @@ pub(crate) struct EnemyAiNodes<'w, 's> {
     pub scrap_q: Query<'w, 's, (&'static Transform, &'static ScrapHeap)>,
     pub forest_q: Query<'w, 's, (&'static Transform, &'static ForestTile)>,
     pub water_q: Query<'w, 's, (&'static Transform, &'static WaterTile)>,
+    pub oil_well_q: Query<'w, 's, &'static Transform, With<OilWell>>,
 }
 
 #[derive(Resource, Default)]
@@ -146,12 +147,14 @@ fn run_enemy_ai(
                 .filter(|(_, f)| f.remaining > 0.05)
                 .map(|(ftf, _)| ftf.translation.truncate()),
         )
+        .chain(nodes.oil_well_q.iter().map(|tf| tf.translation.truncate()))
         .collect();
     let node_radius = cfg
         .map
         .ore_deposit_radius
         .max(cfg.map.scrap_heap_radius)
-        .max(cfg.map.forest_tile_radius);
+        .max(cfg.map.forest_tile_radius)
+        .max(cfg.map.oil_well_radius);
 
     let mut red_hub_pos: Option<Vec2> = None;
     let mut red_hub_deployed = false;
