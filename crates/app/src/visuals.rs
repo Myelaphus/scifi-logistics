@@ -77,6 +77,7 @@ pub struct VisualAssets {
     pub wire_on_mat: Handle<ColorMaterial>,
     pub wire_off_mat: Handle<ColorMaterial>,
     pub shrouded_red_mat: Handle<ColorMaterial>,
+    pub aerial_shadow_mat: Handle<ColorMaterial>,
     pub pile_mats: [Handle<ColorMaterial>; ResourceKind::COUNT],
 }
 
@@ -129,6 +130,10 @@ struct PowerWireVisualTracker {
     last_version: u64,
 }
 
+/// Marker for the ground-shadow child mesh attached to every aerial drone.
+#[derive(Component)]
+pub struct AerialShadow;
+
 /// Marker for the world-space Fog of War overlay sprite.
 #[derive(Component)]
 pub struct FogOverlay;
@@ -167,6 +172,7 @@ impl Plugin for VisualsPlugin {
                     sync_water_tile_materials,
                     sync_resource_tile_materials,
                     sync_power_wire_visuals,
+                    sync_aerial_flight_visuals,
                     apply_fog_visibility,
                 )
                     .chain(),
@@ -218,6 +224,7 @@ fn init_visual_assets(
         wire_on_mat: materials.add(Color::srgb(0.98, 0.88, 0.30)),
         wire_off_mat: materials.add(Color::srgb(0.38, 0.42, 0.48)),
         shrouded_red_mat: materials.add(Color::srgba(0.55, 0.28, 0.28, 0.65)),
+        aerial_shadow_mat: materials.add(Color::srgba(0.02, 0.03, 0.06, 0.45)),
         pile_mats: std::array::from_fn(|i| {
             let base = resource_pile_color(ResourceKind::ALL[i]).to_srgba();
             materials.add(Color::srgb(
@@ -267,6 +274,10 @@ pub fn drone_mesh_and_mat(
         ),
         DroneKind::HeavyCombat => (assets.rect.clone(), faction_material(assets, faction, 0)),
         DroneKind::Artillery => (assets.hex.clone(), faction_material(assets, faction, 2)),
+        DroneKind::Surveillance => (
+            assets.triangle.clone(),
+            faction_material(assets, faction, 1),
+        ),
     }
 }
 
@@ -286,6 +297,7 @@ pub fn building_mesh_and_mat(
         | BuildingKind::ParkingStation => {
             (assets.rect.clone(), faction_material(assets, faction, 1))
         }
+        BuildingKind::LaunchStation => (assets.rect.clone(), assets.transport_line_mat.clone()),
         BuildingKind::StorageTank => (assets.circle.clone(), faction_material(assets, faction, 2)),
         BuildingKind::RepairStation
         | BuildingKind::AmmoDepot
@@ -312,10 +324,21 @@ fn on_drone_added(
     if let Ok((faction, drone)) = q.get(entity) {
         let (mesh, mat) = drone_mesh_and_mat(&assets, *faction, drone.kind);
         commands.entity(entity).try_insert((
-            Mesh2d(mesh),
+            Mesh2d(mesh.clone()),
             MeshMaterial2d(mat),
             Visibility::Visible,
         ));
+        if drone.kind.is_aerial() {
+            commands.entity(entity).with_children(|parent| {
+                parent.spawn((
+                    AerialShadow,
+                    Mesh2d(mesh),
+                    MeshMaterial2d(assets.aerial_shadow_mat.clone()),
+                    Transform::from_xyz(0.0, 0.0, -0.5).with_scale(Vec3::splat(0.82)),
+                    Visibility::Hidden,
+                ));
+            });
+        }
     }
 }
 
@@ -687,6 +710,9 @@ fn on_match_entity_removed(trigger: On<Remove<MatchEntity>>, mut control: ResMut
     if control.assigning_recycling == Some(entity) {
         control.assigning_recycling = None;
     }
+    if control.targeting_surveil == Some(entity) {
+        control.targeting_surveil = None;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -712,6 +738,7 @@ fn on_match_reset_visuals(
     control.assigning_transport = None;
     control.assigning_miner = None;
     control.assigning_recycling = None;
+    control.targeting_surveil = None;
     wire_tracker.last_version = u64::MAX;
     for we in wires_q.iter() {
         commands.entity(we).try_despawn();
@@ -1106,5 +1133,48 @@ fn apply_fog_visibility(
         } else {
             Visibility::Hidden
         };
+    }
+}
+
+/// Shared aerial drone visuals: smoothly scales airborne drones upward to convey altitude and
+/// positions/shows a world-aligned ground shadow underneath every flying aerial drone.
+fn sync_aerial_flight_visuals(
+    cfg: Res<GameConfig>,
+    mut aerial_q: Query<
+        (&Drone, &AerialFlight, &mut Transform, Option<&Children>),
+        Without<AerialShadow>,
+    >,
+    mut shadow_q: Query<(&mut Transform, &mut Visibility), With<AerialShadow>>,
+) {
+    for (drone, flight, mut tf, children_opt) in aerial_q.iter_mut() {
+        if !drone.kind.is_aerial() {
+            continue;
+        }
+        let base_r = drone.kind.stats(&cfg).body_radius;
+        let cur_scale = base_r * flight.visual_scale_mult();
+        tf.scale = Vec3::splat(cur_scale);
+        tf.translation.z = flight.world_z();
+
+        let Some(children) = children_opt else {
+            continue;
+        };
+        let inv_rot = tf.rotation.inverse();
+        let inv_scale = 1.0 / cur_scale.max(1.0);
+        for child in children.iter() {
+            let Ok((mut stf, mut svis)) = shadow_q.get_mut(child) else {
+                continue;
+            };
+            if flight.altitude > 0.02 {
+                *svis = Visibility::Inherited;
+                let world_off = Vec3::new(14.0 * flight.altitude, -16.0 * flight.altitude, 0.0);
+                let local_xy = (inv_rot * world_off) * inv_scale;
+                // Place shadow at world z = 2.1 (above ground/buildings at 2.0, below units & flying drone)
+                let local_z = (2.1 - tf.translation.z) * inv_scale;
+                stf.translation = Vec3::new(local_xy.x, local_xy.y, local_z);
+                stf.scale = Vec3::splat(0.84 - 0.12 * flight.altitude);
+            } else {
+                *svis = Visibility::Hidden;
+            }
+        }
     }
 }

@@ -955,6 +955,8 @@ pub fn spawn_drone_with_initial_power(
         4.0
     } else if kind.is_combat() {
         3.5
+    } else if kind.is_aerial() {
+        AERIAL_GROUND_Z
     } else {
         3.0
     };
@@ -1035,6 +1037,8 @@ pub fn spawn_drone_with_initial_power(
         ));
     } else if kind.is_combat() {
         entity_cmd.insert(CombatUnit::new(kind, stats.storage_capacity));
+    } else if kind.is_aerial() {
+        entity_cmd.insert((AerialFlight::new(spawn_pos), AerialTask::default()));
     } else if kind == DroneKind::Worker {
         entity_cmd.insert((WorkerTask::default(), WorkerFocus::default()));
     } else if kind == DroneKind::Tanker {
@@ -1456,6 +1460,9 @@ pub fn spawn_completed_building_with_rotation(
                 FluidStorage::new_filtered(stats.fluid_capacity, Some(FluidKind::Diesel)),
                 FuelingStationState::default(),
             ));
+        }
+        BuildingKind::LaunchStation => {
+            cmd.insert(LaunchStationState::default());
         }
         BuildingKind::PowerPlant => {
             cmd.insert((

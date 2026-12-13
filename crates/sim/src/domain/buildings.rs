@@ -28,10 +28,11 @@ pub enum BuildingKind {
     OilRefinery,
     ChemicalPlant,
     FuelingStation,
+    LaunchStation,
 }
 
 impl BuildingKind {
-    pub const ALL: [BuildingKind; 19] = [
+    pub const ALL: [BuildingKind; 20] = [
         BuildingKind::Warehouse,
         BuildingKind::Smelter,
         BuildingKind::Factory,
@@ -51,6 +52,7 @@ impl BuildingKind {
         BuildingKind::OilRefinery,
         BuildingKind::ChemicalPlant,
         BuildingKind::FuelingStation,
+        BuildingKind::LaunchStation,
     ];
 
     pub fn label(self) -> &'static str {
@@ -74,6 +76,7 @@ impl BuildingKind {
             BuildingKind::OilRefinery => "Oil Refinery",
             BuildingKind::ChemicalPlant => "Chemical Plant",
             BuildingKind::FuelingStation => "Fueling Station",
+            BuildingKind::LaunchStation => "Launch Station",
         }
     }
 
@@ -98,6 +101,7 @@ impl BuildingKind {
             BuildingKind::OilRefinery => "OR",
             BuildingKind::ChemicalPlant => "CP",
             BuildingKind::FuelingStation => "FS",
+            BuildingKind::LaunchStation => "LS",
         }
     }
 
@@ -116,6 +120,7 @@ impl BuildingKind {
                 | BuildingKind::Trench
                 | BuildingKind::StorageTank
                 | BuildingKind::FuelingStation
+                | BuildingKind::LaunchStation
         )
     }
 
@@ -140,6 +145,7 @@ impl BuildingKind {
             BuildingKind::OilRefinery => &cfg.buildings.oil_refinery,
             BuildingKind::ChemicalPlant => &cfg.buildings.chemical_plant,
             BuildingKind::FuelingStation => &cfg.buildings.fueling_station,
+            BuildingKind::LaunchStation => &cfg.buildings.launch_station,
         }
     }
 
@@ -208,6 +214,26 @@ impl BuildingKind {
             Vec2::new(bay_left + 0.5 * g, bay_bottom + 0.5 * g),
             Vec2::new(bay_left + 1.5 * g, bay_bottom + 1.5 * g),
             Vec2::new(bay_left + 1.5 * g, bay_bottom + 0.5 * g),
+        ]
+    }
+
+    /// Number of 1-tile launch/landing pads inside a `LaunchStation` (`3x2` footprint).
+    pub const LAUNCH_PAD_COUNT: usize = 6;
+
+    /// Returns the world-space center of each of the 6 1x1 launch pads inside a `LaunchStation`
+    /// (`3x2` grid: top row left-to-right, then bottom row left-to-right).
+    pub fn launch_pad_slots(center: Vec2, cfg: &GameConfig) -> [Vec2; 6] {
+        let g = cfg.map.build_grid_size.max(8.0);
+        let half = BuildingKind::LaunchStation.half_extents(cfg);
+        let left = center.x - half.x;
+        let bottom = center.y - half.y;
+        [
+            Vec2::new(left + 0.5 * g, bottom + 1.5 * g),
+            Vec2::new(left + 1.5 * g, bottom + 1.5 * g),
+            Vec2::new(left + 2.5 * g, bottom + 1.5 * g),
+            Vec2::new(left + 0.5 * g, bottom + 0.5 * g),
+            Vec2::new(left + 1.5 * g, bottom + 0.5 * g),
+            Vec2::new(left + 2.5 * g, bottom + 0.5 * g),
         ]
     }
 }
@@ -294,6 +320,7 @@ pub enum FactorySection {
     WorkerDrones,
     SupportDrones,
     CombatDrones,
+    AerialDrones,
     Ammo,
     Metals,
     Components,
@@ -305,6 +332,7 @@ impl FactorySection {
             FactorySection::WorkerDrones => "Worker Drones",
             FactorySection::SupportDrones => "Support Drones",
             FactorySection::CombatDrones => "Combat Drones",
+            FactorySection::AerialDrones => "Aerial Drones",
             FactorySection::Ammo => "Ammo",
             FactorySection::Metals => "Metals",
             FactorySection::Components => "Components",
@@ -312,7 +340,7 @@ impl FactorySection {
     }
 }
 
-/// Recipe selectable inside a unified Factory (divided across Worker, Support, Combat Drones, Ammo, Metals, and Components).
+/// Recipe selectable inside a unified Factory (divided across Worker, Support, Combat, Aerial Drones, Ammo, Metals, and Components).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FactoryRecipe {
     Drone(DroneKind),
@@ -329,6 +357,8 @@ impl FactoryRecipe {
                     FactorySection::WorkerDrones
                 } else if dk.is_combat() {
                     FactorySection::CombatDrones
+                } else if dk.is_aerial() {
+                    FactorySection::AerialDrones
                 } else {
                     FactorySection::SupportDrones
                 }
@@ -532,6 +562,38 @@ impl RecyclingPlantState {
     pub fn first_free_slot(&self, max_workers: usize) -> Option<usize> {
         let cap = max_workers.min(BuildingKind::RECYCLING_MAX_SLOTS);
         self.slots.iter().take(cap).position(|s| s.is_none())
+    }
+}
+
+#[derive(Component, Clone, Debug, Default)]
+pub struct LaunchStationState {
+    /// Six 1-tile pad assignments (each `Some(entity)` is an aerial drone assigned to that pad).
+    pub pads: [Option<Entity>; BuildingKind::LAUNCH_PAD_COUNT],
+}
+
+impl LaunchStationState {
+    #[inline]
+    pub fn occupied_count(&self) -> usize {
+        self.pads.iter().filter(|p| p.is_some()).count()
+    }
+
+    #[inline]
+    pub fn pad_of(&self, drone: Entity) -> Option<usize> {
+        self.pads.iter().position(|&p| p == Some(drone))
+    }
+
+    #[inline]
+    pub fn first_free_pad(&self) -> Option<usize> {
+        self.pads.iter().position(|p| p.is_none())
+    }
+
+    #[inline]
+    pub fn release(&mut self, drone: Entity) {
+        for slot in &mut self.pads {
+            if *slot == Some(drone) {
+                *slot = None;
+            }
+        }
     }
 }
 

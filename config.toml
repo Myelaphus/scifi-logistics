@@ -557,6 +557,20 @@ pump_rate = 25.0
 transfer_rate = 18.0
 max_simultaneous_drones = 4
 
+[buildings.launch_station]
+metal_cost = 60.0
+build_time = 6.0
+max_health = 420.0
+storage_capacity = 0.0
+power_draw = 0.0
+# 3x2 footprint providing six 1-tile pads for aerial drones to launch from and return to
+grid_w = 3
+grid_h = 2
+radius = 60.0
+vision_radius = 200.0
+service_radius = 120.0
+production_time = 0.0
+
 # ==============================================================================
 # Drones (Workers & Combat)
 # ==============================================================================
@@ -795,6 +809,22 @@ diesel_cost = 20.0
 build_time = 10.0
 storage_capacity = 16.0
 body_radius = 17.0
+
+[drones.surveillance]
+# Fast aerial scout drone powered by a single Battery Pack; zero drain on a Launch Station pad, small drain idling on bare ground
+speed = 215.0
+max_health = 70.0
+max_power = 100.0
+move_power_drain = 3.2
+idle_power_drain = 0.05
+vision_radius = 360.0
+# Circle radius flown around a surveillance target before returning
+surveil_orbit_radius = 110.0
+metal_cost = 18.0
+battery_pack_cost = 1.0
+build_time = 4.5
+storage_capacity = 0.0
+body_radius = 11.0
 
 # ==============================================================================
 # Weapons

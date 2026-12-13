@@ -108,6 +108,8 @@ pub struct PlayerControl {
     pub assigning_miner: Option<Entity>,
     /// If Some(worker_or_harvester), the next left-click on a friendly Recycling Plant assigns it to sort scrap.
     pub assigning_recycling: Option<Entity>,
+    /// If Some(aerial_drone), the player is choosing a Surveillance target location under the cursor.
+    pub targeting_surveil: Option<Entity>,
     pub cursor_world: Option<Vec2>,
     pub pointer_over_ui: bool,
 }

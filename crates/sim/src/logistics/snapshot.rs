@@ -204,7 +204,8 @@ impl BuildingSnap {
             | BuildingKind::Pumpjack
             | BuildingKind::StorageTank
             | BuildingKind::OilRefinery
-            | BuildingKind::FuelingStation => false,
+            | BuildingKind::FuelingStation
+            | BuildingKind::LaunchStation => false,
         }
     }
 
@@ -242,7 +243,8 @@ impl BuildingSnap {
             | BuildingKind::TransportLine
             | BuildingKind::Pumpjack
             | BuildingKind::StorageTank
-            | BuildingKind::FuelingStation => false,
+            | BuildingKind::FuelingStation
+            | BuildingKind::LaunchStation => false,
         }
     }
 }
@@ -435,6 +437,7 @@ pub struct UnitSnap {
     pub is_carried: bool,
     pub is_moving: bool,
     pub is_rail_snapped: bool,
+    pub is_airborne: bool,
     /// Resources manually marked for removal on a drone that cannot drop them off itself.
     pub marked_removal_cargo: Vec<(ResourceKind, f32)>,
     pub ammo_kind: Option<ResourceKind>,

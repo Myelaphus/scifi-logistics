@@ -192,6 +192,7 @@ type PanelDroneQuery<'w, 's> = Query<
         Option<&'static RecyclingAssignment>,
         Option<&'static WorkerFocus>,
         Option<&'static FluidStorage>,
+        (Option<&'static AerialFlight>, Option<&'static AerialTask>),
     ),
     Without<HubState>,
 >;
@@ -212,6 +213,7 @@ type PanelBuildingInfraQuery<'w, 's> = Query<
             Option<&'static OilRefineryState>,
             Option<&'static ChemicalPlantState>,
             Option<&'static FuelingStationState>,
+            Option<&'static LaunchStationState>,
         ),
     ),
     With<Building>,
@@ -344,7 +346,7 @@ pub(crate) fn sync_selection_panel(
                     };
                     s = s.wrapping_mul(31) ^ recipe_code;
                 }
-                if let Ok((_, _, _, _, _, _, (_, tank_opt, _, chem_opt, _))) =
+                if let Ok((_, _, _, _, _, _, (_, tank_opt, _, chem_opt, _, _))) =
                     nodes.bldg_infra_q.get(e)
                 {
                     if let Some(chem) = chem_opt {
@@ -406,6 +408,7 @@ pub(crate) fn sync_selection_panel(
                 recycling_assign,
                 wfocus,
                 fluid_opt,
+                _,
             )) = drone_q.get(e)
             {
                 let mut s = 3000 + d.kind as u64;
@@ -456,6 +459,9 @@ pub(crate) fn sync_selection_panel(
                 }
                 if control.assigning_recycling == Some(e) {
                     s ^= 0xBEE5;
+                }
+                if control.targeting_surveil == Some(e) {
+                    s ^= 0x5047;
                 }
                 s
             } else if nodes.ores_q.get(e).is_ok() {
@@ -801,7 +807,7 @@ pub(crate) fn sync_selection_panel(
             plant_opt,
             pole_opt,
             rp_opt,
-            (pumpjack_opt, tank_opt, refinery_opt, chem_opt, fuel_st_opt),
+            (pumpjack_opt, tank_opt, refinery_opt, chem_opt, fuel_st_opt, launch_st_opt),
         )) = nodes.bldg_infra_q.get(entity)
         {
             if let Some(rp) = rp_opt {
@@ -1000,6 +1006,15 @@ pub(crate) fn sync_selection_panel(
                     pipe_lbl,
                     fst.occupied_count(),
                     fst.active_refueling
+                ));
+            }
+            if bldg.kind == BuildingKind::LaunchStation
+                && let Some(ls) = launch_st_opt
+            {
+                lines.push_str(&format!(
+                    "\nLaunch Pads: {}/{} assigned\nPassive (no power required; six 1-tile pads for aerial drones)",
+                    ls.occupied_count(),
+                    BuildingKind::LAUNCH_PAD_COUNT
                 ));
             }
             if bldg.kind == BuildingKind::Factory
@@ -1285,6 +1300,12 @@ pub(crate) fn sync_selection_panel(
                         spawn_drone_recipe_btn(a, dk);
                     }
 
+                    // Section 4: Aerial Drones
+                    spawn_section_hdr(a, "Aerial Drones:", Color::srgb(0.45, 0.94, 0.96));
+                    for &dk in &DroneKind::FACTORY_AERIAL_DRONES {
+                        spawn_drone_recipe_btn(a, dk);
+                    }
+
                     // Section 2: Ammo
                     spawn_section_hdr(a, "Ammo:", Color::srgb(1.0, 0.78, 0.42));
                     for &ak in &ResourceKind::AMMO_TYPES {
@@ -1320,7 +1341,7 @@ pub(crate) fn sync_selection_panel(
                         f.selected.is_none(),
                     );
                 }
-                if let Ok((_, _, _, _, _, _, (_, tank_opt, _, chem_opt, _))) =
+                if let Ok((_, _, _, _, _, _, (_, tank_opt, _, chem_opt, _, _))) =
                     nodes.bldg_infra_q.get(entity)
                 {
                     if let Some(chem) = chem_opt {
@@ -1680,6 +1701,7 @@ pub(crate) fn sync_selection_panel(
         recycling_assign,
         wfocus,
         fluid_opt,
+        (aerial_flight_opt, aerial_task_opt),
     )) = drone_q.get(entity)
     {
         header.0 = drone.kind.label().to_string();
@@ -1856,6 +1878,34 @@ pub(crate) fn sync_selection_panel(
         if let Some(wt) = worker {
             lines.push_str(&format!("\nTask: {:?}", wt.state));
         }
+        if let Some(af) = aerial_flight_opt {
+            let state_lbl = if af.is_airborne() {
+                "Airborne (ignores obstacles)"
+            } else if af.parked_on_pad {
+                "Docked on Launch Pad (0 drain)"
+            } else {
+                "Idle on Ground (low drain)"
+            };
+            let pad_lbl = match af.home_pad {
+                Some((_, pad_idx)) => format!("Launch Station Pad #{}", pad_idx + 1),
+                None => "Unassigned (no open launch pad)".to_string(),
+            };
+            lines.push_str(&format!("\nFlight: {}\nHome: {}", state_lbl, pad_lbl));
+            if let Some(at) = aerial_task_opt {
+                lines.push_str(&format!("\nMission: {}", at.state.label()));
+            }
+            if drone.kind == DroneKind::Surveillance
+                && let Some(p) = power
+            {
+                let dstats = drone.kind.stats(&cfg);
+                let max_r = AerialFlight::max_surveil_radius(dstats, p.current);
+                let reveal_r = AerialFlight::surveil_reveal_radius(dstats);
+                lines.push_str(&format!(
+                    "\nSurveil Range: {:.0}u | Reveal Radius: {:.0}u",
+                    max_r, reveal_r
+                ));
+            }
+        }
         body.0 = lines;
 
         if needs_button_rebuild {
@@ -1973,6 +2023,15 @@ pub(crate) fn sync_selection_panel(
                 }
                 if drone.kind.is_worker_class() {
                     spawn_removal_mark_controls(a, inv);
+                }
+                if drone.kind == DroneKind::Surveillance {
+                    let targeting = control.targeting_surveil == Some(entity);
+                    let lbl = if targeting {
+                        "Click Target (RMB/Esc Cancel)"
+                    } else {
+                        "Surveil"
+                    };
+                    spawn_styled_button(a, lbl, UiAction::StartSurveil, targeting);
                 }
                 if drone.kind == DroneKind::Artillery
                     && let Some(c) = combat

@@ -3,6 +3,7 @@ use bevy::prelude::*;
 use std::collections::HashMap;
 
 use sim::config::GameConfig;
+use sim::flight::{dispatch_surveillance_mission, resolve_aerial_return_pos};
 use sim::fluids::resolve_pumpjack_placement;
 use sim::fog::FogOfWar;
 use sim::map::{
@@ -35,6 +36,7 @@ pub(crate) fn handle_hotkeys(
             || control.assigning_transport.is_some()
             || control.assigning_miner.is_some()
             || control.assigning_recycling.is_some()
+            || control.targeting_surveil.is_some()
         {
             control.placing = None;
             control.trench_start = None;
@@ -46,8 +48,10 @@ pub(crate) fn handle_hotkeys(
             control.assigning_transport = None;
             control.assigning_miner = None;
             control.assigning_recycling = None;
+            control.targeting_surveil = None;
         } else {
             control.open_menu = None;
+            control.selected = None;
         }
     }
     if keys.just_pressed(KeyCode::KeyB) {
@@ -97,6 +101,7 @@ pub(crate) fn handle_hotkeys(
         (KeyCode::KeyO, BuildingKind::OilRefinery),
         (KeyCode::KeyC, BuildingKind::ChemicalPlant),
         (KeyCode::KeyU, BuildingKind::FuelingStation),
+        (KeyCode::KeyL, BuildingKind::LaunchStation),
     ];
     for (kc, kind) in build_keys {
         if keys.just_pressed(kc) {
@@ -110,6 +115,7 @@ pub(crate) fn handle_hotkeys(
             control.assigning_transport = None;
             control.assigning_miner = None;
             control.assigning_recycling = None;
+            control.targeting_surveil = None;
         }
     }
 }
@@ -126,6 +132,13 @@ type InputDroneQuery<'w, 's> = Query<
         Option<&'static mut WorkerTask>,
         Option<&'static TransportAssignment>,
         Option<&'static RecyclingAssignment>,
+        (
+            &'static Health,
+            Option<&'static Power>,
+            Has<UnlimitedSupplies>,
+            Option<&'static mut AerialFlight>,
+            Option<&'static mut AerialTask>,
+        ),
     ),
     (With<Drone>, Without<HubState>),
 >;
@@ -1030,12 +1043,14 @@ pub(crate) fn handle_world_mouse_input(
             || control.assigning_transport.is_some()
             || control.assigning_miner.is_some()
             || control.assigning_recycling.is_some()
+            || control.targeting_surveil.is_some()
         {
             control.placing = None;
             control.trench_start = None;
             control.assigning_transport = None;
             control.assigning_miner = None;
             control.assigning_recycling = None;
+            control.targeting_surveil = None;
             return;
         }
         if let Some(sel) = control.selected
@@ -1048,8 +1063,57 @@ pub(crate) fn handle_world_mouse_input(
         return;
     }
 
-    // Left click: assign transport to line, place grid-snapped structure, OR select Blue entity
+    // Left click: dispatch surveil mission, assign transport/miner/recycling, place structure, OR select Blue entity
     if mouse.just_pressed(MouseButton::Left) {
+        if let Some(drone_e) = control.targeting_surveil {
+            let station_pos = |ls_e: Entity| -> Option<Vec2> {
+                bldgs_q
+                    .get(ls_e)
+                    .ok()
+                    .filter(|(_, f, b, ..)| {
+                        **f == Faction::Blue && b.kind == BuildingKind::LaunchStation
+                    })
+                    .map(|(_, _, _, tf, ..)| tf.translation.truncate())
+            };
+            if let Ok((
+                _,
+                faction,
+                drone,
+                tf,
+                _,
+                _,
+                _,
+                _,
+                (health, power_opt, unlimited, Some(mut flight), Some(mut task)),
+            )) = drones_q.get_mut(drone_e)
+            {
+                if *faction == Faction::Blue && drone.kind.is_aerial() {
+                    let cur_pos = tf.translation.truncate();
+                    let ret_pos = resolve_aerial_return_pos(&flight, cur_pos, &cfg, station_pos);
+                    let accepted = dispatch_surveillance_mission(
+                        drone.kind,
+                        cur_pos,
+                        ret_pos,
+                        wpos,
+                        health,
+                        power_opt,
+                        unlimited,
+                        &mut flight,
+                        &mut task,
+                        &cfg,
+                    );
+                    if accepted {
+                        control.targeting_surveil = None;
+                    }
+                } else {
+                    control.targeting_surveil = None;
+                }
+            } else {
+                control.targeting_surveil = None;
+            }
+            return;
+        }
+
         if let Some(transport_e) = control.assigning_transport {
             // Find clicked Blue Transport Line tile (completed or queued construction site)
             let mut best_line: Option<(u64, f32)> = None;
@@ -1079,13 +1143,15 @@ pub(crate) fn handle_world_mouse_input(
             }
             if let Some((line_id, _)) = best_line {
                 // Enforce strict 1-transporter-per-line exclusivity
-                let already_taken = drones_q.iter().any(|(de, f, _, _, _, _, assign, _)| {
+                let already_taken = drones_q.iter().any(|(de, f, _, _, _, _, assign, _, _)| {
                     de != transport_e
                         && *f == Faction::Blue
                         && assign.is_some_and(|a| a.line_id == line_id)
                 });
                 if !already_taken {
-                    if let Ok((_, _, _, _, _, Some(mut wt), _, _)) = drones_q.get_mut(transport_e) {
+                    if let Ok((_, _, _, _, _, Some(mut wt), _, _, _)) =
+                        drones_q.get_mut(transport_e)
+                    {
                         commands
                             .entity(transport_e)
                             .try_insert(TransportAssignment { line_id });
@@ -1136,7 +1202,7 @@ pub(crate) fn handle_world_mouse_input(
                 }
             }
             if let Some((target_node, _)) = best_node {
-                if let Ok((_, _, _, _, _, Some(mut wt), _, _)) = drones_q.get_mut(miner_e) {
+                if let Ok((_, _, _, _, _, Some(mut wt), _, _, _)) = drones_q.get_mut(miner_e) {
                     commands.entity(miner_e).try_insert(MinerAssignment {
                         ore_deposit: target_node,
                     });
@@ -1184,14 +1250,14 @@ pub(crate) fn handle_world_mouse_input(
             if let Some((plant_e, _)) = best_plant {
                 let assigned_others = drones_q
                     .iter()
-                    .filter(|(de, f, _, _, _, _, _, ra)| {
+                    .filter(|(de, f, _, _, _, _, _, ra, _)| {
                         **f == Faction::Blue
                             && *de != drone_e
                             && ra.is_some_and(|r| r.plant == plant_e)
                     })
                     .count();
                 if assigned_others < max_workers {
-                    if let Ok((_, _, _, _, _, Some(mut wt), _, _)) = drones_q.get_mut(drone_e) {
+                    if let Ok((_, _, _, _, _, Some(mut wt), _, _, _)) = drones_q.get_mut(drone_e) {
                         commands
                             .entity(drone_e)
                             .try_insert(RecyclingAssignment { plant: plant_e });
@@ -1500,7 +1566,7 @@ pub(crate) fn handle_world_mouse_input(
                 }
             }
         }
-        for (e, f, _, tf, br, _, _, _) in drones_q.iter() {
+        for (e, f, _, tf, br, _, _, _, _) in drones_q.iter() {
             if *f == Faction::Blue {
                 let d = tf.translation.truncate().distance(wpos);
                 if d <= br.0 + 10.0 {

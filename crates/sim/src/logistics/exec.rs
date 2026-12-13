@@ -101,6 +101,7 @@ pub type HubQuery<'w, 's> = Query<
         Without<Building>,
         Without<WorkerTask>,
         Without<CombatUnit>,
+        Without<AerialFlight>,
     ),
 >;
 pub type CombatQuery<'w, 's> = Query<
@@ -117,7 +118,11 @@ pub type CombatQuery<'w, 's> = Query<
         &'static MovementFlag,
         Option<&'static CarriedBy>,
     ),
-    (Without<Building>, Without<WorkerTask>),
+    (
+        Without<Building>,
+        Without<WorkerTask>,
+        Without<AerialFlight>,
+    ),
 >;
 pub type WorkerQuery<'w, 's> = Query<
     'w,
@@ -143,7 +148,33 @@ pub type WorkerQuery<'w, 's> = Query<
         ),
         Has<RailSnapped>,
     ),
-    (Without<Building>, Without<CombatUnit>),
+    (
+        Without<Building>,
+        Without<CombatUnit>,
+        Without<AerialFlight>,
+    ),
+>;
+pub type AerialLogisticsQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Faction,
+        &'static Drone,
+        &'static Transform,
+        &'static mut Health,
+        Option<&'static mut Power>,
+        &'static AerialFlight,
+        &'static MovementFlag,
+        Option<&'static CarriedBy>,
+    ),
+    (
+        With<Drone>,
+        Without<Building>,
+        Without<WorkerTask>,
+        Without<CombatUnit>,
+        Without<HubState>,
+    ),
 >;
 
 /// Shared per-worker mutable execution context.
@@ -2092,11 +2123,16 @@ fn exec_deliver_battery_to_worker(
         task.state = WorkerBehavior::Idle;
         return;
     };
-    if u.power_frac >= 0.90 || u.is_carried {
+    if u.power_frac >= 0.90 || u.is_carried || u.is_airborne {
         task.state = WorkerBehavior::Idle;
         return;
     }
-    let reach = (ctx.stats.service_radius * 0.85).max(ctx.stats.body_radius + 24.0);
+    let reach = if u.kind.is_aerial() {
+        // Reachable from the perimeter of a 3x2 Launch Station even for interior pads
+        (ctx.stats.service_radius * 0.95).max(82.0)
+    } else {
+        (ctx.stats.service_radius * 0.85).max(ctx.stats.body_radius + 24.0)
+    };
     if pos.distance(u.pos) > reach {
         *pos = move_toward(
             ctx.nav,
@@ -2369,6 +2405,7 @@ pub fn apply_deferred_effects(
     bldgs_q: &mut BuildingQuery,
     combat_q: &mut CombatQuery,
     workers_q: &mut WorkerQuery,
+    aerial_q: &mut AerialLogisticsQuery,
     piles_q: &mut PileQuery,
     forest_q: &ForestQuery,
 ) {
@@ -2391,6 +2428,8 @@ pub fn apply_deferred_effects(
                 } else if let Ok((_, _, _, _, mut h, _, _, _, _, _, _, _, _)) =
                     workers_q.get_mut(target)
                 {
+                    h.current = (h.current + amount).min(h.max);
+                } else if let Ok((_, _, _, _, mut h, _, _, _, _)) = aerial_q.get_mut(target) {
                     h.current = (h.current + amount).min(h.max);
                 }
             }
@@ -2417,6 +2456,8 @@ pub fn apply_deferred_effects(
                 if let Ok((_, _, _, _, _, (Some(mut p), _), _, _, _, _, _, _, _)) =
                     workers_q.get_mut(target)
                 {
+                    p.current = p.max;
+                } else if let Ok((_, _, _, _, _, Some(mut p), _, _, _)) = aerial_q.get_mut(target) {
                     p.current = p.max;
                 }
             }

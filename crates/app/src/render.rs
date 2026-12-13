@@ -3,6 +3,7 @@ use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 use sim::config::GameConfig;
+use sim::flight::resolve_aerial_return_pos;
 use sim::fluids::resolve_pumpjack_placement;
 use sim::fog::FogOfWar;
 use sim::map::{
@@ -21,7 +22,10 @@ pub struct RenderOverlayPlugin;
 
 impl Plugin for RenderOverlayPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, draw_world_overlays);
+        app.add_systems(
+            Update,
+            (draw_world_overlays, draw_aerial_flight_and_surveil_overlays),
+        );
     }
 }
 
@@ -98,6 +102,7 @@ type RenderBuildingExtrasQuery<'w, 's> = Query<
             Option<&'static OilRefineryState>,
             Option<&'static ChemicalPlantState>,
             Option<&'static FuelingStationState>,
+            Option<&'static LaunchStationState>,
         ),
     ),
     With<Building>,
@@ -991,6 +996,46 @@ fn draw_world_overlays(
                     );
                 }
             }
+            BuildingKind::LaunchStation => {
+                let g = cfg.map.build_grid_size.max(8.0);
+                let ls_opt = extras.and_then(|e| e.6.5);
+                let pads = BuildingKind::launch_pad_slots(pos, &cfg);
+                for (idx, &pad_pos) in pads.iter().enumerate() {
+                    let occupied = ls_opt.is_some_and(|st| st.pads[idx].is_some());
+                    let pad_col = if occupied {
+                        Color::srgba(0.32, 0.96, 0.78, 0.90)
+                    } else {
+                        Color::srgba(0.55, 0.80, 1.0, 0.50)
+                    };
+                    gizmos.rect_2d(
+                        Isometry2d::from_translation(pad_pos),
+                        Vec2::splat((g - 6.0).max(8.0)),
+                        pad_col,
+                    );
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(pad_pos),
+                        (g * 0.28).max(5.0),
+                        pad_col.with_alpha(0.75),
+                    );
+                    // Crisp "H" pad marking
+                    let hs = (g * 0.14).max(3.0);
+                    gizmos.line_2d(
+                        pad_pos + Vec2::new(-hs, -hs),
+                        pad_pos + Vec2::new(-hs, hs),
+                        pad_col,
+                    );
+                    gizmos.line_2d(
+                        pad_pos + Vec2::new(hs, -hs),
+                        pad_pos + Vec2::new(hs, hs),
+                        pad_col,
+                    );
+                    gizmos.line_2d(
+                        pad_pos + Vec2::new(-hs, 0.0),
+                        pad_pos + Vec2::new(hs, 0.0),
+                        pad_col,
+                    );
+                }
+            }
             BuildingKind::PowerPole => {
                 let energized = extras.and_then(|e| e.4).is_some_and(|pn| pn.energized);
                 let col = if energized {
@@ -1154,6 +1199,20 @@ fn draw_world_overlays(
                             Isometry2d::from_translation(pos),
                             r * 0.24,
                             Color::srgb(1.0, 0.42, 0.42),
+                        );
+                    }
+                    Some(FactorySection::AerialDrones) => {
+                        let col = Color::srgb(0.35, 0.96, 0.96);
+                        let s = r * 0.26;
+                        gizmos.line_2d(
+                            pos + Vec2::new(-s, -s * 0.5),
+                            pos + Vec2::new(0.0, s * 0.7),
+                            col,
+                        );
+                        gizmos.line_2d(
+                            pos + Vec2::new(s, -s * 0.5),
+                            pos + Vec2::new(0.0, s * 0.7),
+                            col,
                         );
                     }
                     Some(FactorySection::Ammo) => {
@@ -2574,6 +2633,20 @@ fn draw_world_overlays(
                         ghost_col.with_alpha(0.75),
                     );
                 }
+            } else if kind == BuildingKind::LaunchStation {
+                let g = cfg.map.build_grid_size.max(8.0);
+                for pad_pos in BuildingKind::launch_pad_slots(bpos, &cfg) {
+                    gizmos.rect_2d(
+                        Isometry2d::from_translation(pad_pos),
+                        Vec2::splat((g - 6.0).max(8.0)),
+                        ghost_col.with_alpha(0.80),
+                    );
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(pad_pos),
+                        (g * 0.24).max(4.5),
+                        ghost_col.with_alpha(0.75),
+                    );
+                }
             }
             if blocked {
                 let sx = half.x * 0.7;
@@ -2699,5 +2772,233 @@ fn tier_color(tier: DamageTier) -> Color {
         DamageTier::Minor => Color::srgb(0.88, 0.92, 0.25),
         DamageTier::Moderate => Color::srgb(1.0, 0.58, 0.15),
         DamageTier::Heavy | DamageTier::Catastrophic => Color::srgb(0.95, 0.22, 0.22),
+    }
+}
+
+type RenderAerialDroneQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Faction,
+        &'static Drone,
+        &'static Transform,
+        &'static BodyRadius,
+        &'static Health,
+        Option<&'static Power>,
+        Has<UnlimitedSupplies>,
+        &'static AerialFlight,
+        &'static AerialTask,
+    ),
+>;
+
+/// Shared aerial flight overlays (airborne lift/rotor ring vs. landed frame, active flight
+/// tracks, and the live cursor range/reveal-radius preview when targeting a `Surveil` mission).
+fn draw_aerial_flight_and_surveil_overlays(
+    mut gizmos: Gizmos,
+    cfg: Res<GameConfig>,
+    fog: Res<FogOfWar>,
+    control: Res<PlayerControl>,
+    stations_q: Query<(&Building, &Transform, &Health), Without<Drone>>,
+    aerial_q: RenderAerialDroneQuery,
+) {
+    let station_pos = |ls_e: Entity| -> Option<Vec2> {
+        stations_q
+            .get(ls_e)
+            .ok()
+            .filter(|(b, _, h)| {
+                b.kind == BuildingKind::LaunchStation
+                    && !h.is_destroyed()
+                    && !h.is_disabled(&cfg.health)
+            })
+            .map(|(_, tf, _)| tf.translation.truncate())
+    };
+
+    // 1. Shared flight visuals for every visible aerial drone
+    for (entity, faction, drone, tf, br, health, _power, _unlimited, flight, task) in
+        aerial_q.iter()
+    {
+        if !drone.kind.is_aerial() || health.is_destroyed() {
+            continue;
+        }
+        let pos = tf.translation.truncate();
+        if *faction == Faction::Red && !fog.is_visible(Faction::Blue, pos) {
+            continue;
+        }
+        let selected = control.selected == Some(entity);
+        let r = br.0 * flight.visual_scale_mult();
+
+        // High-contrast fuselage outline / wings so aerial drones stand out clearly over pads & buildings
+        let (_, rot_angle) = tf.rotation.to_axis_angle();
+        let fwd = Vec2::from_angle(if tf.rotation.z < 0.0 {
+            -rot_angle
+        } else {
+            rot_angle
+        });
+        let right = Vec2::new(-fwd.y, fwd.x);
+        let trim_col = if *faction == Faction::Blue {
+            Color::srgba(0.90, 0.98, 1.0, 0.95)
+        } else {
+            Color::srgba(1.0, 0.88, 0.84, 0.95)
+        };
+        let nose = pos + fwd * (r * 1.15);
+        let wing_l = pos - fwd * (r * 0.75) + right * (r * 0.85);
+        let wing_r = pos - fwd * (r * 0.75) - right * (r * 0.85);
+        gizmos.line_2d(nose, wing_l, trim_col);
+        gizmos.line_2d(nose, wing_r, trim_col);
+        gizmos.line_2d(wing_l, wing_r, trim_col.with_alpha(0.75));
+
+        if flight.is_airborne() {
+            // Crisp airborne lift ring + spinning rotor cross driven by `flight.rotor_phase`
+            let lift_col = if *faction == Faction::Blue {
+                Color::srgba(0.45, 0.96, 1.0, 0.45 + 0.40 * flight.altitude)
+            } else {
+                Color::srgba(1.0, 0.56, 0.44, 0.45 + 0.40 * flight.altitude)
+            };
+            gizmos.circle_2d(Isometry2d::from_translation(pos), r * 1.38, lift_col);
+            let blade_r = r * 1.25;
+            let a0 = flight.rotor_phase;
+            let a1 = flight.rotor_phase + std::f32::consts::FRAC_PI_2;
+            let v0 = Vec2::from_angle(a0) * blade_r;
+            let v1 = Vec2::from_angle(a1) * blade_r;
+            gizmos.line_2d(pos - v0, pos + v0, lift_col.with_alpha(0.70));
+            gizmos.line_2d(pos - v1, pos + v1, lift_col.with_alpha(0.70));
+        } else {
+            // Landed/parked indicator: subtle grounded corner skids
+            let ground_col = Color::srgba(0.70, 0.78, 0.86, 0.45);
+            let s = br.0 * 0.95;
+            gizmos.line_2d(
+                pos + Vec2::new(-s, -s * 0.7),
+                pos + Vec2::new(-s, s * 0.7),
+                ground_col,
+            );
+            gizmos.line_2d(
+                pos + Vec2::new(s, -s * 0.7),
+                pos + Vec2::new(s, s * 0.7),
+                ground_col,
+            );
+        }
+
+        // Show active surveillance mission flight path + orbit ring for friendly drones
+        if *faction == Faction::Blue
+            && let AerialBehavior::Surveilling {
+                target,
+                orbit_radius,
+                phase,
+                ..
+            } = &task.state
+        {
+            let alpha = if selected { 0.72 } else { 0.30 };
+            let path_col = Color::srgba(0.32, 0.92, 1.0, alpha);
+            let home_pos = resolve_aerial_return_pos(flight, pos, &cfg, station_pos);
+            match phase {
+                SurveilPhase::Outbound | SurveilPhase::Orbiting => {
+                    gizmos.line_2d(pos, *target, path_col);
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(*target),
+                        *orbit_radius,
+                        path_col,
+                    );
+                    if selected {
+                        let reveal_r = AerialFlight::surveil_reveal_radius(drone.kind.stats(&cfg));
+                        gizmos.circle_2d(
+                            Isometry2d::from_translation(*target),
+                            reveal_r,
+                            Color::srgba(0.32, 0.92, 1.0, 0.25),
+                        );
+                    }
+                }
+                SurveilPhase::Returning => {
+                    gizmos.line_2d(pos, home_pos, Color::srgba(0.55, 0.95, 0.65, alpha));
+                }
+            }
+        }
+    }
+
+    // 2. Live Surveil targeting preview under player cursor
+    let Some(drone_e) = control.targeting_surveil else {
+        return;
+    };
+    let Some(cursor) = control.cursor_world else {
+        return;
+    };
+    let Ok((_, faction, drone, tf, _, health, power_opt, unlimited, flight, _)) =
+        aerial_q.get(drone_e)
+    else {
+        return;
+    };
+    if *faction != Faction::Blue
+        || !drone.kind.is_aerial()
+        || health.is_destroyed()
+        || health.is_disabled(&cfg.health)
+    {
+        return;
+    }
+
+    let stats = drone.kind.stats(&cfg);
+    let drone_pos = tf.translation.truncate();
+    let return_pos = resolve_aerial_return_pos(flight, drone_pos, &cfg, station_pos);
+    let orbit_radius = stats.surveil_orbit_radius.max(30.0);
+    let reveal_radius = AerialFlight::surveil_reveal_radius(stats);
+    let cur_power = power_opt.map(|p| p.current).unwrap_or(0.0);
+    let viable = unlimited
+        || AerialFlight::can_afford_surveil(
+            drone_pos,
+            cursor,
+            return_pos,
+            orbit_radius,
+            stats,
+            cur_power,
+        );
+
+    let (main_col, soft_col) = if viable {
+        (
+            Color::srgba(0.24, 0.96, 0.72, 0.92),
+            Color::srgba(0.24, 0.96, 0.72, 0.38),
+        )
+    } else {
+        (
+            Color::srgba(0.98, 0.28, 0.25, 0.92),
+            Color::srgba(0.98, 0.28, 0.25, 0.38),
+        )
+    };
+
+    // Connecting line from drone to cursor (plus subtle return leg to home pad if distinct)
+    gizmos.line_2d(drone_pos, cursor, main_col);
+    if return_pos.distance(drone_pos) > 12.0 {
+        gizmos.line_2d(cursor, return_pos, soft_col);
+    }
+
+    // Outer circle: exact fog-of-war area revealed during the surveillance orbit
+    gizmos.circle_2d(
+        Isometry2d::from_translation(cursor),
+        reveal_radius,
+        main_col,
+    );
+    // Inner circle: actual circular flight orbit the drone will fly
+    gizmos.circle_2d(Isometry2d::from_translation(cursor), orbit_radius, soft_col);
+    // Crosshair at target center
+    let cs = 12.0;
+    gizmos.line_2d(
+        cursor + Vec2::new(-cs, 0.0),
+        cursor + Vec2::new(cs, 0.0),
+        main_col,
+    );
+    gizmos.line_2d(
+        cursor + Vec2::new(0.0, -cs),
+        cursor + Vec2::new(0.0, cs),
+        main_col,
+    );
+
+    // Subtle max-range ring centered on the drone when landed (helps gauge battery reach)
+    if !unlimited && !flight.is_airborne() {
+        let max_r = AerialFlight::max_surveil_radius(stats, cur_power);
+        if max_r > 20.0 {
+            gizmos.circle_2d(
+                Isometry2d::from_translation(drone_pos),
+                max_r,
+                Color::srgba(0.45, 0.85, 1.0, 0.18),
+            );
+        }
     }
 }

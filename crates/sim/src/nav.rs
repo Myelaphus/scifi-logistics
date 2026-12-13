@@ -965,6 +965,7 @@ type NavGridDroneQuery<'w, 's> = Query<
         Option<&'static Fuel>,
         Option<&'static HubState>,
         Option<&'static WorkerTask>,
+        Option<&'static AerialFlight>,
         Option<&'static CarriedBy>,
         Has<RailSnapped>,
     ),
@@ -1016,8 +1017,13 @@ pub(crate) fn update_nav_grid(
             }
         }
     }
-    for (tf, br, health, power, fuel, hub, worker, carried, is_rail_snapped) in drones_q.iter() {
-        if carried.is_some() || health.is_destroyed() {
+    for (tf, br, health, power, fuel, hub, worker, aerial, carried, is_rail_snapped) in
+        drones_q.iter()
+    {
+        if carried.is_some()
+            || health.is_destroyed()
+            || aerial.is_some_and(|af| af.is_airborne() || af.parked_on_pad)
+        {
             continue;
         }
         let is_building_hub = hub.is_some_and(|h| h.mode == HubMode::Building);
@@ -1077,6 +1083,7 @@ type CollisionDroneQuery<'w, 's> = Query<
         &'static MovementFlag,
         Option<&'static HubState>,
         Option<&'static WorkerTask>,
+        Option<&'static AerialFlight>,
         Option<&'static CarriedBy>,
         Has<RailSnapped>,
     ),
@@ -1140,11 +1147,15 @@ fn resolve_collisions(
         mflag,
         hub,
         worker,
+        aerial,
         carried,
         is_rail_snapped,
     ) in drones_q.iter()
     {
-        if carried.is_some() || health.is_destroyed() {
+        if carried.is_some()
+            || health.is_destroyed()
+            || aerial.is_some_and(|af| af.is_airborne() || af.parked_on_pad)
+        {
             continue;
         }
         let pos = tf.translation.truncate();
@@ -1324,7 +1335,7 @@ fn resolve_collisions(
     }
 
     for u in mobiles {
-        if let Ok((_, _, mut tf, _, _, _, _, _, _, _, _, _)) = drones_q.get_mut(u.entity) {
+        if let Ok((_, _, mut tf, _, _, _, _, _, _, _, _, _, _)) = drones_q.get_mut(u.entity) {
             tf.translation.x = u.pos.x;
             tf.translation.y = u.pos.y;
         }

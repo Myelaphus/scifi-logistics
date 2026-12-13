@@ -1,3 +1,4 @@
+pub mod aerial;
 pub mod buildings;
 pub mod drones;
 pub mod faction;
@@ -8,6 +9,7 @@ pub mod inventory;
 pub mod resources;
 pub mod water;
 
+pub use aerial::*;
 pub use buildings::*;
 pub use drones::*;
 pub use faction::*;

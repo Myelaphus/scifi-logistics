@@ -547,6 +547,7 @@ type DrainDroneQuery<'w, 's> = Query<
         &'static mut MovementFlag,
         Option<&'static HubState>,
         Option<&'static WorkerTask>,
+        Option<&'static AerialFlight>,
         Option<&'static CarriedBy>,
         Has<UnlimitedSupplies>,
     ),
@@ -555,8 +556,17 @@ type DrainDroneQuery<'w, 's> = Query<
 fn drain_drone_power(time: Res<Time>, cfg: Res<GameConfig>, mut drones_q: DrainDroneQuery) {
     let dt = time.delta_secs();
 
-    for (drone, power_opt, fuel_opt, mut moved_flag, hub_state, worker_task, carried, unlimited) in
-        drones_q.iter_mut()
+    for (
+        drone,
+        power_opt,
+        fuel_opt,
+        mut moved_flag,
+        hub_state,
+        worker_task,
+        aerial_flight,
+        carried,
+        unlimited,
+    ) in drones_q.iter_mut()
     {
         let was_moving = moved_flag.moved;
         moved_flag.last_moved = was_moving;
@@ -587,6 +597,27 @@ fn drain_drone_power(time: Res<Time>, cfg: Res<GameConfig>, mut drones_q: DrainD
         if let Some(wt) = worker_task
             && matches!(wt.state, WorkerBehavior::Parked(_))
         {
+            continue;
+        }
+
+        // Aerial drones parked on a Launch Station pad consume zero power;
+        // idling on bare ground consumes `idle_power_drain`, and flying consumes `move_power_drain`.
+        if let Some(af) = aerial_flight {
+            if !af.is_airborne() && af.parked_on_pad {
+                continue;
+            }
+            let stats = drone.kind.stats(&cfg);
+            let drain = if af.is_airborne() {
+                stats.move_power_drain
+            } else {
+                stats.idle_power_drain
+            };
+            if let Some(mut p) = power_opt {
+                p.current = (p.current - drain * dt).max(0.0);
+            }
+            if let Some(mut f) = fuel_opt {
+                f.current = (f.current - drain * dt).max(0.0);
+            }
             continue;
         }
 

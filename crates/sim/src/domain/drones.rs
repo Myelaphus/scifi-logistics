@@ -21,6 +21,7 @@ pub enum DroneKind {
     LightCombat,
     HeavyCombat,
     Artillery,
+    Surveillance,
 }
 
 impl DroneKind {
@@ -47,7 +48,9 @@ impl DroneKind {
         DroneKind::Artillery,
     ];
 
-    pub const FACTORY_BUILDABLE: [DroneKind; 12] = [
+    pub const FACTORY_AERIAL_DRONES: [DroneKind; 1] = [DroneKind::Surveillance];
+
+    pub const FACTORY_BUILDABLE: [DroneKind; 13] = [
         DroneKind::Worker,
         DroneKind::Constructor,
         DroneKind::Harvester,
@@ -60,6 +63,7 @@ impl DroneKind {
         DroneKind::LightCombat,
         DroneKind::HeavyCombat,
         DroneKind::Artillery,
+        DroneKind::Surveillance,
     ];
 
     pub const WORKER_TYPES: [DroneKind; 9] = [
@@ -89,6 +93,7 @@ impl DroneKind {
             DroneKind::LightCombat => "Light Combat",
             DroneKind::HeavyCombat => "Heavy Combat",
             DroneKind::Artillery => "Artillery",
+            DroneKind::Surveillance => "Surveillance Drone",
         }
     }
 
@@ -99,7 +104,8 @@ impl DroneKind {
             | DroneKind::Harvester
             | DroneKind::Miner
             | DroneKind::Transport
-            | DroneKind::LightCombat => SizeClass::Small,
+            | DroneKind::LightCombat
+            | DroneKind::Surveillance => SizeClass::Small,
             DroneKind::HeavyCombat | DroneKind::Artillery => SizeClass::Medium,
             DroneKind::Repair | DroneKind::Supply | DroneKind::Hauler | DroneKind::Tanker => {
                 SizeClass::Large
@@ -128,10 +134,15 @@ impl DroneKind {
         )
     }
 
+    /// True if this drone is an aerial drone (launches from Launch Stations, ignores obstacles in flight).
+    pub fn is_aerial(self) -> bool {
+        matches!(self, DroneKind::Surveillance)
+    }
+
     /// True if this drone regains electric power by consuming Battery Packs
-    /// (all Worker-class drones and Light Combat drones).
+    /// (all Worker-class drones, Light Combat drones, and aerial battery-powered drones).
     pub fn uses_battery_packs(self) -> bool {
-        self.is_worker_class() || self == DroneKind::LightCombat
+        self.is_worker_class() || self == DroneKind::LightCombat || self.is_aerial()
     }
 
     /// True if this drone runs on Diesel fuel (`Fuel` component) instead of electric `Power`:
@@ -156,6 +167,7 @@ impl DroneKind {
             | DroneKind::LightCombat
             | DroneKind::HeavyCombat
             | DroneKind::Artillery => true,
+            DroneKind::Surveillance => false,
         }
     }
 
@@ -167,7 +179,7 @@ impl DroneKind {
     }
 
     pub fn is_worker(self) -> bool {
-        !self.is_combat() && self != DroneKind::Hub
+        !self.is_combat() && !self.is_aerial() && self != DroneKind::Hub
     }
 
     pub fn ammo_kind(self) -> Option<ResourceKind> {
@@ -203,6 +215,7 @@ impl DroneKind {
             DroneKind::LightCombat => &cfg.drones.light_combat,
             DroneKind::HeavyCombat => &cfg.drones.heavy_combat,
             DroneKind::Artillery => &cfg.drones.artillery,
+            DroneKind::Surveillance => &cfg.drones.surveillance,
         }
     }
 }

@@ -316,6 +316,7 @@ pub struct BuildingsConfig {
     pub oil_refinery: BuildingStats,
     pub chemical_plant: BuildingStats,
     pub fueling_station: BuildingStats,
+    pub launch_station: BuildingStats,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -376,6 +377,8 @@ pub struct DroneStats {
     pub max_simultaneous_targets: usize,
     #[serde(default)]
     pub carry_speed_mult: f32,
+    #[serde(default)]
+    pub surveil_orbit_radius: f32,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -393,6 +396,7 @@ pub struct DronesConfig {
     pub light_combat: DroneStats,
     pub heavy_combat: DroneStats,
     pub artillery: DroneStats,
+    pub surveillance: DroneStats,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -788,6 +792,26 @@ mod tests {
         assert!(cfg.territory.perimeter_expand_rate > 0.0);
         assert!(cfg.territory.slow_advance_step_distance > 0.0);
         assert!(cfg.territory.slow_advance_pause_secs > 0.0);
+        // Launch Station & Surveillance Drone invariants
+        assert!(!BuildingKind::LaunchStation.requires_power());
+        assert_eq!(cfg.buildings.launch_station.power_draw, 0.0);
+        assert_eq!(
+            cfg.buildings.launch_station.grid_w * cfg.buildings.launch_station.grid_h,
+            BuildingKind::LAUNCH_PAD_COUNT as u32
+        );
+        assert!(DroneKind::Surveillance.is_aerial());
+        assert!(!DroneKind::Surveillance.is_ground_unit());
+        assert!(DroneKind::Surveillance.uses_battery_packs());
+        assert!(!DroneKind::Surveillance.uses_diesel());
+        assert!(
+            cfg.drones.surveillance.idle_power_drain > 0.0
+                && cfg.drones.surveillance.idle_power_drain
+                    < cfg.drones.surveillance.move_power_drain
+        );
+        assert!(cfg.drones.surveillance.metal_cost > 0.0);
+        assert_eq!(cfg.drones.surveillance.battery_pack_cost, 1.0);
+        assert!(cfg.drones.surveillance.speed > cfg.drones.light_combat.speed);
+        assert!(cfg.drones.surveillance.surveil_orbit_radius > 0.0);
         // Spawner AI presets must scale monotonically from Easy -> Medium -> Hard
         let sp = &cfg.enemy_ai.spawner;
         assert!(sp.easy.light_interval_secs > sp.medium.light_interval_secs);

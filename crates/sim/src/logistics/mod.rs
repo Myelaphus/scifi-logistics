@@ -19,9 +19,9 @@ use crate::logistics::dispatch::{
     pick_tanker_job, pick_worker_job,
 };
 use crate::logistics::exec::{
-    BuildingQuery, CombatQuery, ForestQuery, HubQuery, OreQuery, PileQuery, ScrapQuery, SiteQuery,
-    WorkerExecCtx, WorkerQuery, apply_deferred_effects, execute_worker_behavior, in_source_reach,
-    move_toward, take_from_source,
+    AerialLogisticsQuery, BuildingQuery, CombatQuery, ForestQuery, HubQuery, OreQuery, PileQuery,
+    ScrapQuery, SiteQuery, WorkerExecCtx, WorkerQuery, apply_deferred_effects,
+    execute_worker_behavior, in_source_reach, move_toward, take_from_source,
 };
 use crate::logistics::lines::{
     build_transport_line_snaps, pick_line_transport_job, project_onto_line,
@@ -101,6 +101,7 @@ fn run_worker_logistics(
     mut hubs_q: HubQuery,
     mut combat_q: CombatQuery,
     mut workers_q: WorkerQuery,
+    mut aerial_q: AerialLogisticsQuery,
 ) {
     let dt = time.delta_secs();
     if dt <= 0.0 {
@@ -120,6 +121,7 @@ fn run_worker_logistics(
         &hubs_q,
         &combat_q,
         &workers_q,
+        &aerial_q,
     );
 
     let mut effects: Vec<DeferredEffect> = Vec::new();
@@ -602,6 +604,7 @@ fn run_worker_logistics(
         &mut bldgs_q,
         &mut combat_q,
         &mut workers_q,
+        &mut aerial_q,
         &mut piles_q,
         &forest_q,
     );
@@ -619,6 +622,7 @@ fn capture_world_snapshot(
     hubs_q: &HubQuery,
     combat_q: &CombatQuery,
     workers_q: &WorkerQuery,
+    aerial_q: &AerialLogisticsQuery,
 ) -> WorldSnapshot {
     let mut bldgs: Vec<BuildingSnap> = Vec::new();
     let mut raw_line_tiles: Vec<(Faction, u64, usize, Vec2, f32)> = Vec::new();
@@ -841,6 +845,7 @@ fn capture_world_snapshot(
                 is_carried: carried.is_some(),
                 is_moving: moved.is_moving(),
                 is_rail_snapped: false,
+                is_airborne: false,
                 marked_removal_cargo: Vec::new(),
                 ammo_kind: Some(c.ammo_kind),
                 ammo_frac: c.ammo_fraction(),
@@ -882,7 +887,31 @@ fn capture_world_snapshot(
                 is_carried: carried.is_some(),
                 is_moving: moved.is_moving(),
                 is_rail_snapped: has_rail,
+                is_airborne: false,
                 marked_removal_cargo,
+                ammo_kind: None,
+                ammo_frac: 1.0,
+            });
+        }
+    }
+    for (e, f, d, tf, h, p, af, moved, carried) in aerial_q.iter() {
+        if !h.is_destroyed() {
+            let (cur, max) = drone_energy(p, None);
+            units.push(UnitSnap {
+                entity: e,
+                faction: *f,
+                kind: d.kind,
+                pos: tf.translation.truncate(),
+                health_frac: h.fraction(),
+                health_tier: h.tier(&cfg.health),
+                power_frac: drone_energy_fraction(p, None),
+                power_current: cur,
+                power_max: max,
+                is_carried: carried.is_some(),
+                is_moving: moved.is_moving(),
+                is_rail_snapped: false,
+                is_airborne: af.is_airborne(),
+                marked_removal_cargo: Vec::new(),
                 ammo_kind: None,
                 ammo_frac: 1.0,
             });
@@ -1418,9 +1447,11 @@ fn dispatch_job_for_worker(
                 cfg,
             )
         }),
-        DroneKind::Hub | DroneKind::LightCombat | DroneKind::HeavyCombat | DroneKind::Artillery => {
-            None
-        }
+        DroneKind::Hub
+        | DroneKind::LightCombat
+        | DroneKind::HeavyCombat
+        | DroneKind::Artillery
+        | DroneKind::Surveillance => None,
     }
 }
 

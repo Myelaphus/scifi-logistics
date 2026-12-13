@@ -361,7 +361,8 @@ fn receiver_demand(
             | BuildingKind::Pumpjack
             | BuildingKind::StorageTank
             | BuildingKind::OilRefinery
-            | BuildingKind::FuelingStation => return None,
+            | BuildingKind::FuelingStation
+            | BuildingKind::LaunchStation => return None,
         };
         return Some((tier, space));
     }

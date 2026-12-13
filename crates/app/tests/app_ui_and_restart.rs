@@ -2029,3 +2029,204 @@ fn oil_well_pumpjack_chemical_plant_tanker_and_factory_battery_ui_work() {
         Some(ChemicalRecipe::SingleBaseGunpowder)
     );
 }
+
+#[test]
+fn launch_station_factory_aerial_section_and_surveil_targeting_ui_work() {
+    use sim::types::{
+        AerialBehavior, AerialFlight, AerialTask, BuildingKind, DroneKind, Faction, FactoryRecipe,
+        FactoryState,
+    };
+
+    let mut app = build_app_headless();
+    app.update();
+    let cfg = app.world().resource::<GameConfig>().clone();
+
+    // 1. Buildings menu includes Launch Station [L]
+    click_button(&mut app, "Buildings [B]");
+    let bldg_labels = button_labels(&mut app);
+    assert!(
+        bldg_labels.iter().any(|l| l.contains("Launch Station")),
+        "Buildings menu should include Launch Station, got {bldg_labels:?}"
+    );
+
+    // 2. Factory menu lists the new "Aerial Drones:" section and Surveillance Drone recipe
+    let fac_e = {
+        let mut commands = app.world_mut().commands();
+        sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Factory,
+            Vec2::new(-3600.0, 200.0),
+        )
+    };
+    let ls_e = {
+        let mut commands = app.world_mut().commands();
+        sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::LaunchStation,
+            Vec2::new(-3360.0, 200.0),
+        )
+    };
+    let pad0 = BuildingKind::launch_pad_slots(Vec2::new(-3360.0, 200.0), &cfg)[0];
+    let surv_e = {
+        let mut commands = app.world_mut().commands();
+        sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Surveillance,
+            pad0,
+        )
+    };
+    app.update();
+    app.update();
+
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(fac_e);
+    app.update();
+    let fac_texts: Vec<String> = app
+        .world_mut()
+        .query::<&Text>()
+        .iter(app.world())
+        .map(|t| t.0.clone())
+        .collect();
+    assert!(
+        fac_texts.iter().any(|t| t.contains("Aerial Drones:")),
+        "Factory UI must include Aerial Drones section, got {fac_texts:?}"
+    );
+    let fac_btns = button_labels(&mut app);
+    let surv_btn = fac_btns
+        .iter()
+        .find(|l| l.contains("Surveillance Drone"))
+        .cloned()
+        .expect("Factory UI must list Surveillance Drone button");
+    click_button(&mut app, &surv_btn);
+    assert_eq!(
+        app.world()
+            .entity(fac_e)
+            .get::<FactoryState>()
+            .unwrap()
+            .selected,
+        Some(FactoryRecipe::Drone(DroneKind::Surveillance))
+    );
+
+    // Pressing Escape while a building menu (e.g. Factory) is open closes the menu
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Escape);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .clear();
+    app.update();
+    assert_eq!(
+        app.world().resource::<PlayerControl>().selected,
+        None,
+        "Pressing Escape should close open building menus (deselecting Factory)"
+    );
+
+    // 3. Selecting Launch Station shows 6-pad status
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(ls_e);
+    app.update();
+    let ls_texts: Vec<String> = app
+        .world_mut()
+        .query::<&Text>()
+        .iter(app.world())
+        .map(|t| t.0.clone())
+        .collect();
+    assert!(
+        ls_texts
+            .iter()
+            .any(|t| t.contains("Launch Pads:") && t.contains("/6")),
+        "Launch Station panel should display 6-pad status, got {ls_texts:?}"
+    );
+
+    // 4. Selecting Surveillance Drone shows "Surveil" button and toggles targeting mode
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(surv_e);
+    app.update();
+    let surv_btns = button_labels(&mut app);
+    assert!(
+        surv_btns.iter().any(|l| l == "Surveil"),
+        "Surveillance Drone panel must include 'Surveil' button, got {surv_btns:?}"
+    );
+    click_button(&mut app, "Surveil");
+    assert_eq!(
+        app.world().resource::<PlayerControl>().targeting_surveil,
+        Some(surv_e),
+        "Clicking Surveil should enter Surveil targeting mode"
+    );
+
+    // 5. Clicking an out-of-range point keeps targeting active without launching;
+    //    clicking an in-range point launches the Surveillance mission and exits targeting mode
+    {
+        let mut ctrl = app.world_mut().resource_mut::<PlayerControl>();
+        ctrl.pointer_over_ui = false;
+        ctrl.cursor_world = Some(pad0 + Vec2::new(8000.0, 0.0));
+    }
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Left);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .release(MouseButton::Left);
+    app.update();
+    assert_eq!(
+        app.world().resource::<PlayerControl>().targeting_surveil,
+        Some(surv_e),
+        "Clicking out-of-range location should not dispatch or cancel Surveil targeting"
+    );
+    assert!(
+        matches!(
+            app.world()
+                .entity(surv_e)
+                .get::<AerialTask>()
+                .unwrap()
+                .state,
+            AerialBehavior::IdleGround
+        ),
+        "Drone should remain idle after clicking out-of-range target"
+    );
+
+    let viable = pad0 + Vec2::new(1100.0, 0.0);
+    {
+        let mut ctrl = app.world_mut().resource_mut::<PlayerControl>();
+        ctrl.pointer_over_ui = false;
+        ctrl.cursor_world = Some(viable);
+    }
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Left);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .release(MouseButton::Left);
+    app.update();
+
+    assert_eq!(
+        app.world().resource::<PlayerControl>().targeting_surveil,
+        None,
+        "Clicking a viable target should clear Surveil targeting mode"
+    );
+    assert!(
+        app.world()
+            .entity(surv_e)
+            .get::<AerialFlight>()
+            .unwrap()
+            .is_flying,
+        "Surveillance Drone should launch into flight on viable target click"
+    );
+    assert!(
+        matches!(
+            app.world()
+                .entity(surv_e)
+                .get::<AerialTask>()
+                .unwrap()
+                .state,
+            AerialBehavior::Surveilling { .. }
+        ),
+        "Surveillance Drone should enter Surveilling mission state"
+    );
+}

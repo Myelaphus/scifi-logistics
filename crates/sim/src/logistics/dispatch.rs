@@ -357,13 +357,16 @@ pub fn pick_worker_job(
             .filter(|u| {
                 if u.entity == w_entity
                     || u.faction != faction
-                    || !u.kind.is_worker_class()
+                    || (!u.kind.is_worker_class() && !u.kind.is_aerial())
                     || u.is_carried
+                    || u.is_airborne
                     || claims.worker_battery.contains(&u.entity)
                 {
                     return false;
                 }
-                if u.kind == DroneKind::Transport && u.is_rail_snapped {
+                if u.kind.is_aerial() {
+                    u.power_frac < 0.70 && pos.distance(u.pos) <= 2200.0
+                } else if u.kind == DroneKind::Transport && u.is_rail_snapped {
                     u.power_frac < 0.55
                 } else {
                     (u.power_frac <= 0.01 || u.power_frac < 0.35) && pos.distance(u.pos) <= 2200.0
@@ -1524,6 +1527,7 @@ pub fn pick_repair_job(
             u.faction == faction
                 && u.kind != DroneKind::Hub
                 && !u.is_carried
+                && !u.is_airborne
                 && matches!(u.health_tier, DamageTier::Minor | DamageTier::Moderate)
                 && !claimed.contains(&u.entity)
         })
@@ -1720,6 +1724,7 @@ pub fn pick_hauler_job(
                 && u.kind.size_class() <= SizeClass::Medium
                 && u.health_tier == DamageTier::Heavy
                 && !u.is_carried
+                && !u.is_airborne
                 && !at_repair_station
                 && !claimed.contains(&u.entity)
         })

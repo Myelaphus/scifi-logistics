@@ -133,6 +133,7 @@ pub(crate) enum UiAction {
     ClearMinerAssignment,
     StartAssignRecycling,
     ClearRecyclingAssignment,
+    StartSurveil,
     QueueDemolition,
     CancelConstruction,
 }

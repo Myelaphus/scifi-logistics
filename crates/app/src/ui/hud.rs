@@ -438,6 +438,9 @@ pub(crate) fn update_top_hud_text(
         " | ASSIGN GATHERER: Click a revealed Resource Node (Esc/RMB cancel)".to_string()
     } else if control.assigning_recycling.is_some() {
         " | ASSIGN RECYCLING: Click a friendly Recycling Plant (Esc/RMB cancel)".to_string()
+    } else if control.targeting_surveil.is_some() {
+        " | SURVEIL: Click a location within range to launch scout orbit (Esc/RMB cancel)"
+            .to_string()
     } else if control.placing == Some(BuildingKind::Trench) {
         if control.trench_start.is_some() {
             " | TRENCH: Move to extend, LMB finalize, RMB cancel".to_string()
