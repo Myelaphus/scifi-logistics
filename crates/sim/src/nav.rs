@@ -519,7 +519,8 @@ impl NavGrid {
         }
         let (cx, cy) = self.world_to_cell(target);
         // Search outward rings for the nearest passable cell to `target`
-        for ring in 0..=32isize {
+        // (up to 64 cells = 1024u so even centers of large 520-tile lakes resolve to dry shore).
+        for ring in 0..=64isize {
             let mut best: Option<(Vec2, f32)> = None;
             for dy in -ring..=ring {
                 for dx in -ring..=ring {
@@ -561,7 +562,7 @@ impl NavGrid {
         if self.is_passable(cx, cy, body_radius) {
             return Some((cx, cy));
         }
-        for ring in 1..=24isize {
+        for ring in 1..=64isize {
             let mut best: Option<((usize, usize), f32)> = None;
             for dy in -ring..=ring {
                 for dx in -ring..=ring {
@@ -665,7 +666,7 @@ impl NavGrid {
         ];
 
         let mut expanded = 0usize;
-        let max_expansions = 15_000;
+        let max_expansions = 45_000;
         let mut found = false;
         let mut best_idx = start_idx;
         let mut best_h = heuristic(start.0, start.1);

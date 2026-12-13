@@ -8,6 +8,9 @@ use crate::nav::NavGrid;
 use crate::types::*;
 
 pub const NUM_SECTORS: usize = 36;
+/// Distance from the active frontline (or support band) within which an en-route combat unit
+/// is considered to have arrived and is folded into the formation's slot layout.
+pub const FRONTLINE_JOIN_DIST: f32 = 165.0;
 
 #[derive(Clone, Debug)]
 pub struct SectorState {
@@ -33,6 +36,8 @@ pub struct FactionFrontline {
     pub line_half_span: f32,
     /// Whether `line_depth` has been initialized for the active `Line` formation.
     pub line_initialized: bool,
+    /// Remaining pause duration (seconds) before the next discrete `SlowAdvance` step.
+    pub slow_advance_timer: f32,
 }
 
 impl Default for FactionFrontline {
@@ -54,6 +59,7 @@ impl FactionFrontline {
             line_depth: 0.0,
             line_half_span: 0.0,
             line_initialized: false,
+            slow_advance_timer: 0.0,
         }
     }
 
@@ -67,6 +73,7 @@ impl FactionFrontline {
         self.line_depth = cfg.territory.hub_initial_radius;
         self.line_half_span = cfg.territory.hub_initial_radius * 0.85;
         self.line_initialized = false;
+        self.slow_advance_timer = 0.0;
         let hw = cfg.map.width * 0.5 - 45.0;
         let hh = cfg.map.height * 0.5 - 45.0;
         self.map_half_w = hw;
@@ -578,6 +585,7 @@ type TerritoryUpdateCombatQuery<'w, 's> = Query<
 fn update_territory_and_frontline(
     time: Res<Time>,
     cfg: Res<GameConfig>,
+    nav: Res<NavGrid>,
     mut territory: ResMut<TerritoryState>,
     hubs_q: Query<(&Faction, &Transform, &HubState, &Health)>,
     combat_q: TerritoryUpdateCombatQuery,
@@ -627,8 +635,8 @@ fn update_territory_and_frontline(
     // that can actually fight/advance from out-of-ammo drones holding positions)
     let mut blue_lights: Vec<Vec2> = Vec::new();
     let mut red_lights: Vec<Vec2> = Vec::new();
-    let mut blue_armed_lights: Vec<Vec2> = Vec::new();
-    let mut red_armed_lights: Vec<Vec2> = Vec::new();
+    let mut blue_armed_lights: Vec<(Vec2, bool, Option<Vec2>)> = Vec::new();
+    let mut red_armed_lights: Vec<(Vec2, bool, Option<Vec2>)> = Vec::new();
     let mut blue_armed_combat: Vec<Vec2> = Vec::new();
     let mut red_armed_combat: Vec<Vec2> = Vec::new();
 
@@ -646,7 +654,7 @@ fn update_territory_and_frontline(
             if drone.kind == DroneKind::LightCombat && combat.ready_to_deploy {
                 blue_lights.push(pos);
                 if has_ammo {
-                    blue_armed_lights.push(pos);
+                    blue_armed_lights.push((pos, combat.on_frontline, combat.move_target));
                 }
             }
         } else {
@@ -656,7 +664,7 @@ fn update_territory_and_frontline(
             if drone.kind == DroneKind::LightCombat && combat.ready_to_deploy {
                 red_lights.push(pos);
                 if has_ammo {
-                    red_armed_lights.push(pos);
+                    red_armed_lights.push((pos, combat.on_frontline, combat.move_target));
                 }
             }
         }
@@ -762,6 +770,10 @@ fn update_territory_and_frontline(
             }
         }
 
+        // Always cool down the SlowAdvance pause timer so switching Hold -> SlowAdvance
+        // gives prompt feedback without letting toggle-spam bypass the pause interval.
+        front.slow_advance_timer = (front.slow_advance_timer - step_dt).max(0.0);
+
         // Perpendicular straight-line evolution for `PerimeterFormation::Line`
         if front.formation == PerimeterFormation::Line {
             evolve_line_front(front, my_armed_lights, enemy_combat, step_dt, &cfg);
@@ -778,9 +790,13 @@ fn update_territory_and_frontline(
             .collect();
         let valid_perimeter_len = polyline_length(&arc_pts, arc_closed);
         let capacity = (valid_perimeter_len / cfg.territory.light_perimeter_spacing).max(4.0);
+        let light_r = cfg.drones.light_combat.body_radius;
         let occupied_on_perimeter = my_armed_lights
             .iter()
-            .filter(|&&p| dist_to_polyline(p, &arc_pts, arc_closed) <= 165.0)
+            .filter(|&&(p, on_fl, move_target)| {
+                dist_to_polyline(p, &arc_pts, arc_closed) <= 165.0
+                    || (on_fl && move_target.is_some_and(|t| p.distance(t) <= 165.0))
+            })
             .count();
         let occupancy_ratio = occupied_on_perimeter as f32 / capacity;
         let army_on_perimeter_ratio =
@@ -803,11 +819,16 @@ fn update_territory_and_frontline(
             }
             let dir = Vec2::from_angle(s.angle);
             let p = hub + dir * s.radius;
+            let sample_p = if nav.is_water_at(p) {
+                nav.nearest_clear_point(p, light_r, Some(p + dir * 40.0))
+            } else {
+                p
+            };
             let probe = clamp_to_map(p + dir * 130.0, &cfg, 20.0);
 
             let local_friends = my_armed_lights
                 .iter()
-                .filter(|fp| fp.distance(p) < 165.0)
+                .filter(|(fp, _, _)| fp.distance(sample_p) < 165.0)
                 .count();
             let local_enemies = enemy_combat
                 .iter()
@@ -860,6 +881,9 @@ fn update_territory_and_frontline(
         }
 
         // Second pass: advance sectors according to SlowAdvance vs RapidAdvance
+        let slow_step_ready =
+            stance == MovementStance::SlowAdvance && front.slow_advance_timer <= 0.0;
+        let mut did_slow_advance_step = false;
         for i in 0..NUM_SECTORS {
             let is_valid = front.is_valid_sector(i);
             let s = &mut front.sectors[i];
@@ -868,6 +892,11 @@ fn update_territory_and_frontline(
             }
             let dir = Vec2::from_angle(s.angle);
             let p = hub + dir * s.radius;
+            let sample_p = if nav.is_water_at(p) {
+                nav.nearest_clear_point(p, light_r, Some(p + dir * 40.0))
+            } else {
+                p
+            };
             let friend_radius = if stance == MovementStance::RapidAdvance {
                 260.0
             } else {
@@ -875,7 +904,7 @@ fn update_territory_and_frontline(
             };
             let local_friends = my_armed_lights
                 .iter()
-                .filter(|fp| fp.distance(p) < friend_radius)
+                .filter(|(fp, _, _)| fp.distance(sample_p) < friend_radius)
                 .count();
             let local_enemies = enemy_combat
                 .iter()
@@ -891,8 +920,14 @@ fn update_territory_and_frontline(
                 .unwrap_or(1.0);
 
             if stance == MovementStance::RapidAdvance {
-                // Aggressive push: advances briskly whenever friendly drones are near the front
-                if local_friends >= 1 || (occupied_on_perimeter >= 1 && dir.dot(fwd) > 0.25) {
+                // Aggressive push: advances briskly whenever friendly drones are near the front.
+                // On centered Arc formations, limit the unmanned-sector nose fallback to the narrow
+                // forward center cone so distant empty wings do not race ahead of small squads.
+                let nose_fallback = match front.formation {
+                    PerimeterFormation::Arc => dir.dot(fwd) > 0.85,
+                    PerimeterFormation::Circle | PerimeterFormation::Line => dir.dot(fwd) > 0.25,
+                };
+                if local_friends >= 1 || (occupied_on_perimeter >= 1 && nose_fallback) {
                     let probe = clamp_to_map(p + dir * 110.0, &cfg, 20.0);
                     let salient_mult =
                         if owner_lookup(probe) == Some(faction.enemy()) && local_enemies == 0 {
@@ -911,23 +946,25 @@ fn update_territory_and_frontline(
                 continue;
             }
 
-            // SlowAdvance: cautious advance matching Line formation's pace, halting locally at
-            // equal/greater enemy contact and waiting if the frontline is depleted.
-            if local_enemies > 0 && local_friends <= local_enemies {
+            // SlowAdvance: methodical step-and-pause bounds, halting locally at equal/greater
+            // enemy contact and holding steady for `slow_advance_pause_secs` between steps.
+            if !slow_step_ready || (local_enemies > 0 && local_friends <= local_enemies) {
                 continue;
             }
 
+            let prev_r = s.radius;
             if surplus > 0.0 && local_friends >= 1 {
-                let speed_scale = (surplus / 6.0).clamp(0.95, 1.55) * toward_enemy_bonus;
+                let step_scale =
+                    (surplus / 8.0).clamp(1.0, 1.25) * toward_enemy_bonus.clamp(0.8, 1.15);
                 let probe = clamp_to_map(p + dir * 110.0, &cfg, 20.0);
                 let salient_mult =
                     if owner_lookup(probe) == Some(faction.enemy()) && local_enemies == 0 {
-                        1.35
+                        1.2
                     } else {
                         1.0
                     };
                 s.radius = (s.radius
-                    + cfg.territory.perimeter_expand_rate * speed_scale * salient_mult * step_dt)
+                    + cfg.territory.slow_advance_step_distance * step_scale * salient_mult)
                     .min(s.max_map_radius);
             } else if slow_advance_ready {
                 let can_push_sector = if local_enemies > 0 {
@@ -938,12 +975,17 @@ fn update_territory_and_frontline(
                     true
                 };
                 if can_push_sector {
-                    let bonus = toward_enemy_bonus.clamp(0.75, 1.15);
-                    s.radius = (s.radius
-                        + cfg.territory.perimeter_expand_rate * 0.95 * bonus * step_dt)
+                    let bonus = toward_enemy_bonus.clamp(0.8, 1.1);
+                    s.radius = (s.radius + cfg.territory.slow_advance_step_distance * bonus)
                         .min(s.max_map_radius);
                 }
             }
+            if s.radius > prev_r + 0.1 {
+                did_slow_advance_step = true;
+            }
+        }
+        if did_slow_advance_step {
+            front.slow_advance_timer = cfg.territory.slow_advance_pause_secs;
         }
 
         // Gentle neighbor smoothing so frontline remains contiguous (design.txt L138),
@@ -1164,19 +1206,22 @@ fn assign_combat_positions(
         }
 
         // Collect deployed units by class, un-armed waiting units, and low-fuel units seeking a FuelingStation bay
-        let mut lights: Vec<(Entity, Vec2, Option<Entity>)> = Vec::new();
-        let mut heavies: Vec<(Entity, Vec2)> = Vec::new();
-        let mut artys: Vec<(Entity, Vec2)> = Vec::new();
+        let mut lights: Vec<(Entity, Vec2, Option<Entity>, bool)> = Vec::new();
+        let mut heavies: Vec<(Entity, Vec2, bool)> = Vec::new();
+        let mut artys: Vec<(Entity, Vec2, bool)> = Vec::new();
         let mut waiting_ammo: Vec<(Entity, Vec2, ResourceKind, f32)> = Vec::new();
         let mut seeking_fuel: Vec<(Entity, Vec2)> = Vec::new();
 
         for (e, f, d, tf, h, (p, fl), mut c, carried, unlimited) in combat_q.iter_mut() {
-            if *f != faction
-                || h.is_disabled(&cfg.health)
+            if *f != faction {
+                continue;
+            }
+            if h.is_disabled(&cfg.health)
                 || h.is_destroyed()
                 || drone_is_offline(p, fl)
                 || carried.is_some()
             {
+                c.on_frontline = false;
                 continue;
             }
             let pos = tf.translation.truncate();
@@ -1187,6 +1232,7 @@ fn assign_combat_positions(
                 && let Some(fuel) = fl
                 && (fuel.fraction() <= 0.30 || (c.resupplying && fuel.fraction() < 0.95))
             {
+                c.on_frontline = false;
                 seeking_fuel.push((e, pos));
                 continue;
             }
@@ -1195,15 +1241,16 @@ fn assign_combat_positions(
                 if c.ammo >= c.max_ammo * 0.5 {
                     c.ready_to_deploy = true;
                 } else {
+                    c.on_frontline = false;
                     waiting_ammo.push((e, pos, c.ammo_kind, d.kind.stats(&cfg).body_radius));
                     continue;
                 }
             }
 
             match d.kind {
-                DroneKind::LightCombat => lights.push((e, pos, c.trench)),
-                DroneKind::HeavyCombat => heavies.push((e, pos)),
-                DroneKind::Artillery => artys.push((e, pos)),
+                DroneKind::LightCombat => lights.push((e, pos, c.trench, c.on_frontline)),
+                DroneKind::HeavyCombat => heavies.push((e, pos, c.on_frontline)),
+                DroneKind::Artillery => artys.push((e, pos, c.on_frontline)),
                 _ => {}
             }
         }
@@ -1298,7 +1345,8 @@ fn assign_combat_positions(
         // Extract active perimeter geometry:
         // - For `Line`: straight segment perpendicular to `front_dir`
         // - For `Circle` / `Arc`: primary contiguous non-map-edge sector arc
-        let use_line = front.formation == PerimeterFormation::Line;
+        let formation = front.formation;
+        let use_line = formation == PerimeterFormation::Line;
         let (valid_sectors, is_closed_ring) = if use_line {
             (Vec::new(), false)
         } else {
@@ -1307,7 +1355,6 @@ fn assign_combat_positions(
         if !use_line && valid_sectors.is_empty() {
             continue;
         }
-        let armed_light_count = lights.len();
 
         // Active "front" sectors: contested sectors, or sectors facing enemy Hub
         let front_dir = enemy_hub_pos
@@ -1320,237 +1367,624 @@ fn assign_combat_positions(
                 }
             });
 
-        let mut front_sectors: Vec<usize> = valid_sectors
-            .iter()
-            .copied()
-            .filter(|&i| {
-                let s = &front.sectors[i];
-                s.contested || Vec2::from_angle(s.angle).dot(front_dir) > 0.15
-            })
-            .collect();
+        let is_front_sector = |i: usize| {
+            let s = &front.sectors[i];
+            s.contested || Vec2::from_angle(s.angle).dot(front_dir) > 0.15
+        };
+        let mut front_sectors: Vec<usize> = if is_closed_ring {
+            // Start scanning right after a non-front sector so a wrap-around run (e.g. -80°..+80°)
+            // stays contiguous instead of splitting across index 0 with a chord through the Hub.
+            if let Some(first_non_front) = valid_sectors.iter().position(|&i| !is_front_sector(i)) {
+                let len = valid_sectors.len();
+                (1..=len)
+                    .map(|off| valid_sectors[(first_non_front + off) % len])
+                    .filter(|&i| is_front_sector(i))
+                    .collect()
+            } else {
+                valid_sectors.clone()
+            }
+        } else {
+            valid_sectors
+                .iter()
+                .copied()
+                .filter(|&i| is_front_sector(i))
+                .collect()
+        };
         if front_sectors.is_empty() {
             front_sectors = valid_sectors.clone();
         }
 
-        // 1. Light Combat Drone slot assignment (evenly spaced along active perimeter/line)
+        // 1. Light Combat Drone slot assignment:
+        //    - Existing frontline units keep their formation count untouched while newly created
+        //      units are still marching to the frontline.
+        //    - En-route units join the frontline (and trigger formation adjustment) only once
+        //      they come within `FRONTLINE_JOIN_DIST` of the active frontline.
+        let mut frontline_light_count = 0usize;
         if !lights.is_empty() {
-            let n = lights.len();
             let light_r = cfg.drones.light_combat.body_radius;
-            let raw_slots = if use_line {
-                front.sample_line_slots(&cfg, n, armed_light_count, 0.0)
-            } else {
-                sample_arc_length_slots(front, &valid_sectors, is_closed_ring, n)
+            let light_spacing = cfg.territory.light_perimeter_spacing;
+            let existing_fl_lights = lights.iter().filter(|l| l.3).count();
+
+            let (active_light_poly, active_light_closed) = match formation {
+                PerimeterFormation::Line => {
+                    let (sp, ep, _) = front.line_endpoints(&cfg, existing_fl_lights);
+                    (vec![sp, ep], false)
+                }
+                PerimeterFormation::Arc => (
+                    centered_arc_sub_polyline(
+                        front,
+                        &valid_sectors,
+                        existing_fl_lights,
+                        0.0,
+                        light_spacing,
+                    ),
+                    false,
+                ),
+                PerimeterFormation::Circle => (
+                    valid_sectors
+                        .iter()
+                        .map(|&s| front.sector_point(s, 0.0))
+                        .collect(),
+                    is_closed_ring,
+                ),
             };
-            let mut slots: Vec<Vec2> = Vec::with_capacity(n);
-            for raw_pt in raw_slots {
-                let outward = raw_pt + (raw_pt - hub_pos).normalize_or_zero() * 40.0;
-                let clear_pt = nav.nearest_clear_point(
-                    clamp_to_map(raw_pt, &cfg, 24.0),
-                    light_r,
-                    Some(outward),
-                );
-                slots.push(clamp_to_map(clear_pt, &cfg, 24.0));
+
+            let mut frontline_lights: Vec<(Entity, Vec2, Option<Entity>)> = Vec::new();
+            let mut enroute_lights: Vec<(Entity, Vec2, Option<Entity>, Vec2)> = Vec::new();
+
+            for (e, pos, cur_trench, was_on_fl) in lights {
+                if was_on_fl {
+                    frontline_lights.push((e, pos, cur_trench));
+                } else {
+                    let (approach_pt, raw_dist) =
+                        nearest_point_on_polyline(pos, &active_light_poly, active_light_closed);
+                    let clear_approach = clamp_to_map(
+                        nav.nearest_clear_point(
+                            clamp_to_map(approach_pt, &cfg, 24.0),
+                            light_r,
+                            Some(pos),
+                        ),
+                        &cfg,
+                        24.0,
+                    );
+                    if raw_dist.min(pos.distance(clear_approach)) <= FRONTLINE_JOIN_DIST {
+                        if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                            c.on_frontline = true;
+                        }
+                        frontline_lights.push((e, pos, cur_trench));
+                    } else {
+                        enroute_lights.push((e, pos, cur_trench, clear_approach));
+                    }
+                }
             }
 
-            // Greedy nearest-slot assignment (deterministic by entity order -> minimal crossing)
-            lights.sort_by_key(|(e, _, _)| e.index());
-            let mut used_slots = vec![false; slots.len()];
+            frontline_light_count = frontline_lights.len();
 
-            // Snapshot friendly trenches near perimeter
-            let trench_list: Vec<(Entity, Vec2, usize)> = trenches_q
-                .iter()
-                .filter(|(_, f, b, _, _)| **f == faction && b.kind == BuildingKind::Trench)
-                .map(|(e, _, _, tf, ts)| (e, tf.translation.truncate(), ts.occupants.len()))
-                .collect();
-            let mut trench_counts: std::collections::HashMap<Entity, usize> =
-                trench_list.iter().map(|&(e, _, c)| (e, c)).collect();
-            let max_occ = cfg.buildings.trench.max_occupancy.max(1);
+            if !frontline_lights.is_empty() {
+                let fl_n = frontline_lights.len();
+                let raw_slots = match formation {
+                    PerimeterFormation::Line => front.sample_line_slots(&cfg, fl_n, fl_n, 0.0),
+                    PerimeterFormation::Arc => sample_centered_arc_slots_with_offset(
+                        front,
+                        &valid_sectors,
+                        fl_n,
+                        0.0,
+                        light_spacing,
+                    ),
+                    PerimeterFormation::Circle => {
+                        sample_arc_length_slots(front, &valid_sectors, is_closed_ring, fl_n)
+                    }
+                };
+                let mut slots: Vec<Vec2> = Vec::with_capacity(fl_n);
+                for raw_pt in raw_slots {
+                    let outward = raw_pt + (raw_pt - hub_pos).normalize_or_zero() * 40.0;
+                    let clear_pt = nav.nearest_clear_point(
+                        clamp_to_map(raw_pt, &cfg, 24.0),
+                        light_r,
+                        Some(outward),
+                    );
+                    slots.push(clamp_to_map(clear_pt, &cfg, 24.0));
+                }
 
-            for (e, pos, cur_trench) in lights {
-                // Find closest unused perimeter slot
-                let mut best_slot = 0usize;
-                let mut best_dist = f32::MAX;
-                for (si, &sp) in slots.iter().enumerate() {
-                    if !used_slots[si] {
-                        let d = pos.distance(sp);
-                        if d < best_dist {
-                            best_dist = d;
-                            best_slot = si;
+                // Greedy nearest-slot assignment (deterministic by entity order -> minimal crossing)
+                frontline_lights.sort_by_key(|(e, _, _)| e.index());
+                let mut used_slots = vec![false; slots.len()];
+
+                // Snapshot friendly trenches near perimeter
+                let trench_list: Vec<(Entity, Vec2, usize)> = trenches_q
+                    .iter()
+                    .filter(|(_, f, b, _, _)| **f == faction && b.kind == BuildingKind::Trench)
+                    .map(|(e, _, _, tf, ts)| (e, tf.translation.truncate(), ts.occupants.len()))
+                    .collect();
+                let mut trench_counts: std::collections::HashMap<Entity, usize> =
+                    trench_list.iter().map(|&(e, _, c)| (e, c)).collect();
+                let max_occ = cfg.buildings.trench.max_occupancy.max(1);
+
+                for (e, pos, cur_trench) in frontline_lights {
+                    // Find closest unused perimeter slot
+                    let mut best_slot = 0usize;
+                    let mut best_dist = f32::MAX;
+                    for (si, &sp) in slots.iter().enumerate() {
+                        if !used_slots[si] {
+                            let d = pos.distance(sp);
+                            if d < best_dist {
+                                best_dist = d;
+                                best_slot = si;
+                            }
+                        }
+                    }
+                    used_slots[best_slot] = true;
+                    let slot_pos = slots[best_slot];
+
+                    // Check if already in a trench near this slot, or if an open trench is nearby (design.txt L120)
+                    let mut chosen_trench: Option<(Entity, Vec2)> = None;
+                    if let Some(te) = cur_trench
+                        && let Some(&(_, tpos, _)) =
+                            trench_list.iter().find(|&&(e2, _, _)| e2 == te)
+                        && tpos.distance(slot_pos) <= cfg.territory.trench_search_radius
+                    {
+                        chosen_trench = Some((te, tpos));
+                    }
+                    if chosen_trench.is_none()
+                        && let Some(&(te, tpos, _)) = trench_list
+                            .iter()
+                            .filter(|&&(te, tpos, _)| {
+                                tpos.distance(slot_pos) <= cfg.territory.trench_search_radius
+                                    && trench_counts.get(&te).copied().unwrap_or(0) < max_occ
+                            })
+                            .min_by(|a, b| {
+                                a.1.distance(slot_pos).total_cmp(&b.1.distance(slot_pos))
+                            })
+                    {
+                        *trench_counts.entry(te).or_insert(0) += 1;
+                        chosen_trench = Some((te, tpos));
+                    }
+
+                    // Update trench occupancy component if changed
+                    if cur_trench != chosen_trench.map(|x| x.0) {
+                        if let Some(old_te) = cur_trench
+                            && let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(old_te)
+                        {
+                            ts.occupants.retain(|&u| u != e);
+                        }
+                        if let Some((new_te, _)) = chosen_trench
+                            && let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(new_te)
+                            && !ts.occupants.contains(&e)
+                        {
+                            ts.occupants.push(e);
+                        }
+                    }
+
+                    if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                        if let Some((te, tpos)) = chosen_trench {
+                            c.trench = Some(te);
+                            c.move_target = Some(tpos);
+                        } else {
+                            c.trench = None;
+                            c.move_target = Some(slot_pos);
                         }
                     }
                 }
-                used_slots[best_slot] = true;
-                let slot_pos = slots[best_slot];
+            }
 
-                // Check if already in a trench near this slot, or if an open trench is nearby (design.txt L120)
-                let mut chosen_trench: Option<(Entity, Vec2)> = None;
-                if let Some(te) = cur_trench
-                    && let Some(&(_, tpos, _)) = trench_list.iter().find(|&&(e2, _, _)| e2 == te)
-                    && tpos.distance(slot_pos) <= cfg.territory.trench_search_radius
+            // En-route Light Combat drones march toward the active frontline without shifting
+            // existing frontline units until they arrive.
+            for (e, pos, cur_trench, approach_pt) in enroute_lights {
+                if let Some(old_te) = cur_trench
+                    && let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(old_te)
                 {
-                    chosen_trench = Some((te, tpos));
+                    ts.occupants.retain(|&u| u != e);
                 }
-                if chosen_trench.is_none()
-                    && let Some(&(te, tpos, _)) = trench_list
-                        .iter()
-                        .filter(|&&(te, tpos, _)| {
-                            tpos.distance(slot_pos) <= cfg.territory.trench_search_radius
-                                && trench_counts.get(&te).copied().unwrap_or(0) < max_occ
-                        })
-                        .min_by(|a, b| a.1.distance(slot_pos).total_cmp(&b.1.distance(slot_pos)))
-                {
-                    *trench_counts.entry(te).or_insert(0) += 1;
-                    chosen_trench = Some((te, tpos));
-                }
-
-                // Update trench occupancy component if changed
-                if cur_trench != chosen_trench.map(|x| x.0) {
-                    if let Some(old_te) = cur_trench
-                        && let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(old_te)
-                    {
-                        ts.occupants.retain(|&u| u != e);
-                    }
-                    if let Some((new_te, _)) = chosen_trench
-                        && let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(new_te)
-                        && !ts.occupants.contains(&e)
-                    {
-                        ts.occupants.push(e);
-                    }
-                }
-
+                let clear_pt = clamp_to_map(
+                    nav.nearest_clear_point(
+                        clamp_to_map(approach_pt, &cfg, 24.0),
+                        light_r,
+                        Some(pos),
+                    ),
+                    &cfg,
+                    24.0,
+                );
                 if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
-                    if let Some((te, tpos)) = chosen_trench {
-                        c.trench = Some(te);
-                        c.move_target = Some(tpos);
-                    } else {
-                        c.trench = None;
-                        c.move_target = Some(slot_pos);
-                    }
+                    c.trench = None;
+                    c.move_target = Some(clear_pt);
                 }
             }
         }
 
-        // 2. Heavy Combat Drone positioning: evenly spaced behind the Light Combat perimeter/line.
+        // 2. Heavy Combat Drone positioning: evenly spaced behind the Light Combat perimeter/line,
+        //    with frontline-arrival gating so newly produced Heavies do not shift existing ones.
         let front_is_closed = is_closed_ring && front_sectors.len() == valid_sectors.len();
         if !heavies.is_empty() {
-            heavies.sort_by_key(|(e, _)| e.index());
-            let n = heavies.len();
             let heavy_r = cfg.drones.heavy_combat.body_radius;
-            let raw_slots = if use_line {
-                front.sample_line_slots(
-                    &cfg,
-                    n,
-                    armed_light_count,
-                    -cfg.territory.heavy_offset_behind,
-                )
-            } else {
-                sample_arc_length_slots_with_offset(
-                    front,
-                    &front_sectors,
+            let heavy_offset = -cfg.territory.heavy_offset_behind;
+            let heavy_base_spacing = cfg.territory.light_perimeter_spacing.max(heavy_r * 3.0);
+            let existing_fl_heavies = heavies.iter().filter(|h| h.2).count();
+
+            let (active_heavy_poly, active_heavy_closed) = match formation {
+                PerimeterFormation::Line => {
+                    let (sp, ep, fwd) = front.line_endpoints(&cfg, frontline_light_count);
+                    let shift = fwd * heavy_offset;
+                    (
+                        vec![
+                            clamp_to_map(sp + shift, &cfg, 30.0),
+                            clamp_to_map(ep + shift, &cfg, 30.0),
+                        ],
+                        false,
+                    )
+                }
+                PerimeterFormation::Arc => (
+                    centered_arc_sub_polyline(
+                        front,
+                        &front_sectors,
+                        existing_fl_heavies,
+                        heavy_offset,
+                        heavy_base_spacing,
+                    ),
+                    false,
+                ),
+                PerimeterFormation::Circle => (
+                    front_sectors
+                        .iter()
+                        .map(|&s| front.sector_point(s, heavy_offset))
+                        .collect(),
                     front_is_closed,
-                    n,
-                    -cfg.territory.heavy_offset_behind,
-                )
+                ),
             };
-            let slots: Vec<Vec2> = raw_slots
-                .into_iter()
-                .map(|raw| {
-                    let clamped = clamp_to_map(raw, &cfg, 30.0);
-                    let inward = clamped - (clamped - hub_pos).normalize_or_zero() * 32.0;
-                    clamp_to_map(
-                        nav.nearest_clear_point(clamped, heavy_r, Some(inward)),
+
+            let mut frontline_heavies: Vec<(Entity, Vec2)> = Vec::new();
+            let mut enroute_heavies: Vec<(Entity, Vec2, Vec2)> = Vec::new();
+            for (e, pos, was_on_fl) in heavies {
+                if was_on_fl {
+                    frontline_heavies.push((e, pos));
+                } else {
+                    let (approach_pt, raw_dist) =
+                        nearest_point_on_polyline(pos, &active_heavy_poly, active_heavy_closed);
+                    let clear_approach = clamp_to_map(
+                        nav.nearest_clear_point(
+                            clamp_to_map(approach_pt, &cfg, 30.0),
+                            heavy_r,
+                            Some(pos),
+                        ),
                         &cfg,
                         30.0,
-                    )
-                })
-                .collect();
-
-            let mut used_slots = vec![false; slots.len()];
-            for (e, pos) in heavies {
-                let mut best_slot = 0usize;
-                let mut best_dist = f32::MAX;
-                for (si, &sp) in slots.iter().enumerate() {
-                    if !used_slots[si] {
-                        let d = pos.distance(sp);
-                        if d < best_dist {
-                            best_dist = d;
-                            best_slot = si;
+                    );
+                    if raw_dist.min(pos.distance(clear_approach)) <= FRONTLINE_JOIN_DIST {
+                        if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                            c.on_frontline = true;
                         }
+                        frontline_heavies.push((e, pos));
+                    } else {
+                        enroute_heavies.push((e, pos, clear_approach));
                     }
                 }
-                used_slots[best_slot] = true;
-                if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
-                    c.move_target = Some(slots[best_slot]);
+            }
+
+            if !frontline_heavies.is_empty() {
+                frontline_heavies.sort_by_key(|(e, _)| e.index());
+                let fl_n = frontline_heavies.len();
+                let raw_slots = match formation {
+                    PerimeterFormation::Line => {
+                        front.sample_line_slots(&cfg, fl_n, frontline_light_count, heavy_offset)
+                    }
+                    PerimeterFormation::Arc => sample_centered_arc_slots_with_offset(
+                        front,
+                        &front_sectors,
+                        fl_n,
+                        heavy_offset,
+                        heavy_base_spacing,
+                    ),
+                    PerimeterFormation::Circle => sample_arc_length_slots_with_offset(
+                        front,
+                        &front_sectors,
+                        front_is_closed,
+                        fl_n,
+                        heavy_offset,
+                    ),
+                };
+                let slots: Vec<Vec2> = raw_slots
+                    .into_iter()
+                    .map(|raw| {
+                        let clamped = clamp_to_map(raw, &cfg, 30.0);
+                        let inward = clamped - (clamped - hub_pos).normalize_or_zero() * 32.0;
+                        clamp_to_map(
+                            nav.nearest_clear_point(clamped, heavy_r, Some(inward)),
+                            &cfg,
+                            30.0,
+                        )
+                    })
+                    .collect();
+
+                let mut used_slots = vec![false; slots.len()];
+                for (e, pos) in frontline_heavies {
+                    let mut best_slot = 0usize;
+                    let mut best_dist = f32::MAX;
+                    for (si, &sp) in slots.iter().enumerate() {
+                        if !used_slots[si] {
+                            let d = pos.distance(sp);
+                            if d < best_dist {
+                                best_dist = d;
+                                best_slot = si;
+                            }
+                        }
+                    }
+                    used_slots[best_slot] = true;
+                    if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                        c.move_target = Some(slots[best_slot]);
+                    }
+                }
+            }
+
+            if !enroute_heavies.is_empty() {
+                if existing_fl_heavies == 0 {
+                    // No frontline heavies yet: distribute approaching heavies cleanly along the
+                    // support band so large waves never clump on a single point.
+                    enroute_heavies.sort_by_key(|(e, _, _)| e.index());
+                    let en_n = enroute_heavies.len();
+                    let raw_slots = match formation {
+                        PerimeterFormation::Line => {
+                            front.sample_line_slots(&cfg, en_n, frontline_light_count, heavy_offset)
+                        }
+                        PerimeterFormation::Arc => sample_centered_arc_slots_with_offset(
+                            front,
+                            &front_sectors,
+                            en_n,
+                            heavy_offset,
+                            heavy_base_spacing,
+                        ),
+                        PerimeterFormation::Circle => sample_arc_length_slots_with_offset(
+                            front,
+                            &front_sectors,
+                            front_is_closed,
+                            en_n,
+                            heavy_offset,
+                        ),
+                    };
+                    let slots: Vec<Vec2> = raw_slots
+                        .into_iter()
+                        .map(|raw| {
+                            let clamped = clamp_to_map(raw, &cfg, 30.0);
+                            let inward = clamped - (clamped - hub_pos).normalize_or_zero() * 32.0;
+                            clamp_to_map(
+                                nav.nearest_clear_point(clamped, heavy_r, Some(inward)),
+                                &cfg,
+                                30.0,
+                            )
+                        })
+                        .collect();
+                    let mut used_slots = vec![false; slots.len()];
+                    for (e, pos, _) in enroute_heavies {
+                        let mut best_slot = 0usize;
+                        let mut best_dist = f32::MAX;
+                        for (si, &sp) in slots.iter().enumerate() {
+                            if !used_slots[si] {
+                                let d = pos.distance(sp);
+                                if d < best_dist {
+                                    best_dist = d;
+                                    best_slot = si;
+                                }
+                            }
+                        }
+                        used_slots[best_slot] = true;
+                        if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                            c.move_target = Some(slots[best_slot]);
+                        }
+                    }
+                } else {
+                    for (e, pos, approach_pt) in enroute_heavies {
+                        let clamped = clamp_to_map(approach_pt, &cfg, 30.0);
+                        let clear_pt = clamp_to_map(
+                            nav.nearest_clear_point(clamped, heavy_r, Some(pos)),
+                            &cfg,
+                            30.0,
+                        );
+                        if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                            c.move_target = Some(clear_pt);
+                        }
+                    }
                 }
             }
         }
 
         // 3. Artillery positioning: evenly spaced behind Heavy drones with matching continuous
-        //    aim targets just beyond the perimeter (design.txt L122)
+        //    aim targets just beyond the perimeter (design.txt L122), with frontline-arrival gating.
         if !artys.is_empty() {
-            artys.sort_by_key(|(e, _)| e.index());
-            let n = artys.len();
             let arty_r = cfg.drones.artillery.body_radius;
             let arty_range = cfg.weapons.heavy_cannon.range;
             let desired_behind = cfg.territory.artillery_offset_behind.min(arty_range * 0.58);
             let target_beyond = (arty_range - desired_behind) * 0.55;
+            let arty_base_spacing = cfg.territory.light_perimeter_spacing.max(arty_r * 3.0);
+            let existing_fl_artys = artys.iter().filter(|a| a.2).count();
 
-            let raw_positions = if use_line {
-                front.sample_line_slots(&cfg, n, armed_light_count, -desired_behind)
-            } else {
-                sample_arc_length_slots_with_offset(
-                    front,
-                    &front_sectors,
+            let (active_arty_poly, active_arty_closed) = match formation {
+                PerimeterFormation::Line => {
+                    let (sp, ep, fwd) = front.line_endpoints(&cfg, frontline_light_count);
+                    let shift = fwd * (-desired_behind);
+                    (
+                        vec![
+                            clamp_to_map(sp + shift, &cfg, 34.0),
+                            clamp_to_map(ep + shift, &cfg, 34.0),
+                        ],
+                        false,
+                    )
+                }
+                PerimeterFormation::Arc => (
+                    centered_arc_sub_polyline(
+                        front,
+                        &front_sectors,
+                        existing_fl_artys,
+                        -desired_behind,
+                        arty_base_spacing,
+                    ),
+                    false,
+                ),
+                PerimeterFormation::Circle => (
+                    front_sectors
+                        .iter()
+                        .map(|&s| front.sector_point(s, -desired_behind))
+                        .collect(),
                     front_is_closed,
-                    n,
-                    -desired_behind,
-                )
+                ),
             };
-            let raw_aims = if use_line {
-                front.sample_line_slots(&cfg, n, armed_light_count, target_beyond)
-            } else {
-                sample_arc_length_slots_with_offset(
-                    front,
-                    &front_sectors,
-                    front_is_closed,
-                    n,
-                    target_beyond,
-                )
-            };
-            let slots: Vec<(Vec2, Vec2)> = raw_positions
-                .into_iter()
-                .zip(raw_aims)
-                .map(|(raw_p, raw_aim)| {
-                    let clamped_p = clamp_to_map(raw_p, &cfg, 34.0);
-                    let inward = clamped_p - (clamped_p - hub_pos).normalize_or_zero() * 32.0;
-                    let pos_pt = clamp_to_map(
-                        nav.nearest_clear_point(clamped_p, arty_r, Some(inward)),
+
+            let mut frontline_artys: Vec<(Entity, Vec2)> = Vec::new();
+            let mut enroute_artys: Vec<(Entity, Vec2, Vec2)> = Vec::new();
+            for (e, pos, was_on_fl) in artys {
+                if was_on_fl {
+                    frontline_artys.push((e, pos));
+                } else {
+                    let (approach_pt, raw_dist) =
+                        nearest_point_on_polyline(pos, &active_arty_poly, active_arty_closed);
+                    let clear_approach = clamp_to_map(
+                        nav.nearest_clear_point(
+                            clamp_to_map(approach_pt, &cfg, 34.0),
+                            arty_r,
+                            Some(pos),
+                        ),
                         &cfg,
                         34.0,
                     );
-                    let aim_pt = clamp_to_map(raw_aim, &cfg, 24.0);
-                    (pos_pt, aim_pt)
-                })
-                .collect();
-
-            let mut used_slots = vec![false; slots.len()];
-            for (e, pos) in artys {
-                let mut best_slot = 0usize;
-                let mut best_dist = f32::MAX;
-                for (si, &(sp, _)) in slots.iter().enumerate() {
-                    if !used_slots[si] {
-                        let d = pos.distance(sp);
-                        if d < best_dist {
-                            best_dist = d;
-                            best_slot = si;
+                    if raw_dist.min(pos.distance(clear_approach)) <= FRONTLINE_JOIN_DIST {
+                        if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                            c.on_frontline = true;
                         }
+                        frontline_artys.push((e, pos));
+                    } else {
+                        enroute_artys.push((e, pos, clear_approach));
                     }
                 }
-                used_slots[best_slot] = true;
-                let (pos_pt, sector_aim) = slots[best_slot];
-                if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
-                    c.move_target = Some(pos_pt);
-                    c.artillery_sector_target = Some(sector_aim);
+            }
+
+            let sample_arty_pos_and_aim = |count: usize| -> Vec<(Vec2, Vec2)> {
+                let (raw_positions, raw_aims) = match formation {
+                    PerimeterFormation::Line => (
+                        front.sample_line_slots(
+                            &cfg,
+                            count,
+                            frontline_light_count,
+                            -desired_behind,
+                        ),
+                        front.sample_line_slots(&cfg, count, frontline_light_count, target_beyond),
+                    ),
+                    PerimeterFormation::Arc => {
+                        let fracs = sample_centered_arc_fractions(
+                            front,
+                            &front_sectors,
+                            count,
+                            -desired_behind,
+                            arty_base_spacing,
+                        );
+                        (
+                            sample_arc_at_fractions(front, &front_sectors, -desired_behind, &fracs),
+                            sample_arc_at_fractions(front, &front_sectors, target_beyond, &fracs),
+                        )
+                    }
+                    PerimeterFormation::Circle => (
+                        sample_arc_length_slots_with_offset(
+                            front,
+                            &front_sectors,
+                            front_is_closed,
+                            count,
+                            -desired_behind,
+                        ),
+                        sample_arc_length_slots_with_offset(
+                            front,
+                            &front_sectors,
+                            front_is_closed,
+                            count,
+                            target_beyond,
+                        ),
+                    ),
+                };
+                raw_positions
+                    .into_iter()
+                    .zip(raw_aims)
+                    .map(|(raw_p, raw_aim)| {
+                        let clamped_p = clamp_to_map(raw_p, &cfg, 34.0);
+                        let inward = clamped_p - (clamped_p - hub_pos).normalize_or_zero() * 32.0;
+                        let pos_pt = clamp_to_map(
+                            nav.nearest_clear_point(clamped_p, arty_r, Some(inward)),
+                            &cfg,
+                            34.0,
+                        );
+                        let aim_pt = clamp_to_map(raw_aim, &cfg, 24.0);
+                        (pos_pt, aim_pt)
+                    })
+                    .collect()
+            };
+
+            if !frontline_artys.is_empty() {
+                frontline_artys.sort_by_key(|(e, _)| e.index());
+                let slots = sample_arty_pos_and_aim(frontline_artys.len());
+                let mut used_slots = vec![false; slots.len()];
+                for (e, pos) in frontline_artys {
+                    let mut best_slot = 0usize;
+                    let mut best_dist = f32::MAX;
+                    for (si, &(sp, _)) in slots.iter().enumerate() {
+                        if !used_slots[si] {
+                            let d = pos.distance(sp);
+                            if d < best_dist {
+                                best_dist = d;
+                                best_slot = si;
+                            }
+                        }
+                    }
+                    used_slots[best_slot] = true;
+                    let (pos_pt, sector_aim) = slots[best_slot];
+                    if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                        c.move_target = Some(pos_pt);
+                        c.artillery_sector_target = Some(sector_aim);
+                    }
+                }
+            }
+
+            if !enroute_artys.is_empty() {
+                if existing_fl_artys == 0 {
+                    enroute_artys.sort_by_key(|(e, _, _)| e.index());
+                    let slots = sample_arty_pos_and_aim(enroute_artys.len());
+                    let mut used_slots = vec![false; slots.len()];
+                    for (e, pos, _) in enroute_artys {
+                        let mut best_slot = 0usize;
+                        let mut best_dist = f32::MAX;
+                        for (si, &(sp, _)) in slots.iter().enumerate() {
+                            if !used_slots[si] {
+                                let d = pos.distance(sp);
+                                if d < best_dist {
+                                    best_dist = d;
+                                    best_slot = si;
+                                }
+                            }
+                        }
+                        used_slots[best_slot] = true;
+                        let (pos_pt, sector_aim) = slots[best_slot];
+                        if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                            c.move_target = Some(pos_pt);
+                            c.artillery_sector_target = Some(sector_aim);
+                        }
+                    }
+                } else {
+                    for (e, pos, approach_pt) in enroute_artys {
+                        let clamped_p = clamp_to_map(approach_pt, &cfg, 34.0);
+                        let pos_pt = clamp_to_map(
+                            nav.nearest_clear_point(clamped_p, arty_r, Some(pos)),
+                            &cfg,
+                            34.0,
+                        );
+                        let aim_dir = match formation {
+                            PerimeterFormation::Line => front.normalized_front_dir(),
+                            PerimeterFormation::Arc | PerimeterFormation::Circle => {
+                                (pos_pt - hub_pos).normalize_or_zero()
+                            }
+                        };
+                        let sector_aim = clamp_to_map(
+                            pos_pt + aim_dir * (desired_behind + target_beyond),
+                            &cfg,
+                            24.0,
+                        );
+                        if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                            c.move_target = Some(pos_pt);
+                            c.artillery_sector_target = Some(sector_aim);
+                        }
+                    }
                 }
             }
         }
@@ -1620,7 +2054,7 @@ pub fn primary_valid_arc(front: &FactionFrontline) -> (Vec<usize>, bool) {
 /// Evolves `PerimeterFormation::Line` along `front_dir` according to `front.stance`.
 fn evolve_line_front(
     front: &mut FactionFrontline,
-    my_armed_lights: &[Vec2],
+    my_armed_lights: &[(Vec2, bool, Option<Vec2>)],
     enemy_combat: &[Vec2],
     step_dt: f32,
     cfg: &GameConfig,
@@ -1630,12 +2064,19 @@ fn evolve_line_front(
         front.line_initialized = true;
     }
 
-    let (start_pt, end_pt, fwd) = front.line_endpoints(cfg, my_armed_lights.len());
+    let frontline_count = my_armed_lights
+        .iter()
+        .filter(|&&(_, on_fl, _)| on_fl)
+        .count();
+    let (start_pt, end_pt, fwd) = front.line_endpoints(cfg, frontline_count);
     front.line_half_span = start_pt.distance(end_pt) * 0.5;
     let line_pts = [start_pt, end_pt];
     let occupied_on_line = my_armed_lights
         .iter()
-        .filter(|&&p| dist_to_polyline(p, &line_pts, false) <= 200.0)
+        .filter(|&&(p, on_fl, move_target)| {
+            dist_to_polyline(p, &line_pts, false) <= 200.0
+                || (on_fl && move_target.is_some_and(|t| p.distance(t) <= 165.0))
+        })
         .count();
     let line_enemies = enemy_combat
         .iter()
@@ -1658,17 +2099,23 @@ fn evolve_line_front(
             {
                 let back_step = cfg.territory.perimeter_expand_rate * 1.35 * step_dt;
                 front.line_depth = (front.line_depth - back_step).max(min_depth);
-            } else if occupied_on_line >= 1
+            } else if front.slow_advance_timer <= 0.0
+                && occupied_on_line >= 1
                 && (line_enemies == 0 || occupied_on_line > line_enemies)
             {
-                let advance_step = cfg.territory.perimeter_expand_rate * 0.95 * step_dt;
-                front.line_depth = (front.line_depth + advance_step).min(max_depth);
+                let prev = front.line_depth;
+                front.line_depth =
+                    (front.line_depth + cfg.territory.slow_advance_step_distance).min(max_depth);
+                if front.line_depth > prev + 0.1 {
+                    front.slow_advance_timer = cfg.territory.slow_advance_pause_secs;
+                }
             }
         }
         MovementStance::RapidAdvance => {
-            let any_near_line = my_armed_lights
-                .iter()
-                .any(|&p| dist_to_polyline(p, &line_pts, false) <= 280.0);
+            let any_near_line = my_armed_lights.iter().any(|&(p, on_fl, move_target)| {
+                dist_to_polyline(p, &line_pts, false) <= 280.0
+                    || (on_fl && move_target.is_some_and(|t| p.distance(t) <= 165.0))
+            });
             if any_near_line {
                 let advance_step = cfg.territory.perimeter_expand_rate * 2.4 * step_dt;
                 front.line_depth = (front.line_depth + advance_step).min(max_depth);
@@ -1700,14 +2147,20 @@ fn polyline_length(pts: &[Vec2], is_closed: bool) -> f32 {
 
 /// Minimum distance from `p` to any segment of a polyline (open or closed).
 fn dist_to_polyline(p: Vec2, pts: &[Vec2], is_closed: bool) -> f32 {
+    nearest_point_on_polyline(p, pts, is_closed).1
+}
+
+/// Returns `(closest_point, distance)` from `p` to any segment of a polyline (open or closed).
+fn nearest_point_on_polyline(p: Vec2, pts: &[Vec2], is_closed: bool) -> (Vec2, f32) {
     if pts.is_empty() {
-        return f32::MAX;
+        return (p, f32::MAX);
     }
     if pts.len() == 1 {
-        return p.distance(pts[0]);
+        return (pts[0], p.distance(pts[0]));
     }
     let seg_count = if is_closed { pts.len() } else { pts.len() - 1 };
     let mut best_sq = f32::MAX;
+    let mut best_pt = pts[0];
     for i in 0..seg_count {
         let a = pts[i];
         let b = pts[(i + 1) % pts.len()];
@@ -1718,9 +2171,250 @@ fn dist_to_polyline(p: Vec2, pts: &[Vec2], is_closed: bool) -> f32 {
         } else {
             a
         };
-        best_sq = best_sq.min(p.distance_squared(closest));
+        let d_sq = p.distance_squared(closest);
+        if d_sq < best_sq {
+            best_sq = d_sq;
+            best_pt = closest;
+        }
     }
-    best_sq.sqrt()
+    (best_pt, best_sq.sqrt())
+}
+
+/// Samples a point at Euclidean arc-length `target_d` along a polyline.
+fn sample_polyline_at(pts: &[Vec2], seg_lens: &[f32], is_closed: bool, target_d: f32) -> Vec2 {
+    if pts.is_empty() {
+        return Vec2::ZERO;
+    }
+    if pts.len() == 1 || seg_lens.is_empty() {
+        return pts[0];
+    }
+    let seg_count = if is_closed { pts.len() } else { pts.len() - 1 };
+    let clamped_d = target_d.max(0.0);
+    let mut accum = 0.0_f32;
+    for i in 0..seg_count {
+        let len = seg_lens[i];
+        if accum + len >= clamped_d || i + 1 == seg_count {
+            let local_t = if len > 0.001 {
+                ((clamped_d - accum) / len).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            return a.lerp(b, local_t);
+        }
+        accum += len;
+    }
+    *pts.last().unwrap()
+}
+
+/// Adaptive slot spacing for `PerimeterFormation::Arc`: wider at small squad sizes so early
+/// units cover a comfortable front without disconnecting territory, and progressively denser
+/// as more frontline units arrive.
+pub fn arc_slot_spacing(count: usize, base_spacing: f32) -> f32 {
+    let extra = count.saturating_sub(1) as f32;
+    let mult = 1.0 + 1.25 / (1.0 + extra / 10.0);
+    base_spacing * mult
+}
+
+/// Builds `(pts, seg_lens, total_len, center_s)` for an open `Arc` sector run, where `center_s`
+/// is the arc-length distance of the forward-most sector along `front.normalized_front_dir()`.
+fn build_open_arc_geometry(
+    front: &FactionFrontline,
+    sectors: &[usize],
+    radius_offset: f32,
+) -> (Vec<Vec2>, Vec<f32>, f32, f32) {
+    let pts: Vec<Vec2> = sectors
+        .iter()
+        .map(|&s| front.sector_point(s, radius_offset))
+        .collect();
+    if pts.len() < 2 {
+        return (pts, Vec::new(), 0.0, 0.0);
+    }
+    let mut seg_lens = Vec::with_capacity(pts.len() - 1);
+    let mut total_len = 0.0_f32;
+    for i in 0..(pts.len() - 1) {
+        let len = pts[i].distance(pts[i + 1]);
+        seg_lens.push(len);
+        total_len += len;
+    }
+    let fwd = front.normalized_front_dir();
+    let center_idx = sectors
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
+            let da = Vec2::from_angle(front.sectors[**a].angle).dot(fwd);
+            let db = Vec2::from_angle(front.sectors[**b].angle).dot(fwd);
+            da.total_cmp(&db)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(sectors.len() / 2);
+    let center_s: f32 = seg_lens[..center_idx].iter().sum();
+    (pts, seg_lens, total_len, center_s)
+}
+
+/// Returns `(start_s, end_s, fills_full_arc)` for `count` slots growing outward from `center_s`.
+fn centered_arc_span(
+    total_len: f32,
+    center_s: f32,
+    count: usize,
+    base_spacing: f32,
+) -> (f32, f32, bool) {
+    if total_len <= 0.001 || count <= 1 {
+        return (center_s, center_s, false);
+    }
+    let spacing = arc_slot_spacing(count, base_spacing);
+    let desired_span = (count - 1) as f32 * spacing;
+    if desired_span >= total_len {
+        (0.0, total_len, true)
+    } else {
+        let start_s = (center_s - desired_span * 0.5).clamp(0.0, total_len - desired_span);
+        (start_s, start_s + desired_span, false)
+    }
+}
+
+/// Returns the active centered sub-polyline along `sectors` occupied by `count` frontline units
+/// (or `[center_pt]` when `count <= 1`), used to measure arrival and route en-route reinforcements.
+fn centered_arc_sub_polyline(
+    front: &FactionFrontline,
+    sectors: &[usize],
+    count: usize,
+    radius_offset: f32,
+    base_spacing: f32,
+) -> Vec<Vec2> {
+    if sectors.is_empty() {
+        return Vec::new();
+    }
+    let (pts, seg_lens, total_len, center_s) =
+        build_open_arc_geometry(front, sectors, radius_offset);
+    if pts.len() == 1 || total_len <= 0.001 {
+        return vec![pts[0]];
+    }
+    let (start_s, end_s, fills_full) = centered_arc_span(total_len, center_s, count, base_spacing);
+    if fills_full {
+        return pts;
+    }
+    if end_s - start_s <= 0.001 {
+        return vec![sample_polyline_at(&pts, &seg_lens, false, center_s)];
+    }
+    let mut sub = Vec::with_capacity(pts.len() + 2);
+    sub.push(sample_polyline_at(&pts, &seg_lens, false, start_s));
+    let mut accum = 0.0_f32;
+    for i in 0..seg_lens.len() {
+        accum += seg_lens[i];
+        if accum > start_s + 0.001 && accum < end_s - 0.001 {
+            sub.push(pts[i + 1]);
+        }
+    }
+    sub.push(sample_polyline_at(&pts, &seg_lens, false, end_s));
+    sub
+}
+
+/// Computes normalized arc-length fractions in `[0.0, 1.0]` for `count` slots growing outward
+/// from the forward center of `sectors` with adaptive spacing.
+fn sample_centered_arc_fractions(
+    front: &FactionFrontline,
+    sectors: &[usize],
+    count: usize,
+    radius_offset: f32,
+    base_spacing: f32,
+) -> Vec<f32> {
+    if count == 0 || sectors.is_empty() {
+        return Vec::new();
+    }
+    let (pts, _seg_lens, total_len, center_s) =
+        build_open_arc_geometry(front, sectors, radius_offset);
+    if pts.len() == 1 || total_len <= 0.001 {
+        return vec![0.5; count];
+    }
+    if count == 1 {
+        return vec![(center_s / total_len).clamp(0.0, 1.0)];
+    }
+    let (start_s, end_s, fills_full) = centered_arc_span(total_len, center_s, count, base_spacing);
+    if fills_full {
+        (0..count)
+            .map(|k| ((k as f32 + 0.5) / count as f32).clamp(0.0, 1.0))
+            .collect()
+    } else {
+        (0..count)
+            .map(|k| {
+                let t = k as f32 / (count - 1) as f32;
+                ((start_s + t * (end_s - start_s)) / total_len).clamp(0.0, 1.0)
+            })
+            .collect()
+    }
+}
+
+/// Evaluates `sectors` at normalized arc-length fractions `fracs` in `[0.0, 1.0]`.
+fn sample_arc_at_fractions(
+    front: &FactionFrontline,
+    sectors: &[usize],
+    radius_offset: f32,
+    fracs: &[f32],
+) -> Vec<Vec2> {
+    if fracs.is_empty() || sectors.is_empty() {
+        return Vec::new();
+    }
+    if sectors.len() == 1 {
+        let base = front.sector_point(sectors[0], radius_offset);
+        if fracs.len() == 1 {
+            return vec![base];
+        }
+        let radial = Vec2::from_angle(front.sectors[sectors[0]].angle);
+        let tangent = Vec2::new(-radial.y, radial.x);
+        let spacing = 42.0;
+        let half = (fracs.len() - 1) as f32 * 0.5;
+        return (0..fracs.len())
+            .map(|k| base + tangent * ((k as f32 - half) * spacing))
+            .collect();
+    }
+    let (pts, seg_lens, total_len, _) = build_open_arc_geometry(front, sectors, radius_offset);
+    if total_len <= 0.001 {
+        return vec![pts[0]; fracs.len()];
+    }
+    fracs
+        .iter()
+        .map(|&u| sample_polyline_at(&pts, &seg_lens, false, u.clamp(0.0, 1.0) * total_len))
+        .collect()
+}
+
+/// Samples `count` slots for `PerimeterFormation::Arc`, growing symmetrically outward from the
+/// forward center of `sectors` with wider spacing at small counts and denser packing at higher counts.
+pub fn sample_centered_arc_slots(
+    front: &FactionFrontline,
+    sectors: &[usize],
+    count: usize,
+    base_spacing: f32,
+) -> Vec<Vec2> {
+    sample_centered_arc_slots_with_offset(front, sectors, count, 0.0, base_spacing)
+}
+
+/// Same as `sample_centered_arc_slots`, shifted radially by `radius_offset`.
+pub fn sample_centered_arc_slots_with_offset(
+    front: &FactionFrontline,
+    sectors: &[usize],
+    count: usize,
+    radius_offset: f32,
+    base_spacing: f32,
+) -> Vec<Vec2> {
+    if count == 0 || sectors.is_empty() {
+        return Vec::new();
+    }
+    if sectors.len() == 1 {
+        let base = front.sector_point(sectors[0], radius_offset);
+        if count == 1 {
+            return vec![base];
+        }
+        let radial = Vec2::from_angle(front.sectors[sectors[0]].angle);
+        let tangent = Vec2::new(-radial.y, radial.x);
+        let spacing = arc_slot_spacing(count, base_spacing);
+        let half = (count - 1) as f32 * 0.5;
+        return (0..count)
+            .map(|k| base + tangent * ((k as f32 - half) * spacing))
+            .collect();
+    }
+    let fracs = sample_centered_arc_fractions(front, sectors, count, radius_offset, base_spacing);
+    sample_arc_at_fractions(front, sectors, radius_offset, &fracs)
 }
 
 /// Samples `count` evenly spaced points by true Euclidean arc length along `sectors`.
@@ -2650,57 +3344,128 @@ mod tests {
             ts.blue_front.stance = MovementStance::SlowAdvance;
         }
 
-        let r0_start = app.world().resource::<TerritoryState>().blue_front.sectors[0].radius;
-        for _ in 0..20 {
-            app.update();
-            let targets: Vec<(Entity, Option<Vec2>)> = drones
-                .iter()
-                .map(|&e| (e, app.world().get::<CombatUnit>(e).unwrap().move_target))
-                .collect();
-            for (e, tgt) in targets {
-                if let Some(t) = tgt {
-                    app.world_mut().get_mut::<Transform>(e).unwrap().translation = t.extend(2.0);
+        let step_and_follow = |app: &mut App, drones: &[Entity], ticks: usize| {
+            for _ in 0..ticks {
+                app.update();
+                let targets: Vec<(Entity, Option<Vec2>)> = drones
+                    .iter()
+                    .map(|&e| (e, app.world().get::<CombatUnit>(e).unwrap().move_target))
+                    .collect();
+                for (e, tgt) in targets {
+                    if let Some(t) = tgt {
+                        app.world_mut().get_mut::<Transform>(e).unwrap().translation =
+                            t.extend(2.0);
+                    }
                 }
             }
-        }
+        };
+
+        // Run past one full pause cycle so two discrete SlowAdvance bounds occur
+        let two_bound_ticks = ((cfg.territory.slow_advance_pause_secs + 2.0)
+            / cfg.territory.update_interval)
+            .ceil() as usize;
+        let r0_start = app.world().resource::<TerritoryState>().blue_front.sectors[0].radius;
+        step_and_follow(&mut app, &drones, 1);
+        let r0_after_first = app.world().resource::<TerritoryState>().blue_front.sectors[0].radius;
+        assert!(
+            r0_after_first > r0_start + 30.0,
+            "Small 3-drone Arc should take an immediate SlowAdvance step ({:.1} -> {:.1})",
+            r0_start,
+            r0_after_first
+        );
+
+        // During the pause window, SlowAdvance must hold steady rather than advancing again
+        let mid_pause_ticks = ((cfg.territory.slow_advance_pause_secs * 0.5)
+            / cfg.territory.update_interval) as usize;
+        step_and_follow(&mut app, &drones, mid_pause_ticks);
+        let r0_during_pause = app.world().resource::<TerritoryState>().blue_front.sectors[0].radius;
+        assert!(
+            r0_during_pause <= r0_after_first + 0.5
+                && (r0_during_pause - r0_after_first).abs() < 6.0,
+            "SlowAdvance should pause between steps ({:.1} -> {:.1} during pause)",
+            r0_after_first,
+            r0_during_pause
+        );
+
+        // After the pause expires, SlowAdvance takes its next bound
+        step_and_follow(&mut app, &drones, two_bound_ticks - mid_pause_ticks);
         let r0_mid = app.world().resource::<TerritoryState>().blue_front.sectors[0].radius;
         assert!(
-            r0_mid > r0_start + 70.0,
-            "Small 3-drone Arc should visibly advance in SlowAdvance ({:.1} -> {:.1})",
-            r0_start,
+            r0_mid > r0_after_first + 30.0,
+            "Small 3-drone Arc should take a second SlowAdvance step after pause ({:.1} -> {:.1})",
+            r0_after_first,
             r0_mid
         );
 
         // Even after expanding to r = 900 (where 3 drones is < 6% of arc capacity), SlowAdvance
-        // must keep advancing smoothly rather than stalling mid-map.
+        // must keep advancing after each pause rather than stalling mid-map.
         {
             let mut ts = app.world_mut().resource_mut::<TerritoryState>();
             for s in &mut ts.blue_front.sectors {
                 s.radius = 900.0_f32.min(s.max_map_radius);
             }
+            ts.blue_front.slow_advance_timer = 0.0;
         }
         for (i, &e) in drones.iter().enumerate() {
             let angle = -0.5 + i as f32 * 0.5;
             let p = blue_hub + Vec2::from_angle(angle) * 900.0;
             app.world_mut().get_mut::<Transform>(e).unwrap().translation = p.extend(2.0);
         }
-        for _ in 0..20 {
-            app.update();
-            let targets: Vec<(Entity, Option<Vec2>)> = drones
-                .iter()
-                .map(|&e| (e, app.world().get::<CombatUnit>(e).unwrap().move_target))
-                .collect();
-            for (e, tgt) in targets {
-                if let Some(t) = tgt {
-                    app.world_mut().get_mut::<Transform>(e).unwrap().translation = t.extend(2.0);
-                }
-            }
-        }
+        step_and_follow(&mut app, &drones, two_bound_ticks);
         let r0_far = app.world().resource::<TerritoryState>().blue_front.sectors[0].radius;
         assert!(
             r0_far > 900.0 + 70.0,
             "Expanded Arc should keep advancing in SlowAdvance without stalling (900.0 -> {:.1})",
             r0_far
+        );
+
+        // Verify Line formation uses the same step-and-pause SlowAdvance cadence
+        {
+            let mut ts = app.world_mut().resource_mut::<TerritoryState>();
+            ts.blue_front.set_formation(PerimeterFormation::Line, &cfg);
+            ts.blue_front.line_depth = 900.0;
+            ts.blue_front.line_initialized = true;
+            ts.blue_front.slow_advance_timer = 0.0;
+        }
+        for (i, &e) in drones.iter().enumerate() {
+            let y = -60.0 + i as f32 * 60.0;
+            app.world_mut().get_mut::<Transform>(e).unwrap().translation =
+                Vec3::new(blue_hub.x + 900.0, y, 2.0);
+        }
+        step_and_follow(&mut app, &drones, 1);
+        let line_after_step = app
+            .world()
+            .resource::<TerritoryState>()
+            .blue_front
+            .line_depth;
+        assert!(
+            (line_after_step - (900.0 + cfg.territory.slow_advance_step_distance)).abs() < 0.5,
+            "Line SlowAdvance should advance by slow_advance_step_distance ({:.1})",
+            line_after_step
+        );
+        step_and_follow(&mut app, &drones, mid_pause_ticks);
+        let line_during_pause = app
+            .world()
+            .resource::<TerritoryState>()
+            .blue_front
+            .line_depth;
+        assert!(
+            (line_during_pause - line_after_step).abs() < 0.01,
+            "Line SlowAdvance must hold steady during pause ({:.1} -> {:.1})",
+            line_after_step,
+            line_during_pause
+        );
+        step_and_follow(&mut app, &drones, two_bound_ticks - mid_pause_ticks);
+        let line_after_second = app
+            .world()
+            .resource::<TerritoryState>()
+            .blue_front
+            .line_depth;
+        assert!(
+            line_after_second > line_after_step + cfg.territory.slow_advance_step_distance * 0.9,
+            "Line SlowAdvance should take its second step once the pause finishes ({:.1} -> {:.1})",
+            line_after_step,
+            line_after_second
         );
     }
 
@@ -2788,5 +3553,332 @@ mod tests {
             None,
             "Switching to Circle must also never claim territory without drone capture!"
         );
+    }
+
+    #[test]
+    fn arc_formation_grows_from_center_outward_and_tightens_density_with_more_units() {
+        let cfg = GameConfig::load_from_disk();
+        let mut front = FactionFrontline::new();
+        let hub_pos = Vec2::new(-cfg.map.start_x_offset, 0.0);
+        front.init(hub_pos, Faction::Blue, &cfg);
+        assert_eq!(front.formation, PerimeterFormation::Arc);
+
+        // Expand Arc to R = 900 so the full 180-degree semicircle is ~2827 units long
+        for s in &mut front.sectors {
+            s.radius = 900.0_f32.min(s.max_map_radius);
+        }
+        let (arc_sectors, arc_closed) = primary_valid_arc(&front);
+        assert!(!arc_closed);
+        let base_spacing = cfg.territory.light_perimeter_spacing;
+
+        // 1 unit sits dead center facing +X (y ≈ 0)
+        let s1 = sample_centered_arc_slots(&front, &arc_sectors, 1, base_spacing);
+        assert_eq!(s1.len(), 1);
+        assert!(
+            s1[0].y.abs() < 1.0 && (s1[0].x - (hub_pos.x + 900.0)).abs() < 5.0,
+            "Single Arc unit should hold forward center, got {:?}",
+            s1[0]
+        );
+
+        // 2 units symmetrically straddle the center rather than stretching to the ±90° wings
+        let s2 = sample_centered_arc_slots(&front, &arc_sectors, 2, base_spacing);
+        assert_eq!(s2.len(), 2);
+        assert!(
+            (s2[0].y + s2[1].y).abs() < 1.5,
+            "2-unit Arc should straddle center symmetrically: {:?}",
+            s2
+        );
+        let span2 = s2[0].distance(s2[1]);
+        assert!(
+            span2 > base_spacing * 1.5 && span2 < cfg.territory.light_drone_exertion_radius * 1.5,
+            "2-unit Arc should be comfortably spaced yet compact around center, got span={:.1}",
+            span2
+        );
+
+        // 3 units place middle slot back on center and grow outward symmetrically
+        let s3 = sample_centered_arc_slots(&front, &arc_sectors, 3, base_spacing);
+        assert_eq!(s3.len(), 3);
+        assert!(
+            s3[1].y.abs() < 1.5,
+            "Middle slot of 3-unit Arc should sit on forward center, got {:?}",
+            s3[1]
+        );
+
+        let arc_span =
+            |pts: &[Vec2]| -> f32 { pts.windows(2).map(|w| w[0].distance(w[1])).sum::<f32>() };
+        let avg_gap = |pts: &[Vec2]| -> f32 { arc_span(pts) / (pts.len() - 1).max(1) as f32 };
+
+        let s4 = sample_centered_arc_slots(&front, &arc_sectors, 4, base_spacing);
+        let s8 = sample_centered_arc_slots(&front, &arc_sectors, 8, base_spacing);
+        let s25 = sample_centered_arc_slots(&front, &arc_sectors, 25, base_spacing);
+
+        // Arc span grows strictly outward as units are added
+        assert!(arc_span(&s2) < arc_span(&s3));
+        assert!(arc_span(&s3) < arc_span(&s4));
+        assert!(arc_span(&s4) < arc_span(&s8));
+        assert!(arc_span(&s8) < arc_span(&s25));
+
+        // Lower unit counts are more spaced out; higher unit counts pack denser
+        let gap3 = avg_gap(&s3);
+        let gap8 = avg_gap(&s8);
+        let gap25 = avg_gap(&s25);
+        assert!(
+            gap3 > gap8 && gap8 > gap25,
+            "Arc spacing should tighten as unit count grows: gap3={:.1}, gap8={:.1}, gap25={:.1}",
+            gap3,
+            gap8,
+            gap25
+        );
+    }
+
+    #[test]
+    fn formations_only_adjust_when_new_units_reach_frontline() {
+        let cfg = GameConfig::load_from_disk();
+
+        for formation in [
+            PerimeterFormation::Arc,
+            PerimeterFormation::Line,
+            PerimeterFormation::Circle,
+        ] {
+            let mut app = make_territory_test_app();
+            let blue_hub = Vec2::new(-cfg.map.start_x_offset, 0.0);
+            let red_hub = Vec2::new(cfg.map.start_x_offset, 0.0);
+            spawn_deployed_hub(&mut app, Faction::Blue, blue_hub, &cfg);
+            spawn_deployed_hub(&mut app, Faction::Red, red_hub, &cfg);
+            app.update();
+
+            // Expand frontline to R = 900 so Hub spawn is far behind the frontline (> FRONTLINE_JOIN_DIST)
+            {
+                let mut ts = app.world_mut().resource_mut::<TerritoryState>();
+                for s in &mut ts.blue_front.sectors {
+                    s.radius = 900.0_f32.min(s.max_map_radius);
+                }
+                ts.blue_front.set_formation(formation, &cfg);
+                ts.blue_front.line_depth = 900.0;
+                ts.blue_front.line_initialized = true;
+                ts.blue_front.stance = MovementStance::Hold;
+            }
+
+            // Spawn 3 Light Combat drones directly at the frontline center and 2 Heavies behind them
+            let mut fl_lights = Vec::new();
+            for dy in [-60.0_f32, 0.0, 60.0] {
+                fl_lights.push(spawn_ready_light_drone(
+                    &mut app,
+                    Faction::Blue,
+                    Vec2::new(blue_hub.x + 900.0, dy),
+                    &cfg,
+                ));
+            }
+            let mut fl_heavies = Vec::new();
+            for dy in [-40.0_f32, 40.0] {
+                let mut c = CombatUnit::new(
+                    DroneKind::HeavyCombat,
+                    cfg.drones.heavy_combat.storage_capacity,
+                );
+                c.ammo = c.max_ammo;
+                c.ready_to_deploy = true;
+                let e = app
+                    .world_mut()
+                    .spawn((
+                        Faction::Blue,
+                        Drone {
+                            kind: DroneKind::HeavyCombat,
+                        },
+                        Transform::from_translation(Vec3::new(
+                            blue_hub.x + 900.0 - cfg.territory.heavy_offset_behind,
+                            dy,
+                            2.0,
+                        )),
+                        Health::new(cfg.drones.heavy_combat.max_health),
+                        Fuel::new(cfg.drones.heavy_combat.max_power),
+                        c,
+                    ))
+                    .id();
+                fl_heavies.push(e);
+            }
+
+            // Establish initial frontline occupancy & move targets
+            app.update();
+            for &e in &fl_lights {
+                assert!(
+                    app.world().get::<CombatUnit>(e).unwrap().on_frontline,
+                    "{:?}: initial frontline light should be marked on_frontline",
+                    formation
+                );
+            }
+            for &e in &fl_heavies {
+                assert!(
+                    app.world().get::<CombatUnit>(e).unwrap().on_frontline,
+                    "{:?}: initial frontline heavy should be marked on_frontline",
+                    formation
+                );
+            }
+            let baseline_light_targets: Vec<Vec2> = fl_lights
+                .iter()
+                .map(|&e| {
+                    app.world()
+                        .get::<CombatUnit>(e)
+                        .unwrap()
+                        .move_target
+                        .unwrap()
+                })
+                .collect();
+            let baseline_heavy_targets: Vec<Vec2> = fl_heavies
+                .iter()
+                .map(|&e| {
+                    app.world()
+                        .get::<CombatUnit>(e)
+                        .unwrap()
+                        .move_target
+                        .unwrap()
+                })
+                .collect();
+
+            // Spawn 2 new armed Light drones and 1 new armed Heavy back near the Hub (en-route)
+            let new_light_1 = spawn_ready_light_drone(
+                &mut app,
+                Faction::Blue,
+                blue_hub + Vec2::new(85.0, -25.0),
+                &cfg,
+            );
+            let new_light_2 = spawn_ready_light_drone(
+                &mut app,
+                Faction::Blue,
+                blue_hub + Vec2::new(85.0, 25.0),
+                &cfg,
+            );
+            let mut hc = CombatUnit::new(
+                DroneKind::HeavyCombat,
+                cfg.drones.heavy_combat.storage_capacity,
+            );
+            hc.ammo = hc.max_ammo;
+            hc.ready_to_deploy = true;
+            let new_heavy = app
+                .world_mut()
+                .spawn((
+                    Faction::Blue,
+                    Drone {
+                        kind: DroneKind::HeavyCombat,
+                    },
+                    Transform::from_translation((blue_hub + Vec2::new(85.0, 0.0)).extend(2.0)),
+                    Health::new(cfg.drones.heavy_combat.max_health),
+                    Fuel::new(cfg.drones.heavy_combat.max_power),
+                    hc,
+                ))
+                .id();
+
+            for _ in 0..4 {
+                app.update();
+            }
+
+            // New units far behind the front must remain en-route (`!on_frontline`) with targets toward the front
+            for &ne in &[new_light_1, new_light_2, new_heavy] {
+                let c = app.world().get::<CombatUnit>(ne).unwrap();
+                assert!(
+                    !c.on_frontline,
+                    "{:?}: newly created unit near Hub must NOT be on_frontline yet",
+                    formation
+                );
+                assert!(
+                    c.move_target.is_some(),
+                    "{:?}: en-route unit should receive a march target toward the frontline",
+                    formation
+                );
+            }
+
+            // Existing frontline units MUST NOT shift while newcomers are still en-route
+            for (i, &e) in fl_lights.iter().enumerate() {
+                let cur = app
+                    .world()
+                    .get::<CombatUnit>(e)
+                    .unwrap()
+                    .move_target
+                    .unwrap();
+                assert!(
+                    cur.distance(baseline_light_targets[i]) < 0.01,
+                    "{:?}: frontline light {} shifted prematurely from {:?} to {:?} while reinforcements were still en-route",
+                    formation,
+                    i,
+                    baseline_light_targets[i],
+                    cur
+                );
+            }
+            for (i, &e) in fl_heavies.iter().enumerate() {
+                let cur = app
+                    .world()
+                    .get::<CombatUnit>(e)
+                    .unwrap()
+                    .move_target
+                    .unwrap();
+                assert!(
+                    cur.distance(baseline_heavy_targets[i]) < 0.01,
+                    "{:?}: frontline heavy {} shifted prematurely from {:?} to {:?} while reinforcement was still en-route",
+                    formation,
+                    i,
+                    baseline_heavy_targets[i],
+                    cur
+                );
+            }
+
+            // Once a newcomer physically reaches the frontline (within FRONTLINE_JOIN_DIST),
+            // it joins and the formation adjusts to accommodate it!
+            app.world_mut()
+                .get_mut::<Transform>(new_light_1)
+                .unwrap()
+                .translation = Vec3::new(blue_hub.x + 900.0 - 40.0, 0.0, 2.0);
+            app.world_mut()
+                .get_mut::<Transform>(new_heavy)
+                .unwrap()
+                .translation = Vec3::new(
+                blue_hub.x + 900.0 - cfg.territory.heavy_offset_behind - 30.0,
+                0.0,
+                2.0,
+            );
+            app.update();
+
+            assert!(
+                app.world()
+                    .get::<CombatUnit>(new_light_1)
+                    .unwrap()
+                    .on_frontline,
+                "{:?}: arrived light drone should flip on_frontline=true",
+                formation
+            );
+            assert!(
+                !app.world()
+                    .get::<CombatUnit>(new_light_2)
+                    .unwrap()
+                    .on_frontline,
+                "{:?}: still-distant light drone should remain on_frontline=false",
+                formation
+            );
+            assert!(
+                app.world()
+                    .get::<CombatUnit>(new_heavy)
+                    .unwrap()
+                    .on_frontline,
+                "{:?}: arrived heavy drone should flip on_frontline=true",
+                formation
+            );
+
+            let adjusted_light_shift = fl_lights
+                .iter()
+                .enumerate()
+                .map(|(i, &e)| {
+                    app.world()
+                        .get::<CombatUnit>(e)
+                        .unwrap()
+                        .move_target
+                        .unwrap()
+                        .distance(baseline_light_targets[i])
+                })
+                .fold(0.0_f32, f32::max);
+            assert!(
+                adjusted_light_shift > 5.0,
+                "{:?}: existing frontline lights should adjust once the newcomer arrives (max shift={:.2})",
+                formation,
+                adjusted_light_shift
+            );
+        }
     }
 }

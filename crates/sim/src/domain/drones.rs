@@ -430,6 +430,10 @@ pub struct CombatUnit {
     pub max_ammo: f32,
     pub fire_cooldown: f32,
     pub ready_to_deploy: bool,
+    /// True once this unit has physically arrived at the active frontline (or its support band).
+    /// Newly created / en-route units march toward the frontline without causing existing
+    /// frontline units to re-space or shift until they arrive.
+    pub on_frontline: bool,
     /// True while this unit is holding position to replenish ammo, battery packs, or power.
     pub resupplying: bool,
     pub move_target: Option<Vec2>,
@@ -446,6 +450,7 @@ impl CombatUnit {
             max_ammo,
             fire_cooldown: 0.0,
             ready_to_deploy: false,
+            on_frontline: false,
             resupplying: false,
             move_target: None,
             trench: None,

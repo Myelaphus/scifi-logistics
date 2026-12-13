@@ -510,3 +510,150 @@ fn combat_units_must_stop_to_replenish_from_depots_caches_and_supply_drones() {
         "Unit should resume moving after SupplyDrone finishes resupplying (y={ud_y:.1})"
     );
 }
+
+#[test]
+fn slow_advance_crosses_large_lake_without_stalling() {
+    use sim::config::EnemyAiMode;
+    use sim::nav::NavGrid;
+    use sim::territory::TerritoryState;
+    use sim::types::{
+        CombatUnit, MovementStance, PerimeterFormation, UnlimitedSupplies, WaterTile,
+    };
+
+    let mut app = common::build_sim_app();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(50),
+    ));
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+        // Speed up the SlowAdvance pause cadence so crossing a 720u lake completes quickly in test
+        cfg.territory.slow_advance_pause_secs = 1.5;
+    }
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let grid = cfg.map.build_grid_size;
+
+    // Locate Red's deployed Hub
+    let red_hub = {
+        let world = app.world_mut();
+        let mut hp = Vec2::new(cfg.map.start_x_offset, 0.0);
+        let mut q = world.query::<(&Faction, &Transform, &HubState)>();
+        for (f, tf, hs) in q.iter(world) {
+            if *f == Faction::Red && hs.mode == HubMode::Building {
+                hp = tf.translation.truncate();
+            }
+        }
+        hp
+    };
+
+    // Place a massive 18x18-tile (720x720 world unit) lake directly in front of Red's advancing Arc
+    // (x in [red_hub.x - 1960, red_hub.x - 1240], y in [-360, +360]).
+    let lake_center_x = red_hub.x - 1600.0;
+    let center_gx = (lake_center_x / grid).floor() as i32;
+    {
+        let mut commands = app.world_mut().commands();
+        for dy in -9..9 {
+            for dx in -9..9 {
+                let gx = center_gx + dx;
+                let gy = dy;
+                let wx = (gx as f32 + 0.5) * grid;
+                let wy = (gy as f32 + 0.5) * grid;
+                commands.spawn((
+                    WaterTile {
+                        body_id: 999,
+                        cell: (gx, gy),
+                        remaining: 500.0,
+                        max_water: 500.0,
+                        bed_elevation: 0.2,
+                        depth_fraction: 0.8,
+                    },
+                    Transform::from_translation(Vec3::new(wx, wy, 0.0)),
+                ));
+            }
+        }
+    }
+    // Force immediate nav grid refresh so water tiles are active before spawning drones
+    app.world_mut().resource_mut::<NavGrid>().refresh_timer = 999.0;
+    app.update();
+
+    // Position Red's Arc right on the east shore of the lake and set SlowAdvance
+    {
+        let mut ts = app.world_mut().resource_mut::<TerritoryState>();
+        ts.red_front.formation = PerimeterFormation::Arc;
+        ts.red_front.stance = MovementStance::SlowAdvance;
+        ts.red_front.slow_advance_timer = 0.0;
+        for s in &mut ts.red_front.sectors {
+            s.radius = 1220.0_f32.min(s.max_map_radius);
+        }
+    }
+
+    // Spawn 10 armed Red Light Combat drones along the east shore of the lake
+    let mut red_drones = Vec::new();
+    {
+        let mut commands = app.world_mut().commands();
+        for i in 0..10 {
+            let y = -320.0 + i as f32 * 70.0;
+            let pos = Vec2::new(red_hub.x - 1200.0, y);
+            let e = sim::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Red,
+                DroneKind::LightCombat,
+                pos,
+            );
+            let mut cu = CombatUnit::new(
+                DroneKind::LightCombat,
+                cfg.drones.light_combat.storage_capacity,
+            );
+            cu.ammo = cu.max_ammo;
+            cu.ready_to_deploy = true;
+            commands.entity(e).try_insert((cu, UnlimitedSupplies));
+            red_drones.push(e);
+        }
+    }
+
+    // Simulate 35 seconds (700 ticks @ 50ms): Red's Arc must cross the entire 720u lake and
+    // drones must pathfind around the water onto the far (west) shore without deadlocking.
+    for _ in 0..700 {
+        app.update();
+    }
+
+    let west_sector_radius = {
+        let ts = app.world().resource::<TerritoryState>();
+        let fwd = ts.red_front.normalized_front_dir();
+        ts.red_front
+            .sectors
+            .iter()
+            .max_by(|a, b| {
+                Vec2::from_angle(a.angle)
+                    .dot(fwd)
+                    .total_cmp(&Vec2::from_angle(b.angle).dot(fwd))
+            })
+            .unwrap()
+            .radius
+    };
+
+    let far_shore_x = lake_center_x - 360.0;
+    let drones_past_lake = red_drones
+        .iter()
+        .filter(|&&e| {
+            app.world()
+                .entity(e)
+                .get::<Transform>()
+                .is_some_and(|tf| tf.translation.x < far_shore_x + 40.0)
+        })
+        .count();
+
+    assert!(
+        west_sector_radius > 2020.0,
+        "Red Arc stalled at the large lake instead of advancing past the far shore (radius={:.1})",
+        west_sector_radius
+    );
+    assert!(
+        drones_past_lake >= 6,
+        "Expected at least 6/10 Red drones to pathfind around the 720u lake onto the far shore, got {}",
+        drones_past_lake
+    );
+}

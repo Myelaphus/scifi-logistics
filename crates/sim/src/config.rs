@@ -114,6 +114,8 @@ pub struct TerritoryConfig {
     pub heavy_offset_behind: f32,
     pub artillery_offset_behind: f32,
     pub perimeter_expand_rate: f32,
+    pub slow_advance_step_distance: f32,
+    pub slow_advance_pause_secs: f32,
     pub retreat_pressure_ratio: f32,
     pub retreat_distance: f32,
     pub retreat_duration: f32,
@@ -783,6 +785,9 @@ mod tests {
             cfg.drones.hub.starting_copper_wire, 0.0,
             "Copper Wire is recovered via unpowered Recycling Plants instead of starting stock"
         );
+        assert!(cfg.territory.perimeter_expand_rate > 0.0);
+        assert!(cfg.territory.slow_advance_step_distance > 0.0);
+        assert!(cfg.territory.slow_advance_pause_secs > 0.0);
         // Spawner AI presets must scale monotonically from Easy -> Medium -> Hard
         let sp = &cfg.enemy_ai.spawner;
         assert!(sp.easy.light_interval_secs > sp.medium.light_interval_secs);

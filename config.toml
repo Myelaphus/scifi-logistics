@@ -118,8 +118,12 @@ light_perimeter_spacing = 52.0
 heavy_offset_behind = 72.0
 # Distance behind the light perimeter where Artillery Drones position
 artillery_offset_behind = 150.0
-# Slow expansion speed (world units/sec) when surplus light drones push perimeter outward
+# Base expansion speed (world units/sec) used by RapidAdvance / Retreat scaling
 perimeter_expand_rate = 18.0
+# Distance (world units) pushed forward per discrete SlowAdvance step
+slow_advance_step_distance = 60.0
+# Pause duration (seconds) the frontline holds between SlowAdvance steps
+slow_advance_pause_secs = 12.0
 # Minimum enemy-to-friendly pressure ratio in a sector to trigger coordinated retreat
 retreat_pressure_ratio = 2.0
 # Distance (world units) a sector retreats toward its Hub when overwhelmed
