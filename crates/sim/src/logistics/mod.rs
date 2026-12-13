@@ -24,7 +24,8 @@ use crate::logistics::exec::{
     execute_worker_behavior, in_source_reach, move_toward, take_from_source,
 };
 use crate::logistics::lines::{
-    build_transport_line_snaps, pick_line_transport_job, project_onto_line,
+    apply_transporter_service_masks, build_transport_line_snaps, pick_line_transport_job,
+    project_onto_line,
 };
 use crate::logistics::snapshot::{
     BuildingSnap, ClaimSets, DeferredEffect, ForestSnap, HubSnap, NodePatchKind, OreSnap, PileSnap,
@@ -725,7 +726,8 @@ fn capture_world_snapshot(
                 battery_incoming: 0.0,
                 battery_outgoing: 0.0,
                 removal_marks: inv.removal_marks,
-                serviced_by_transporter: false,
+                transporter_serviced_out: ResourceMask::EMPTY,
+                transporter_serviced_in: ResourceMask::EMPTY,
                 rejected_resources,
                 is_paused: hpaused.0,
                 amounts: inv.amounts_array(),
@@ -852,7 +854,7 @@ fn capture_world_snapshot(
             });
         }
     }
-    let mut active_assigned_lines: HashSet<(Faction, u64)> = HashSet::new();
+    let mut assigned_line_drones: Vec<(Faction, u64, Vec2, ResourceMask)> = Vec::new();
     for (e, f, d, tf, h, (p, fl), winv, _, moved, _, carried, (t_asgn, _, _, _, _), has_rail) in
         workers_q.iter()
     {
@@ -860,7 +862,12 @@ fn capture_world_snapshot(
             if d.kind == DroneKind::Transport
                 && let Some(a) = t_asgn
             {
-                active_assigned_lines.insert((*f, a.line_id));
+                assigned_line_drones.push((
+                    *f,
+                    a.line_id,
+                    tf.translation.truncate(),
+                    winv.effective_allowed_mask(),
+                ));
             }
             let mut marked_removal_cargo = Vec::new();
             if d.kind == DroneKind::Transport && winv.has_any_removal_mark() {
@@ -1115,24 +1122,17 @@ fn capture_world_snapshot(
 
     let lines = build_transport_line_snaps(&raw_line_tiles, &bldgs, &hubs, &sites, cfg);
 
-    // Mark every building & Hub connected to a Transport Line that has an assigned Transport Drone
-    // so generalist Workers will not interfere with them (except whitelist/manual-removal evacuation).
-    let mut serviced_entities: HashSet<Entity> = HashSet::new();
-    for (&key, line) in &lines {
-        if active_assigned_lines.contains(&key) {
-            serviced_entities.extend(line.connections.keys().copied());
-        }
-    }
-    for b in &mut bldgs {
-        if serviced_entities.contains(&b.entity) {
-            b.serviced_by_transporter = true;
-        }
-    }
-    for h in &mut hubs {
-        if serviced_entities.contains(&h.entity) {
-            h.serviced_by_transporter = true;
-        }
-    }
+    // Mark per-resource directional masks on every building & Hub connected to a Transport Line
+    // that has an assigned Transport Drone, so generalist Workers stay off (entity, resource, dir)
+    // flows actually served by the line while remaining free to move unserviced resources.
+    apply_transporter_service_masks(
+        &lines,
+        &assigned_line_drones,
+        &mut bldgs,
+        &mut hubs,
+        &sites,
+        cfg,
+    );
 
     // If a line-assigned Transport Drone can drop a marked resource off at a connected building
     // on its own line, let it handle delivery itself instead of summoning a Worker.

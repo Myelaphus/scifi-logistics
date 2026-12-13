@@ -2593,11 +2593,16 @@ fn manual_mark_for_removal_self_drop_worker_pull_and_transporter_serviced_exclus
         .get_mut::<Inventory>(wh_dump)
         .unwrap()
         .take(ResourceKind::Metal, 9999.0);
-    // Reject Metal on Transport so line stays assigned to src_wh without emptying it
+    // Drain Transport's power so it stays assigned & configured for Metal without emptying src_wh
+    // into dst_wh (keeping src_wh as the sole Metal source on the map).
+    app.world_mut()
+        .get_mut::<sim::types::Power>(tr)
+        .unwrap()
+        .current = 0.0;
     app.world_mut()
         .get_mut::<Inventory>(tr)
         .unwrap()
-        .set_allowed_slice(&[]);
+        .set_allowed_slice(&[ResourceKind::Metal]);
     app.world_mut()
         .get_mut::<Inventory>(src_wh)
         .unwrap()
@@ -2614,7 +2619,7 @@ fn manual_mark_for_removal_self_drop_worker_pull_and_transporter_serviced_exclus
         .amount(ResourceKind::Metal);
     assert!(
         fac_metal < 0.05,
-        "Worker must NOT pull routine Metal from a building already serviced by a Transport Line drone (fac_metal={fac_metal:.1})"
+        "Worker must NOT pull line-serviced Metal from upstream src_wh (fac_metal={fac_metal:.1})"
     );
 }
 
@@ -2947,5 +2952,376 @@ fn worker_full_of_scrap_does_not_loop_fetching_metal_and_jettisons_marked_cargo_
     assert!(
         wh_scrap >= 19.9,
         "Picked-up ResourcePile Scrap should arrive inside the completed Warehouse (got {wh_scrap:.1})"
+    );
+}
+
+#[test]
+fn harvester_stops_depositing_wood_when_running_power_plant_is_full() {
+    use sim::config::EnemyAiMode;
+    use sim::map::{spawn_completed_building, spawn_drone};
+    use sim::types::{Inventory, PowerPlantState, ResourceKind, WorkerBehavior, WorkerTask};
+
+    let mut app = common::build_sim_app();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(50),
+    ));
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+    }
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let base = Vec2::new(-cfg.map.start_x_offset + 420.0, 260.0);
+    common::clear_procedural_terrain_near(&mut app, base, 420.0);
+
+    // Build an active Power Plant (nearly full of Wood: 59.5/60) and a nearby Warehouse
+    let pp = {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::PowerPlant,
+            base,
+        )
+    };
+    let wh = {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            base + Vec2::new(160.0, 0.0),
+        )
+    };
+    let harv = {
+        let mut commands = app.world_mut().commands();
+        spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Harvester,
+            base + Vec2::new(0.0, 56.0),
+        )
+    };
+    app.update();
+
+    // Fill Power Plant to 59.8/60 and mark it actively burning Wood (0.4/s -> ~0.02/tick),
+    // and place Harvester in `DepositingWood(pp)` carrying 10 Wood.
+    {
+        let mut pp_inv = app.world_mut().get_mut::<Inventory>(pp).unwrap();
+        let cap = pp_inv.capacity;
+        pp_inv.add_unfiltered(ResourceKind::Wood, cap - 0.2);
+        let mut pp_state = app.world_mut().get_mut::<PowerPlantState>(pp).unwrap();
+        pp_state.water_connected = true;
+        pp_state.generating = true;
+        let mut h_inv = app.world_mut().get_mut::<Inventory>(harv).unwrap();
+        h_inv.add_unfiltered(ResourceKind::Wood, 10.0);
+        app.world_mut().get_mut::<WorkerTask>(harv).unwrap().state =
+            WorkerBehavior::DepositingWood(pp);
+    }
+
+    // Within a few ticks, the Power Plant hits 60/60 and the Harvester MUST stop trying to
+    // deposit into the full Power Plant (switching away from `DepositingWood(pp)` to the Warehouse).
+    for _ in 0..8 {
+        // Keep Power Plant simulating active wood burn every tick
+        if let Some(mut inv) = app.world_mut().get_mut::<Inventory>(pp) {
+            inv.take(ResourceKind::Wood, 0.02);
+        }
+        app.update();
+    }
+
+    let state = app
+        .world()
+        .entity(harv)
+        .get::<WorkerTask>()
+        .unwrap()
+        .state
+        .clone();
+    assert!(
+        !matches!(state, WorkerBehavior::DepositingWood(e) if e == pp),
+        "Harvester must NOT stay stuck in DepositingWood(full_power_plant), got {:?}",
+        state
+    );
+
+    // Let it finish rerouting the leftover Wood into the Warehouse
+    for _ in 0..100 {
+        app.update();
+    }
+    let wh_wood = app
+        .world()
+        .entity(wh)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::Wood);
+    assert!(
+        wh_wood >= 8.0,
+        "Leftover Wood should be rerouted into the Warehouse instead of spoon-feeding a full Power Plant (wh_wood={:.1})",
+        wh_wood
+    );
+}
+
+#[test]
+fn transporter_serviced_exclusion_is_per_resource_and_directional() {
+    use sim::map::{
+        build_grid_to_world, spawn_completed_building, spawn_completed_transport_line_tile,
+        spawn_construction_site, spawn_drone,
+    };
+    use sim::types::{Inventory, Power, ResourceKind, TransportAssignment, WorkerFocus};
+
+    let mut app = common::build_sim_app();
+    app.set_error_handler(bevy::ecs::error::panic);
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(50),
+    ));
+    app.update();
+
+    // Remove starting Blue drones (except Hub) and empty Hub Metal so only our test sources exist
+    let starting: Vec<(Entity, DroneKind)> = app
+        .world_mut()
+        .query::<(Entity, &Faction, &Drone)>()
+        .iter(app.world())
+        .filter(|(_, f, _)| **f == Faction::Blue)
+        .map(|(e, _, d)| (e, d.kind))
+        .collect();
+    for (e, kind) in starting {
+        if kind == DroneKind::Hub {
+            let mut hinv = app.world_mut().get_mut::<Inventory>(e).unwrap();
+            hinv.take(ResourceKind::Metal, 9999.0);
+            hinv.take(ResourceKind::BatteryPack, 9999.0);
+        } else {
+            app.world_mut().entity_mut(e).despawn();
+        }
+    }
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let grid = cfg.map.build_grid_size;
+
+    // Scenario A (exact stall regression):
+    // RecyclingPlant -> TransportLine -> Warehouse (whitelisted for Metal/CopperWire/Lead/BatteryPack,
+    // EXCLUDING ScrapMetal), plus an unlinked Smelter and an off-line Worker.
+    let rp_pos = Vec2::new(-16.0 * grid, -10.0 * grid);
+    let wh_pos = Vec2::new(-11.0 * grid, -10.0 * grid);
+    let sm_pos = Vec2::new(-16.0 * grid, -6.0 * grid);
+    let line_cells = [(-15, -10), (-14, -10), (-13, -10)];
+    let tile_pts: Vec<Vec2> = line_cells
+        .iter()
+        .map(|&(gx, gy)| build_grid_to_world(gx, gy, &cfg))
+        .collect();
+
+    let (rp, wh, sm, tr, worker) = {
+        let mut commands = app.world_mut().commands();
+        let rp = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::RecyclingPlant,
+            rp_pos,
+        );
+        let wh = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            wh_pos,
+        );
+        let sm = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Smelter,
+            sm_pos,
+        );
+        for (order, &cell) in line_cells.iter().enumerate() {
+            spawn_completed_transport_line_tile(
+                &mut commands,
+                &cfg,
+                Faction::Blue,
+                91,
+                order,
+                cell,
+            );
+        }
+        let tr = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Transport,
+            tile_pts[1],
+        );
+        commands
+            .entity(tr)
+            .insert(TransportAssignment { line_id: 91 });
+        let worker = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Worker,
+            rp_pos + Vec2::new(0.0, 70.0),
+        );
+        commands.entity(worker).insert(WorkerFocus {
+            transport: true,
+            ..Default::default()
+        });
+        (rp, wh, sm, tr, worker)
+    };
+    app.world_mut().flush();
+
+    // Pause Smelter so delivered ScrapMetal stays measurable (not immediately smelted)
+    app.world_mut()
+        .get_mut::<sim::types::ProductionPaused>(sm)
+        .unwrap()
+        .0 = true;
+    // Whitelist Warehouse to exclude ScrapMetal (same as player's base setup)
+    app.world_mut()
+        .get_mut::<Inventory>(wh)
+        .unwrap()
+        .set_allowed_slice(&[
+            ResourceKind::Metal,
+            ResourceKind::CopperWire,
+            ResourceKind::Lead,
+            ResourceKind::BatteryPack,
+        ]);
+    // Put ScrapMetal (NOT serviced by line) AND CopperWire (serviced by line) in RecyclingPlant.
+    // Drain tr's power so CopperWire remains in RecyclingPlant if Worker leaves it alone.
+    app.world_mut().get_mut::<Power>(tr).unwrap().current = 0.0;
+    {
+        let mut rp_inv = app.world_mut().get_mut::<Inventory>(rp).unwrap();
+        rp_inv.add_unfiltered(ResourceKind::ScrapMetal, 20.0);
+        rp_inv.add_unfiltered(ResourceKind::CopperWire, 25.0);
+    }
+
+    for _ in 0..140 {
+        app.update();
+    }
+
+    let sm_scrap_metal = app
+        .world()
+        .entity(sm)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::ScrapMetal);
+    let rp_copper_wire = app
+        .world()
+        .entity(rp)
+        .get::<Inventory>()
+        .unwrap()
+        .amount(ResourceKind::CopperWire);
+    assert!(
+        sm_scrap_metal >= 19.0,
+        "Worker should haul unserviced ScrapMetal from RecyclingPlant to Smelter (sm_scrap_metal={sm_scrap_metal:.1})"
+    );
+    assert!(
+        rp_copper_wire >= 24.9,
+        "Worker must NOT pull line-serviced CopperWire from RecyclingPlant (rp_copper_wire={rp_copper_wire:.1})"
+    );
+
+    // Scenario B: Downstream Warehouse (end of line) is NOT outbound-serviced for Metal,
+    // so Worker CAN pull Metal out of it for a queued Construction Site.
+    // Meanwhile, add a second line wh -> wh_end for Metal (tr2 out of fuel): Worker must NOT
+    // pull Metal from wh once wh becomes upstream-serviced for Metal (option #1 without #2)!
+    let site_pos = Vec2::new(-11.0 * grid, -6.0 * grid);
+    let mut qc = sim::types::BuildQueueCounter::default();
+    let site = {
+        let mut commands = app.world_mut().commands();
+        spawn_construction_site(
+            &mut commands,
+            &cfg,
+            &mut qc,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            site_pos,
+        )
+    };
+    app.world_mut().flush();
+    app.world_mut()
+        .get_mut::<Inventory>(wh)
+        .unwrap()
+        .add_unfiltered(ResourceKind::Metal, 20.0);
+
+    for _ in 0..140 {
+        app.update();
+    }
+    let site_metal = app
+        .world()
+        .entity(site)
+        .get::<sim::types::ConstructionSite>()
+        .map(|s| s.metal_delivered)
+        .unwrap_or(0.0);
+    assert!(
+        site_metal >= 19.0,
+        "Worker should be able to pull Metal from downstream endpoint Warehouse (site_metal={site_metal:.1})"
+    );
+
+    // Now connect wh -> wh_end with an assigned Transport Drone for Metal, and queue another site:
+    // wh is now upstream-serviced for Metal, so Worker must NOT pull Metal from wh even for a site.
+    let wh_end_pos = Vec2::new(-6.0 * grid, -10.0 * grid);
+    let line2_cells = [(-10, -10), (-9, -10), (-8, -10)];
+    let tile2_pts: Vec<Vec2> = line2_cells
+        .iter()
+        .map(|&(gx, gy)| build_grid_to_world(gx, gy, &cfg))
+        .collect();
+    let (wh_end, tr2, site2) = {
+        let mut commands = app.world_mut().commands();
+        let wh_end = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            wh_end_pos,
+        );
+        for (order, &cell) in line2_cells.iter().enumerate() {
+            spawn_completed_transport_line_tile(
+                &mut commands,
+                &cfg,
+                Faction::Blue,
+                92,
+                order,
+                cell,
+            );
+        }
+        let tr2 = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Transport,
+            tile2_pts[1],
+        );
+        commands
+            .entity(tr2)
+            .insert(TransportAssignment { line_id: 92 });
+        let site2 = spawn_construction_site(
+            &mut commands,
+            &cfg,
+            &mut qc,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            Vec2::new(-6.0 * grid, -6.0 * grid),
+        );
+        (wh_end, tr2, site2)
+    };
+    app.world_mut().flush();
+    let _ = wh_end;
+    let _ = worker;
+    app.world_mut().get_mut::<Power>(tr2).unwrap().current = 0.0;
+    app.world_mut()
+        .get_mut::<Inventory>(wh)
+        .unwrap()
+        .add_unfiltered(ResourceKind::Metal, 40.0);
+
+    for _ in 0..80 {
+        app.update();
+    }
+    let site2_metal = app
+        .world()
+        .entity(site2)
+        .get::<sim::types::ConstructionSite>()
+        .map(|s| s.metal_delivered)
+        .unwrap_or(0.0);
+    assert!(
+        site2_metal < 0.05,
+        "Worker must NOT pull line-serviced Metal from upstream wh even for a Construction Site (site2_metal={site2_metal:.1})"
     );
 }

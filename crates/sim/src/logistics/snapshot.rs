@@ -23,8 +23,12 @@ pub struct BuildingSnap {
     pub accepts_mask: ResourceMask,
     /// Resources manually marked by the player for removal from this building.
     pub removal_marks: ResourceMask,
-    /// True if this building is connected to a Transport Line with an assigned Transport Drone.
-    pub serviced_by_transporter: bool,
+    /// Resources whose routine OUTBOUND pickup from this building is serviced by an assigned
+    /// Transport Line (a downstream connected entity accepts it and an assigned line drone carries it).
+    pub transporter_serviced_out: ResourceMask,
+    /// Resources whose routine INBOUND delivery to this building is serviced by an assigned
+    /// Transport Line (an upstream connected entity supplies it and an assigned line drone carries it).
+    pub transporter_serviced_in: ResourceMask,
     /// Resources currently stored in a storage building that are excluded by its whitelist filter,
     /// non-required leftover resources inside a Factory, manually marked for removal, or any
     /// stored resource inside a building queued for demolition that must be evacuated first.
@@ -97,6 +101,9 @@ impl BuildingSnap {
         }
         if self.needs_lead > 0.0 {
             mask.insert(ResourceKind::Lead);
+        }
+        if self.needs_gunpowder > 0.0 {
+            mask.insert(ResourceKind::SingleBaseGunpowder);
         }
         mask
     }
@@ -209,6 +216,105 @@ impl BuildingSnap {
         }
     }
 
+    /// Structural check: true if this building can receive `kind` as an input or stored resource
+    /// from an upstream Transport Line (ignoring temporary fullness).
+    pub fn can_receive_for_line(&self, kind: ResourceKind) -> bool {
+        if self.has_demo || self.removal_marks.contains(kind) {
+            return false;
+        }
+        match self.kind {
+            BuildingKind::Smelter => matches!(kind, ResourceKind::Ore | ResourceKind::ScrapMetal),
+            BuildingKind::RecyclingPlant => kind == ResourceKind::Scrap,
+            BuildingKind::Factory => self.factory_required_inputs().contains(kind),
+            BuildingKind::RepairStation => kind == ResourceKind::Metal,
+            BuildingKind::AmmoDepot => kind.is_ammo() && self.accepts(kind),
+            BuildingKind::SupplyCache => {
+                (kind == ResourceKind::BatteryPack || kind.is_ammo()) && self.accepts(kind)
+            }
+            BuildingKind::Warehouse => self.accepts(kind),
+            BuildingKind::PowerPlant => kind == ResourceKind::Wood,
+            BuildingKind::ChemicalPlant => self
+                .chemical_recipe
+                .is_some_and(|r| r.solid_input_mask().contains(kind)),
+            BuildingKind::WaterPump
+            | BuildingKind::Pipe
+            | BuildingKind::PowerPole
+            | BuildingKind::ParkingStation
+            | BuildingKind::Trench
+            | BuildingKind::TransportLine
+            | BuildingKind::Pumpjack
+            | BuildingKind::StorageTank
+            | BuildingKind::OilRefinery
+            | BuildingKind::FuelingStation
+            | BuildingKind::LaunchStation => false,
+        }
+    }
+
+    /// Structural check: true if this building can supply `kind` downstream on a Transport Line
+    /// (ignoring whether stock is momentarily empty between production cycles).
+    pub fn can_supply_for_line(&self, kind: ResourceKind) -> bool {
+        if self.has_demo || self.removal_marks.contains(kind) {
+            return self.amount(kind) >= 1.0;
+        }
+        match self.kind {
+            BuildingKind::Smelter => kind == ResourceKind::Metal,
+            BuildingKind::RecyclingPlant => matches!(
+                kind,
+                ResourceKind::ScrapMetal
+                    | ResourceKind::BatteryPack
+                    | ResourceKind::LightAmmo
+                    | ResourceKind::CopperWire
+                    | ResourceKind::Lead
+            ),
+            BuildingKind::OilRefinery => kind == ResourceKind::Sulfur,
+            BuildingKind::ChemicalPlant => {
+                self.chemical_recipe.and_then(|r| r.solid_output()) == Some(kind)
+                    || self.offers_as_output(kind, 1.0)
+            }
+            BuildingKind::Factory => {
+                let recipe_out = match self.factory_recipe {
+                    Some(FactoryRecipe::Ammo(ak)) => Some(ak),
+                    Some(FactoryRecipe::ArmorPlate) => Some(ResourceKind::ArmorPlate),
+                    Some(FactoryRecipe::BatteryPack) => Some(ResourceKind::BatteryPack),
+                    Some(FactoryRecipe::Drone(_)) | None => None,
+                };
+                recipe_out == Some(kind) || self.offers_as_output(kind, 1.0)
+            }
+            BuildingKind::Warehouse => self.accepts(kind) || self.amount(kind) >= 1.0,
+            BuildingKind::AmmoDepot => {
+                (kind.is_ammo() && self.accepts(kind)) || self.amount(kind) >= 1.0
+            }
+            BuildingKind::SupplyCache => {
+                ((kind == ResourceKind::BatteryPack || kind.is_ammo()) && self.accepts(kind))
+                    || self.amount(kind) >= 1.0
+            }
+            BuildingKind::PowerPlant
+            | BuildingKind::WaterPump
+            | BuildingKind::Pipe
+            | BuildingKind::PowerPole
+            | BuildingKind::RepairStation
+            | BuildingKind::ParkingStation
+            | BuildingKind::Trench
+            | BuildingKind::TransportLine
+            | BuildingKind::Pumpjack
+            | BuildingKind::StorageTank
+            | BuildingKind::FuelingStation
+            | BuildingKind::LaunchStation => false,
+        }
+    }
+
+    /// True if a generalist Worker is allowed to pull `kind` OUT of this building for routine transport.
+    #[inline]
+    pub fn worker_can_pull(&self, kind: ResourceKind, respect_transporter: bool) -> bool {
+        !respect_transporter || !self.transporter_serviced_out.contains(kind)
+    }
+
+    /// True if a generalist Worker is allowed to deliver `kind` INTO this building for routine transport.
+    #[inline]
+    pub fn worker_can_deliver(&self, kind: ResourceKind, respect_transporter: bool) -> bool {
+        !respect_transporter || !self.transporter_serviced_in.contains(kind)
+    }
+
     /// True if `kind` is an output or storable stock that may be pulled OUT of this building.
     pub fn offers_as_output(&self, kind: ResourceKind, min_amount: f32) -> bool {
         if self.amount(kind) < min_amount {
@@ -266,7 +372,8 @@ pub struct HubSnap {
     pub battery_incoming: f32,
     pub battery_outgoing: f32,
     pub removal_marks: ResourceMask,
-    pub serviced_by_transporter: bool,
+    pub transporter_serviced_out: ResourceMask,
+    pub transporter_serviced_in: ResourceMask,
     pub rejected_resources: Vec<(ResourceKind, f32)>,
     pub is_paused: bool,
     pub amounts: [f32; ResourceKind::COUNT],
@@ -322,6 +429,29 @@ impl HubSnap {
             - self.queued_battery_needed
             - self.battery_outgoing)
             .max(0.0)
+    }
+
+    /// Structural check: true if this Hub can receive `kind` from an upstream Transport Line.
+    #[inline]
+    pub fn can_receive_for_line(&self, kind: ResourceKind) -> bool {
+        !self.removal_marks.contains(kind)
+            && matches!(kind, ResourceKind::Metal | ResourceKind::BatteryPack)
+    }
+
+    /// Structural check: true if this Hub can supply `kind` downstream on a Transport Line.
+    #[inline]
+    pub fn can_supply_for_line(&self, kind: ResourceKind) -> bool {
+        matches!(kind, ResourceKind::Metal | ResourceKind::BatteryPack) || self.amount(kind) >= 1.0
+    }
+
+    #[inline]
+    pub fn worker_can_pull(&self, kind: ResourceKind, respect_transporter: bool) -> bool {
+        !respect_transporter || !self.transporter_serviced_out.contains(kind)
+    }
+
+    #[inline]
+    pub fn worker_can_deliver(&self, kind: ResourceKind, respect_transporter: bool) -> bool {
+        !respect_transporter || !self.transporter_serviced_in.contains(kind)
     }
 }
 
@@ -1181,7 +1311,8 @@ pub(crate) fn build_building_snap(
         free_space_by,
         accepts_mask: inv.effective_allowed_mask(),
         removal_marks: inv.removal_marks,
-        serviced_by_transporter: false,
+        transporter_serviced_out: ResourceMask::EMPTY,
+        transporter_serviced_in: ResourceMask::EMPTY,
         rejected_resources,
         has_demo,
         demolition_refund_remaining,

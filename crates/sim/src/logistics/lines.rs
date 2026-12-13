@@ -407,6 +407,149 @@ fn source_supply(
     None
 }
 
+/// Computes per-entity `(transporter_serviced_out, transporter_serviced_in)` resource masks
+/// from all active Transport Lines that have at least one assigned Transport Drone.
+///
+/// For each assigned drone `(faction, line_id, pos, allowed)` on a line, every strictly
+/// upstream -> downstream pair `(src, dst)` on that drone's contiguous rail segment marks:
+/// - `src.transporter_serviced_out` with every resource that the drone allows, `src` can supply,
+///   and `dst` can receive;
+/// - `dst.transporter_serviced_in` with the same resource.
+pub fn apply_transporter_service_masks(
+    lines: &HashMap<(Faction, u64), TransportLineSnap>,
+    assigned_drones: &[(Faction, u64, Vec2, ResourceMask)],
+    bldgs: &mut [BuildingSnap],
+    hubs: &mut [HubSnap],
+    sites: &[SiteSnap],
+    cfg: &GameConfig,
+) {
+    let grid = cfg.map.build_grid_size.max(8.0);
+    let bldg_idx: HashMap<Entity, usize> = bldgs
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.entity, i))
+        .collect();
+    let hub_idx: HashMap<Entity, usize> = hubs
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (h.entity, i))
+        .collect();
+    let site_idx: HashMap<Entity, usize> = sites
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.entity, i))
+        .collect();
+
+    let mut out_masks: HashMap<Entity, ResourceMask> = HashMap::new();
+    let mut in_masks: HashMap<Entity, ResourceMask> = HashMap::new();
+
+    for &(faction, line_id, drone_pos, drone_allowed) in assigned_drones {
+        if drone_allowed.count() == 0 {
+            continue;
+        }
+        let Some(line) = lines.get(&(faction, line_id)) else {
+            continue;
+        };
+        if line.tiles.is_empty() {
+            continue;
+        }
+        let (_, cur_idx, _) = project_onto_line(&line.tiles, drone_pos, grid);
+        let (lo, hi) = contiguous_tile_range(&line.tiles, cur_idx, grid);
+
+        // Precompute (entity, order_rank, supply_mask, receive_mask) for reachable entities
+        let mut nodes: Vec<(Entity, f32, ResourceMask, ResourceMask)> = Vec::new();
+        for (&entity, conn) in &line.connections {
+            if conn.dock_idx < lo || conn.dock_idx > hi {
+                continue;
+            }
+            let mut supply_bits = 0u32;
+            let mut recv_bits = 0u32;
+            if let Some(&bi) = bldg_idx.get(&entity) {
+                let b = &bldgs[bi];
+                if b.faction != faction {
+                    continue;
+                }
+                for &res in &ResourceKind::ALL {
+                    if !drone_allowed.contains(res) {
+                        continue;
+                    }
+                    if b.can_supply_for_line(res) {
+                        supply_bits |= res.bit();
+                    }
+                    if b.can_receive_for_line(res) {
+                        recv_bits |= res.bit();
+                    }
+                }
+            } else if let Some(&hi_idx) = hub_idx.get(&entity) {
+                let h = &hubs[hi_idx];
+                if h.faction != faction {
+                    continue;
+                }
+                for &res in &ResourceKind::ALL {
+                    if !drone_allowed.contains(res) {
+                        continue;
+                    }
+                    if h.can_supply_for_line(res) {
+                        supply_bits |= res.bit();
+                    }
+                    if h.can_receive_for_line(res) {
+                        recv_bits |= res.bit();
+                    }
+                }
+            } else if let Some(&si) = site_idx.get(&entity) {
+                let s = &sites[si];
+                if s.faction != faction || s.cancelled {
+                    continue;
+                }
+                if drone_allowed.contains(ResourceKind::Metal) && s.metal_needed > 0.01 {
+                    recv_bits |= ResourceKind::Metal.bit();
+                }
+            } else {
+                continue;
+            }
+            nodes.push((
+                entity,
+                conn.order_rank,
+                ResourceMask(supply_bits),
+                ResourceMask(recv_bits),
+            ));
+        }
+
+        for &(src_e, srank, src_supply, _) in &nodes {
+            if src_supply.0 == 0 {
+                continue;
+            }
+            for &(dst_e, drank, _, dst_recv) in &nodes {
+                if srank + 0.01 >= drank || dst_recv.0 == 0 {
+                    continue;
+                }
+                let flow = src_supply.0 & dst_recv.0;
+                if flow != 0 {
+                    out_masks.entry(src_e).or_insert(ResourceMask::EMPTY).0 |= flow;
+                    in_masks.entry(dst_e).or_insert(ResourceMask::EMPTY).0 |= flow;
+                }
+            }
+        }
+    }
+
+    for b in bldgs.iter_mut() {
+        if let Some(&m) = out_masks.get(&b.entity) {
+            b.transporter_serviced_out.0 |= m.0;
+        }
+        if let Some(&m) = in_masks.get(&b.entity) {
+            b.transporter_serviced_in.0 |= m.0;
+        }
+    }
+    for h in hubs.iter_mut() {
+        if let Some(&m) = out_masks.get(&h.entity) {
+            h.transporter_serviced_out.0 |= m.0;
+        }
+        if let Some(&m) = in_masks.get(&h.entity) {
+            h.transporter_serviced_in.0 |= m.0;
+        }
+    }
+}
+
 /// Picks a strictly **directed (Start -> End)** demand-driven transport job restricted to
 /// entities touching the contiguous section of `line` where the drone is currently snapped.
 ///

@@ -46,7 +46,8 @@ fn mk_bldg(
         free_space_by,
         accepts_mask,
         removal_marks: ResourceMask::EMPTY,
-        serviced_by_transporter: false,
+        transporter_serviced_out: ResourceMask::EMPTY,
+        transporter_serviced_in: ResourceMask::EMPTY,
         rejected_resources: Vec::new(),
         has_demo: false,
         demolition_refund_remaining: 0.0,
@@ -110,7 +111,8 @@ fn mk_hub(id: u32, metal: f32, queued_metal_needed: f32, is_paused: bool) -> Hub
         battery_incoming: 0.0,
         battery_outgoing: 0.0,
         removal_marks: ResourceMask::EMPTY,
-        serviced_by_transporter: false,
+        transporter_serviced_out: ResourceMask::EMPTY,
+        transporter_serviced_in: ResourceMask::EMPTY,
         rejected_resources: Vec::new(),
         is_paused,
         amounts,
@@ -1229,4 +1231,107 @@ fn transport_whitelist_filters_both_autonomous_and_line_pickups_while_delivering
             ..
         })
     ));
+}
+
+#[test]
+fn per_resource_directional_service_masks_block_only_covered_flows() {
+    use crate::logistics::lines::{apply_transporter_service_masks, build_transport_line_snaps};
+    use crate::logistics::transport::pick_worker_transport_job;
+
+    let cfg = GameConfig::load_from_disk();
+    let g = cfg.map.build_grid_size;
+
+    // Upstream Smelter -> Downstream Warehouse on line 1 (assigned Transport allows Metal only)
+    let mut smelter_on_line = mk_bldg(501, BuildingKind::Smelter, 30.0, 60.0, false);
+    smelter_on_line.pos = Vec2::new(0.0, 0.0);
+    smelter_on_line.half_extents = Vec2::splat(g);
+
+    let mut wh_on_line = mk_bldg(502, BuildingKind::Warehouse, 0.0, 200.0, false);
+    wh_on_line.pos = Vec2::new(g * 4.0, 0.0);
+    wh_on_line.half_extents = Vec2::splat(g);
+
+    // Off-line Smelter with Metal & off-line RecyclingPlant with CopperWire
+    let mut offline_smelter = mk_bldg(503, BuildingKind::Smelter, 30.0, 60.0, false);
+    offline_smelter.pos = Vec2::new(g * 4.0, g * 5.0);
+    offline_smelter.half_extents = Vec2::splat(g);
+
+    let mut offline_rp = mk_bldg(504, BuildingKind::RecyclingPlant, 0.0, 60.0, false);
+    offline_rp.pos = Vec2::new(g * 8.0, g * 5.0);
+    offline_rp.half_extents = Vec2::splat(g);
+    offline_rp.amounts[ResourceKind::CopperWire.index()] = 20.0;
+
+    let mut bldgs = vec![smelter_on_line, wh_on_line, offline_smelter, offline_rp];
+    let mut hubs = Vec::new();
+    let tiles = vec![
+        (Faction::Blue, 1u64, 0usize, Vec2::new(g * 1.5, 0.0), 1.0),
+        (Faction::Blue, 1u64, 1usize, Vec2::new(g * 2.5, 0.0), 1.0),
+    ];
+    let lines = build_transport_line_snaps(&tiles, &bldgs, &hubs, &[], &cfg);
+    apply_transporter_service_masks(
+        &lines,
+        &[(
+            Faction::Blue,
+            1u64,
+            Vec2::new(g * 1.5, 0.0),
+            ResourceMask::ALL,
+        )],
+        &mut bldgs,
+        &mut hubs,
+        &[],
+        &cfg,
+    );
+
+    // smelter_on_line: Metal is outbound-serviced; inbound is empty (Workers can still feed Ore/ScrapMetal)
+    assert!(
+        bldgs[0]
+            .transporter_serviced_out
+            .contains(ResourceKind::Metal)
+    );
+    assert!(!bldgs[0].transporter_serviced_in.contains(ResourceKind::Ore));
+    assert!(
+        !bldgs[0]
+            .transporter_serviced_in
+            .contains(ResourceKind::ScrapMetal)
+    );
+
+    // wh_on_line: Metal is inbound-serviced (from smelter_on_line), CopperWire is NOT inbound-serviced,
+    // and outbound is completely empty (nothing downstream of wh_on_line).
+    assert!(
+        bldgs[1]
+            .transporter_serviced_in
+            .contains(ResourceKind::Metal)
+    );
+    assert!(
+        !bldgs[1]
+            .transporter_serviced_in
+            .contains(ResourceKind::CopperWire)
+    );
+    assert_eq!(bldgs[1].transporter_serviced_out, ResourceMask::EMPTY);
+
+    // Worker dispatch:
+    // - Should NOT unload Metal from offline_smelter into wh_on_line (Metal is inbound-serviced on wh_on_line),
+    // - SHOULD unload CopperWire from offline_rp into wh_on_line (CopperWire is NOT inbound-serviced on wh_on_line)!
+    let worker_inv = Inventory::new(20.0);
+    let job = pick_worker_transport_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &worker_inv,
+        &bldgs,
+        &hubs,
+        &[],
+        true,
+    );
+    assert!(
+        matches!(
+            job,
+            Some(WorkerBehavior::TransportPickup {
+                source,
+                dest,
+                resource: ResourceKind::CopperWire,
+                ..
+            }) if source == bldgs[3].entity && dest == bldgs[1].entity
+        ),
+        "Worker should skip Metal delivery to inbound-serviced Warehouse and deliver unserviced CopperWire instead, got {:?}",
+        job
+    );
 }

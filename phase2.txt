@@ -4,11 +4,21 @@ grid-based movement?
 isometric camera?
 more resources
     methane?
-more complicated supply chain
-    nitroglycerin
-    nitroguanidine
-    gunpowder
-    explosives
+
+double-base gunpowder
+    single-base gunpowder + nitroglycerin
+        nitroglycerin
+            glycerol + nitric acid + sulfuric acid + water
+                glycerol
+triple-base gunpowder
+    double-base gunpowder + nitroguanidine
+        nitroguanidine
+            cyanamide + ammonium nitrate + sulfuric acid
+                cyanimide
+                ammonium nitrate
+                    ammonia + nitric acid
+explosives
+
 train tracks
 trains
 artillery train cars
@@ -18,10 +28,12 @@ carrier drone, launches small flying drones, which return to recharge
 destroyed drones get converted into scrap on the map
     harvesters can collect the scrap
 haulers can bring enemy disabled drones to recycle plant
-    harvesters or soemthing else turns them into scrap
+    harvesters or something else turns them into scrap
 
 be able to rotate building before queuing?
 
 acid rain
 
 hub requires power; can be powered by power line; otherwise burns it's reserves of diesel.
+
+mark units for decomission - if able, they will drive themselves to a recycle plant

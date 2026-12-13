@@ -4,9 +4,9 @@ use crate::logistics::snapshot::{BuildingSnap, HubSnap, SiteSnap};
 use crate::types::*;
 
 /// Transport job dispatcher for legacy off-line hauling (used by generalist Worker Drones
-/// and unit tests). When `skip_transporter_serviced` is true, buildings/hubs already serviced
-/// by an assigned Transport Line drone are skipped except for whitelist-excluded or
-/// manually marked-for-removal evacuations.
+/// and unit tests). When `skip_transporter_serviced` is true, routine pickups/deliveries skip
+/// `(entity, resource, direction)` pairs already serviced by an assigned Transport Line drone,
+/// except for whitelist-excluded or manually marked-for-removal evacuations.
 pub fn pick_worker_transport_job(
     faction: Faction,
     pos: Vec2,
@@ -39,27 +39,16 @@ pub fn pick_worker_transport_job(
         return Some(job);
     }
 
-    // For routine hauling below, exclude buildings/hubs already serviced by an assigned Transport Line
-    // when requested by generalist Worker Drones.
-    let filtered_bldgs: Vec<BuildingSnap>;
-    let filtered_hubs: Vec<HubSnap>;
-    let (bldgs_ref, hubs_ref): (&[BuildingSnap], &[HubSnap]) = if skip_transporter_serviced {
-        filtered_bldgs = bldgs
-            .iter()
-            .filter(|b| !b.serviced_by_transporter)
-            .cloned()
-            .collect();
-        filtered_hubs = hubs
-            .iter()
-            .filter(|h| !h.serviced_by_transporter)
-            .cloned()
-            .collect();
-        (&filtered_bldgs, &filtered_hubs)
-    } else {
-        (bldgs, hubs)
-    };
-
-    pick_routine_transport_job(faction, pos, cap, allowed, bldgs_ref, hubs_ref, sites)
+    pick_routine_transport_job(
+        faction,
+        pos,
+        cap,
+        allowed,
+        bldgs,
+        hubs,
+        sites,
+        skip_transporter_serviced,
+    )
 }
 
 /// Legacy autonomous transport dispatcher (operates across all provided snapshots).
@@ -88,12 +77,12 @@ pub fn pick_transport_job(
 
     // 2.1 Highest priority: feed active Hub with queued drone Metal / BatteryPack deficit
     if allowed.contains(ResourceKind::Metal)
-        && let Some(job) = feed_hub_metal_deficit(faction, pos, cap, bldgs, hubs, false)
+        && let Some(job) = feed_hub_metal_deficit(faction, pos, cap, bldgs, hubs, false, false)
     {
         return Some(job);
     }
     if allowed.contains(ResourceKind::BatteryPack)
-        && let Some(job) = feed_hub_battery_deficit(faction, pos, cap, bldgs, hubs, false)
+        && let Some(job) = feed_hub_battery_deficit(faction, pos, cap, bldgs, hubs, false, false)
     {
         return Some(job);
     }
@@ -106,9 +95,10 @@ pub fn pick_transport_job(
         return Some(job);
     }
 
-    pick_routine_transport_job(faction, pos, cap, allowed, bldgs, hubs, sites)
+    pick_routine_transport_job(faction, pos, cap, allowed, bldgs, hubs, sites, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pick_routine_transport_job(
     faction: Faction,
     pos: Vec2,
@@ -117,22 +107,23 @@ fn pick_routine_transport_job(
     bldgs: &[BuildingSnap],
     hubs: &[HubSnap],
     sites: &[SiteSnap],
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     // 2.1 Feed active Hub with queued drone Metal / BatteryPack deficit
     if allowed.contains(ResourceKind::Metal)
-        && let Some(job) = feed_hub_metal_deficit(faction, pos, cap, bldgs, hubs, false)
+        && let Some(job) = feed_hub_metal_deficit(faction, pos, cap, bldgs, hubs, false, skip_tr)
     {
         return Some(job);
     }
     if allowed.contains(ResourceKind::BatteryPack)
-        && let Some(job) = feed_hub_battery_deficit(faction, pos, cap, bldgs, hubs, false)
+        && let Some(job) = feed_hub_battery_deficit(faction, pos, cap, bldgs, hubs, false, skip_tr)
     {
         return Some(job);
     }
 
     // 2.25 Keep active Power Plants fueled with Wood from Warehouses so the grid never browns out
     if allowed.contains(ResourceKind::Wood)
-        && let Some(job) = feed_power_plant_wood(faction, pos, cap, bldgs, false, None)
+        && let Some(job) = feed_power_plant_wood(faction, pos, cap, bldgs, false, None, skip_tr)
     {
         return Some(job);
     }
@@ -140,168 +131,189 @@ fn pick_routine_transport_job(
     // 2.3 Critically low active (unpaused) Factory inputs so production never stalls
     if allowed.contains(ResourceKind::BatteryPack)
         && let Some(job) =
-            feed_factory_battery_packs(faction, pos, cap, bldgs, hubs, false, true, None)
+            feed_factory_battery_packs(faction, pos, cap, bldgs, hubs, false, true, None, skip_tr)
     {
         return Some(job);
     }
     if allowed.contains(ResourceKind::ArmorPlate)
-        && let Some(job) = feed_factory_armor_plates(faction, pos, cap, bldgs, false, None)
+        && let Some(job) = feed_factory_armor_plates(faction, pos, cap, bldgs, false, None, skip_tr)
     {
         return Some(job);
     }
     if allowed.contains(ResourceKind::Lead)
-        && let Some(job) = feed_factory_lead(faction, pos, cap, bldgs, false, None)
+        && let Some(job) = feed_factory_lead(faction, pos, cap, bldgs, false, None, skip_tr)
     {
         return Some(job);
     }
     if allowed.contains(ResourceKind::SingleBaseGunpowder)
-        && let Some(job) = feed_factory_gunpowder(faction, pos, cap, bldgs, false, None)
+        && let Some(job) = feed_factory_gunpowder(faction, pos, cap, bldgs, false, None, skip_tr)
     {
         return Some(job);
     }
-    if let Some(job) = feed_chemical_plant_solids(faction, pos, cap, allowed, bldgs, false, None) {
+    if let Some(job) =
+        feed_chemical_plant_solids(faction, pos, cap, allowed, bldgs, false, None, skip_tr)
+    {
         return Some(job);
     }
     if allowed.contains(ResourceKind::Metal)
-        && let Some(job) = feed_metal_consumers(faction, pos, cap, bldgs, hubs, false, true, None)
+        && let Some(job) =
+            feed_metal_consumers(faction, pos, cap, bldgs, hubs, false, true, None, skip_tr)
     {
         return Some(job);
     }
 
     // 2.4 Urgent producer output unload when nearly full (including Ammo Factories so depots never starve)
     if allowed.contains(ResourceKind::Metal)
-        && let Some(job) = unload_smelter_metal(faction, pos, cap, bldgs, 45.0, None)
+        && let Some(job) = unload_smelter_metal(faction, pos, cap, bldgs, 45.0, None, skip_tr)
     {
         return Some(job);
     }
-    if let Some(job) = unload_factory_ammo(faction, pos, cap, allowed, bldgs, 20.0, true, None) {
+    if let Some(job) =
+        unload_factory_ammo(faction, pos, cap, allowed, bldgs, 20.0, true, None, skip_tr)
+    {
         return Some(job);
     }
-    if let Some(job) = unload_recycling_outputs(faction, pos, cap, allowed, bldgs, 25.0, None) {
+    if let Some(job) =
+        unload_recycling_outputs(faction, pos, cap, allowed, bldgs, 25.0, None, skip_tr)
+    {
         return Some(job);
     }
     if allowed.contains(ResourceKind::Sulfur)
-        && let Some(job) = unload_oil_refinery_sulfur(faction, pos, cap, bldgs, 25.0, None)
+        && let Some(job) = unload_oil_refinery_sulfur(faction, pos, cap, bldgs, 25.0, None, skip_tr)
     {
         return Some(job);
     }
-    if let Some(job) = unload_chemical_plant_outputs(faction, pos, cap, allowed, bldgs, 25.0, None)
+    if let Some(job) =
+        unload_chemical_plant_outputs(faction, pos, cap, allowed, bldgs, 25.0, None, skip_tr)
     {
         return Some(job);
     }
 
     // 2.5 Feed active (unpaused) Smelters & Recycling Plants
-    if let Some(job) = feed_smelter(faction, pos, cap, allowed, bldgs, false, None) {
+    if let Some(job) = feed_smelter(faction, pos, cap, allowed, bldgs, false, None, skip_tr) {
         return Some(job);
     }
     if allowed.contains(ResourceKind::Scrap)
-        && let Some(job) = feed_recycling_plant(faction, pos, cap, bldgs, false, None)
+        && let Some(job) = feed_recycling_plant(faction, pos, cap, bldgs, false, None, skip_tr)
     {
         return Some(job);
     }
 
     // 2.6 Deliver Metal and Copper Wire to queued construction sites in FIFO order
-    if let Some(job) = feed_construction_sites(faction, pos, cap, allowed, bldgs, hubs, sites, None)
-    {
+    if let Some(job) = feed_construction_sites(
+        faction, pos, cap, allowed, bldgs, hubs, sites, None, skip_tr,
+    ) {
         return Some(job);
     }
 
     // 2.7 Top off remaining active Battery Pack & Metal consumer buffers
     if allowed.contains(ResourceKind::BatteryPack)
         && let Some(job) =
-            feed_factory_battery_packs(faction, pos, cap, bldgs, hubs, false, false, None)
+            feed_factory_battery_packs(faction, pos, cap, bldgs, hubs, false, false, None, skip_tr)
     {
         return Some(job);
     }
     if allowed.contains(ResourceKind::Metal)
-        && let Some(job) = feed_metal_consumers(faction, pos, cap, bldgs, hubs, false, false, None)
+        && let Some(job) =
+            feed_metal_consumers(faction, pos, cap, bldgs, hubs, false, false, None, skip_tr)
     {
         return Some(job);
     }
 
     // 2.8 Routine producer output unload -> Warehouse
     if allowed.contains(ResourceKind::Metal)
-        && let Some(job) = unload_smelter_metal(faction, pos, cap, bldgs, 1.0, None)
+        && let Some(job) = unload_smelter_metal(faction, pos, cap, bldgs, 1.0, None, skip_tr)
     {
         return Some(job);
     }
-    if let Some(job) = unload_recycling_outputs(faction, pos, cap, allowed, bldgs, 1.0, None) {
+    if let Some(job) =
+        unload_recycling_outputs(faction, pos, cap, allowed, bldgs, 1.0, None, skip_tr)
+    {
         return Some(job);
     }
     if allowed.contains(ResourceKind::Sulfur)
-        && let Some(job) = unload_oil_refinery_sulfur(faction, pos, cap, bldgs, 1.0, None)
+        && let Some(job) = unload_oil_refinery_sulfur(faction, pos, cap, bldgs, 1.0, None, skip_tr)
     {
         return Some(job);
     }
-    if let Some(job) = unload_chemical_plant_outputs(faction, pos, cap, allowed, bldgs, 1.0, None) {
+    if let Some(job) =
+        unload_chemical_plant_outputs(faction, pos, cap, allowed, bldgs, 1.0, None, skip_tr)
+    {
         return Some(job);
     }
 
     // 2.9 Unload Factory Ammo, ArmorPlate & BatteryPack outputs
-    if let Some(job) = unload_factory_ammo(faction, pos, cap, allowed, bldgs, 1.0, false, None) {
+    if let Some(job) =
+        unload_factory_ammo(faction, pos, cap, allowed, bldgs, 1.0, false, None, skip_tr)
+    {
         return Some(job);
     }
     if allowed.contains(ResourceKind::ArmorPlate)
-        && let Some(job) = unload_factory_armor_plates(faction, pos, cap, bldgs, None)
+        && let Some(job) = unload_factory_armor_plates(faction, pos, cap, bldgs, None, skip_tr)
     {
         return Some(job);
     }
     if allowed.contains(ResourceKind::BatteryPack)
-        && let Some(job) = unload_factory_battery_packs(faction, pos, cap, bldgs, None)
+        && let Some(job) = unload_factory_battery_packs(faction, pos, cap, bldgs, None, skip_tr)
     {
         return Some(job);
     }
 
     // 2.10 Move Ammo & Battery Packs from Warehouse -> AmmoDepot / SupplyCache
-    if let Some(job) = stock_depots_from_warehouses(faction, pos, cap, allowed, bldgs, None, None) {
+    if let Some(job) =
+        stock_depots_from_warehouses(faction, pos, cap, allowed, bldgs, None, None, skip_tr)
+    {
         return Some(job);
     }
 
     // 2.11 Lowest priority: feed paused buildings only when active production needs nothing
     if allowed.contains(ResourceKind::Metal)
-        && let Some(job) = feed_hub_metal_deficit(faction, pos, cap, bldgs, hubs, true)
+        && let Some(job) = feed_hub_metal_deficit(faction, pos, cap, bldgs, hubs, true, skip_tr)
     {
         return Some(job);
     }
     if allowed.contains(ResourceKind::BatteryPack)
         && let Some(job) =
-            feed_factory_battery_packs(faction, pos, cap, bldgs, hubs, true, false, None)
+            feed_factory_battery_packs(faction, pos, cap, bldgs, hubs, true, false, None, skip_tr)
     {
         return Some(job);
     }
     if allowed.contains(ResourceKind::ArmorPlate)
-        && let Some(job) = feed_factory_armor_plates(faction, pos, cap, bldgs, true, None)
+        && let Some(job) = feed_factory_armor_plates(faction, pos, cap, bldgs, true, None, skip_tr)
     {
         return Some(job);
     }
     if allowed.contains(ResourceKind::Lead)
-        && let Some(job) = feed_factory_lead(faction, pos, cap, bldgs, true, None)
+        && let Some(job) = feed_factory_lead(faction, pos, cap, bldgs, true, None, skip_tr)
     {
         return Some(job);
     }
     if allowed.contains(ResourceKind::SingleBaseGunpowder)
-        && let Some(job) = feed_factory_gunpowder(faction, pos, cap, bldgs, true, None)
+        && let Some(job) = feed_factory_gunpowder(faction, pos, cap, bldgs, true, None, skip_tr)
     {
         return Some(job);
     }
-    if let Some(job) = feed_chemical_plant_solids(faction, pos, cap, allowed, bldgs, true, None) {
+    if let Some(job) =
+        feed_chemical_plant_solids(faction, pos, cap, allowed, bldgs, true, None, skip_tr)
+    {
         return Some(job);
     }
     if allowed.contains(ResourceKind::Metal)
-        && let Some(job) = feed_metal_consumers(faction, pos, cap, bldgs, hubs, true, false, None)
+        && let Some(job) =
+            feed_metal_consumers(faction, pos, cap, bldgs, hubs, true, false, None, skip_tr)
     {
         return Some(job);
     }
-    if let Some(job) = feed_smelter(faction, pos, cap, allowed, bldgs, true, None) {
+    if let Some(job) = feed_smelter(faction, pos, cap, allowed, bldgs, true, None, skip_tr) {
         return Some(job);
     }
     if allowed.contains(ResourceKind::Scrap)
-        && let Some(job) = feed_recycling_plant(faction, pos, cap, bldgs, true, None)
+        && let Some(job) = feed_recycling_plant(faction, pos, cap, bldgs, true, None, skip_tr)
     {
         return Some(job);
     }
     if allowed.contains(ResourceKind::Wood)
-        && let Some(job) = feed_power_plant_wood(faction, pos, cap, bldgs, true, None)
+        && let Some(job) = feed_power_plant_wood(faction, pos, cap, bldgs, true, None, skip_tr)
     {
         return Some(job);
     }
@@ -656,17 +668,20 @@ fn find_metal_supply_for(
     bldgs: &[BuildingSnap],
     hubs: &[HubSnap],
     exclude: Option<Entity>,
+    skip_tr: bool,
 ) -> Option<(Entity, f32)> {
+    let res = ResourceKind::Metal;
     let idle_fac = bldgs
         .iter()
         .filter(|b| {
             b.faction == faction
                 && exclude != Some(b.entity)
                 && b.kind == BuildingKind::Factory
-                && b.offers_as_output(ResourceKind::Metal, 1.0)
+                && b.worker_can_pull(res, skip_tr)
+                && b.offers_as_output(res, 1.0)
         })
         .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
-        .map(|b| (b.entity, b.amount(ResourceKind::Metal)));
+        .map(|b| (b.entity, b.amount(res)));
     if idle_fac.is_some() {
         return idle_fac;
     }
@@ -677,10 +692,11 @@ fn find_metal_supply_for(
             b.faction == faction
                 && exclude != Some(b.entity)
                 && b.kind == BuildingKind::Warehouse
-                && b.amount(ResourceKind::Metal) >= 1.0
+                && b.worker_can_pull(res, skip_tr)
+                && b.amount(res) >= 1.0
         })
         .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
-        .map(|b| (b.entity, b.amount(ResourceKind::Metal)));
+        .map(|b| (b.entity, b.amount(res)));
     if wh.is_some() {
         return wh;
     }
@@ -691,20 +707,26 @@ fn find_metal_supply_for(
             b.faction == faction
                 && exclude != Some(b.entity)
                 && b.kind == BuildingKind::Smelter
-                && b.amount(ResourceKind::Metal) >= 1.0
+                && b.worker_can_pull(res, skip_tr)
+                && b.amount(res) >= 1.0
         })
         .min_by(|a, b| {
-            b.amount(ResourceKind::Metal)
-                .total_cmp(&a.amount(ResourceKind::Metal))
+            b.amount(res)
+                .total_cmp(&a.amount(res))
                 .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
         })
-        .map(|b| (b.entity, b.amount(ResourceKind::Metal)));
+        .map(|b| (b.entity, b.amount(res)));
     if smelter.is_some() {
         return smelter;
     }
 
     hubs.iter()
-        .filter(|h| h.faction == faction && exclude != Some(h.entity) && h.metal_surplus() >= 1.0)
+        .filter(|h| {
+            h.faction == faction
+                && exclude != Some(h.entity)
+                && h.worker_can_pull(res, skip_tr)
+                && h.metal_surplus() >= 1.0
+        })
         .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
         .map(|h| (h.entity, h.metal_surplus()))
 }
@@ -716,21 +738,24 @@ fn feed_hub_metal_deficit(
     bldgs: &[BuildingSnap],
     hubs: &[HubSnap],
     want_paused: bool,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
+    let res = ResourceKind::Metal;
     let hub = hubs.iter().find(|h| {
         h.faction == faction
             && h.is_paused == want_paused
+            && h.worker_can_deliver(res, skip_tr)
             && h.metal_deficit() > 0.01
             && h.free_space >= 1.0
     })?;
     let need = hub.metal_deficit().min(hub.free_space);
-    let (src, avail) = find_metal_supply_for(faction, pos, bldgs, &[], Some(hub.entity))?;
+    let (src, avail) = find_metal_supply_for(faction, pos, bldgs, &[], Some(hub.entity), skip_tr)?;
     let amt = cap.min(need).min(avail);
     if amt >= 0.01 {
         Some(WorkerBehavior::TransportPickup {
             source: src,
             dest: hub.entity,
-            resource: ResourceKind::Metal,
+            resource: res,
             amount: amt,
         })
     } else {
@@ -745,12 +770,14 @@ fn feed_hub_battery_deficit(
     bldgs: &[BuildingSnap],
     hubs: &[HubSnap],
     want_paused: bool,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     let res = ResourceKind::BatteryPack;
     let hub = hubs.iter().find(|h| {
         h.faction == faction
             && h.is_paused == want_paused
             && !h.removal_marks.contains(res)
+            && h.worker_can_deliver(res, skip_tr)
             && h.battery_free_space >= 1.0
             && h.battery_deficit() > 0.01
     })?;
@@ -758,6 +785,7 @@ fn feed_hub_battery_deficit(
         .iter()
         .filter(|b| {
             b.faction == faction
+                && b.worker_can_pull(res, skip_tr)
                 && b.offers_as_output(res, 1.0)
                 && matches!(
                     b.kind,
@@ -868,6 +896,7 @@ fn feed_factory_battery_packs(
     want_paused: bool,
     critical_only: bool,
     only_dest: Option<Entity>,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     let res = ResourceKind::BatteryPack;
     let fac = bldgs
@@ -879,6 +908,7 @@ fn feed_factory_battery_packs(
                 && only_dest.is_none_or(|e| e == b.entity)
                 && b.kind == BuildingKind::Factory
                 && b.is_paused == want_paused
+                && b.worker_can_deliver(res, skip_tr)
                 && b.needs_battery_packs > 0.0
                 && b.free_space_for(res) >= 1.0
                 && cur < (b.needs_battery_packs * 6.0).max(6.0)
@@ -895,6 +925,7 @@ fn feed_factory_battery_packs(
         .filter(|b| {
             b.faction == faction
                 && b.entity != fac.entity
+                && b.worker_can_pull(res, skip_tr)
                 && b.offers_as_output(res, 1.0)
                 && matches!(
                     b.kind,
@@ -915,7 +946,11 @@ fn feed_factory_battery_packs(
     } else {
         let h = hubs
             .iter()
-            .filter(|h| h.faction == faction && h.battery_surplus() >= 1.0)
+            .filter(|h| {
+                h.faction == faction
+                    && h.worker_can_pull(res, skip_tr)
+                    && h.battery_surplus() >= 1.0
+            })
             .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))?;
         (h.entity, h.battery_surplus())
     };
@@ -944,6 +979,7 @@ fn feed_factory_armor_plates(
     bldgs: &[BuildingSnap],
     want_paused: bool,
     only_dest: Option<Entity>,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     let res = ResourceKind::ArmorPlate;
     let fac = bldgs
@@ -953,6 +989,7 @@ fn feed_factory_armor_plates(
                 && only_dest.is_none_or(|e| e == b.entity)
                 && b.kind == BuildingKind::Factory
                 && b.is_paused == want_paused
+                && b.worker_can_deliver(res, skip_tr)
                 && b.needs_armor_plates > 0.0
                 && b.free_space_for(res) >= 1.0
                 && b.amount(res) < (b.needs_armor_plates * 4.0).max(12.0)
@@ -968,6 +1005,7 @@ fn feed_factory_armor_plates(
         .filter(|b| {
             b.faction == faction
                 && b.entity != fac.entity
+                && b.worker_can_pull(res, skip_tr)
                 && b.offers_as_output(res, 1.0)
                 && matches!(b.kind, BuildingKind::Factory | BuildingKind::Warehouse)
         })
@@ -1014,6 +1052,7 @@ fn feed_metal_consumers(
     want_paused: bool,
     critical_only: bool,
     only_dest: Option<Entity>,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     let res = ResourceKind::Metal;
     let dest = bldgs
@@ -1036,6 +1075,7 @@ fn feed_metal_consumers(
             b.faction == faction
                 && only_dest.is_none_or(|e| e == b.entity)
                 && b.is_paused == want_paused
+                && b.worker_can_deliver(res, skip_tr)
                 && cap_ok
                 && crit_ok
         })
@@ -1045,7 +1085,8 @@ fn feed_metal_consumers(
                 .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
         })?;
 
-    let (src, avail) = find_metal_supply_for(faction, pos, bldgs, hubs, Some(dest.entity))?;
+    let (src, avail) =
+        find_metal_supply_for(faction, pos, bldgs, hubs, Some(dest.entity), skip_tr)?;
     let amt = cap.min(dest.free_space_for(res)).min(avail);
     if amt >= 1.0 {
         Some(WorkerBehavior::TransportPickup {
@@ -1065,12 +1106,16 @@ fn find_copper_wire_supply_for(
     pos: Vec2,
     bldgs: &[BuildingSnap],
     hubs: &[HubSnap],
+    skip_tr: bool,
 ) -> Option<(Entity, f32)> {
     let res = ResourceKind::CopperWire;
     if let Some(wh) = bldgs
         .iter()
         .filter(|b| {
-            b.faction == faction && b.kind == BuildingKind::Warehouse && b.amount(res) >= 0.5
+            b.faction == faction
+                && b.kind == BuildingKind::Warehouse
+                && b.worker_can_pull(res, skip_tr)
+                && b.amount(res) >= 0.5
         })
         .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
     {
@@ -1079,7 +1124,10 @@ fn find_copper_wire_supply_for(
     if let Some(rp) = bldgs
         .iter()
         .filter(|b| {
-            b.faction == faction && b.kind == BuildingKind::RecyclingPlant && b.amount(res) >= 0.5
+            b.faction == faction
+                && b.kind == BuildingKind::RecyclingPlant
+                && b.worker_can_pull(res, skip_tr)
+                && b.amount(res) >= 0.5
         })
         .min_by(|a, b| {
             b.amount(res)
@@ -1090,7 +1138,7 @@ fn find_copper_wire_supply_for(
         return Some((rp.entity, rp.amount(res)));
     }
     hubs.iter()
-        .filter(|h| h.faction == faction && h.amount(res) >= 0.5)
+        .filter(|h| h.faction == faction && h.worker_can_pull(res, skip_tr) && h.amount(res) >= 0.5)
         .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
         .map(|h| (h.entity, h.amount(res)))
 }
@@ -1105,6 +1153,7 @@ fn feed_construction_sites(
     hubs: &[HubSnap],
     sites: &[SiteSnap],
     only_dest: Option<Entity>,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     for site in sites
         .iter()
@@ -1112,7 +1161,8 @@ fn feed_construction_sites(
     {
         if allowed.contains(ResourceKind::Metal)
             && site.uncovered_metal() > 0.01
-            && let Some((src, avail)) = find_metal_supply_for(faction, pos, bldgs, hubs, None)
+            && let Some((src, avail)) =
+                find_metal_supply_for(faction, pos, bldgs, hubs, None, skip_tr)
         {
             let amt = cap.min(site.uncovered_metal()).min(avail);
             if amt >= 0.01 {
@@ -1126,7 +1176,8 @@ fn feed_construction_sites(
         }
         if allowed.contains(ResourceKind::CopperWire)
             && site.uncovered_copper_wire() > 0.01
-            && let Some((src, avail)) = find_copper_wire_supply_for(faction, pos, bldgs, hubs)
+            && let Some((src, avail)) =
+                find_copper_wire_supply_for(faction, pos, bldgs, hubs, skip_tr)
         {
             let amt = cap.min(site.uncovered_copper_wire()).min(avail);
             if amt >= 0.01 {
@@ -1146,6 +1197,7 @@ fn feed_construction_sites(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn feed_smelter(
     faction: Faction,
     pos: Vec2,
@@ -1154,6 +1206,7 @@ fn feed_smelter(
     bldgs: &[BuildingSnap],
     want_paused: bool,
     only_dest: Option<Entity>,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     // Prefer ScrapMetal first, then Ore
     for res in [ResourceKind::ScrapMetal, ResourceKind::Ore] {
@@ -1167,6 +1220,7 @@ fn feed_smelter(
                     && only_dest.is_none_or(|e| e == b.entity)
                     && b.kind == BuildingKind::Smelter
                     && b.is_paused == want_paused
+                    && b.worker_can_deliver(res, skip_tr)
                     && b.free_space_for(res) >= 8.0
             })
             .min_by(|a, b| {
@@ -1189,7 +1243,11 @@ fn feed_smelter(
                 } else {
                     b.kind == BuildingKind::Warehouse
                 };
-                b.faction == faction && b.entity != sm.entity && valid_kind && b.amount(res) >= 1.0
+                b.faction == faction
+                    && b.entity != sm.entity
+                    && valid_kind
+                    && b.worker_can_pull(res, skip_tr)
+                    && b.amount(res) >= 1.0
             })
             .min_by(|a, b| {
                 let a_prio = if a.kind == BuildingKind::RecyclingPlant {
@@ -1228,6 +1286,7 @@ fn feed_power_plant_wood(
     bldgs: &[BuildingSnap],
     want_paused: bool,
     only_dest: Option<Entity>,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     let res = ResourceKind::Wood;
     let pp = bldgs
@@ -1238,6 +1297,7 @@ fn feed_power_plant_wood(
                 && only_dest.is_none_or(|e| e == b.entity)
                 && b.kind == BuildingKind::PowerPlant
                 && b.is_paused == want_paused
+                && b.worker_can_deliver(res, skip_tr)
                 && b.free_space_for(res) >= 4.0
         })
         .min_by(|a, b| {
@@ -1252,6 +1312,7 @@ fn feed_power_plant_wood(
             b.faction == faction
                 && !b.has_demo
                 && b.kind == BuildingKind::Warehouse
+                && b.worker_can_pull(res, skip_tr)
                 && b.amount(res) >= 1.0
         })
         .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))?;
@@ -1276,6 +1337,7 @@ fn feed_recycling_plant(
     bldgs: &[BuildingSnap],
     want_paused: bool,
     only_dest: Option<Entity>,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     let res = ResourceKind::Scrap;
     let rp = bldgs
@@ -1285,6 +1347,7 @@ fn feed_recycling_plant(
                 && only_dest.is_none_or(|e| e == b.entity)
                 && b.kind == BuildingKind::RecyclingPlant
                 && b.is_paused == want_paused
+                && b.worker_can_deliver(res, skip_tr)
                 && b.free_space_for(res) >= 8.0
         })
         .min_by(|a, b| {
@@ -1296,7 +1359,10 @@ fn feed_recycling_plant(
     let wh = bldgs
         .iter()
         .filter(|b| {
-            b.faction == faction && b.kind == BuildingKind::Warehouse && b.amount(res) >= 1.0
+            b.faction == faction
+                && b.kind == BuildingKind::Warehouse
+                && b.worker_can_pull(res, skip_tr)
+                && b.amount(res) >= 1.0
         })
         .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))?;
 
@@ -1320,6 +1386,7 @@ fn unload_smelter_metal(
     bldgs: &[BuildingSnap],
     min_metal: f32,
     only_source: Option<Entity>,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     let res = ResourceKind::Metal;
     let smelter = bldgs
@@ -1328,6 +1395,7 @@ fn unload_smelter_metal(
             b.faction == faction
                 && only_source.is_none_or(|e| e == b.entity)
                 && b.kind == BuildingKind::Smelter
+                && b.worker_can_pull(res, skip_tr)
                 && b.amount(res) >= min_metal
         })
         .max_by(|a, b| a.amount(res).total_cmp(&b.amount(res)))?;
@@ -1337,6 +1405,7 @@ fn unload_smelter_metal(
         .filter(|b| {
             b.faction == faction
                 && b.kind == BuildingKind::Warehouse
+                && b.worker_can_deliver(res, skip_tr)
                 && b.accepts(res)
                 && b.free_space >= 1.0
         })
@@ -1355,6 +1424,7 @@ fn unload_smelter_metal(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn unload_recycling_outputs(
     faction: Faction,
     pos: Vec2,
@@ -1363,6 +1433,7 @@ fn unload_recycling_outputs(
     bldgs: &[BuildingSnap],
     min_output: f32,
     only_source: Option<Entity>,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     let output_total = |b: &BuildingSnap| {
         b.amount(ResourceKind::ScrapMetal)
@@ -1401,7 +1472,7 @@ fn unload_recycling_outputs(
             (ResourceKind::CopperWire, if urgent { 1.0 } else { 12.0 }),
         ];
         for (res, min_res) in order {
-            if !allowed.contains(res) {
+            if !allowed.contains(res) || !rp.worker_can_pull(res, skip_tr) {
                 continue;
             }
             let avail = rp.amount(res);
@@ -1415,6 +1486,7 @@ fn unload_recycling_outputs(
                         b.faction == faction
                             && !b.has_demo
                             && b.kind == BuildingKind::Smelter
+                            && b.worker_can_deliver(res, skip_tr)
                             && b.free_space_for(res) >= 1.0
                     })
                     .min_by(|a, b| {
@@ -1429,6 +1501,7 @@ fn unload_recycling_outputs(
                         b.faction == faction
                             && !b.has_demo
                             && matches!(b.kind, BuildingKind::AmmoDepot | BuildingKind::SupplyCache)
+                            && b.worker_can_deliver(res, skip_tr)
                             && b.accepts(res)
                             && b.free_space >= 1.0
                     })
@@ -1442,6 +1515,7 @@ fn unload_recycling_outputs(
                         b.faction == faction
                             && !b.has_demo
                             && b.kind == BuildingKind::Factory
+                            && b.worker_can_deliver(res, skip_tr)
                             && b.needs_lead > 0.0
                             && b.free_space_for(res) >= 1.0
                     })
@@ -1457,6 +1531,7 @@ fn unload_recycling_outputs(
                         b.faction == faction
                             && !b.has_demo
                             && b.kind == BuildingKind::Factory
+                            && b.worker_can_deliver(res, skip_tr)
                             && b.needs_battery_packs > 0.0
                             && b.amount(res) < (b.needs_battery_packs * 6.0).max(6.0)
                             && b.free_space_for(res) >= 1.0
@@ -1473,6 +1548,7 @@ fn unload_recycling_outputs(
                                 b.faction == faction
                                     && !b.has_demo
                                     && b.kind == BuildingKind::SupplyCache
+                                    && b.worker_can_deliver(res, skip_tr)
                                     && b.accepts(res)
                                     && b.free_space >= 1.0
                             })
@@ -1486,6 +1562,7 @@ fn unload_recycling_outputs(
                         b.faction == faction
                             && !b.has_demo
                             && b.kind == BuildingKind::Warehouse
+                            && b.worker_can_deliver(res, skip_tr)
                             && b.accepts(res)
                             && b.free_space >= 1.0
                     })
@@ -1518,6 +1595,7 @@ fn unload_factory_ammo(
     min_ammo: f32,
     urgent_only: bool,
     only_source: Option<Entity>,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     for fac in bldgs.iter().filter(|b| {
         b.faction == faction
@@ -1525,7 +1603,10 @@ fn unload_factory_ammo(
             && b.kind == BuildingKind::Factory
     }) {
         for &ak in &ResourceKind::AMMO_TYPES {
-            if !allowed.contains(ak) || !fac.offers_as_output(ak, min_ammo) {
+            if !allowed.contains(ak)
+                || !fac.worker_can_pull(ak, skip_tr)
+                || !fac.offers_as_output(ak, min_ammo)
+            {
                 continue;
             }
             let avail = fac.amount(ak);
@@ -1534,6 +1615,7 @@ fn unload_factory_ammo(
                 .filter(|b| {
                     b.faction == faction
                         && matches!(b.kind, BuildingKind::AmmoDepot | BuildingKind::SupplyCache)
+                        && b.worker_can_deliver(ak, skip_tr)
                         && b.accepts(ak)
                         && b.free_space >= 1.0
                 })
@@ -1547,6 +1629,7 @@ fn unload_factory_ammo(
                             .filter(|b| {
                                 b.faction == faction
                                     && b.kind == BuildingKind::Warehouse
+                                    && b.worker_can_deliver(ak, skip_tr)
                                     && b.accepts(ak)
                                     && b.free_space >= 1.0
                             })
@@ -1582,6 +1665,7 @@ fn unload_factory_armor_plates(
     cap: f32,
     bldgs: &[BuildingSnap],
     only_source: Option<Entity>,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     let res = ResourceKind::ArmorPlate;
     let fac = bldgs
@@ -1590,6 +1674,7 @@ fn unload_factory_armor_plates(
             b.faction == faction
                 && only_source.is_none_or(|e| e == b.entity)
                 && b.kind == BuildingKind::Factory
+                && b.worker_can_pull(res, skip_tr)
                 && b.needs_armor_plates <= 0.0
                 && b.amount(res) >= 1.0
         })
@@ -1600,6 +1685,7 @@ fn unload_factory_armor_plates(
         .filter(|b| {
             b.faction == faction
                 && b.kind == BuildingKind::Warehouse
+                && b.worker_can_deliver(res, skip_tr)
                 && b.accepts(res)
                 && b.free_space >= 1.0
         })
@@ -1625,6 +1711,7 @@ fn feed_factory_lead(
     bldgs: &[BuildingSnap],
     want_paused: bool,
     only_dest: Option<Entity>,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     let res = ResourceKind::Lead;
     let fac = bldgs
@@ -1635,6 +1722,7 @@ fn feed_factory_lead(
                 && only_dest.is_none_or(|e| e == b.entity)
                 && b.kind == BuildingKind::Factory
                 && b.is_paused == want_paused
+                && b.worker_can_deliver(res, skip_tr)
                 && b.needs_lead > 0.0
                 && b.free_space_for(res) >= 1.0
                 && b.amount(res) < (b.needs_lead * 8.0).max(24.0)
@@ -1650,6 +1738,7 @@ fn feed_factory_lead(
         .filter(|b| {
             b.faction == faction
                 && b.entity != fac.entity
+                && b.worker_can_pull(res, skip_tr)
                 && b.offers_as_output(res, 1.0)
                 && matches!(
                     b.kind,
@@ -1693,6 +1782,7 @@ fn feed_factory_gunpowder(
     bldgs: &[BuildingSnap],
     want_paused: bool,
     only_dest: Option<Entity>,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     let res = ResourceKind::SingleBaseGunpowder;
     let fac = bldgs
@@ -1703,6 +1793,7 @@ fn feed_factory_gunpowder(
                 && only_dest.is_none_or(|e| e == b.entity)
                 && b.kind == BuildingKind::Factory
                 && b.is_paused == want_paused
+                && b.worker_can_deliver(res, skip_tr)
                 && b.needs_gunpowder > 0.0
                 && b.free_space_for(res) >= 1.0
                 && b.amount(res) < (b.needs_gunpowder * 8.0).max(24.0)
@@ -1718,6 +1809,7 @@ fn feed_factory_gunpowder(
         .filter(|b| {
             b.faction == faction
                 && b.entity != fac.entity
+                && b.worker_can_pull(res, skip_tr)
                 && b.offers_as_output(res, 1.0)
                 && matches!(
                     b.kind,
@@ -1754,6 +1846,7 @@ fn feed_factory_gunpowder(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn feed_chemical_plant_solids(
     faction: Faction,
     pos: Vec2,
@@ -1762,6 +1855,7 @@ fn feed_chemical_plant_solids(
     bldgs: &[BuildingSnap],
     want_paused: bool,
     only_dest: Option<Entity>,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     const CHEM_SOLID_INPUTS: [ResourceKind; 4] = [
         ResourceKind::Sulfur,
@@ -1781,6 +1875,7 @@ fn feed_chemical_plant_solids(
                     && only_dest.is_none_or(|e| e == b.entity)
                     && b.kind == BuildingKind::ChemicalPlant
                     && b.is_paused == want_paused
+                    && b.worker_can_deliver(res, skip_tr)
                     && b.accepts_as_input(res, 1.0)
                     && b.amount(res) < 30.0
             })
@@ -1798,6 +1893,7 @@ fn feed_chemical_plant_solids(
             .filter(|b| {
                 b.faction == faction
                     && b.entity != cp.entity
+                    && b.worker_can_pull(res, skip_tr)
                     && b.offers_as_output(res, 1.0)
                     && matches!(
                         b.kind,
@@ -1831,6 +1927,7 @@ fn feed_chemical_plant_solids(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn unload_chemical_plant_outputs(
     faction: Faction,
     pos: Vec2,
@@ -1839,6 +1936,7 @@ fn unload_chemical_plant_outputs(
     bldgs: &[BuildingSnap],
     min_amount: f32,
     only_source: Option<Entity>,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     const CHEM_SOLID_OUTPUTS: [ResourceKind; 3] = [
         ResourceKind::SodiumHydroxide,
@@ -1855,6 +1953,7 @@ fn unload_chemical_plant_outputs(
                 b.faction == faction
                     && only_source.is_none_or(|e| e == b.entity)
                     && b.kind == BuildingKind::ChemicalPlant
+                    && b.worker_can_pull(res, skip_tr)
                     && b.offers_as_output(res, min_amount)
             })
             .max_by(|a, b| a.amount(res).total_cmp(&b.amount(res)))
@@ -1869,6 +1968,7 @@ fn unload_chemical_plant_outputs(
                     && !b.has_demo
                     && b.entity != cp.entity
                     && matches!(b.kind, BuildingKind::ChemicalPlant | BuildingKind::Factory)
+                    && b.worker_can_deliver(res, skip_tr)
                     && b.accepts_as_input(res, 1.0)
             })
             .min_by(|a, b| {
@@ -1884,6 +1984,7 @@ fn unload_chemical_plant_outputs(
                         b.faction == faction
                             && !b.has_demo
                             && b.kind == BuildingKind::Warehouse
+                            && b.worker_can_deliver(res, skip_tr)
                             && b.accepts(res)
                             && b.free_space >= 1.0
                     })
@@ -1912,6 +2013,7 @@ fn unload_oil_refinery_sulfur(
     bldgs: &[BuildingSnap],
     min_sulfur: f32,
     only_source: Option<Entity>,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     let res = ResourceKind::Sulfur;
     let refinery = bldgs
@@ -1920,6 +2022,7 @@ fn unload_oil_refinery_sulfur(
             b.faction == faction
                 && only_source.is_none_or(|e| e == b.entity)
                 && b.kind == BuildingKind::OilRefinery
+                && b.worker_can_pull(res, skip_tr)
                 && b.amount(res) >= min_sulfur
         })
         .max_by(|a, b| a.amount(res).total_cmp(&b.amount(res)))?;
@@ -1930,6 +2033,7 @@ fn unload_oil_refinery_sulfur(
             b.faction == faction
                 && !b.has_demo
                 && b.kind == BuildingKind::ChemicalPlant
+                && b.worker_can_deliver(res, skip_tr)
                 && b.accepts_as_input(res, 1.0)
         })
         .min_by(|a, b| {
@@ -1945,6 +2049,7 @@ fn unload_oil_refinery_sulfur(
                     b.faction == faction
                         && !b.has_demo
                         && b.kind == BuildingKind::Warehouse
+                        && b.worker_can_deliver(res, skip_tr)
                         && b.accepts(res)
                         && b.free_space >= 1.0
                 })
@@ -1970,6 +2075,7 @@ fn unload_factory_battery_packs(
     cap: f32,
     bldgs: &[BuildingSnap],
     only_source: Option<Entity>,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     let res = ResourceKind::BatteryPack;
     let fac = bldgs
@@ -1978,6 +2084,7 @@ fn unload_factory_battery_packs(
             b.faction == faction
                 && only_source.is_none_or(|e| e == b.entity)
                 && b.kind == BuildingKind::Factory
+                && b.worker_can_pull(res, skip_tr)
                 && b.needs_battery_packs <= 0.0
                 && b.amount(res) >= 1.0
         })
@@ -1989,6 +2096,7 @@ fn unload_factory_battery_packs(
             b.faction == faction
                 && !b.has_demo
                 && b.kind == BuildingKind::SupplyCache
+                && b.worker_can_deliver(res, skip_tr)
                 && b.accepts(res)
                 && b.free_space >= 1.0
         })
@@ -2000,6 +2108,7 @@ fn unload_factory_battery_packs(
                     b.faction == faction
                         && !b.has_demo
                         && b.kind == BuildingKind::Warehouse
+                        && b.worker_can_deliver(res, skip_tr)
                         && b.accepts(res)
                         && b.free_space >= 1.0
                 })
@@ -2019,6 +2128,7 @@ fn unload_factory_battery_packs(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stock_depots_from_warehouses(
     faction: Faction,
     pos: Vec2,
@@ -2027,6 +2137,7 @@ fn stock_depots_from_warehouses(
     bldgs: &[BuildingSnap],
     only_source: Option<Entity>,
     only_dest: Option<Entity>,
+    skip_tr: bool,
 ) -> Option<WorkerBehavior> {
     for wh in bldgs.iter().filter(|b| {
         b.faction == faction
@@ -2034,7 +2145,7 @@ fn stock_depots_from_warehouses(
             && b.kind == BuildingKind::Warehouse
     }) {
         for &res in &ResourceKind::SUPPLY_CACHE_TYPES {
-            if !allowed.contains(res) {
+            if !allowed.contains(res) || !wh.worker_can_pull(res, skip_tr) {
                 continue;
             }
             let avail = wh.amount(res);
@@ -2052,6 +2163,7 @@ fn stock_depots_from_warehouses(
                     b.faction == faction
                         && only_dest.is_none_or(|e| e == b.entity)
                         && valid_kind
+                        && b.worker_can_deliver(res, skip_tr)
                         && b.accepts(res)
                         && b.free_space >= 1.0
                 })

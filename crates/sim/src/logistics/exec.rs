@@ -1033,13 +1033,17 @@ fn exec_raw_deposit(
     } else if let Ok((_, _, dest_bldg, dtf, _, _, _, mut dinv, demo, _, _, _, _, _)) =
         bldgs_q.get_mut(dest_e)
     {
-        if demo.is_some() {
+        if demo.is_some() || dinv.is_marked_for_removal(res) {
             task.state = WorkerBehavior::Idle;
             return;
         }
         let dpos = dtf.translation.truncate();
         let dhalf = dest_bldg.kind.half_extents(ctx.cfg);
         if box_signed_distance(*pos, dpos, dhalf) > ctx.stats.body_radius + 18.0 {
+            if dinv.free_space_for(res) < 0.5 {
+                task.state = WorkerBehavior::Idle;
+                return;
+            }
             *pos = move_toward(
                 ctx.nav,
                 nav_path,
@@ -1059,7 +1063,12 @@ fn exec_raw_deposit(
                 dinv.add(res, step)
             };
             inv.take(res, deposited);
-            if inv.amount(res) <= 0.05 || deposited <= 0.001 {
+            // Stop immediately once cargo is empty OR destination filled up (do not camp at a full
+            // building spoon-feeding tiny per-tick burn trickles like a running Power Plant's wood).
+            if inv.amount(res) <= 0.05
+                || deposited <= 0.001
+                || (deposited + 0.001 < step && dinv.free_space_for(res) <= 0.05)
+            {
                 task.state = WorkerBehavior::Idle;
             }
         }
@@ -1308,6 +1317,10 @@ fn exec_transport_deliver(
         if ctx.assigned_line.is_none()
             && box_signed_distance(*pos, dpos, dhalf) > ctx.stats.body_radius + 18.0
         {
+            if dinv.free_space_for(resource) < 0.05 {
+                task.state = WorkerBehavior::Idle;
+                return;
+            }
             *pos = move_toward(
                 ctx.nav,
                 nav_path,
@@ -1330,7 +1343,10 @@ fn exec_transport_deliver(
                 dinv.add_unfiltered(resource, step)
             };
             inv.take(resource, delivered);
-            if inv.amount(resource) <= 0.001 || delivered <= 0.001 {
+            if inv.amount(resource) <= 0.001
+                || delivered <= 0.001
+                || (delivered + 0.001 < step && dinv.free_space_for(resource) <= 0.05)
+            {
                 task.state = WorkerBehavior::Idle;
             }
         }
