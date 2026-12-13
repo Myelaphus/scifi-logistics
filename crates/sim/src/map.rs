@@ -559,10 +559,11 @@ pub fn spawn_initial_match_entities(
     let oil_pairs = cfg.map.oil_patches;
     let oil_min_w = cfg.map.oil_wells_per_patch_min.max(2);
     let oil_max_w = cfg.map.oil_wells_per_patch_max.max(oil_min_w);
-    let oil_hub_keep_clear = [(blue_start, 340.0), (red_start, 340.0)];
+    let oil_min_start = cfg.map.oil_min_start_dist.max(0.0);
+    let oil_hub_keep_clear = [(blue_start, oil_min_start), (red_start, oil_min_start)];
     for _ in 0..oil_pairs {
         let well_count = rng.random_range(oil_min_w..=oil_max_w);
-        for _attempt in 0..32 {
+        for _attempt in 0..64 {
             let x = rng.random_range(-half_w * 0.85..=-180.0);
             let y = rng.random_range(-half_h * 0.88..=half_h * 0.88);
             let c1 = world_to_build_grid(Vec2::new(x, y), cfg);
@@ -582,8 +583,10 @@ pub fn spawn_initial_match_entities(
                 .iter()
                 .any(|p| p.distance(p1) < 300.0 || p.distance(p2) < 300.0)
                 || p1.distance(p2) < 340.0
-                || p1.distance(blue_start) < 360.0
-                || p2.distance(red_start) < 360.0
+                || p1.distance(blue_start) < oil_min_start
+                || p1.distance(red_start) < oil_min_start
+                || p2.distance(blue_start) < oil_min_start
+                || p2.distance(red_start) < oil_min_start
                 || occupied_cells.contains(&c1)
                 || occupied_cells.contains(&c2);
             if !too_close {

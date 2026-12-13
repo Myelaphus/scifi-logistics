@@ -76,6 +76,7 @@ pub struct MapConfig {
     pub water_tiles_max: usize,
     pub water_per_tile: f32,
     pub oil_patches: usize,
+    pub oil_min_start_dist: f32,
     pub oil_wells_per_patch_min: usize,
     pub oil_wells_per_patch_max: usize,
     pub oil_per_well: f32,
@@ -576,11 +577,12 @@ mod tests {
         assert!(BuildingKind::ChemicalPlant.requires_power());
         assert!(
             cfg.map.oil_patches > 0
+                && cfg.map.oil_min_start_dist > cfg.map.starting_water_max_dist
                 && cfg.map.oil_wells_per_patch_min >= 2
                 && cfg.map.oil_wells_per_patch_max >= cfg.map.oil_wells_per_patch_min
                 && cfg.map.oil_per_well > 0.0
                 && cfg.map.oil_well_radius <= cfg.map.build_grid_size * 0.5,
-            "Oil well patches must be configured with positive clusters and valid tile radius"
+            "Oil well patches must be configured with positive clusters, a fair start distance, and valid tile radius"
         );
         assert!(
             cfg.buildings.pumpjack.grid_w == 1

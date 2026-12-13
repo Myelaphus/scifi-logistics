@@ -69,6 +69,8 @@ water_tiles_max = 520
 water_per_tile = 500.0
 # Number of procedurally generated clustered oil well patches scattered across the map (mirrored pairs)
 oil_patches = 2
+# Minimum distance from each player's starting location (Hub) for spawned oil fields
+oil_min_start_dist = 1500.0
 # Number of non-contiguous 1x1 oil well tiles per cluster (all wells in a patch share one reservoir)
 oil_wells_per_patch_min = 3
 oil_wells_per_patch_max = 6

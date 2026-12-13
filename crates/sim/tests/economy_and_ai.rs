@@ -842,6 +842,7 @@ fn scrap_economy_harvester_recycling_smelter_and_light_combat_battery_requiremen
             inv.take(ResourceKind::BatteryPack, 999.0);
             inv.take(ResourceKind::LightAmmo, 999.0);
             inv.take(ResourceKind::CopperWire, 999.0);
+            inv.take(ResourceKind::Lead, 999.0);
             inv.add_unfiltered(ResourceKind::Scrap, 40.0);
         }
         for &s in &sorters {
@@ -1816,6 +1817,7 @@ fn copper_wire_recovered_from_scrap_and_required_for_power_lines() {
         total_scrap_metal += inv.take(ResourceKind::ScrapMetal, 999.0);
         inv.take(ResourceKind::BatteryPack, 999.0);
         inv.take(ResourceKind::LightAmmo, 999.0);
+        inv.take(ResourceKind::Lead, 999.0);
     }
     for s in sorters {
         app.world_mut().entity_mut(s).despawn();

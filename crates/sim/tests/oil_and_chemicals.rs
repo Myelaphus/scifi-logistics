@@ -23,8 +23,22 @@ fn oil_wells_spawn_in_non_contiguous_clusters_sharing_reservoirs() {
     app.update();
 
     let cfg = app.world().resource::<GameConfig>().clone();
+    let start_x = sim::map::effective_start_x_offset(&cfg);
+    let blue_start = Vec2::new(-start_x, 0.0);
+    let red_start = Vec2::new(start_x, 0.0);
     let mut clusters: HashMap<u32, Vec<(i32, i32)>> = HashMap::new();
-    for well in app.world_mut().query::<&OilWell>().iter(app.world()) {
+    for (tf, well) in app
+        .world_mut()
+        .query::<(&Transform, &OilWell)>()
+        .iter(app.world())
+    {
+        let wpos = tf.translation.truncate();
+        assert!(
+            wpos.distance(blue_start) >= cfg.map.oil_min_start_dist - 0.5
+                && wpos.distance(red_start) >= cfg.map.oil_min_start_dist - 0.5,
+            "Every OilWell ({wpos:?}) must be at least oil_min_start_dist ({}) from both player starts",
+            cfg.map.oil_min_start_dist
+        );
         clusters
             .entry(well.reservoir_id)
             .or_default()
