@@ -152,6 +152,8 @@ fn default_grid_dim() -> u32 {
 #[derive(Deserialize, Clone, Debug)]
 pub struct BuildingStats {
     pub metal_cost: f32,
+    #[serde(default)]
+    pub copper_wire_cost: f32,
     pub build_time: f32,
     pub max_health: f32,
     pub storage_capacity: f32,
@@ -178,6 +180,16 @@ pub struct BuildingStats {
     pub battery_pack_chance: f32,
     #[serde(default)]
     pub light_ammo_chance: f32,
+    #[serde(default)]
+    pub copper_wire_chance: f32,
+    #[serde(default)]
+    pub max_workers: usize,
+    #[serde(default)]
+    pub worker_sort_mult: f32,
+    #[serde(default)]
+    pub harvester_sort_mult: f32,
+    #[serde(default)]
+    pub sort_power_drain: f32,
     #[serde(default)]
     pub metal_per_batch: f32,
     #[serde(default)]
@@ -270,6 +282,8 @@ pub struct DroneStats {
     #[serde(default)]
     pub starting_light_ammo: f32,
     #[serde(default)]
+    pub starting_copper_wire: f32,
+    #[serde(default)]
     pub hub_build_time_mult: f32,
     #[serde(default)]
     pub build_power_drain: f32,
@@ -333,8 +347,78 @@ pub struct WeaponsConfig {
     pub heavy_cannon: WeaponStats,
 }
 
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EnemyAiMode {
+    Disabled,
+    #[default]
+    Spawner,
+    FullEconomy,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EnemyAiDifficulty {
+    Easy,
+    #[default]
+    Medium,
+    Hard,
+}
+
+impl EnemyAiDifficulty {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Easy => "Easy",
+            Self::Medium => "Med",
+            Self::Hard => "Hard",
+        }
+    }
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct SpawnerPresetConfig {
+    pub grace_period_secs: f32,
+    pub light_interval_secs: f32,
+    pub heavy_unlock_secs: f32,
+    pub heavy_interval_secs: f32,
+    pub artillery_unlock_secs: f32,
+    pub artillery_interval_secs: f32,
+    pub ramp_per_minute: f32,
+    pub max_ramp_mult: f32,
+    pub max_combat_cap: usize,
+    pub stance: crate::domain::drones::MovementStance,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct SpawnerAiConfig {
+    #[serde(default = "default_true")]
+    pub unlimited_ammo_and_power: bool,
+    pub easy: SpawnerPresetConfig,
+    pub medium: SpawnerPresetConfig,
+    pub hard: SpawnerPresetConfig,
+}
+
+impl SpawnerAiConfig {
+    pub fn preset(&self, difficulty: EnemyAiDifficulty) -> &SpawnerPresetConfig {
+        match difficulty {
+            EnemyAiDifficulty::Easy => &self.easy,
+            EnemyAiDifficulty::Medium => &self.medium,
+            EnemyAiDifficulty::Hard => &self.hard,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize, Clone, Debug)]
 pub struct EnemyAiConfig {
+    #[serde(default)]
+    pub mode: EnemyAiMode,
+    #[serde(default)]
+    pub difficulty: EnemyAiDifficulty,
+    pub spawner: SpawnerAiConfig,
     pub decision_interval: f32,
     pub target_constructors: usize,
     pub target_harvesters: usize,
@@ -384,8 +468,8 @@ mod tests {
         assert!(!BuildingKind::WaterPump.requires_power());
         assert!(!BuildingKind::Pipe.requires_power());
         assert!(!BuildingKind::PowerPole.requires_power());
+        assert!(!BuildingKind::RecyclingPlant.requires_power());
         assert!(BuildingKind::Smelter.requires_power());
-        assert!(BuildingKind::RecyclingPlant.requires_power());
         assert!(BuildingKind::Factory.requires_power());
         assert!(
             cfg.buildings.power_plant.fuel_consumption_rate > 0.0
@@ -521,6 +605,29 @@ mod tests {
         assert!(DroneKind::HeavyCombat.size_class() <= SizeClass::Medium);
         assert!(DroneKind::Artillery.size_class() <= SizeClass::Medium);
         assert!(DroneKind::Hub.size_class() > SizeClass::Medium);
+        // Copper Wire recovery, unpowered RecyclingPlant staffing & Power Line construction requirements
+        assert!(!BuildingKind::RecyclingPlant.requires_power());
+        assert_eq!(cfg.buildings.recycling_plant.power_draw, 0.0);
+        assert_eq!(cfg.buildings.recycling_plant.max_workers, 4);
+        assert!(
+            cfg.buildings.recycling_plant.harvester_sort_mult
+                > cfg.buildings.recycling_plant.worker_sort_mult
+        );
+        assert!(
+            (cfg.buildings.recycling_plant.copper_wire_chance - 0.20).abs() < 1e-4,
+            "Recycling plant copper_wire_chance should be 20%"
+        );
+        assert!(cfg.buildings.power_pole.copper_wire_cost > 0.0);
+        assert_eq!(
+            cfg.drones.hub.starting_copper_wire, 0.0,
+            "Copper Wire is recovered via unpowered Recycling Plants instead of starting stock"
+        );
+        // Spawner AI presets must scale monotonically from Easy -> Medium -> Hard
+        let sp = &cfg.enemy_ai.spawner;
+        assert!(sp.easy.light_interval_secs > sp.medium.light_interval_secs);
+        assert!(sp.medium.light_interval_secs > sp.hard.light_interval_secs);
+        assert!(sp.easy.max_combat_cap < sp.medium.max_combat_cap);
+        assert!(sp.medium.max_combat_cap < sp.hard.max_combat_cap);
     }
 
     #[test]

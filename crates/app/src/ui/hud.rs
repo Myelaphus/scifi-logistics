@@ -2,13 +2,14 @@ use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 
+use sim::config::{EnemyAiMode, GameConfig};
 use sim::core::{MatchClock, SimRng};
 use sim::fog::FogOfWar;
 use sim::power::PowerSummary;
 use sim::types::*;
 
 use crate::ui::{
-    ButtonBaseColor, PendingUiActions, RightMenuBodyText, RightMenuContentRoot,
+    AiModeButtonText, ButtonBaseColor, PendingUiActions, RightMenuBodyText, RightMenuContentRoot,
     RightMenuHeaderText, RightMenuPanelRoot, SelectionActionsRoot, SelectionBodyText,
     SelectionHeaderText, SelectionPanelRoot, TaskbarMenuButton, TopHudText, UiAction,
     VictoryBannerRoot, VictoryBannerText,
@@ -69,6 +70,28 @@ pub(crate) fn setup_hud_ui(mut commands: Commands) {
                     spawn_small_button(btns, "Pause [Space]", UiAction::TogglePause);
                     spawn_small_button(btns, "Speed [Tab]", UiAction::CycleSpeed);
                     spawn_small_button(btns, "FoW [F]", UiAction::ToggleFogDebug);
+                    let ai_base = Color::srgb(0.18, 0.24, 0.34);
+                    btns.spawn((
+                        UiAction::CycleEnemyAi,
+                        ButtonBaseColor(ai_base),
+                        Hovered::default(),
+                        Node {
+                            padding: UiRect::axes(Val::Px(7.0), Val::Px(3.0)),
+                            ..default()
+                        },
+                        BackgroundColor(ai_base),
+                    ))
+                    .with_children(|p| {
+                        p.spawn((
+                            AiModeButtonText,
+                            Text::new("AI: Med"),
+                            TextFont {
+                                font_size: FontSize::Px(11.5),
+                                ..default()
+                            },
+                            TextColor(Color::srgb(0.95, 0.97, 1.0)),
+                        ));
+                    });
                     spawn_small_button(btns, "Restart", UiAction::RestartMatch);
                 });
         });
@@ -335,6 +358,7 @@ pub(crate) fn highlight_hovered_buttons(mut btn_q: HighlightedButtonQuery) {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn update_top_hud_text(
+    cfg: Res<GameConfig>,
     sim: Res<SimSpeed>,
     clock: Res<MatchClock>,
     rng: Res<SimRng>,
@@ -342,10 +366,21 @@ pub(crate) fn update_top_hud_text(
     power: Res<PowerSummary>,
     control: Res<PlayerControl>,
     diagnostics: Option<Res<DiagnosticsStore>>,
-    mut text_q: Query<&mut Text, With<TopHudText>>,
+    mut text_q: Query<&mut Text, (With<TopHudText>, Without<AiModeButtonText>)>,
+    mut ai_btn_q: Query<&mut Text, (With<AiModeButtonText>, Without<TopHudText>)>,
     inv_q: Query<(&Faction, &Inventory)>,
     drones_q: Query<(&Faction, &Drone, &Health)>,
 ) {
+    if let Ok(mut ai_txt) = ai_btn_q.single_mut() {
+        let lbl = match cfg.enemy_ai.mode {
+            EnemyAiMode::Disabled => "AI: Off".to_string(),
+            EnemyAiMode::Spawner => format!("AI: {}", cfg.enemy_ai.difficulty.label()),
+            EnemyAiMode::FullEconomy => "AI: Full".to_string(),
+        };
+        if ai_txt.0 != lbl {
+            ai_txt.0 = lbl;
+        }
+    }
     let Ok(mut text) = text_q.single_mut() else {
         return;
     };
@@ -354,6 +389,7 @@ pub(crate) fn update_top_hud_text(
     let mut scrap = 0.0;
     let mut wood = 0.0;
     let mut metal = 0.0;
+    let mut copper_wire = 0.0;
     let mut plates = 0.0;
     let mut batteries = 0.0;
     let mut l_ammo = 0.0;
@@ -365,6 +401,7 @@ pub(crate) fn update_top_hud_text(
             scrap += inv.amount(ResourceKind::Scrap);
             wood += inv.amount(ResourceKind::Wood);
             metal += inv.amount(ResourceKind::Metal);
+            copper_wire += inv.amount(ResourceKind::CopperWire);
             plates += inv.amount(ResourceKind::ArmorPlate);
             batteries += inv.amount(ResourceKind::BatteryPack);
             l_ammo += inv.amount(ResourceKind::LightAmmo);
@@ -399,6 +436,8 @@ pub(crate) fn update_top_hud_text(
         " | ASSIGN TRANSPORT: Click an unassigned Transport Line (Esc/RMB cancel)".to_string()
     } else if control.assigning_miner.is_some() {
         " | ASSIGN GATHERER: Click a revealed Resource Node (Esc/RMB cancel)".to_string()
+    } else if control.assigning_recycling.is_some() {
+        " | ASSIGN RECYCLING: Click a friendly Recycling Plant (Esc/RMB cancel)".to_string()
     } else if control.placing == Some(BuildingKind::Trench) {
         if control.trench_start.is_some() {
             " | TRENCH: Move to extend, LMB finalize, RMB cancel".to_string()
@@ -428,8 +467,9 @@ pub(crate) fn update_top_hud_text(
     let time_tag = clock.formatted();
 
     text.0 = format!(
-        "BLUE | Metal: {:.0}  Bat: {:.0}  Plates: {:.0}  Scrap: {:.0}  Ore: {:.0}  Wood: {:.0}  Ammo(L/LS/ES): {:.0}/{:.0}/{:.0} | Power: {:.0}/{:.0} | Drones W:{} L:{} H:{} A:{} | {} | FoW: {} | FPS: {:.0} | Time: {} | Seed: {}{}",
+        "BLUE | Metal: {:.0}  Wire: {:.0}  Bat: {:.0}  Plates: {:.0}  Scrap: {:.0}  Ore: {:.0}  Wood: {:.0}  Ammo(L/LS/ES): {:.0}/{:.0}/{:.0} | Power: {:.0}/{:.0} | Drones W:{} L:{} H:{} A:{} | {} | FoW: {} | FPS: {:.0} | Time: {} | Seed: {}{}",
         metal,
+        copper_wire,
         batteries,
         plates,
         scrap,

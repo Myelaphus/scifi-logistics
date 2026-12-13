@@ -1,7 +1,7 @@
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
-use sim::config::GameConfig;
+use sim::config::{EnemyAiDifficulty, EnemyAiMode, GameConfig};
 use sim::core::MatchRestartRequest;
 use sim::fog::FogOfWar;
 use sim::map::{overlaps_box_footprint, snap_hub_to_grid};
@@ -15,7 +15,7 @@ use crate::{PlayerControl, TransportLineExtend, TransportLineExtendEnd};
 
 #[derive(SystemParam)]
 pub(crate) struct UiWorldState<'w> {
-    cfg: Res<'w, GameConfig>,
+    cfg: ResMut<'w, GameConfig>,
     control: ResMut<'w, PlayerControl>,
     sim: ResMut<'w, SimSpeed>,
     fog: ResMut<'w, FogOfWar>,
@@ -120,6 +120,7 @@ pub(crate) fn process_pending_ui_actions(
             UiAction::SelectBuild(kind) => {
                 state.control.assigning_transport = None;
                 state.control.assigning_miner = None;
+                state.control.assigning_recycling = None;
                 state.control.trench_start = None;
                 state.control.transport_line_points.clear();
                 state.control.extending_transport_line = None;
@@ -138,6 +139,7 @@ pub(crate) fn process_pending_ui_actions(
                 state.control.power_pole_anchor_existing = None;
                 state.control.assigning_transport = None;
                 state.control.assigning_miner = None;
+                state.control.assigning_recycling = None;
             }
             UiAction::TogglePause => {
                 state.sim.paused = !state.sim.paused;
@@ -154,6 +156,24 @@ pub(crate) fn process_pending_ui_actions(
             UiAction::ToggleFogDebug => {
                 state.fog.debug_reveal_all = !state.fog.debug_reveal_all;
                 state.fog.timer = 999.0;
+            }
+            UiAction::CycleEnemyAi => {
+                match (state.cfg.enemy_ai.mode, state.cfg.enemy_ai.difficulty) {
+                    (EnemyAiMode::Disabled, _) => {
+                        state.cfg.enemy_ai.mode = EnemyAiMode::Spawner;
+                        state.cfg.enemy_ai.difficulty = EnemyAiDifficulty::Easy;
+                    }
+                    (EnemyAiMode::Spawner, EnemyAiDifficulty::Easy) => {
+                        state.cfg.enemy_ai.difficulty = EnemyAiDifficulty::Medium;
+                    }
+                    (EnemyAiMode::Spawner, EnemyAiDifficulty::Medium) => {
+                        state.cfg.enemy_ai.difficulty = EnemyAiDifficulty::Hard;
+                    }
+                    (EnemyAiMode::Spawner, EnemyAiDifficulty::Hard)
+                    | (EnemyAiMode::FullEconomy, _) => {
+                        state.cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+                    }
+                }
             }
             UiAction::RestartMatch => {
                 state.restart.requested = true;
@@ -380,6 +400,7 @@ pub(crate) fn process_pending_ui_actions(
                     state.control.transport_line_points.clear();
                     state.control.extending_transport_line = None;
                     state.control.assigning_miner = None;
+                    state.control.assigning_recycling = None;
                     state.control.assigning_transport = Some(sel);
                 }
             }
@@ -505,6 +526,7 @@ pub(crate) fn process_pending_ui_actions(
                     state.control.selected = None;
                     state.control.assigning_transport = None;
                     state.control.assigning_miner = None;
+                    state.control.assigning_recycling = None;
                     state.control.trench_start = None;
                     state.control.placing = Some(BuildingKind::TransportLine);
                     state.control.extending_transport_line =
@@ -522,7 +544,7 @@ pub(crate) fn process_pending_ui_actions(
                 }
                 for (se, f, _, _, mut site, tile) in queries.sites_q.iter_mut() {
                     if *f == Faction::Blue && tile.is_some_and(|t| t.line_id == line_id) {
-                        if site.metal_delivered > 0.05 {
+                        if site.total_delivered() > 0.05 {
                             site.cancelled = true;
                         } else {
                             commands.entity(se).try_despawn();
@@ -540,6 +562,7 @@ pub(crate) fn process_pending_ui_actions(
                     state.control.transport_line_points.clear();
                     state.control.extending_transport_line = None;
                     state.control.assigning_transport = None;
+                    state.control.assigning_recycling = None;
                     state.control.assigning_miner = Some(sel);
                 }
             }
@@ -549,6 +572,28 @@ pub(crate) fn process_pending_ui_actions(
                         commands.entity(sel).try_remove::<MinerAssignment>();
                     }
                     state.control.assigning_miner = None;
+                }
+            }
+            UiAction::StartAssignRecycling => {
+                if let Some(sel) = state.control.selected {
+                    state.control.placing = None;
+                    state.control.trench_start = None;
+                    state.control.transport_line_points.clear();
+                    state.control.extending_transport_line = None;
+                    state.control.assigning_transport = None;
+                    state.control.assigning_miner = None;
+                    state.control.assigning_recycling = Some(sel);
+                }
+            }
+            UiAction::ClearRecyclingAssignment => {
+                if let Some(sel) = state.control.selected {
+                    if let Ok(mut wt) = queries.worker_q.get_mut(sel) {
+                        commands.entity(sel).try_remove::<RecyclingAssignment>();
+                        if matches!(wt.state, WorkerBehavior::SortingScrap { .. }) {
+                            wt.state = WorkerBehavior::Idle;
+                        }
+                    }
+                    state.control.assigning_recycling = None;
                 }
             }
             UiAction::QueueDemolition => {
@@ -564,7 +609,7 @@ pub(crate) fn process_pending_ui_actions(
                 if let Some(sel) = state.control.selected
                     && let Ok((_, _, _, _, mut site, _)) = queries.sites_q.get_mut(sel)
                 {
-                    if site.metal_delivered > 0.05 {
+                    if site.total_delivered() > 0.05 {
                         site.cancelled = true;
                     } else {
                         commands.entity(sel).try_despawn();

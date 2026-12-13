@@ -140,7 +140,10 @@ impl BuildingSnap {
             BuildingKind::Smelter => kind == ResourceKind::Metal,
             BuildingKind::RecyclingPlant => matches!(
                 kind,
-                ResourceKind::ScrapMetal | ResourceKind::BatteryPack | ResourceKind::LightAmmo
+                ResourceKind::ScrapMetal
+                    | ResourceKind::BatteryPack
+                    | ResourceKind::LightAmmo
+                    | ResourceKind::CopperWire
             ),
             BuildingKind::Factory => !self.factory_required_inputs().contains(kind),
             BuildingKind::Warehouse | BuildingKind::AmmoDepot | BuildingKind::SupplyCache => true,
@@ -246,6 +249,10 @@ pub struct SiteSnap {
     pub metal_outgoing: f32,
     pub metal_needed: f32,
     pub metal_incoming: f32,
+    pub copper_wire_delivered: f32,
+    pub copper_wire_outgoing: f32,
+    pub copper_wire_needed: f32,
+    pub copper_wire_incoming: f32,
 }
 
 impl SiteSnap {
@@ -262,6 +269,24 @@ impl SiteSnap {
     pub fn evacuable_metal(&self) -> f32 {
         if self.cancelled {
             (self.metal_delivered - self.metal_outgoing).max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    pub fn uncovered_copper_wire(&self) -> f32 {
+        if self.cancelled {
+            0.0
+        } else {
+            (self.copper_wire_needed - self.copper_wire_incoming).max(0.0)
+        }
+    }
+
+    #[inline]
+    pub fn evacuable_copper_wire(&self) -> f32 {
+        if self.cancelled {
+            (self.copper_wire_delivered - self.copper_wire_outgoing).max(0.0)
         } else {
             0.0
         }
@@ -338,6 +363,36 @@ pub struct ClaimSets {
     pub harvest_workers: HashMap<Faction, usize>,
     pub wood_workers: HashMap<Faction, usize>,
     pub build_workers: HashMap<Faction, usize>,
+    /// Tracks claimed 4-tile sorting-bay slots per `RecyclingPlant`.
+    pub recycling_slots: HashMap<Entity, [Option<Entity>; BuildingKind::RECYCLING_MAX_SLOTS]>,
+}
+
+impl ClaimSets {
+    #[inline]
+    pub fn recycling_slot_count(&self, plant: Entity) -> usize {
+        self.recycling_slots
+            .get(&plant)
+            .map(|slots| slots.iter().filter(|s| s.is_some()).count())
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn first_free_recycling_slot(&self, plant: Entity, max_workers: usize) -> Option<usize> {
+        let cap = max_workers.min(BuildingKind::RECYCLING_MAX_SLOTS);
+        match self.recycling_slots.get(&plant) {
+            Some(slots) => slots.iter().take(cap).position(|s| s.is_none()),
+            None if cap > 0 => Some(0),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub fn claim_recycling_slot(&mut self, plant: Entity, slot: usize, worker: Entity) {
+        if slot < BuildingKind::RECYCLING_MAX_SLOTS {
+            let entry = self.recycling_slots.entry(plant).or_insert([None; 4]);
+            entry[slot] = Some(worker);
+        }
+    }
 }
 
 /// Complete read-only world snapshot + live booking state for one worker logistics tick.
@@ -434,6 +489,13 @@ impl WorldSnapshot {
                     if let Some(h) = self.hubs.iter_mut().find(|h| h.entity == *source) {
                         h.metal_outgoing += *amount;
                     }
+                } else if *resource == ResourceKind::CopperWire {
+                    if let Some(s) = self.sites.iter_mut().find(|s| s.entity == *source) {
+                        s.copper_wire_outgoing += *amount;
+                    }
+                    if let Some(s) = self.sites.iter_mut().find(|s| s.entity == *dest) {
+                        s.copper_wire_incoming += *amount + inv.amount(ResourceKind::CopperWire);
+                    }
                 } else if *resource == ResourceKind::BatteryPack
                     && let Some(h) = self.hubs.iter_mut().find(|h| h.entity == *dest)
                 {
@@ -461,23 +523,74 @@ impl WorldSnapshot {
                     s.metal_incoming += inv.amount(ResourceKind::Metal);
                 }
             }
+            WorkerBehavior::TransportDeliver {
+                dest,
+                resource: ResourceKind::CopperWire,
+            } => {
+                if let Some(s) = self.sites.iter_mut().find(|s| s.entity == *dest) {
+                    s.copper_wire_incoming += inv.amount(ResourceKind::CopperWire);
+                }
+            }
             WorkerBehavior::FetchingMetalForBuild { source, site } => {
+                let src_wire = self
+                    .bldgs
+                    .iter()
+                    .find(|b| b.entity == *source)
+                    .map(|b| b.amount(ResourceKind::CopperWire))
+                    .or_else(|| {
+                        self.hubs
+                            .iter()
+                            .find(|h| h.entity == *source)
+                            .map(|h| h.amount(ResourceKind::CopperWire))
+                    })
+                    .unwrap_or(0.0);
+                let free = inv.free_space();
+                let mut m_take = free;
                 if let Some(s) = self.sites.iter_mut().find(|s| s.entity == *site) {
-                    s.metal_incoming += inv.amount(ResourceKind::Metal) + inv.free_space();
+                    if s.copper_wire_needed > 0.01 {
+                        m_take =
+                            free.min((s.metal_needed - inv.amount(ResourceKind::Metal)).max(0.0));
+                        let rem_free = (free - m_take).max(0.0);
+                        if src_wire >= 0.5 && rem_free > 0.1 {
+                            let w_take = rem_free
+                                .min(
+                                    (s.copper_wire_needed - inv.amount(ResourceKind::CopperWire))
+                                        .max(0.0),
+                                )
+                                .min(src_wire);
+                            s.copper_wire_incoming += inv.amount(ResourceKind::CopperWire) + w_take;
+                        }
+                    }
+                    s.metal_incoming += inv.amount(ResourceKind::Metal) + m_take;
                 }
                 if let Some(h) = self.hubs.iter_mut().find(|h| h.entity == *source) {
-                    h.metal_outgoing += inv.free_space();
+                    h.metal_outgoing += m_take;
+                }
+                if let Some(p) = self.piles.iter_mut().find(|p| p.entity == *source) {
+                    p.amount = (p.amount - m_take).max(0.0);
+                }
+            }
+            WorkerBehavior::FetchingCopperWireForBuild { source, site } => {
+                if let Some(s) = self.sites.iter_mut().find(|s| s.entity == *site) {
+                    s.copper_wire_incoming +=
+                        inv.amount(ResourceKind::CopperWire) + inv.free_space();
                 }
                 if let Some(p) = self.piles.iter_mut().find(|p| p.entity == *source) {
                     p.amount = (p.amount - inv.free_space()).max(0.0);
                 }
             }
+            WorkerBehavior::SortingScrap { plant, slot } => {
+                self.claims
+                    .claim_recycling_slot(*plant, *slot, Entity::PLACEHOLDER);
+            }
             WorkerBehavior::BuildingSite(site) => {
-                let carry = inv.amount(ResourceKind::Metal);
-                if carry > 0.01
+                let carry_m = inv.amount(ResourceKind::Metal);
+                let carry_w = inv.amount(ResourceKind::CopperWire);
+                if (carry_m > 0.01 || carry_w > 0.01)
                     && let Some(s) = self.sites.iter_mut().find(|s| s.entity == *site)
                 {
-                    s.metal_incoming += carry;
+                    s.metal_incoming += carry_m;
+                    s.copper_wire_incoming += carry_w;
                 }
             }
             _ => {}
@@ -603,6 +716,7 @@ pub(crate) fn apply_in_flight_reservations(
                     ResourceKind::ScrapMetal,
                     ResourceKind::BatteryPack,
                     ResourceKind::LightAmmo,
+                    ResourceKind::CopperWire,
                 ] {
                     if let Some(&amt) = in_flight_from_src.get(&(b.entity, res)) {
                         let slot = b.amount_mut(res);
@@ -660,6 +774,12 @@ pub(crate) fn apply_in_flight_reservations(
         if let Some(&amt) = in_flight_from_src.get(&(s.entity, ResourceKind::Metal)) {
             s.metal_outgoing += amt;
         }
+        if let Some(&amt) = in_flight_to_dest.get(&(s.entity, ResourceKind::CopperWire)) {
+            s.copper_wire_incoming += amt;
+        }
+        if let Some(&amt) = in_flight_from_src.get(&(s.entity, ResourceKind::CopperWire)) {
+            s.copper_wire_outgoing += amt;
+        }
     }
 
     for p in piles.iter_mut() {
@@ -690,7 +810,13 @@ pub(crate) fn build_building_snap(
     let has_demo = demo.is_some();
     let demolition_refund_remaining = demo
         .map(|d| {
-            (stats.metal_cost * cfg.health.demolition_refund_fraction - d.refund_extracted).max(0.0)
+            let metal_rem = (stats.metal_cost * cfg.health.demolition_refund_fraction
+                - d.refund_extracted)
+                .max(0.0);
+            let wire_rem = (stats.copper_wire_cost * cfg.health.demolition_refund_fraction
+                - d.copper_wire_refund_extracted)
+                .max(0.0);
+            metal_rem + wire_rem
         })
         .unwrap_or(0.0);
     let mut free_space_by = [0.0_f32; ResourceKind::COUNT];

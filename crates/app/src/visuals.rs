@@ -93,6 +93,7 @@ pub fn resource_pile_color(kind: ResourceKind) -> Color {
         ResourceKind::HeavyShell => Color::srgb(0.90, 0.36, 0.26),
         ResourceKind::ExplodingShell => Color::srgb(1.0, 0.28, 0.28),
         ResourceKind::Wood => Color::srgb(0.56, 0.38, 0.22),
+        ResourceKind::CopperWire => Color::srgb(0.88, 0.48, 0.20),
     }
 }
 
@@ -297,12 +298,29 @@ fn on_building_added(
 ) {
     let entity = trigger.entity;
     if let Ok((faction, bldg)) = q.get(entity) {
-        let (mesh, mat) = building_mesh_and_mat(&assets, *faction, bldg.kind);
-        commands.entity(entity).try_insert((
-            Mesh2d(mesh),
-            MeshMaterial2d(mat),
-            Visibility::Visible,
-        ));
+        if bldg.kind == BuildingKind::RecyclingPlant {
+            let (_, solid_mat) = building_mesh_and_mat(&assets, *faction, bldg.kind);
+            // Full 4x2 footprint uses a low-contrast open yard pad; left 2x2 child is the solid impassable structure.
+            commands.entity(entity).try_insert((
+                Mesh2d(assets.rect.clone()),
+                MeshMaterial2d(assets.transport_line_mat.clone()),
+                Visibility::Visible,
+            ));
+            commands.entity(entity).with_children(|parent| {
+                parent.spawn((
+                    Mesh2d(assets.rect.clone()),
+                    MeshMaterial2d(solid_mat),
+                    Transform::from_xyz(-0.5, 0.0, 0.2).with_scale(Vec3::new(0.5, 1.0, 1.0)),
+                ));
+            });
+        } else {
+            let (mesh, mat) = building_mesh_and_mat(&assets, *faction, bldg.kind);
+            commands.entity(entity).try_insert((
+                Mesh2d(mesh),
+                MeshMaterial2d(mat),
+                Visibility::Visible,
+            ));
+        }
     }
 }
 
@@ -619,6 +637,9 @@ fn on_match_entity_removed(trigger: On<Remove<MatchEntity>>, mut control: ResMut
     if control.assigning_miner == Some(entity) {
         control.assigning_miner = None;
     }
+    if control.assigning_recycling == Some(entity) {
+        control.assigning_recycling = None;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -643,6 +664,7 @@ fn on_match_reset_visuals(
     control.power_pole_anchor_existing = None;
     control.assigning_transport = None;
     control.assigning_miner = None;
+    control.assigning_recycling = None;
     wire_tracker.last_version = u64::MAX;
     for we in wires_q.iter() {
         commands.entity(we).try_despawn();

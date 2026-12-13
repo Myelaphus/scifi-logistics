@@ -131,12 +131,13 @@ pub(crate) fn sync_right_menu_panel(
                     }
                     _ => "Left-click to place (Shift: multi) | RMB/Esc: cancel",
                 };
-                body.0 = format!(
-                    "Placing: {} ({:.0}m)\n{}",
-                    kind.label(),
-                    kind.stats(&cfg).metal_cost,
-                    hint
-                );
+                let stats = kind.stats(&cfg);
+                let cost_str = if stats.copper_wire_cost > 0.0 {
+                    format!("{:.0}m, {:.0}w", stats.metal_cost, stats.copper_wire_cost)
+                } else {
+                    format!("{:.0}m", stats.metal_cost)
+                };
+                body.0 = format!("Placing: {} ({})\n{}", kind.label(), cost_str, hint);
             } else {
                 body.0 = "Select a structure to place (1-9, 0, -, =, [, ], P).".into();
             }
@@ -145,8 +146,16 @@ pub(crate) fn sync_right_menu_panel(
                 commands.entity(content_root).with_children(|root| {
                     for (idx, &kind) in BuildingKind::ALL.iter().enumerate() {
                         let hotkey = BUILD_HOTKEYS.get(idx).copied().unwrap_or("?");
-                        let cost = kind.stats(&cfg).metal_cost as i32;
-                        let label = format!("[{}] {} ({}m)", hotkey, kind.label(), cost);
+                        let stats = kind.stats(&cfg);
+                        let cost_str = if stats.copper_wire_cost > 0.0 {
+                            format!(
+                                "{}m, {}w",
+                                stats.metal_cost as i32, stats.copper_wire_cost as i32
+                            )
+                        } else {
+                            format!("{}m", stats.metal_cost as i32)
+                        };
+                        let label = format!("[{}] {} ({})", hotkey, kind.label(), cost_str);
                         let active = control.placing == Some(kind);
                         spawn_full_width_button(root, &label, UiAction::SelectBuild(kind), active);
                     }

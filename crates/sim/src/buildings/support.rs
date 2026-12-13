@@ -219,14 +219,12 @@ pub fn complete_finished_constructions(
             continue;
         }
         if site.cancelled {
-            if site.metal_delivered <= 0.05 {
+            if site.total_delivered() <= 0.05 {
                 commands.entity(entity).try_despawn();
             }
             continue;
         }
-        if site.work_done >= site.work_required
-            && site.metal_delivered >= site.metal_required - 0.01
-        {
+        if site.work_done >= site.work_required && site.materials_complete() {
             let pos = tf.translation.truncate();
             let kind = site.kind;
             let rot = site.rotation;

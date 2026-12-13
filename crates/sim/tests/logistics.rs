@@ -453,6 +453,7 @@ fn two_constructors_finishing_demolition_despawn_and_refund_once() {
             progress: prior_progress,
             duration: demo_dur,
             refund_extracted: prior_extracted,
+            copper_wire_refund_extracted: 0.0,
         });
     for con in [c1, c2] {
         app.world_mut()
@@ -2802,11 +2803,15 @@ fn worker_full_of_scrap_does_not_loop_fetching_metal_and_jettisons_marked_cargo_
     app.world_mut().flush();
     app.insert_resource(qc);
 
-    // Fill RecyclingPlant input to 60/60 Scrap so no building can accept Scrap yet
+    // Fill RecyclingPlant input to 60/60 Scrap and pause it so no building can accept Scrap yet
     app.world_mut()
         .get_mut::<Inventory>(rp)
         .unwrap()
         .add_unfiltered(ResourceKind::Scrap, 60.0);
+    app.world_mut()
+        .get_mut::<sim::types::ProductionPaused>(rp)
+        .unwrap()
+        .0 = true;
     // Fill Worker cargo to 20/20 Scrap
     app.world_mut()
         .get_mut::<Inventory>(worker)

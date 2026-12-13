@@ -204,11 +204,23 @@ pub struct TransportAssignment {
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct RailSnapped;
 
-/// Optional manual assignment pinning a Miner Drone to a specific OreDeposit.
+/// Optional manual assignment pinning a Miner or Harvester Drone to a specific resource node.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct MinerAssignment {
     pub ore_deposit: Entity,
 }
+
+/// Optional manual assignment pinning a Worker or Harvester Drone to sort scrap at a specific
+/// `BuildingKind::RecyclingPlant` (up to `max_workers` drones per plant).
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecyclingAssignment {
+    pub plant: Entity,
+}
+
+/// Marker granting unlimited ammo and power (used by the temporary preset-rate spawner AI
+/// so enemy combat units operate independently of logistics while economy systems iterate).
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct UnlimitedSupplies;
 
 /// Optional focus filter for generalist `DroneKind::Worker` drones.
 /// When no focus flags are selected (all `false`), all tasks are allowed;
@@ -309,6 +321,10 @@ pub enum WorkerBehavior {
         source: Entity,
         site: Entity,
     },
+    FetchingCopperWireForBuild {
+        source: Entity,
+        site: Entity,
+    },
     BuildingSite(Entity),
     Demolishing(Entity),
     // Miner / Harvester
@@ -318,6 +334,11 @@ pub enum WorkerBehavior {
     DepositingScrap(Entity),
     HarvestingWood(Entity),
     DepositingWood(Entity),
+    /// Worker or Harvester physically occupying one of the 4 sorting-bay tiles inside a RecyclingPlant.
+    SortingScrap {
+        plant: Entity,
+        slot: usize,
+    },
     // Transport & Worker pickup/delivery
     TransportPickup {
         source: Entity,
@@ -520,7 +541,8 @@ impl PerimeterFormation {
 }
 
 /// Movement stance governing whether and how a faction's frontline moves.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(serde::Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum MovementStance {
     /// Hold the current perimeter/line without advancing or retreating.
     #[default]

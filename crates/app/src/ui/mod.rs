@@ -48,6 +48,9 @@ pub(crate) struct PendingUiActions {
 pub(crate) struct TopHudText;
 
 #[derive(Component)]
+pub(crate) struct AiModeButtonText;
+
+#[derive(Component)]
 pub struct TaskbarMenuButton(pub RightMenu);
 
 #[derive(Component)]
@@ -99,6 +102,7 @@ pub(crate) enum UiAction {
     TogglePause,
     CycleSpeed,
     ToggleFogDebug,
+    CycleEnemyAi,
     RestartMatch,
     DeployHub,
     QueueHubDrone(DroneKind),
@@ -124,6 +128,8 @@ pub(crate) enum UiAction {
     DemolishTransportLine(u64),
     StartAssignMiner,
     ClearMinerAssignment,
+    StartAssignRecycling,
+    ClearRecyclingAssignment,
     QueueDemolition,
     CancelConstruction,
 }

@@ -29,7 +29,9 @@ type RecyclingQuery<'w, 's> = Query<
     'w,
     's,
     (
+        Entity,
         &'static Building,
+        &'static Transform,
         &'static Health,
         &'static PowerStatus,
         &'static ProductionPaused,
@@ -37,6 +39,21 @@ type RecyclingQuery<'w, 's> = Query<
         &'static mut RecyclingPlantState,
     ),
     Without<DemolitionOrder>,
+>;
+
+type RecyclingWorkerQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Drone,
+        &'static Transform,
+        &'static Health,
+        &'static Power,
+        &'static WorkerTask,
+        Option<&'static CarriedBy>,
+    ),
+    Without<Building>,
 >;
 
 type FactoryQuery<'w, 's> = Query<
@@ -88,9 +105,13 @@ pub fn update_recycling_plants(
     cfg: Res<GameConfig>,
     mut sim_rng: ResMut<SimRng>,
     mut q: RecyclingQuery,
+    workers_q: RecyclingWorkerQuery,
 ) {
     let dt = time.delta_secs();
     let stats = &cfg.buildings.recycling_plant;
+    let max_workers = stats
+        .max_workers
+        .clamp(1, BuildingKind::RECYCLING_MAX_SLOTS);
     let batch = stats.scrap_per_batch.max(1.0);
     let units = batch.round().max(1.0) as u32;
     let inputs = [RecipeInput::Exact(ResourceKind::Scrap, batch)];
@@ -98,6 +119,7 @@ pub fn update_recycling_plants(
         RecipeOutput::per_unit_chance(ResourceKind::ScrapMetal, units, stats.scrap_metal_chance),
         RecipeOutput::per_unit_chance(ResourceKind::BatteryPack, units, stats.battery_pack_chance),
         RecipeOutput::per_unit_chance(ResourceKind::LightAmmo, units, stats.light_ammo_chance),
+        RecipeOutput::per_unit_chance(ResourceKind::CopperWire, units, stats.copper_wire_chance),
     ];
     let recipe = ProductionRecipe {
         inputs: &inputs,
@@ -105,11 +127,62 @@ pub fn update_recycling_plants(
         duration: stats.production_time,
     };
 
-    for (bldg, health, power, paused, mut inv, mut state) in q.iter_mut() {
-        if bldg.kind != BuildingKind::RecyclingPlant || paused.0 {
+    // Collect live workers/harvesters assigned to SortingScrap slots so we compute exact slot
+    // occupancy and active sorting speed in a single pass.
+    type SlotOccupant = Option<(Entity, DroneKind, Vec2)>;
+    type PlantSlots = [SlotOccupant; BuildingKind::RECYCLING_MAX_SLOTS];
+    let mut plant_assignments: std::collections::HashMap<Entity, PlantSlots> =
+        std::collections::HashMap::new();
+    for (we, drone, wtf, whealth, wpower, wtask, carried) in workers_q.iter() {
+        if carried.is_some()
+            || whealth.is_destroyed()
+            || whealth.is_disabled(&cfg.health)
+            || wpower.is_offline()
+            || !matches!(drone.kind, DroneKind::Worker | DroneKind::Harvester)
+        {
             continue;
         }
-        let mult = building_prod_mult(health, power, &cfg);
+        if let WorkerBehavior::SortingScrap { plant, slot } = wtask.state
+            && slot < max_workers
+        {
+            let entry = plant_assignments.entry(plant).or_insert([None; 4]);
+            if entry[slot].is_none() {
+                entry[slot] = Some((we, drone.kind, wtf.translation.truncate()));
+            }
+        }
+    }
+
+    for (entity, bldg, tf, health, power, paused, mut inv, mut state) in q.iter_mut() {
+        if bldg.kind != BuildingKind::RecyclingPlant {
+            continue;
+        }
+        let slot_positions = BuildingKind::recycling_work_slots(tf.translation.truncate(), &cfg);
+        state.slots = [None; BuildingKind::RECYCLING_MAX_SLOTS];
+        state.active_workers = 0;
+        state.active_sort_mult = 0.0;
+
+        if let Some(assigned) = plant_assignments.get(&entity) {
+            for (slot_idx, occ) in assigned.iter().enumerate() {
+                if let Some((we, dkind, wpos)) = *occ {
+                    state.slots[slot_idx] = Some(we);
+                    // Only count drones physically occupying their assigned sorting-bay tile
+                    if wpos.distance(slot_positions[slot_idx]) <= 12.0 {
+                        state.active_workers += 1;
+                        let contrib = if dkind == DroneKind::Harvester {
+                            stats.harvester_sort_mult
+                        } else {
+                            stats.worker_sort_mult
+                        };
+                        state.active_sort_mult += contrib.max(0.0);
+                    }
+                }
+            }
+        }
+
+        if paused.0 || state.active_sort_mult <= 0.0 {
+            continue;
+        }
+        let mult = building_prod_mult(health, power, &cfg) * state.active_sort_mult;
         recipe.tick(&mut state.progress, &mut inv, dt, mult, &mut sim_rng);
     }
 }

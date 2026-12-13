@@ -242,11 +242,88 @@ pub fn pick_resource_pile_job(
     None
 }
 
+/// Picks a `SortingScrap` slot at a friendly `RecyclingPlant` for a `Worker` or `Harvester`.
+///
+/// - When `assigned_plant` is `Some(plant)`, pins the drone exclusively to an open slot at that
+///   plant (even if the plant currently has no Scrap or is paused).
+/// - When `assigned_plant` is `None`, auto-assigns to a non-paused plant that has `Scrap >= 1.0`,
+///   available output buffer space (`< 74.0`), and fewer than `target_cap` sorters claimed.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_recycling_sort_job(
+    faction: Faction,
+    pos: Vec2,
+    bldgs: &[BuildingSnap],
+    claims: &ClaimSets,
+    cfg: &GameConfig,
+    assigned_plant: Option<Entity>,
+    min_scrap: f32,
+    target_cap: usize,
+) -> Option<WorkerBehavior> {
+    let max_workers = cfg
+        .buildings
+        .recycling_plant
+        .max_workers
+        .clamp(1, BuildingKind::RECYCLING_MAX_SLOTS);
+    if let Some(plant_e) = assigned_plant {
+        let b = bldgs.iter().find(|b| {
+            b.entity == plant_e
+                && b.faction == faction
+                && b.kind == BuildingKind::RecyclingPlant
+                && !b.has_demo
+        })?;
+        let slot = claims.first_free_recycling_slot(b.entity, max_workers)?;
+        return Some(WorkerBehavior::SortingScrap {
+            plant: b.entity,
+            slot,
+        });
+    }
+
+    let cap = target_cap.min(max_workers);
+    if cap == 0 {
+        return None;
+    }
+    let output_total = |b: &BuildingSnap| {
+        b.amount(ResourceKind::ScrapMetal)
+            + b.amount(ResourceKind::BatteryPack)
+            + b.amount(ResourceKind::LightAmmo)
+            + b.amount(ResourceKind::CopperWire)
+    };
+    let plant = bldgs
+        .iter()
+        .filter(|b| {
+            b.faction == faction
+                && !b.has_demo
+                && !b.is_paused
+                && b.kind == BuildingKind::RecyclingPlant
+                && b.amount(ResourceKind::Scrap) >= min_scrap.max(1.0)
+                && output_total(b) < 74.0
+                && claims.recycling_slot_count(b.entity) < cap
+                && claims
+                    .first_free_recycling_slot(b.entity, max_workers)
+                    .is_some()
+        })
+        .min_by(|a, b| {
+            claims
+                .recycling_slot_count(a.entity)
+                .cmp(&claims.recycling_slot_count(b.entity))
+                .then_with(|| {
+                    b.amount(ResourceKind::Scrap)
+                        .total_cmp(&a.amount(ResourceKind::Scrap))
+                })
+                .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+        })?;
+    let slot = claims.first_free_recycling_slot(plant.entity, max_workers)?;
+    Some(WorkerBehavior::SortingScrap {
+        plant: plant.entity,
+        slot,
+    })
+}
+
 /// Generalist `DroneKind::Worker` dispatcher: can construct/demolish/repair, run legacy off-line
 /// transport (skipping buildings already serviced by Transport Line drones except for whitelist or
 /// manual-removal evacuations), bring Battery Packs to low-power worker-type units (including
 /// line-bound Transports), remove marked items from drones that can't self-drop, pick up loose
-/// ground resource piles, and harvest/mine.
+/// ground resource piles, sort scrap at Recycling Plants, and harvest/mine.
 #[allow(clippy::too_many_arguments)]
 pub fn pick_worker_job(
     w_entity: Entity,
@@ -254,6 +331,7 @@ pub fn pick_worker_job(
     pos: Vec2,
     inv: &Inventory,
     focus: WorkerFocus,
+    assigned_recycling: Option<Entity>,
     bldgs: &[BuildingSnap],
     hubs: &[HubSnap],
     sites: &[SiteSnap],
@@ -266,6 +344,22 @@ pub fn pick_worker_job(
     fog: &FogOfWar,
     cfg: &GameConfig,
 ) -> Option<WorkerBehavior> {
+    // Manual Recycling Plant assignment pins this Worker to sorting at that plant
+    // (dropping off any carried Scrap into it first if possible).
+    if let Some(plant_e) = assigned_recycling {
+        if inv.amount(ResourceKind::Scrap) > 0.1
+            && bldgs.iter().any(|b| {
+                b.entity == plant_e
+                    && b.faction == faction
+                    && !b.has_demo
+                    && b.free_space_for(ResourceKind::Scrap) >= 0.5
+            })
+        {
+            return Some(WorkerBehavior::DepositingScrap(plant_e));
+        }
+        return pick_recycling_sort_job(faction, pos, bldgs, claims, cfg, Some(plant_e), 0.0, 4);
+    }
+
     let allow_const = focus.allows_construction();
     let allow_trans = focus.allows_transport();
     let allow_harv = focus.allows_harvest();
@@ -405,7 +499,8 @@ pub fn pick_worker_job(
                 BuildingKind::RecyclingPlant => {
                     let out_total = b.amount(ResourceKind::ScrapMetal)
                         + b.amount(ResourceKind::BatteryPack)
-                        + b.amount(ResourceKind::LightAmmo);
+                        + b.amount(ResourceKind::LightAmmo)
+                        + b.amount(ResourceKind::CopperWire);
                     b.amount(ResourceKind::Scrap) < 20.0 && out_total < 45.0
                 }
                 BuildingKind::Smelter => {
@@ -440,8 +535,10 @@ pub fn pick_worker_job(
             piles,
             fog,
             None,
+            None,
             require_dropoff,
-            active_wood,
+            claims,
+            cfg,
         )
     {
         *claims.harvest_workers.entry(faction).or_insert(0) += 1;
@@ -488,6 +585,30 @@ pub fn pick_worker_job(
         );
         if !is_idle_metal_dump || (!allow_trans && !allow_harv) {
             *claims.build_workers.entry(faction).or_insert(0) += 1;
+            return Some(job);
+        }
+    }
+
+    // 3.5 Staff unpowered Recycling Plants that have Scrap queued for sorting.
+    //     Guarantee at least 1 sorter per active plant, scaling up to 2–3 sorters as workforce & Scrap grow
+    //     (slot 4 fills automatically in step 5.5 from surplus idle Workers or manual assignment).
+    //     Allow drones carrying only Scrap too so full RecyclingPlants (60/60 Scrap) can never deadlock
+    //     with Scrap-carrying Workers unable to deposit.
+    let can_sort_with_cargo = (inv.total() - inv.amount(ResourceKind::Scrap)) <= 0.1;
+    if allow_harv && can_sort_with_cargo {
+        if let Some(job) = pick_recycling_sort_job(faction, pos, bldgs, claims, cfg, None, 1.0, 1) {
+            return Some(job);
+        }
+        if faction_workers >= 5
+            && let Some(job) =
+                pick_recycling_sort_job(faction, pos, bldgs, claims, cfg, None, 25.0, 2)
+        {
+            return Some(job);
+        }
+        if faction_workers >= 9
+            && let Some(job) =
+                pick_recycling_sort_job(faction, pos, bldgs, claims, cfg, None, 40.0, 3)
+        {
             return Some(job);
         }
     }
@@ -555,17 +676,38 @@ pub fn pick_worker_job(
             piles,
             fog,
             None,
+            None,
             require_dropoff,
-            claims.wood_workers.get(&faction).copied().unwrap_or(0),
+            claims,
+            cfg,
         )
     {
-        *claims.harvest_workers.entry(faction).or_insert(0) += 1;
-        if matches!(
-            job,
-            WorkerBehavior::HarvestingWood(_) | WorkerBehavior::DepositingWood(_)
-        ) {
-            *claims.wood_workers.entry(faction).or_insert(0) += 1;
+        if !matches!(job, WorkerBehavior::SortingScrap { .. }) {
+            *claims.harvest_workers.entry(faction).or_insert(0) += 1;
+            if matches!(
+                job,
+                WorkerBehavior::HarvestingWood(_) | WorkerBehavior::DepositingWood(_)
+            ) {
+                *claims.wood_workers.entry(faction).or_insert(0) += 1;
+            }
         }
+        return Some(job);
+    }
+
+    // 5.5 Otherwise-idle Workers fill remaining Recycling Plant sorting slots (up to 4 per plant)
+    if allow_harv
+        && can_sort_with_cargo
+        && let Some(job) = pick_recycling_sort_job(
+            faction,
+            pos,
+            bldgs,
+            claims,
+            cfg,
+            None,
+            1.0,
+            BuildingKind::RECYCLING_MAX_SLOTS,
+        )
+    {
         return Some(job);
     }
 
@@ -653,9 +795,16 @@ pub fn pick_constructor_job(
     fog: &FogOfWar,
     claimed_repair: &mut HashSet<Entity>,
 ) -> Option<WorkerBehavior> {
-    // 0. Deliver any carried non-Metal resources first (e.g., evacuated from a demolishing structure)
+    // 0. Deliver any carried non-build resources first (e.g., evacuated from a demolishing structure).
+    //    Keep carried CopperWire if an active construction site currently needs it.
+    let active_site_needs_wire = sites
+        .iter()
+        .any(|s| s.faction == faction && !s.cancelled && s.copper_wire_needed > 0.01);
     for &res in &ResourceKind::ALL {
-        if res == ResourceKind::Metal || inv.amount(res) <= 0.05 {
+        if res == ResourceKind::Metal
+            || (res == ResourceKind::CopperWire && active_site_needs_wire)
+            || inv.amount(res) <= 0.05
+        {
             continue;
         }
         if let Some(dest) = find_best_delivery_dest(faction, pos, res, bldgs, hubs, sites, None) {
@@ -666,10 +815,14 @@ pub fn pick_constructor_job(
         }
     }
 
-    // 1. Evacuate delivered Metal from cancelled partial constructions before they despawn
+    // 1. Evacuate delivered Metal & Copper Wire from cancelled partial constructions before they despawn
     let mut cancelled_sites: Vec<&SiteSnap> = sites
         .iter()
-        .filter(|s| s.faction == faction && s.cancelled && s.evacuable_metal() > 0.05)
+        .filter(|s| {
+            s.faction == faction
+                && s.cancelled
+                && (s.evacuable_metal() > 0.05 || s.evacuable_copper_wire() > 0.05)
+        })
         .collect();
     cancelled_sites.sort_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
     for site in cancelled_sites {
@@ -682,26 +835,44 @@ pub fn pick_constructor_job(
                     resource: ResourceKind::Metal,
                 });
             }
+            if inv.amount(ResourceKind::CopperWire) > 0.05
+                && let Some(dest) = find_best_delivery_dest(
+                    faction,
+                    pos,
+                    ResourceKind::CopperWire,
+                    bldgs,
+                    hubs,
+                    sites,
+                    Some(site.entity),
+                )
+            {
+                return Some(WorkerBehavior::TransportDeliver {
+                    dest,
+                    resource: ResourceKind::CopperWire,
+                });
+            }
             break;
         }
-        if let Some(dest) = find_best_delivery_dest(
-            faction,
-            pos,
-            ResourceKind::Metal,
-            bldgs,
-            hubs,
-            sites,
-            Some(site.entity),
-        ) {
-            let space = dest_free_space(dest, ResourceKind::Metal, bldgs, hubs, sites);
-            let amt = inv.free_space().min(site.evacuable_metal()).min(space);
-            if amt > 0.05 {
-                return Some(WorkerBehavior::TransportPickup {
-                    source: site.entity,
-                    dest,
-                    resource: ResourceKind::Metal,
-                    amount: amt,
-                });
+        for (res, avail) in [
+            (ResourceKind::Metal, site.evacuable_metal()),
+            (ResourceKind::CopperWire, site.evacuable_copper_wire()),
+        ] {
+            if avail <= 0.05 {
+                continue;
+            }
+            if let Some(dest) =
+                find_best_delivery_dest(faction, pos, res, bldgs, hubs, sites, Some(site.entity))
+            {
+                let space = dest_free_space(dest, res, bldgs, hubs, sites);
+                let amt = inv.free_space().min(avail).min(space);
+                if amt > 0.05 {
+                    return Some(WorkerBehavior::TransportPickup {
+                        source: site.entity,
+                        dest,
+                        resource: res,
+                        amount: amt,
+                    });
+                }
             }
         }
     }
@@ -788,16 +959,69 @@ pub fn pick_constructor_job(
             })
     };
 
+    let find_ctor_copper_wire = || {
+        let res = ResourceKind::CopperWire;
+        piles
+            .iter()
+            .filter(|p| p.kind == res && p.amount >= 0.5 && fog.is_revealed(faction, p.pos))
+            .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            .map(|p| p.entity)
+            .or_else(|| {
+                bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && b.kind == BuildingKind::Warehouse
+                            && b.amount(res) >= 0.5
+                    })
+                    .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+                    .map(|b| b.entity)
+            })
+            .or_else(|| {
+                bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && b.kind == BuildingKind::RecyclingPlant
+                            && b.amount(res) >= 0.5
+                    })
+                    .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+                    .map(|b| b.entity)
+            })
+            .or_else(|| {
+                hubs.iter()
+                    .filter(|h| h.faction == faction && h.amount(res) >= 0.5)
+                    .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+                    .map(|h| h.entity)
+            })
+    };
+
     // 3. Strict FIFO order for active (non-cancelled) queued construction sites
     if let Some(site) = sites.iter().find(|s| s.faction == faction && !s.cancelled) {
-        if site.metal_needed > 0.01 {
-            if inv.amount(ResourceKind::Metal) > 0.1 || site.uncovered_metal() <= 0.01 {
+        let needs_m = site.metal_needed > 0.01;
+        let needs_w = site.copper_wire_needed > 0.01;
+        if needs_m || needs_w {
+            let can_deliver_carried = (needs_m && inv.amount(ResourceKind::Metal) > 0.1)
+                || (needs_w && inv.amount(ResourceKind::CopperWire) > 0.1);
+            let all_covered =
+                site.uncovered_metal() <= 0.01 && site.uncovered_copper_wire() <= 0.01;
+            if can_deliver_carried || all_covered {
                 return Some(WorkerBehavior::BuildingSite(site.entity));
             }
-            if inv.free_space() > 0.5
+            if site.uncovered_metal() > 0.01
+                && inv.free_space() > 0.5
                 && let Some(src) = find_ctor_metal()
             {
                 return Some(WorkerBehavior::FetchingMetalForBuild {
+                    source: src,
+                    site: site.entity,
+                });
+            }
+            if site.uncovered_copper_wire() > 0.01
+                && inv.free_space() > 0.5
+                && let Some(src) = find_ctor_copper_wire()
+            {
+                return Some(WorkerBehavior::FetchingCopperWireForBuild {
                     source: src,
                     site: site.entity,
                 });
@@ -966,12 +1190,31 @@ pub fn pick_harvester_job(
     piles: &[PileSnap],
     fog: &FogOfWar,
     assigned_node: Option<Entity>,
+    assigned_recycling: Option<Entity>,
     require_dropoff: bool,
-    active_wood_workers: usize,
+    claims: &ClaimSets,
+    cfg: &GameConfig,
 ) -> Option<WorkerBehavior> {
+    let active_wood_workers = claims.wood_workers.get(&faction).copied().unwrap_or(0);
     let carrying_scrap = inv.amount(ResourceKind::Scrap);
     let carrying_ore = inv.amount(ResourceKind::Ore);
     let carrying_wood = inv.amount(ResourceKind::Wood);
+
+    // Manual Recycling Plant assignment pins this Harvester to sorting at that plant
+    // (depositing any carried Scrap into it first if space exists).
+    if let Some(plant_e) = assigned_recycling {
+        if carrying_scrap > 0.1
+            && bldgs.iter().any(|b| {
+                b.entity == plant_e
+                    && b.faction == faction
+                    && !b.has_demo
+                    && b.free_space_for(ResourceKind::Scrap) >= 0.5
+            })
+        {
+            return Some(WorkerBehavior::DepositingScrap(plant_e));
+        }
+        return pick_recycling_sort_job(faction, pos, bldgs, claims, cfg, Some(plant_e), 0.0, 4);
+    }
 
     let scrap_dropoff = find_raw_dropoff(
         faction,
@@ -997,7 +1240,27 @@ pub fn pick_harvester_job(
 
     if inv.free_space() <= 0.5 {
         if carrying_scrap > 0.1 {
-            return scrap_dropoff.map(WorkerBehavior::DepositingScrap);
+            if let Some(d) = scrap_dropoff {
+                return Some(WorkerBehavior::DepositingScrap(d));
+            }
+            // If all RecyclingPlants are full of Scrap (60/60) and no Warehouse accepts Scrap,
+            // step onto a sorting tile to process the backlog instead of deadlocking idle!
+            if assigned_node.is_none()
+                && (inv.total() - carrying_scrap) <= 0.1
+                && let Some(job) = pick_recycling_sort_job(
+                    faction,
+                    pos,
+                    bldgs,
+                    claims,
+                    cfg,
+                    None,
+                    1.0,
+                    BuildingKind::RECYCLING_MAX_SLOTS,
+                )
+            {
+                return Some(job);
+            }
+            return None;
         }
         if carrying_ore > 0.1 {
             return ore_dropoff.map(WorkerBehavior::DepositingOre);
@@ -1137,6 +1400,28 @@ pub fn pick_harvester_job(
             }
         }
 
+        // If an unassigned Harvester has empty cargo and a RecyclingPlant has Scrap queued with
+        // no sorters (or is nearly full of Scrap with an open sorting slot), step in to sort!
+        if !require_dropoff && inv.total() <= 0.1 {
+            if let Some(job) =
+                pick_recycling_sort_job(faction, pos, bldgs, claims, cfg, None, 15.0, 1)
+            {
+                return Some(job);
+            }
+            if let Some(job) = pick_recycling_sort_job(
+                faction,
+                pos,
+                bldgs,
+                claims,
+                cfg,
+                None,
+                40.0,
+                BuildingKind::RECYCLING_MAX_SLOTS,
+            ) {
+                return Some(job);
+            }
+        }
+
         // First pass: prefer resource types that actually have an accepting dropoff building
         // within practical hauling range (so unassigned Harvesters/Workers don't trek across the
         // map to distant scouted Ore/Scrap patches and die of battery exhaustion).
@@ -1213,6 +1498,21 @@ pub fn pick_harvester_job(
     }
     if carrying_wood > 0.1 {
         return wood_dropoff.map(WorkerBehavior::DepositingWood);
+    }
+    if assigned_node.is_none()
+        && (inv.total() - carrying_scrap) <= 0.1
+        && let Some(job) = pick_recycling_sort_job(
+            faction,
+            pos,
+            bldgs,
+            claims,
+            cfg,
+            None,
+            1.0,
+            BuildingKind::RECYCLING_MAX_SLOTS,
+        )
+    {
+        return Some(job);
     }
     None
 }

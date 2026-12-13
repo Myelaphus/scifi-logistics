@@ -217,22 +217,31 @@ metal_cost = 40.0
 build_time = 4.5
 max_health = 300.0
 storage_capacity = 140.0
-# Separate input (scrap) and output (scrap metal / battery packs) storage capacities
+# Separate input (scrap) and output (scrap metal / battery packs / light ammo / copper wire) storage capacities
 input_capacity = 60.0
 output_capacity = 80.0
-power_draw = 20.0
-grid_w = 2
+# Unpowered: staffed by up to 4 Worker/Harvester drones physically occupying its 4 sorting-bay tiles
+power_draw = 0.0
+grid_w = 4
 grid_h = 2
-radius = 40.0
+radius = 80.0
 vision_radius = 180.0
-service_radius = 85.0
-# Seconds to recycle 1 unit of scrap
+service_radius = 120.0
+# Base seconds to recycle 1 unit of scrap at 1.0x sorting speed
 production_time = 0.25
 scrap_per_batch = 1.0
 # Per-scrap output probabilities (0.0..1.0)
 scrap_metal_chance = 1.0
 battery_pack_chance = 0.1
 light_ammo_chance = 0.05
+copper_wire_chance = 0.20
+# Max Worker/Harvester drones that can sort scrap simultaneously (occupying the 4 passable sorting tiles)
+max_workers = 4
+# Sorting speed multiplier contributed per drone occupying a sorting tile (Harvesters sort faster than Workers)
+worker_sort_mult = 0.65
+harvester_sort_mult = 1.05
+# Power/sec drained by a drone while actively sorting scrap
+sort_power_drain = 0.35
 
 [buildings.factory]
 metal_cost = 60.0
@@ -310,6 +319,7 @@ production_time = 0.0
 
 [buildings.power_pole]
 metal_cost = 12.0
+copper_wire_cost = 5.0
 build_time = 1.5
 max_health = 140.0
 storage_capacity = 0.0
@@ -445,6 +455,7 @@ body_radius = 40.0
 starting_metal = 360.0
 starting_battery_packs = 20.0
 starting_light_ammo = 0.0
+starting_copper_wire = 0.0
 # Production speed multiplier when Hub produces drones (slow emergency/bootstrap factory)
 hub_build_time_mult = 1.9
 
@@ -693,9 +704,13 @@ combat_wear_per_shot = 2.4
 # Enemy (Red) AI Parameters
 # ==============================================================================
 [enemy_ai]
-# Seconds between AI strategic decision ticks
+# "disabled" | "spawner" | "full_economy"
+mode = "spawner"
+# Difficulty preset for "spawner" mode: "easy" | "medium" | "hard"
+difficulty = "medium"
+# Seconds between full-economy AI strategic decision ticks (used when mode = "full_economy")
 decision_interval = 1.5
-# Target worker counts before prioritizing combat production
+# Target worker counts before prioritizing combat production (used when mode = "full_economy")
 target_constructors = 2
 target_harvesters = 3
 target_miners = 3
@@ -707,3 +722,43 @@ target_haulers = 1
 # Ratio of heavy and artillery drones relative to light combat drones
 heavy_per_lights = 4
 artillery_per_lights = 7
+
+[enemy_ai.spawner]
+# Grants spawned enemy combat units unlimited ammo and power (temporary while economy iterates)
+unlimited_ammo_and_power = true
+
+[enemy_ai.spawner.easy]
+grace_period_secs = 180.0
+light_interval_secs = 28.0
+heavy_unlock_secs = 480.0
+heavy_interval_secs = 90.0
+artillery_unlock_secs = 780.0
+artillery_interval_secs = 150.0
+ramp_per_minute = 0.03
+max_ramp_mult = 2.0
+max_combat_cap = 35
+stance = "slow_advance"
+
+[enemy_ai.spawner.medium]
+grace_period_secs = 120.0
+light_interval_secs = 18.0
+heavy_unlock_secs = 360.0
+heavy_interval_secs = 60.0
+artillery_unlock_secs = 600.0
+artillery_interval_secs = 100.0
+ramp_per_minute = 0.05
+max_ramp_mult = 2.2
+max_combat_cap = 60
+stance = "slow_advance"
+
+[enemy_ai.spawner.hard]
+grace_period_secs = 75.0
+light_interval_secs = 11.0
+heavy_unlock_secs = 240.0
+heavy_interval_secs = 40.0
+artillery_unlock_secs = 420.0
+artillery_interval_secs = 70.0
+ramp_per_minute = 0.08
+max_ramp_mult = 2.5
+max_combat_cap = 95
+stance = "rapid_advance"

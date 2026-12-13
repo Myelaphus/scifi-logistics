@@ -106,6 +106,8 @@ pub struct PlayerControl {
     pub assigning_transport: Option<Entity>,
     /// If Some(miner_entity), the next left-click on a revealed ore deposit assigns that miner.
     pub assigning_miner: Option<Entity>,
+    /// If Some(worker_or_harvester), the next left-click on a friendly Recycling Plant assigns it to sort scrap.
+    pub assigning_recycling: Option<Entity>,
     pub cursor_world: Option<Vec2>,
     pub pointer_over_ui: bool,
 }

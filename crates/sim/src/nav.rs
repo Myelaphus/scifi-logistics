@@ -990,8 +990,14 @@ pub(crate) fn update_nav_grid(
     let mut circle_obstacles: Vec<(Vec2, f32)> = Vec::new();
     let mut box_obstacles: Vec<(Vec2, Vec2)> = Vec::new();
     for (bldg, tf, br, half_opt) in bldgs_q.iter() {
-        // Trenches and Transport Lines are passable ground structures, not solid walls
-        if !matches!(
+        // Trenches, Transport Lines, and Pipes are passable ground structures, not solid walls.
+        // RecyclingPlants have a solid impassable 2x2 left structure and a passable 2x2 sorting bay on the right.
+        if bldg.kind == BuildingKind::RecyclingPlant {
+            box_obstacles.push(BuildingKind::recycling_solid_box(
+                tf.translation.truncate(),
+                &cfg,
+            ));
+        } else if !matches!(
             bldg.kind,
             BuildingKind::Trench | BuildingKind::TransportLine | BuildingKind::Pipe
         ) {
@@ -1081,7 +1087,12 @@ fn resolve_collisions(
     let mut solid_circles: Vec<(Vec2, f32)> = Vec::new();
     let mut solid_boxes: Vec<(Vec2, Vec2)> = Vec::new();
     for (bldg, tf, br, half_opt) in bldgs_q.iter() {
-        if !matches!(
+        if bldg.kind == BuildingKind::RecyclingPlant {
+            solid_boxes.push(BuildingKind::recycling_solid_box(
+                tf.translation.truncate(),
+                &cfg,
+            ));
+        } else if !matches!(
             bldg.kind,
             BuildingKind::Trench | BuildingKind::TransportLine | BuildingKind::Pipe
         ) {
@@ -1120,10 +1131,14 @@ fn resolve_collisions(
         // Rail-locked Transport Drones cannot be pushed off their Transport Line (`inv_mass = 0.0`).
         // Offline/disabled/parked units resist being shoved heavily, but yield a tiny bit
         // so live drones can never permanently wedge in a doorway.
+        let is_stationed_sorter = worker
+            .is_some_and(|w| matches!(w.state, WorkerBehavior::SortingScrap { .. }))
+            && !(mflag.moved || mflag.last_moved);
         let inv_mass = if rail_locked {
             0.0
         } else if health.is_disabled(&cfg.health)
             || worker.is_some_and(|w| matches!(w.state, WorkerBehavior::Parked(_)))
+            || is_stationed_sorter
         {
             0.03
         } else if power.is_offline() {

@@ -190,6 +190,10 @@ fn warehouse_evicts_excluded_resources_and_constructor_falls_back_to_smelter() {
         metal_outgoing: 0.0,
         metal_needed: 25.0,
         metal_incoming: 0.0,
+        copper_wire_delivered: 0.0,
+        copper_wire_outgoing: 0.0,
+        copper_wire_needed: 0.0,
+        copper_wire_incoming: 0.0,
     };
     let fog = FogOfWar::new(&GameConfig::load_from_disk());
     let mut claimed = HashSet::new();
@@ -871,6 +875,10 @@ fn transport_delivers_metal_to_queued_construction_sites_in_fifo_order() {
         metal_outgoing: 0.0,
         metal_needed: 35.0,
         metal_incoming: 0.0,
+        copper_wire_delivered: 0.0,
+        copper_wire_outgoing: 0.0,
+        copper_wire_needed: 0.0,
+        copper_wire_incoming: 0.0,
     };
     let site2 = SiteSnap {
         entity: Entity::from_raw_u32(204).unwrap(),
@@ -884,6 +892,10 @@ fn transport_delivers_metal_to_queued_construction_sites_in_fifo_order() {
         metal_outgoing: 0.0,
         metal_needed: 25.0,
         metal_incoming: 0.0,
+        copper_wire_delivered: 0.0,
+        copper_wire_outgoing: 0.0,
+        copper_wire_needed: 0.0,
+        copper_wire_incoming: 0.0,
     };
 
     // 0. Critically starved active Factory (<35m) is fed first

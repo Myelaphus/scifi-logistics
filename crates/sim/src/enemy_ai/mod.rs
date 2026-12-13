@@ -1,12 +1,13 @@
 mod economy;
 mod infra;
 pub mod roles;
+mod spawner;
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
-use crate::config::GameConfig;
+use crate::config::{EnemyAiMode, GameConfig};
 use crate::core::{MatchResetWorld, SimSet};
 use crate::enemy_ai::economy::{
     AiWorldEval, find_build_spot, pick_build_anchor, pick_next_building, pick_next_worker_for_hub,
@@ -38,6 +39,9 @@ pub(crate) struct EnemyAiNodes<'w, 's> {
 pub struct EnemyAiState {
     pub timer: f32,
     pub elapsed: f32,
+    pub light_spawn_timer: f32,
+    pub heavy_spawn_timer: f32,
+    pub artillery_spawn_timer: f32,
     pub factory_roles: HashMap<Entity, AiFactoryRole>,
     pub ammo_depot_roles: HashMap<Entity, ResourceKind>,
     pub warehouse_roles: HashMap<Entity, AiWarehouseRole>,
@@ -49,7 +53,10 @@ impl Plugin for EnemyAiPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<EnemyAiState>()
             .add_observer(on_match_reset_ai)
-            .add_systems(FixedUpdate, run_enemy_ai.in_set(SimSet::Ai));
+            .add_systems(
+                FixedUpdate,
+                (run_enemy_ai, spawner::run_spawner_enemy_ai).in_set(SimSet::Ai),
+            );
     }
 }
 
@@ -108,6 +115,9 @@ fn run_enemy_ai(
     mut sites_q: EnemyAiSiteQuery,
     mut bldgs_q: EnemyAiBuildingQuery,
 ) {
+    if cfg.enemy_ai.mode != EnemyAiMode::FullEconomy {
+        return;
+    }
     let dt = time.delta_secs();
     ai.elapsed += dt;
     ai.timer += dt;
@@ -526,7 +536,7 @@ fn evaluate_red_world(
             }
             BuildingKind::Warehouse => {
                 built_warehouses += 1;
-                let is_full = inv.total() >= inv.capacity * 0.85;
+                let is_full = inv.total() >= inv.capacity * 0.75;
                 match ai
                     .warehouse_roles
                     .get(&e)

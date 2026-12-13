@@ -132,7 +132,7 @@ fn run_worker_logistics(
     let w_stats = &cfg.drones.worker;
     let bat_halt_rad = (w_stats.service_radius * 0.95).max(w_stats.body_radius + 32.0);
     let rem_halt_rad = w_stats.body_radius + 36.0;
-    for (_, _, d, tf, h, p, _, wt, _, _, carried, _, _, _, _) in workers_q.iter() {
+    for (_, _, d, tf, h, p, _, wt, _, _, carried, _, _) in workers_q.iter() {
         if d.kind != DroneKind::Worker
             || carried.is_some()
             || h.is_disabled(&cfg.health)
@@ -176,9 +176,7 @@ fn run_worker_logistics(
         mut moved,
         mut nav_path,
         carried,
-        transport_assign,
-        miner_assign,
-        worker_focus,
+        (transport_assign, miner_assign, recycling_assign, worker_focus),
         has_rail_snapped,
     ) in workers_q.iter_mut()
     {
@@ -513,6 +511,7 @@ fn run_worker_logistics(
                     &power,
                     &inv,
                     miner_assign.copied(),
+                    recycling_assign.copied(),
                     worker_focus.copied().unwrap_or_default(),
                     &cfg,
                     &fog,
@@ -571,6 +570,7 @@ fn run_worker_logistics(
             nav: &nav,
             snap: &snap,
             assigned_line,
+            assigned_recycling: recycling_assign.map(|r| r.plant),
         };
         execute_worker_behavior(
             &ctx,
@@ -741,6 +741,14 @@ fn capture_world_snapshot(
                     (site.metal_required - site.metal_delivered).max(0.0)
                 },
                 metal_incoming: 0.0,
+                copper_wire_delivered: site.copper_wire_delivered,
+                copper_wire_outgoing: 0.0,
+                copper_wire_needed: if site.cancelled {
+                    0.0
+                } else {
+                    (site.copper_wire_required - site.copper_wire_delivered).max(0.0)
+                },
+                copper_wire_incoming: 0.0,
             }
         })
         .collect();
@@ -821,7 +829,8 @@ fn capture_world_snapshot(
         }
     }
     let mut active_assigned_lines: HashSet<(Faction, u64)> = HashSet::new();
-    for (e, f, d, tf, h, p, winv, _, moved, _, carried, t_asgn, _, _, has_rail) in workers_q.iter()
+    for (e, f, d, tf, h, p, winv, _, moved, _, carried, (t_asgn, _, _, _), has_rail) in
+        workers_q.iter()
     {
         if !h.is_destroyed() {
             if d.kind == DroneKind::Transport
@@ -861,8 +870,17 @@ fn capture_world_snapshot(
     let mut claims = ClaimSets::default();
     let mut in_flight_to_dest: HashMap<(Entity, ResourceKind), f32> = HashMap::new();
     let mut in_flight_from_src: HashMap<(Entity, ResourceKind), f32> = HashMap::new();
-    for (_, f, _, _, _, _, winv, wt, _, _, _, _, _, _, _) in workers_q.iter() {
+    for (we, f, _, _, wh, wp, winv, wt, _, _, carried, _, _) in workers_q.iter() {
         match wt.state {
+            WorkerBehavior::SortingScrap { plant, slot } => {
+                if carried.is_none()
+                    && !wh.is_destroyed()
+                    && !wh.is_disabled(&cfg.health)
+                    && !wp.is_offline()
+                {
+                    claims.claim_recycling_slot(plant, slot, we);
+                }
+            }
             WorkerBehavior::HarvestingScrap(_)
             | WorkerBehavior::Mining(_)
             | WorkerBehavior::DepositingScrap(_)
@@ -910,21 +928,67 @@ fn capture_world_snapshot(
             }
             WorkerBehavior::FetchingMetalForBuild { source, site } => {
                 *claims.build_workers.entry(*f).or_insert(0) += 1;
-                let expected = winv.amount(ResourceKind::Metal) + winv.free_space();
+                let site_snap = sites.iter().find(|s| s.entity == site);
+                let site_w_need = site_snap.map(|s| s.copper_wire_needed).unwrap_or(0.0);
+                let site_m_need = site_snap.map(|s| s.metal_needed).unwrap_or(0.0);
+                let src_wire = bldgs
+                    .iter()
+                    .find(|b| b.entity == source)
+                    .map(|b| b.amount(ResourceKind::CopperWire))
+                    .or_else(|| {
+                        hubs.iter()
+                            .find(|h| h.entity == source)
+                            .map(|h| h.amount(ResourceKind::CopperWire))
+                    })
+                    .unwrap_or(0.0);
+                let free = winv.free_space();
+                let m_take = if site_w_need > 0.01 {
+                    free.min((site_m_need - winv.amount(ResourceKind::Metal)).max(0.0))
+                } else {
+                    free
+                };
                 *in_flight_to_dest
                     .entry((site, ResourceKind::Metal))
-                    .or_insert(0.0) += expected;
+                    .or_insert(0.0) += winv.amount(ResourceKind::Metal) + m_take;
                 *in_flight_from_src
                     .entry((source, ResourceKind::Metal))
+                    .or_insert(0.0) += m_take;
+                let rem_free = (free - m_take).max(0.0);
+                if site_w_need > 0.01 && src_wire >= 0.5 && rem_free > 0.1 {
+                    let w_take = rem_free
+                        .min((site_w_need - winv.amount(ResourceKind::CopperWire)).max(0.0))
+                        .min(src_wire);
+                    *in_flight_to_dest
+                        .entry((site, ResourceKind::CopperWire))
+                        .or_insert(0.0) += winv.amount(ResourceKind::CopperWire) + w_take;
+                    *in_flight_from_src
+                        .entry((source, ResourceKind::CopperWire))
+                        .or_insert(0.0) += w_take;
+                }
+            }
+            WorkerBehavior::FetchingCopperWireForBuild { source, site } => {
+                *claims.build_workers.entry(*f).or_insert(0) += 1;
+                let expected = winv.amount(ResourceKind::CopperWire) + winv.free_space();
+                *in_flight_to_dest
+                    .entry((site, ResourceKind::CopperWire))
+                    .or_insert(0.0) += expected;
+                *in_flight_from_src
+                    .entry((source, ResourceKind::CopperWire))
                     .or_insert(0.0) += winv.free_space();
             }
             WorkerBehavior::BuildingSite(site) => {
                 *claims.build_workers.entry(*f).or_insert(0) += 1;
-                let carry = winv.amount(ResourceKind::Metal);
-                if carry > 0.01 {
+                let carry_m = winv.amount(ResourceKind::Metal);
+                if carry_m > 0.01 {
                     *in_flight_to_dest
                         .entry((site, ResourceKind::Metal))
-                        .or_insert(0.0) += carry;
+                        .or_insert(0.0) += carry_m;
+                }
+                let carry_w = winv.amount(ResourceKind::CopperWire);
+                if carry_w > 0.01 {
+                    *in_flight_to_dest
+                        .entry((site, ResourceKind::CopperWire))
+                        .or_insert(0.0) += carry_w;
                 }
             }
             WorkerBehavior::TransportPickup {
@@ -979,7 +1043,7 @@ fn capture_world_snapshot(
     // on its own line, let it handle delivery itself instead of summoning a Worker.
     let transport_lines_by_drone: HashMap<Entity, (Faction, u64)> = workers_q
         .iter()
-        .filter_map(|(e, f, d, _, _, _, _, _, _, _, _, t_asgn, _, _, _)| {
+        .filter_map(|(e, f, d, _, _, _, _, _, _, _, _, (t_asgn, _, _, _), _)| {
             if d.kind == DroneKind::Transport {
                 t_asgn.map(|a| (e, (*f, a.line_id)))
             } else {
@@ -1040,6 +1104,7 @@ fn dispatch_job_for_worker(
     power: &Power,
     inv: &Inventory,
     miner_assign: Option<MinerAssignment>,
+    recycling_assign: Option<RecyclingAssignment>,
     worker_focus: WorkerFocus,
     cfg: &GameConfig,
     fog: &FogOfWar,
@@ -1068,6 +1133,24 @@ fn dispatch_job_for_worker(
         return Some(job);
     }
 
+    // Validate manual Recycling Plant assignment (clear if plant was destroyed or queued for demolition)
+    let valid_recycling = recycling_assign.and_then(|r| {
+        let valid = snap.bldgs.iter().any(|b| {
+            b.entity == r.plant
+                && b.faction == faction
+                && b.kind == BuildingKind::RecyclingPlant
+                && !b.has_demo
+        });
+        if valid {
+            Some(r.plant)
+        } else {
+            commands
+                .entity(w_entity)
+                .try_remove::<RecyclingAssignment>();
+            None
+        }
+    });
+
     match kind {
         DroneKind::Worker => pick_worker_job(
             w_entity,
@@ -1075,6 +1158,7 @@ fn dispatch_job_for_worker(
             pos,
             inv,
             worker_focus,
+            valid_recycling,
             &snap.bldgs,
             &snap.hubs,
             &snap.sites,
@@ -1152,7 +1236,6 @@ fn dispatch_job_for_worker(
                     }
                 }
             });
-            let active_wood = snap.claims.wood_workers.get(&faction).copied().unwrap_or(0);
             let job = pick_harvester_job(
                 faction,
                 pos,
@@ -1166,8 +1249,10 @@ fn dispatch_job_for_worker(
                 &snap.piles,
                 fog,
                 valid_assign,
+                valid_recycling,
                 false,
-                active_wood,
+                &snap.claims,
+                cfg,
             );
             if matches!(
                 job,

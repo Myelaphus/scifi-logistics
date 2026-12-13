@@ -95,6 +95,7 @@ impl BuildingKind {
                 | BuildingKind::WaterPump
                 | BuildingKind::Pipe
                 | BuildingKind::PowerPole
+                | BuildingKind::RecyclingPlant
                 | BuildingKind::Trench
         )
     }
@@ -128,6 +129,35 @@ impl BuildingKind {
             stats.grid_h.max(1) as f32 * g * 0.5,
         )
     }
+
+    /// Maximum number of Worker/Harvester sorting slots inside a `RecyclingPlant` footprint.
+    pub const RECYCLING_MAX_SLOTS: usize = 4;
+
+    /// Returns `(center, half_extents)` of the impassable solid structure section of a `RecyclingPlant`
+    /// (the left `2x2` portion of its `4x2` footprint). The right `2x2` portion consists of 4 passable
+    /// sorting-bay tiles occupied by working drones.
+    pub fn recycling_solid_box(center: Vec2, cfg: &GameConfig) -> (Vec2, Vec2) {
+        let g = cfg.map.build_grid_size.max(8.0);
+        let full_half = BuildingKind::RecyclingPlant.half_extents(cfg);
+        let solid_half_w = (full_half.x - g).max(g * 0.5);
+        let solid_center = Vec2::new(center.x - full_half.x + solid_half_w, center.y);
+        (solid_center, Vec2::new(solid_half_w, full_half.y))
+    }
+
+    /// Returns the world-space center of each of the 4 passable 1x1 sorting-bay tiles
+    /// inside a `RecyclingPlant` footprint (the right `2x2` section).
+    pub fn recycling_work_slots(center: Vec2, cfg: &GameConfig) -> [Vec2; 4] {
+        let g = cfg.map.build_grid_size.max(8.0);
+        let full_half = BuildingKind::RecyclingPlant.half_extents(cfg);
+        let bay_left = center.x + full_half.x - 2.0 * g;
+        let bay_bottom = center.y - full_half.y;
+        [
+            Vec2::new(bay_left + 0.5 * g, bay_bottom + 1.5 * g),
+            Vec2::new(bay_left + 0.5 * g, bay_bottom + 0.5 * g),
+            Vec2::new(bay_left + 1.5 * g, bay_bottom + 1.5 * g),
+            Vec2::new(bay_left + 1.5 * g, bay_bottom + 0.5 * g),
+        ]
+    }
 }
 
 #[derive(Component, Clone, Copy, Debug)]
@@ -153,12 +183,32 @@ pub struct ConstructionSite {
     pub queue_order: u64,
     pub metal_required: f32,
     pub metal_delivered: f32,
+    pub copper_wire_required: f32,
+    pub copper_wire_delivered: f32,
     pub work_done: f32,
     pub work_required: f32,
     pub rotation: f32,
-    /// When true, construction is cancelled and Constructors evacuate any delivered metal
+    /// When true, construction is cancelled and Constructors evacuate any delivered materials
     /// before the site despawns.
     pub cancelled: bool,
+}
+
+impl ConstructionSite {
+    #[inline]
+    pub fn materials_complete(&self) -> bool {
+        self.metal_delivered >= self.metal_required - 0.01
+            && self.copper_wire_delivered >= self.copper_wire_required - 0.01
+    }
+
+    #[inline]
+    pub fn total_delivered(&self) -> f32 {
+        self.metal_delivered + self.copper_wire_delivered
+    }
+
+    #[inline]
+    pub fn total_required(&self) -> f32 {
+        self.metal_required + self.copper_wire_required
+    }
 }
 
 #[derive(Component, Clone, Debug)]
@@ -167,6 +217,8 @@ pub struct DemolitionOrder {
     pub duration: f32,
     /// Salvaged Metal already extracted into Constructor inventories during demolition.
     pub refund_extracted: f32,
+    /// Salvaged Copper Wire already extracted into Constructor inventories during demolition.
+    pub copper_wire_refund_extracted: f32,
 }
 
 impl DemolitionOrder {
@@ -175,6 +227,7 @@ impl DemolitionOrder {
             progress: 0.0,
             duration,
             refund_extracted: 0.0,
+            copper_wire_refund_extracted: 0.0,
         }
     }
 }
@@ -338,9 +391,34 @@ pub struct SmelterState {
     pub progress: f32,
 }
 
-#[derive(Component, Clone, Debug)]
+#[derive(Component, Clone, Debug, Default)]
 pub struct RecyclingPlantState {
     pub progress: f32,
+    /// Fixed 4-tile sorting-bay slot assignments (each `Some(entity)` is a Worker or Harvester
+    /// currently assigned to or occupying that sorting tile).
+    pub slots: [Option<Entity>; BuildingKind::RECYCLING_MAX_SLOTS],
+    /// Live sorting speed multiplier summed from drones physically occupying their slot this tick.
+    pub active_sort_mult: f32,
+    /// Number of drones physically occupying their sorting tile this tick.
+    pub active_workers: usize,
+}
+
+impl RecyclingPlantState {
+    #[inline]
+    pub fn assigned_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+
+    #[inline]
+    pub fn slot_of(&self, worker: Entity) -> Option<usize> {
+        self.slots.iter().position(|&s| s == Some(worker))
+    }
+
+    #[inline]
+    pub fn first_free_slot(&self, max_workers: usize) -> Option<usize> {
+        let cap = max_workers.min(BuildingKind::RECYCLING_MAX_SLOTS);
+        self.slots.iter().take(cap).position(|s| s.is_none())
+    }
 }
 
 #[derive(Component, Clone, Debug, Default)]

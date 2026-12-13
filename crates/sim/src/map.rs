@@ -774,6 +774,9 @@ pub fn spawn_drone(
         if stats.starting_light_ammo > 0.0 {
             inv.add_unfiltered(ResourceKind::LightAmmo, stats.starting_light_ammo);
         }
+        if stats.starting_copper_wire > 0.0 {
+            inv.add_unfiltered(ResourceKind::CopperWire, stats.starting_copper_wire);
+        }
     }
 
     let (spawn_pos, body_radius, scale) = if kind == DroneKind::Hub {
@@ -858,6 +861,8 @@ pub fn spawn_construction_site_with_rotation(
                 queue_order: queue_counter.next_id(),
                 metal_required: stats.metal_cost,
                 metal_delivered: 0.0,
+                copper_wire_required: stats.copper_wire_cost,
+                copper_wire_delivered: 0.0,
                 work_done: 0.0,
                 work_required: stats.build_time,
                 rotation,
@@ -945,6 +950,8 @@ pub fn spawn_water_pump_site(
                 queue_order: queue_counter.next_id(),
                 metal_required: stats.metal_cost,
                 metal_delivered: 0.0,
+                copper_wire_required: stats.copper_wire_cost,
+                copper_wire_delivered: 0.0,
                 work_done: 0.0,
                 work_required: stats.build_time,
                 rotation: 0.0,
@@ -1149,10 +1156,7 @@ pub fn spawn_completed_building_with_rotation(
             cmd.insert((SmelterState { progress: 0.0 }, ProductionPaused::default()));
         }
         BuildingKind::RecyclingPlant => {
-            cmd.insert((
-                RecyclingPlantState { progress: 0.0 },
-                ProductionPaused::default(),
-            ));
+            cmd.insert((RecyclingPlantState::default(), ProductionPaused::default()));
         }
         BuildingKind::Factory => {
             cmd.insert((FactoryState::default(), ProductionPaused::default()));

@@ -43,6 +43,7 @@ type CombatMoveQuery<'w, 's> = Query<
         &'static mut CombatUnit,
         &'static mut MovementFlag,
         &'static mut NavPath,
+        Has<UnlimitedSupplies>,
     ),
     Without<CarriedBy>,
 >;
@@ -134,9 +135,24 @@ fn move_combat_units(
         }
     }
 
-    for (entity, faction, drone, mut tf, health, power, mut combat, mut moved, mut nav_path) in
-        q.iter_mut()
+    for (
+        entity,
+        faction,
+        drone,
+        mut tf,
+        health,
+        power,
+        mut combat,
+        mut moved,
+        mut nav_path,
+        unlimited,
+    ) in q.iter_mut()
     {
+        if unlimited {
+            combat.ammo = combat.max_ammo;
+            combat.ready_to_deploy = true;
+            combat.resupplying = false;
+        }
         if health.is_disabled(&cfg.health) || health.is_destroyed() || power.is_offline() {
             combat.resupplying = false;
             continue;
@@ -144,8 +160,8 @@ fn move_combat_units(
         let pos = tf.translation.truncate();
 
         // Check if a Supply/Recharge Drone is actively servicing this unit within range
-        let serviced_by_drone =
-            active_supply_drones
+        let serviced_by_drone = !unlimited
+            && active_supply_drones
                 .iter()
                 .any(|(sf, tgt, spos, rad, is_recharge, sinv)| {
                     if *sf != *faction || *tgt != entity || pos.distance(*spos) > *rad {
@@ -164,11 +180,14 @@ fn move_combat_units(
                 });
 
         // Check if unit needs supplies from an in-range friendly Depot, Supply Cache, Hub, or Recharge Station
-        let wants_battery_now = drone.kind.uses_battery_packs() && power.fraction() <= 0.55;
-        let wants_ammo_now = !combat.ready_to_deploy
-            || combat.ammo_fraction() < 0.35
-            || (combat.resupplying && combat.ammo_fraction() < 0.95);
-        let wants_electric_now = !drone.kind.uses_battery_packs()
+        let wants_battery_now =
+            !unlimited && drone.kind.uses_battery_packs() && power.fraction() <= 0.55;
+        let wants_ammo_now = !unlimited
+            && (!combat.ready_to_deploy
+                || combat.ammo_fraction() < 0.35
+                || (combat.resupplying && combat.ammo_fraction() < 0.95));
+        let wants_electric_now = !unlimited
+            && !drone.kind.uses_battery_packs()
             && (power.fraction() <= 0.40 || (combat.resupplying && power.fraction() < 0.95));
 
         let mut serviced_by_structure = false;
@@ -319,6 +338,7 @@ type CombatShooterQuery<'w, 's> = Query<
         &'static Power,
         &'static mut CombatUnit,
         Option<&'static CarriedBy>,
+        Has<UnlimitedSupplies>,
     ),
 >;
 
@@ -373,7 +393,7 @@ fn run_combat_firing(
             });
         }
     }
-    for (_, f, _d, tf, h, _, _, _) in shooters_q.iter() {
+    for (_, f, _d, tf, h, _, _, _, _) in shooters_q.iter() {
         if !h.is_destroyed() {
             targets.push(TargetSnap {
                 faction: *f,
@@ -385,9 +405,13 @@ fn run_combat_firing(
         }
     }
 
-    for (_entity, faction, drone, mut tf, mut health, power, mut combat, carried) in
+    for (_entity, faction, drone, mut tf, mut health, power, mut combat, carried, unlimited) in
         shooters_q.iter_mut()
     {
+        if unlimited {
+            combat.ammo = combat.max_ammo;
+            combat.ready_to_deploy = true;
+        }
         if combat.fire_cooldown > 0.0 {
             combat.fire_cooldown = (combat.fire_cooldown - dt).max(0.0);
         }
@@ -471,7 +495,9 @@ fn run_combat_firing(
         };
 
         // Fire weapon!
-        combat.ammo = (combat.ammo - 1.0).max(0.0);
+        if !unlimited {
+            combat.ammo = (combat.ammo - 1.0).max(0.0);
+        }
         combat.fire_cooldown = 1.0 / (weapon.fire_rate * eff_mult).max(0.05);
 
         // Sustained combat wear (can escalate Nominal -> Minor -> Moderate -> Heavy disabled, L93)

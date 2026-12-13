@@ -128,9 +128,12 @@ pub type WorkerQuery<'w, 's> = Query<
         &'static mut MovementFlag,
         &'static mut NavPath,
         Option<&'static CarriedBy>,
-        Option<&'static TransportAssignment>,
-        Option<&'static MinerAssignment>,
-        Option<&'static WorkerFocus>,
+        (
+            Option<&'static TransportAssignment>,
+            Option<&'static MinerAssignment>,
+            Option<&'static RecyclingAssignment>,
+            Option<&'static WorkerFocus>,
+        ),
         Has<RailSnapped>,
     ),
     (Without<Building>, Without<CombatUnit>),
@@ -149,6 +152,7 @@ pub struct WorkerExecCtx<'a> {
     pub nav: &'a NavGrid,
     pub snap: &'a WorldSnapshot,
     pub assigned_line: Option<&'a TransportLineSnap>,
+    pub assigned_recycling: Option<Entity>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -263,18 +267,121 @@ pub fn execute_worker_behavior(
                     );
                     moved.moved = true;
                 } else {
-                    let want = inv.free_space().min(ctx.xfer_budget);
-                    let taken = take_from_source_or_pile(
+                    let (site_need_m, site_need_w) = sites_q
+                        .get(site)
+                        .map(|(_, _, _, _, s, _, _, _)| {
+                            (
+                                (s.metal_required
+                                    - s.metal_delivered
+                                    - inv.amount(ResourceKind::Metal))
+                                .max(0.0),
+                                (s.copper_wire_required
+                                    - s.copper_wire_delivered
+                                    - inv.amount(ResourceKind::CopperWire))
+                                .max(0.0),
+                            )
+                        })
+                        .unwrap_or((inv.free_space(), 0.0));
+                    // If this site also needs Copper Wire, cap Metal pickup to what the site needs
+                    // and co-load Copper Wire from the same Hub/Warehouse in a single trip!
+                    let want_m = if site_need_w > 0.01 {
+                        inv.free_space().min(site_need_m).min(ctx.xfer_budget)
+                    } else {
+                        inv.free_space().min(ctx.xfer_budget)
+                    };
+                    let taken_m = take_from_source_or_pile(
                         source,
                         ResourceKind::Metal,
+                        want_m,
+                        bldgs_q,
+                        hubs_q,
+                        piles_q,
+                    );
+                    inv.add_unfiltered(ResourceKind::Metal, taken_m);
+                    let mut budget_left = (ctx.xfer_budget - taken_m).max(0.0);
+                    let mut taken_w = 0.0_f32;
+                    if site_need_w > 0.01
+                        && (site_need_m - taken_m) <= 0.01
+                        && inv.free_space() > 0.1
+                        && budget_left > 0.01
+                    {
+                        let want_w = inv.free_space().min(site_need_w).min(budget_left);
+                        taken_w = take_from_source_or_pile(
+                            source,
+                            ResourceKind::CopperWire,
+                            want_w,
+                            bldgs_q,
+                            hubs_q,
+                            piles_q,
+                        );
+                        inv.add_unfiltered(ResourceKind::CopperWire, taken_w);
+                        budget_left = (budget_left - taken_w).max(0.0);
+                    }
+                    let _ = budget_left;
+                    let metal_done = if site_need_w > 0.01 {
+                        (site_need_m - taken_m) <= 0.01 || taken_m <= 0.001
+                    } else {
+                        inv.free_space() <= 0.1 || taken_m <= 0.001
+                    };
+                    let wire_done = site_need_w <= 0.01
+                        || (site_need_w - taken_w) <= 0.01
+                        || (metal_done && taken_w <= 0.001);
+                    if inv.free_space() <= 0.1 || (metal_done && wire_done) {
+                        if inv.amount(ResourceKind::Metal) > 0.1
+                            || inv.amount(ResourceKind::CopperWire) > 0.1
+                        {
+                            task.state = WorkerBehavior::BuildingSite(site);
+                        } else {
+                            task.state = WorkerBehavior::Idle;
+                        }
+                    }
+                }
+            } else {
+                task.state = WorkerBehavior::Idle;
+            }
+        }
+        WorkerBehavior::FetchingCopperWireForBuild { source, site } => {
+            if inv.free_space() <= 0.1
+                || !sites_q.get(site).is_ok_and(|(_, _, _, _, s, _, _, _)| {
+                    !s.cancelled && s.copper_wire_delivered < s.copper_wire_required - 0.01
+                })
+            {
+                task.state = WorkerBehavior::Idle;
+            } else if let Some((spos, shalf, is_box)) = ctx.snap.source_pos_and_shape(source) {
+                if !in_source_reach(*pos, spos, shalf, is_box, ctx.stats.body_radius) {
+                    *pos = move_toward(
+                        ctx.nav,
+                        nav_path,
+                        *pos,
+                        spos,
+                        ctx.speed,
+                        ctx.dt,
+                        ctx.cfg,
+                        ctx.stats.body_radius,
+                    );
+                    moved.moved = true;
+                } else {
+                    let site_need = sites_q
+                        .get(site)
+                        .map(|(_, _, _, _, s, _, _, _)| {
+                            (s.copper_wire_required
+                                - s.copper_wire_delivered
+                                - inv.amount(ResourceKind::CopperWire))
+                            .max(0.0)
+                        })
+                        .unwrap_or(0.0);
+                    let want = inv.free_space().min(site_need).min(ctx.xfer_budget);
+                    let taken = take_from_source_or_pile(
+                        source,
+                        ResourceKind::CopperWire,
                         want,
                         bldgs_q,
                         hubs_q,
                         piles_q,
                     );
-                    inv.add_unfiltered(ResourceKind::Metal, taken);
-                    if inv.free_space() <= 0.1 || taken <= 0.001 {
-                        if inv.amount(ResourceKind::Metal) > 0.1 {
+                    inv.add_unfiltered(ResourceKind::CopperWire, taken);
+                    if inv.free_space() <= 0.1 || (site_need - taken) <= 0.01 || taken <= 0.001 {
+                        if inv.amount(ResourceKind::CopperWire) > 0.1 {
                             task.state = WorkerBehavior::BuildingSite(site);
                         } else {
                             task.state = WorkerBehavior::Idle;
@@ -312,23 +419,40 @@ pub fn execute_worker_behavior(
                     );
                     moved.moved = true;
                 } else {
-                    let need = (site.metal_required - site.metal_delivered).max(0.0);
-                    if need > 0.01 {
-                        let carry_before = inv.amount(ResourceKind::Metal);
-                        let step = need.min(ctx.xfer_budget);
-                        let give = inv.take(ResourceKind::Metal, step);
-                        site.metal_delivered += give;
-                        let remaining_need = (site.metal_required - site.metal_delivered).max(0.0);
-                        let other_incoming = ctx
+                    let need_m = (site.metal_required - site.metal_delivered).max(0.0);
+                    let need_w = (site.copper_wire_required - site.copper_wire_delivered).max(0.0);
+                    if need_m > 0.01 || need_w > 0.01 {
+                        let carry_m_before = inv.amount(ResourceKind::Metal);
+                        let carry_w_before = inv.amount(ResourceKind::CopperWire);
+                        if need_m > 0.01 && carry_m_before > 0.001 {
+                            let give = inv.take(ResourceKind::Metal, need_m.min(ctx.xfer_budget));
+                            site.metal_delivered += give;
+                        }
+                        if need_w > 0.01 && carry_w_before > 0.001 {
+                            let give =
+                                inv.take(ResourceKind::CopperWire, need_w.min(ctx.xfer_budget));
+                            site.copper_wire_delivered += give;
+                        }
+                        let rem_m = (site.metal_required - site.metal_delivered).max(0.0);
+                        let rem_w =
+                            (site.copper_wire_required - site.copper_wire_delivered).max(0.0);
+                        let (other_m_in, other_w_in) = ctx
                             .snap
                             .sites
                             .iter()
                             .find(|s| s.entity == site_e)
-                            .map(|s| (s.metal_incoming - carry_before).max(0.0))
-                            .unwrap_or(0.0);
-                        if remaining_need > other_incoming + 0.01
-                            && inv.amount(ResourceKind::Metal) <= 0.01
-                        {
+                            .map(|s| {
+                                (
+                                    (s.metal_incoming - carry_m_before).max(0.0),
+                                    (s.copper_wire_incoming - carry_w_before).max(0.0),
+                                )
+                            })
+                            .unwrap_or((0.0, 0.0));
+                        let need_more_m =
+                            rem_m > other_m_in + 0.01 && inv.amount(ResourceKind::Metal) <= 0.01;
+                        let need_more_w = rem_w > other_w_in + 0.01
+                            && inv.amount(ResourceKind::CopperWire) <= 0.01;
+                        if need_more_m || need_more_w {
                             task.state = WorkerBehavior::Idle;
                         }
                     } else {
@@ -374,17 +498,22 @@ pub fn execute_worker_behavior(
                     );
                     moved.moved = true;
                 } else {
-                    let total_refund = bldg.kind.stats(ctx.cfg).metal_cost
-                        * ctx.cfg.health.demolition_refund_fraction;
+                    let bstats = bldg.kind.stats(ctx.cfg);
+                    let total_metal_refund =
+                        bstats.metal_cost * ctx.cfg.health.demolition_refund_fraction;
+                    let total_wire_refund =
+                        bstats.copper_wire_cost * ctx.cfg.health.demolition_refund_fraction;
+                    let total_refund = total_metal_refund + total_wire_refund;
+                    let total_extracted = demo.refund_extracted + demo.copper_wire_refund_extracted;
                     if demo.progress >= demo.duration - 0.0001
-                        && demo.refund_extracted >= total_refund - 0.01
+                        && total_extracted >= total_refund - 0.01
                     {
                         task.state = WorkerBehavior::Idle;
                         return;
                     }
-                    let rem_refund = (total_refund - demo.refund_extracted).max(0.0);
+                    let rem_refund = (total_refund - total_extracted).max(0.0);
                     if rem_refund > 0.01 && inv.free_space() <= 0.05 {
-                        // Inventory full: deposit salvaged Metal at Warehouse/Hub before continuing.
+                        // Inventory full: deposit salvaged materials at Warehouse/Hub before continuing.
                         task.state = WorkerBehavior::Idle;
                         return;
                     }
@@ -403,26 +532,32 @@ pub fn execute_worker_behavior(
                         eff_dt.min(rem_time)
                     };
                     demo.progress = (demo.progress + step_dt).min(demo.duration);
-                    let target_extracted = if demo.duration > 0.001 {
-                        total_refund * (demo.progress / demo.duration).clamp(0.0, 1.0)
+                    let frac = if demo.duration > 0.001 {
+                        (demo.progress / demo.duration).clamp(0.0, 1.0)
                     } else {
-                        total_refund
+                        1.0
                     };
-                    let want_extract = (target_extracted - demo.refund_extracted)
+                    let want_m = (total_metal_refund * frac - demo.refund_extracted)
                         .max(0.0)
                         .min(inv.free_space());
-                    if want_extract > 0.0 {
-                        let added = inv.add_unfiltered(ResourceKind::Metal, want_extract);
+                    if want_m > 0.0 {
+                        let added = inv.add_unfiltered(ResourceKind::Metal, want_m);
                         demo.refund_extracted += added;
                     }
+                    let want_w = (total_wire_refund * frac - demo.copper_wire_refund_extracted)
+                        .max(0.0)
+                        .min(inv.free_space());
+                    if want_w > 0.0 {
+                        let added = inv.add_unfiltered(ResourceKind::CopperWire, want_w);
+                        demo.copper_wire_refund_extracted += added;
+                    }
+                    let new_extracted = demo.refund_extracted + demo.copper_wire_refund_extracted;
                     let finished = demo.progress >= demo.duration - 0.0001
-                        && demo.refund_extracted >= total_refund - 0.01;
+                        && new_extracted >= total_refund - 0.01;
                     if finished {
                         effects.push(DeferredEffect::DespawnDemolished { building: bldg_e });
                         task.state = WorkerBehavior::Idle;
-                    } else if (total_refund - demo.refund_extracted) > 0.01
-                        && inv.free_space() <= 0.05
-                    {
+                    } else if (total_refund - new_extracted) > 0.01 && inv.free_space() <= 0.05 {
                         task.state = WorkerBehavior::Idle;
                     }
                 }
@@ -629,6 +764,77 @@ pub fn execute_worker_behavior(
                     }
                     task.state = WorkerBehavior::Idle;
                 }
+            }
+        }
+        WorkerBehavior::SortingScrap { plant, slot } => {
+            if let Ok((_, _, bldg, btf, _, bhealth, _, mut binv, bdemo, _, bpaused, _, _)) =
+                bldgs_q.get_mut(plant)
+            {
+                let max_workers = ctx
+                    .cfg
+                    .buildings
+                    .recycling_plant
+                    .max_workers
+                    .clamp(1, BuildingKind::RECYCLING_MAX_SLOTS);
+                if bldg.kind != BuildingKind::RecyclingPlant
+                    || bhealth.is_destroyed()
+                    || bdemo.is_some()
+                    || slot >= max_workers
+                {
+                    task.state = WorkerBehavior::Idle;
+                    return;
+                }
+                let is_manual = ctx.assigned_recycling == Some(plant);
+                let is_paused = bpaused.is_some_and(|p| p.0);
+                let scrap = binv.amount(ResourceKind::Scrap);
+                let out_tot = binv.amount(ResourceKind::ScrapMetal)
+                    + binv.amount(ResourceKind::BatteryPack)
+                    + binv.amount(ResourceKind::LightAmmo)
+                    + binv.amount(ResourceKind::CopperWire);
+                // Auto-assigned drones step off when the plant is paused, out of Scrap, or output-full
+                // so they seamlessly return to harvesting/hauling/building. Manually assigned drones
+                // stay stationed at their assigned tile unless low-power interrupts them.
+                if !is_manual
+                    && (is_paused
+                        || (scrap < 1.0 && inv.amount(ResourceKind::Scrap) < 1.0)
+                        || out_tot >= 75.0)
+                {
+                    task.state = WorkerBehavior::Idle;
+                    return;
+                }
+                let slot_pos =
+                    BuildingKind::recycling_work_slots(btf.translation.truncate(), ctx.cfg)[slot];
+                if pos.distance(slot_pos) > 4.0 {
+                    *pos = move_toward(
+                        ctx.nav,
+                        nav_path,
+                        *pos,
+                        slot_pos,
+                        ctx.speed,
+                        ctx.dt,
+                        ctx.cfg,
+                        ctx.stats.body_radius,
+                    );
+                    moved.moved = true;
+                } else {
+                    *pos = pos.lerp(slot_pos, (ctx.dt * 12.0).min(1.0));
+                    // Feed any carried Scrap directly into the plant hopper as input space opens up
+                    let carried_scrap = inv.amount(ResourceKind::Scrap);
+                    if carried_scrap > 0.05 {
+                        let space = binv.free_space_for(ResourceKind::Scrap);
+                        let give = carried_scrap.min(space).min(ctx.xfer_budget);
+                        if give > 0.001 {
+                            let taken = inv.take(ResourceKind::Scrap, give);
+                            binv.add_unfiltered(ResourceKind::Scrap, taken);
+                        }
+                    }
+                    if !is_paused && binv.amount(ResourceKind::Scrap) >= 1.0 && out_tot < 75.0 {
+                        let drain = ctx.cfg.buildings.recycling_plant.sort_power_drain;
+                        power.current = (power.current - drain * ctx.dt).max(0.0);
+                    }
+                }
+            } else {
+                task.state = WorkerBehavior::Idle;
             }
         }
         WorkerBehavior::PickupFromDrone {
@@ -887,8 +1093,13 @@ fn exec_transport_pickup(
             hinv.free_space_for(resource)
         }
     } else if let Ok((_, _, _, _, site, _, _, _)) = sites_q.get(dest) {
-        if resource == ResourceKind::Metal && !site.cancelled {
+        if !site.cancelled && resource == ResourceKind::Metal {
             (site.metal_required - site.metal_delivered - inv.amount(ResourceKind::Metal)).max(0.0)
+        } else if !site.cancelled && resource == ResourceKind::CopperWire {
+            (site.copper_wire_required
+                - site.copper_wire_delivered
+                - inv.amount(ResourceKind::CopperWire))
+            .max(0.0)
         } else {
             0.0
         }
@@ -911,6 +1122,10 @@ fn exec_transport_pickup(
         if site.cancelled && resource == ResourceKind::Metal {
             let take = step.min(site.metal_delivered);
             site.metal_delivered = (site.metal_delivered - take).max(0.0);
+            take
+        } else if site.cancelled && resource == ResourceKind::CopperWire {
+            let take = step.min(site.copper_wire_delivered);
+            site.copper_wire_delivered = (site.copper_wire_delivered - take).max(0.0);
             take
         } else {
             0.0
@@ -1057,11 +1272,15 @@ fn exec_transport_deliver(
             }
         }
     } else if let Ok((_, _, stf, _, mut site, dhalf_opt, _, pump_opt)) = sites_q.get_mut(dest) {
-        if resource != ResourceKind::Metal || site.cancelled {
+        if site.cancelled || !matches!(resource, ResourceKind::Metal | ResourceKind::CopperWire) {
             task.state = WorkerBehavior::Idle;
             return;
         }
-        let need = (site.metal_required - site.metal_delivered).max(0.0);
+        let need = if resource == ResourceKind::Metal {
+            (site.metal_required - site.metal_delivered).max(0.0)
+        } else {
+            (site.copper_wire_required - site.copper_wire_delivered).max(0.0)
+        };
         if need <= 0.001 {
             task.state = WorkerBehavior::Idle;
             return;
@@ -1089,12 +1308,15 @@ fn exec_transport_deliver(
             moved.moved = true;
         } else {
             let step = carry.min(need).min(ctx.xfer_budget);
-            let delivered = inv.take(ResourceKind::Metal, step);
-            site.metal_delivered += delivered;
-            if inv.amount(resource) <= 0.001
-                || (site.metal_required - site.metal_delivered) <= 0.001
-                || delivered <= 0.001
-            {
+            let delivered = inv.take(resource, step);
+            let remaining = if resource == ResourceKind::Metal {
+                site.metal_delivered += delivered;
+                (site.metal_required - site.metal_delivered).max(0.0)
+            } else {
+                site.copper_wire_delivered += delivered;
+                (site.copper_wire_required - site.copper_wire_delivered).max(0.0)
+            };
+            if inv.amount(resource) <= 0.001 || remaining <= 0.001 || delivered <= 0.001 {
                 task.state = WorkerBehavior::Idle;
             }
         }
@@ -1787,7 +2009,7 @@ pub fn apply_deferred_effects(
             DeferredEffect::PowerUnit { target, amount } => {
                 if let Ok((_, _, _, _, _, mut p, _, _, _)) = combat_q.get_mut(target) {
                     p.current = (p.current + amount).min(p.max);
-                } else if let Ok((_, _, _, _, _, mut p, _, _, _, _, _, _, _, _, _)) =
+                } else if let Ok((_, _, _, _, _, mut p, _, _, _, _, _, _, _)) =
                     workers_q.get_mut(target)
                 {
                     p.current = (p.current + amount).min(p.max);
@@ -1796,7 +2018,7 @@ pub fn apply_deferred_effects(
             DeferredEffect::RepairUnit { target, amount } => {
                 if let Ok((_, _, _, _, mut h, _, _, _, _)) = combat_q.get_mut(target) {
                     h.current = (h.current + amount).min(h.max);
-                } else if let Ok((_, _, _, _, mut h, _, _, _, _, _, _, _, _, _, _)) =
+                } else if let Ok((_, _, _, _, mut h, _, _, _, _, _, _, _, _)) =
                     workers_q.get_mut(target)
                 {
                     h.current = (h.current + amount).min(h.max);
@@ -1821,9 +2043,7 @@ pub fn apply_deferred_effects(
                 }
             }
             DeferredEffect::GiveWorkerBatteryPack { target } => {
-                if let Ok((_, _, _, _, _, mut p, _, _, _, _, _, _, _, _, _)) =
-                    workers_q.get_mut(target)
-                {
+                if let Ok((_, _, _, _, _, mut p, _, _, _, _, _, _, _)) = workers_q.get_mut(target) {
                     p.current = p.max;
                 }
             }
@@ -1871,7 +2091,7 @@ pub fn apply_deferred_effects(
                         tf.translation.y = pos.y;
                         alive = true;
                     }
-                } else if let Ok((_, _, _, mut tf, h, _, _, _, _, _, _, _, _, _, _)) =
+                } else if let Ok((_, _, _, mut tf, h, _, _, _, _, _, _, _, _)) =
                     workers_q.get_mut(unit)
                     && !h.is_destroyed()
                 {
@@ -1920,7 +2140,7 @@ pub fn apply_deferred_effects(
         if forest.remaining <= 0.05 {
             let fpos = ftf.translation.truncate();
             let pid = forest.patch_id;
-            for (we, _, _, _, _, _, _, _, _, _, _, _, miner_assign, _, _) in workers_q.iter() {
+            for (we, _, _, _, _, _, _, _, _, _, _, (_, miner_assign, _, _), _) in workers_q.iter() {
                 if miner_assign.is_some_and(|a| a.ore_deposit == fe) {
                     let next_in_patch = if pid != 0 {
                         forest_q

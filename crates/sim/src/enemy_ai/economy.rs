@@ -78,6 +78,10 @@ pub fn pick_next_worker_for_hub(eval: &AiWorldEval, cfg: &GameConfig) -> Option<
     if eval.lights < 2 {
         return None;
     }
+    // Don't let Hub worker-printing siphon all Smelter Metal away from the opening LightCombat squad.
+    if eval.lights < 4 && workers >= 8 {
+        return None;
+    }
 
     // Dynamic unbounded Worker scaling driven by active nodes & base size.
     let logistics_bldgs = eval.count_b(BuildingKind::Smelter)
@@ -87,7 +91,9 @@ pub fn pick_next_worker_for_hub(eval: &AiWorldEval, cfg: &GameConfig) -> Option<
         + eval.count_b(BuildingKind::AmmoDepot)
         + eval.count_b(BuildingKind::SupplyCache);
 
-    let desired_workers = (6 + (logistics_bldgs * 3) / 2).max(
+    // Account for drone labor stationed inside unpowered RecyclingPlant sorting bays (2 per plant).
+    let recycling_staff = eval.count_b(BuildingKind::RecyclingPlant) * 2;
+    let desired_workers = (6 + recycling_staff + (logistics_bldgs * 3) / 2).max(
         cfg.enemy_ai.target_constructors
             + cfg.enemy_ai.target_harvesters
             + cfg.enemy_ai.target_transports,
@@ -130,7 +136,12 @@ pub fn pick_next_building(
         && eval.count_b(BuildingKind::PowerPlant) > 0
         && projected_demand > built_plants_cap * 0.94;
 
-    // 1. Opening bootstrap sequence: WaterPump(s) -> PowerPlant -> PowerPole -> RecyclingPlant -> Smelter
+    // 1. Opening bootstrap sequence:
+    //    RecyclingPlant FIRST (unpowered; staffed by Workers to recover Copper Wire from Scrap)
+    //    -> WaterPump -> PowerPlant -> PowerPole (uses recovered Copper Wire) -> Smelter -> Factory
+    if eval.count_b(BuildingKind::RecyclingPlant) == 0 {
+        return Some(BuildingKind::RecyclingPlant);
+    }
     let desired_water_pumps = ((eval.count_b(BuildingKind::PowerPlant).max(1) as f32
         * cfg.buildings.power_plant.water_consumption_rate)
         / cfg.buildings.water_pump.pump_rate.max(0.1))
@@ -146,9 +157,6 @@ pub fn pick_next_building(
     }
     if !eval.uncovered_powered_positions.is_empty() {
         return Some(BuildingKind::PowerPole);
-    }
-    if eval.count_b(BuildingKind::RecyclingPlant) == 0 {
-        return Some(BuildingKind::RecyclingPlant);
     }
     if eval.count_b(BuildingKind::Smelter) == 0 {
         return Some(BuildingKind::Smelter);
@@ -192,7 +200,19 @@ pub fn pick_next_building(
         return Some(BuildingKind::RechargeStation);
     }
 
-    // 2. Dynamic processing & storage scaling (no caps; driven by gatherers & actual saturation)
+    // 2. Dynamic storage & processing scaling (no caps; driven by gatherers & actual saturation).
+    //    Relieve full Warehouses (e.g. Copper Wire filling Components storage) BEFORE scaling
+    //    additional Recycling Plants or Smelters so outputs never back up!
+    let metal_whs = count_warehouse_role(&ai.warehouse_roles, AiWarehouseRole::Metal);
+    let comp_whs = count_warehouse_role(&ai.warehouse_roles, AiWarehouseRole::Components);
+    let has_pending_wh = eval.count_b(BuildingKind::Warehouse) > eval.built_warehouses;
+    if !has_pending_wh
+        && ((metal_whs > 0 && eval.metal_warehouses_full)
+            || (comp_whs > 0 && eval.comp_warehouses_full))
+    {
+        return Some(BuildingKind::Warehouse);
+    }
+
     let recyclers = eval.count_b(BuildingKind::RecyclingPlant);
     let smelters = eval.count_b(BuildingKind::Smelter);
     let desired_recyclers = if eval.revealed_scrap_nodes.is_empty() {
@@ -236,13 +256,7 @@ pub fn pick_next_building(
     }
 
     if eval.count_b(BuildingKind::Warehouse) < 2 && gatherers >= 2 {
-        // Warehouse #2: dedicated Components (BatteryPack + ArmorPlate)
-        return Some(BuildingKind::Warehouse);
-    }
-    let metal_whs = count_warehouse_role(&ai.warehouse_roles, AiWarehouseRole::Metal);
-    let comp_whs = count_warehouse_role(&ai.warehouse_roles, AiWarehouseRole::Components);
-    if (metal_whs > 0 && eval.metal_warehouses_full) || (comp_whs > 0 && eval.comp_warehouses_full)
-    {
+        // Warehouse #2: dedicated Components (BatteryPack + ArmorPlate + CopperWire)
         return Some(BuildingKind::Warehouse);
     }
 
@@ -270,7 +284,10 @@ pub fn pick_next_building(
         {
             return Some(BuildingKind::AmmoDepot);
         }
-        if eval.count_b(BuildingKind::Factory) < 6 {
+        if eval.count_b(BuildingKind::Factory) < 5 {
+            return Some(BuildingKind::Factory);
+        }
+        if eval.lights >= 12 && eval.count_b(BuildingKind::Factory) < 6 {
             return Some(BuildingKind::Factory);
         }
     }
@@ -399,19 +416,10 @@ pub fn pick_build_anchor(
             }
         }
         BuildingKind::RecyclingPlant => {
-            let econ_anchor = if let Some(res_pos) = eval.nearest_resource_pos {
+            if let Some(res_pos) = eval.nearest_resource_pos {
                 res_pos.lerp(hub_pos, 0.45)
             } else {
                 hub_pos + Vec2::new(-90.0, -90.0)
-            };
-            if let Some((near_pole, _)) = eval.power_poles.iter().copied().min_by(|a, b| {
-                econ_anchor
-                    .distance(a.0)
-                    .total_cmp(&econ_anchor.distance(b.0))
-            }) {
-                econ_anchor.lerp(near_pole, 0.55)
-            } else {
-                econ_anchor
             }
         }
         BuildingKind::Warehouse => {

@@ -322,16 +322,20 @@ pub fn assign_and_configure_specialized_buildings(
                 match role {
                     AiWarehouseRole::Metal => {
                         mask.insert(ResourceKind::Metal);
-                        // While Red only has 1 Warehouse, allow BatteryPack & ArmorPlate there too
-                        // so early Recycling Plants don't back up before Warehouse #2 finishes.
+                        // While Red only has 1 Warehouse, allow BatteryPack, ArmorPlate & CopperWire
+                        // there too so early Recycling Plants don't back up before Warehouse #2 finishes.
                         if built_warehouses < 2 {
                             mask.insert(ResourceKind::BatteryPack);
                             mask.insert(ResourceKind::ArmorPlate);
+                            mask.insert(ResourceKind::CopperWire);
                         }
                     }
                     AiWarehouseRole::Components => {
                         mask.insert(ResourceKind::BatteryPack);
                         mask.insert(ResourceKind::ArmorPlate);
+                        mask.insert(ResourceKind::CopperWire);
+                        // Overflow storage for RecyclingPlant's 5% LightAmmo byproduct when AmmoDepots are full
+                        mask.insert(ResourceKind::LightAmmo);
                     }
                 }
                 if inv.allowed_mask != Some(mask) {

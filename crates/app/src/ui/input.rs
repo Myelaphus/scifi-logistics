@@ -33,6 +33,7 @@ pub(crate) fn handle_hotkeys(
             || control.power_pole_anchor_existing.is_some()
             || control.assigning_transport.is_some()
             || control.assigning_miner.is_some()
+            || control.assigning_recycling.is_some()
         {
             control.placing = None;
             control.trench_start = None;
@@ -43,6 +44,7 @@ pub(crate) fn handle_hotkeys(
             control.power_pole_anchor_existing = None;
             control.assigning_transport = None;
             control.assigning_miner = None;
+            control.assigning_recycling = None;
         } else {
             control.open_menu = None;
         }
@@ -102,6 +104,7 @@ pub(crate) fn handle_hotkeys(
             control.power_pole_anchor_existing = None;
             control.assigning_transport = None;
             control.assigning_miner = None;
+            control.assigning_recycling = None;
         }
     }
 }
@@ -117,6 +120,7 @@ type InputDroneQuery<'w, 's> = Query<
         &'static BodyRadius,
         Option<&'static mut WorkerTask>,
         Option<&'static TransportAssignment>,
+        Option<&'static RecyclingAssignment>,
     ),
     (With<Drone>, Without<HubState>),
 >;
@@ -989,11 +993,13 @@ pub(crate) fn handle_world_mouse_input(
         if control.placing.is_some()
             || control.assigning_transport.is_some()
             || control.assigning_miner.is_some()
+            || control.assigning_recycling.is_some()
         {
             control.placing = None;
             control.trench_start = None;
             control.assigning_transport = None;
             control.assigning_miner = None;
+            control.assigning_recycling = None;
             return;
         }
         if let Some(sel) = control.selected
@@ -1037,13 +1043,13 @@ pub(crate) fn handle_world_mouse_input(
             }
             if let Some((line_id, _)) = best_line {
                 // Enforce strict 1-transporter-per-line exclusivity
-                let already_taken = drones_q.iter().any(|(de, f, _, _, _, _, assign)| {
+                let already_taken = drones_q.iter().any(|(de, f, _, _, _, _, assign, _)| {
                     de != transport_e
                         && *f == Faction::Blue
                         && assign.is_some_and(|a| a.line_id == line_id)
                 });
                 if !already_taken {
-                    if let Ok((_, _, _, _, _, Some(mut wt), _)) = drones_q.get_mut(transport_e) {
+                    if let Ok((_, _, _, _, _, Some(mut wt), _, _)) = drones_q.get_mut(transport_e) {
                         commands
                             .entity(transport_e)
                             .try_insert(TransportAssignment { line_id });
@@ -1094,21 +1100,71 @@ pub(crate) fn handle_world_mouse_input(
                 }
             }
             if let Some((target_node, _)) = best_node {
-                if let Ok((_, _, _, _, _, Some(mut wt), _)) = drones_q.get_mut(miner_e) {
+                if let Ok((_, _, _, _, _, Some(mut wt), _, _)) = drones_q.get_mut(miner_e) {
                     commands.entity(miner_e).try_insert(MinerAssignment {
                         ore_deposit: target_node,
                     });
+                    commands.entity(miner_e).try_remove::<RecyclingAssignment>();
                     if matches!(
                         wt.state,
                         WorkerBehavior::Mining(_)
                             | WorkerBehavior::HarvestingScrap(_)
                             | WorkerBehavior::HarvestingWood(_)
+                            | WorkerBehavior::SortingScrap { .. }
                     ) {
                         wt.state = WorkerBehavior::Idle;
                     }
                     control.selected = Some(miner_e);
                 }
                 control.assigning_miner = None;
+            }
+            return;
+        }
+
+        if let Some(drone_e) = control.assigning_recycling {
+            let max_workers = cfg
+                .buildings
+                .recycling_plant
+                .max_workers
+                .clamp(1, BuildingKind::RECYCLING_MAX_SLOTS);
+            let mut best_plant: Option<(Entity, f32)> = None;
+            for (be, f, bldg, btf, _, half_opt, _, _, _) in bldgs_q.iter() {
+                if *f != Faction::Blue || bldg.kind != BuildingKind::RecyclingPlant {
+                    continue;
+                }
+                let bpos = btf.translation.truncate();
+                let bhalf = half_opt
+                    .map(|h| h.0)
+                    .unwrap_or_else(|| bldg.kind.half_extents(&cfg));
+                if (wpos.x - bpos.x).abs() <= bhalf.x + 8.0
+                    && (wpos.y - bpos.y).abs() <= bhalf.y + 8.0
+                {
+                    let d = bpos.distance(wpos);
+                    if best_plant.is_none_or(|b| d < b.1) {
+                        best_plant = Some((be, d));
+                    }
+                }
+            }
+            if let Some((plant_e, _)) = best_plant {
+                let assigned_others = drones_q
+                    .iter()
+                    .filter(|(de, f, _, _, _, _, _, ra)| {
+                        **f == Faction::Blue
+                            && *de != drone_e
+                            && ra.is_some_and(|r| r.plant == plant_e)
+                    })
+                    .count();
+                if assigned_others < max_workers {
+                    if let Ok((_, _, _, _, _, Some(mut wt), _, _)) = drones_q.get_mut(drone_e) {
+                        commands
+                            .entity(drone_e)
+                            .try_insert(RecyclingAssignment { plant: plant_e });
+                        commands.entity(drone_e).try_remove::<MinerAssignment>();
+                        wt.state = WorkerBehavior::Idle;
+                        control.selected = Some(drone_e);
+                    }
+                    control.assigning_recycling = None;
+                }
             }
             return;
         }
@@ -1343,7 +1399,7 @@ pub(crate) fn handle_world_mouse_input(
                 }
             }
         }
-        for (e, f, _, tf, br, _, _) in drones_q.iter() {
+        for (e, f, _, tf, br, _, _, _) in drones_q.iter() {
             if *f == Faction::Blue {
                 let d = tf.translation.truncate().distance(wpos);
                 if d <= br.0 + 10.0 {

@@ -76,6 +76,7 @@ type RenderDroneQuery<'w, 's> = Query<
         Option<&'static ProductionPaused>,
         Option<&'static TransportAssignment>,
         Option<&'static MinerAssignment>,
+        Option<&'static RecyclingAssignment>,
     ),
 >;
 
@@ -88,6 +89,7 @@ type RenderBuildingExtrasQuery<'w, 's> = Query<
         Option<&'static PipeTile>,
         Option<&'static PowerPlantState>,
         Option<&'static PowerPoleNode>,
+        Option<&'static RecyclingPlantState>,
     ),
     With<Building>,
 >;
@@ -525,13 +527,13 @@ fn draw_world_overlays(
             );
         }
         let bar_w = (half.x * 1.6).max(24.0);
-        let metal_frac = (site.metal_delivered / site.metal_required.max(1.0)).clamp(0.0, 1.0);
+        let mat_frac = (site.total_delivered() / site.total_required().max(1.0)).clamp(0.0, 1.0);
         let work_frac = (site.work_done / site.work_required.max(0.1)).clamp(0.0, 1.0);
         draw_mini_bar(
             &mut gizmos,
             pos + Vec2::new(0.0, half.y + 6.0),
             bar_w,
-            metal_frac,
+            mat_frac,
             Color::srgb(0.85, 0.85, 0.92),
         );
         draw_mini_bar(
@@ -810,12 +812,44 @@ fn draw_world_overlays(
             }
             BuildingKind::RecyclingPlant => {
                 let col = Color::srgb(0.32, 0.88, 0.62);
-                gizmos.circle_2d(Isometry2d::from_translation(pos), r * 0.52, col);
+                let (solid_center, solid_half) = BuildingKind::recycling_solid_box(pos, &cfg);
+                let sr = solid_half.x.min(solid_half.y);
+                // Solid impassable 2x2 structure outline + emblem on the left half
                 gizmos.rect_2d(
-                    Isometry2d::new(pos, Rot2::radians(std::f32::consts::FRAC_PI_4)),
-                    Vec2::splat(r * 0.48),
+                    Isometry2d::from_translation(solid_center),
+                    (solid_half * 2.0 - Vec2::splat(4.0)).max(Vec2::splat(8.0)),
+                    col.with_alpha(0.65),
+                );
+                gizmos.circle_2d(Isometry2d::from_translation(solid_center), sr * 0.52, col);
+                gizmos.rect_2d(
+                    Isometry2d::new(solid_center, Rot2::radians(std::f32::consts::FRAC_PI_4)),
+                    Vec2::splat(sr * 0.48),
                     col,
                 );
+                // Passable 4-tile sorting bay on the right half
+                let g = cfg.map.build_grid_size.max(8.0);
+                let slots = BuildingKind::recycling_work_slots(pos, &cfg);
+                let rp_state = extras.and_then(|e| e.5);
+                for (idx, &slot_pos) in slots.iter().enumerate() {
+                    let occupied = rp_state.is_some_and(|st| st.slots[idx].is_some());
+                    let pad_col = if occupied {
+                        Color::srgba(0.35, 1.0, 0.65, 0.92)
+                    } else {
+                        Color::srgba(0.32, 0.88, 0.62, 0.42)
+                    };
+                    gizmos.rect_2d(
+                        Isometry2d::from_translation(slot_pos),
+                        Vec2::splat((g - 6.0).max(8.0)),
+                        pad_col,
+                    );
+                }
+                if control.assigning_recycling.is_some() && *faction == Faction::Blue {
+                    gizmos.rect_2d(
+                        Isometry2d::from_translation(pos),
+                        half * 2.0 + Vec2::splat(4.0),
+                        Color::srgba(0.35, 1.0, 0.65, 0.85),
+                    );
+                }
             }
             BuildingKind::Factory => {
                 gizmos.rect_2d(
@@ -984,7 +1018,7 @@ fn draw_world_overlays(
     // 5b. Continuous Transport Line rail overlays (connecting consecutive tiles per line_id)
     let assigned_blue_lines: HashSet<u64> = drones_q
         .iter()
-        .filter_map(|(_, f, _, _, _, _, _, _, _, _, _, a, _)| {
+        .filter_map(|(_, f, _, _, _, _, _, _, _, _, _, a, _, _)| {
             (*f == Faction::Blue)
                 .then_some(a)
                 .flatten()
@@ -995,7 +1029,7 @@ fn draw_world_overlays(
         drones_q
             .get(sel)
             .ok()
-            .and_then(|(_, _, _, _, _, _, _, _, _, _, _, a, _)| a.map(|x| x.line_id))
+            .and_then(|(_, _, _, _, _, _, _, _, _, _, _, a, _, _)| a.map(|x| x.line_id))
     });
     let max_rail_step = cfg.map.build_grid_size * 1.25;
     for ((faction, line_id), mut pts) in line_tracks {
@@ -1060,6 +1094,7 @@ fn draw_world_overlays(
         prod_paused,
         assign,
         miner_assign,
+        recycling_assign,
     ) in drones_q.iter()
     {
         let pos = tf.translation.truncate();
@@ -1221,6 +1256,18 @@ fn draw_world_overlays(
                     gizmos.line_2d(pos, tpos, link_col);
                     gizmos.circle_2d(Isometry2d::from_translation(tpos), 14.0, link_col);
                 }
+            }
+            if let Some(ra) = recycling_assign
+                && let Ok((_, _, _, btf, ..)) = bldgs_q.get(ra.plant)
+            {
+                let bpos = btf.translation.truncate();
+                let link_col = Color::srgba(0.35, 1.0, 0.65, 0.9);
+                gizmos.line_2d(pos, bpos, link_col);
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(bpos),
+                    BuildingKind::RecyclingPlant.half_extents(&cfg) * 2.0 + Vec2::splat(4.0),
+                    link_col,
+                );
             }
             if let Some(ma) = miner_assign {
                 if let Ok((_, otf, _)) = nodes.ores_q.get(ma.ore_deposit) {
@@ -1443,41 +1490,40 @@ fn draw_world_overlays(
                 )
                 .collect();
             let hub_half = hub_half_extents(&cfg);
-            let box_obstacles: Vec<(Vec2, Vec2)> =
-                bldgs_q
-                    .iter()
-                    .map(|(be, _, b, tf, ..)| {
-                        let bh = nodes
-                            .bldg_extras_q
-                            .get(be)
-                            .ok()
-                            .and_then(|e| e.0)
+            let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
+                .iter()
+                .map(|(be, _, b, tf, ..)| {
+                    let bh = nodes
+                        .bldg_extras_q
+                        .get(be)
+                        .ok()
+                        .and_then(|e| e.0)
+                        .map(|h| h.0)
+                        .unwrap_or_else(|| b.kind.half_extents(&cfg));
+                    (tf.translation.truncate(), bh)
+                })
+                .chain(sites_q.iter().map(|(_, _, tf, _, s, half_opt, ..)| {
+                    (
+                        tf.translation.truncate(),
+                        half_opt
                             .map(|h| h.0)
-                            .unwrap_or_else(|| b.kind.half_extents(&cfg));
-                        (tf.translation.truncate(), bh)
-                    })
-                    .chain(sites_q.iter().map(|(_, _, tf, _, s, half_opt, ..)| {
-                        (
-                            tf.translation.truncate(),
-                            half_opt
-                                .map(|h| h.0)
-                                .unwrap_or_else(|| s.kind.half_extents(&cfg)),
-                        )
-                    }))
-                    .chain(
-                        nodes
-                            .waters_q
-                            .iter()
-                            .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
-                            .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
+                            .unwrap_or_else(|| s.kind.half_extents(&cfg)),
                     )
-                    .chain(drones_q.iter().filter_map(
-                        |(_, _, _, tf, _, _, _, hs, _, _, _, _, _)| {
-                            hs.filter(|h| h.mode == HubMode::Building)
-                                .map(|_| (tf.translation.truncate(), hub_half))
-                        },
-                    ))
-                    .collect();
+                }))
+                .chain(
+                    nodes
+                        .waters_q
+                        .iter()
+                        .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
+                        .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
+                )
+                .chain(drones_q.iter().filter_map(
+                    |(_, _, _, tf, _, _, _, hs, _, _, _, _, _, _)| {
+                        hs.filter(|h| h.mode == HubMode::Building)
+                            .map(|_| (tf.translation.truncate(), hub_half))
+                    },
+                ))
+                .collect();
             let is_blocked = |cell: (i32, i32)| -> bool {
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
                 overlaps_box_footprint(
@@ -1621,34 +1667,33 @@ fn draw_world_overlays(
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
                 )
                 .collect();
-            let box_obstacles: Vec<(Vec2, Vec2)> =
-                bldgs_q
-                    .iter()
-                    .map(|(be, _, b, tf, ..)| {
-                        let bh = nodes
-                            .bldg_extras_q
-                            .get(be)
-                            .ok()
-                            .and_then(|e| e.0)
+            let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
+                .iter()
+                .map(|(be, _, b, tf, ..)| {
+                    let bh = nodes
+                        .bldg_extras_q
+                        .get(be)
+                        .ok()
+                        .and_then(|e| e.0)
+                        .map(|h| h.0)
+                        .unwrap_or_else(|| b.kind.half_extents(&cfg));
+                    (tf.translation.truncate(), bh)
+                })
+                .chain(sites_q.iter().map(|(_, _, tf, _, s, half_opt, ..)| {
+                    (
+                        tf.translation.truncate(),
+                        half_opt
                             .map(|h| h.0)
-                            .unwrap_or_else(|| b.kind.half_extents(&cfg));
-                        (tf.translation.truncate(), bh)
-                    })
-                    .chain(sites_q.iter().map(|(_, _, tf, _, s, half_opt, ..)| {
-                        (
-                            tf.translation.truncate(),
-                            half_opt
-                                .map(|h| h.0)
-                                .unwrap_or_else(|| s.kind.half_extents(&cfg)),
-                        )
-                    }))
-                    .chain(drones_q.iter().filter_map(
-                        |(_, _, _, tf, _, _, _, hs, _, _, _, _, _)| {
-                            hs.filter(|h| h.mode == HubMode::Building)
-                                .map(|_| (tf.translation.truncate(), hub_half))
-                        },
-                    ))
-                    .collect();
+                            .unwrap_or_else(|| s.kind.half_extents(&cfg)),
+                    )
+                }))
+                .chain(drones_q.iter().filter_map(
+                    |(_, _, _, tf, _, _, _, hs, _, _, _, _, _, _)| {
+                        hs.filter(|h| h.mode == HubMode::Building)
+                            .map(|_| (tf.translation.truncate(), hub_half))
+                    },
+                ))
+                .collect();
             let is_land_blocked = |cell: (i32, i32)| -> bool {
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
                 overlaps_box_footprint(
@@ -1739,49 +1784,48 @@ fn draw_world_overlays(
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
                 )
                 .collect();
-            let box_obstacles: Vec<(Vec2, Vec2)> =
-                bldgs_q
-                    .iter()
-                    .filter(|(_, f, b, ..)| !(**f == Faction::Blue && b.kind == BuildingKind::Pipe))
-                    .map(|(be, _, b, tf, ..)| {
-                        let bh = nodes
-                            .bldg_extras_q
-                            .get(be)
-                            .ok()
-                            .and_then(|e| e.0)
-                            .map(|h| h.0)
-                            .unwrap_or_else(|| b.kind.half_extents(&cfg));
-                        (tf.translation.truncate(), bh)
-                    })
-                    .chain(
-                        sites_q
-                            .iter()
-                            .filter(|(_, f, _, _, s, ..)| {
-                                !(**f == Faction::Blue && s.kind == BuildingKind::Pipe)
-                            })
-                            .map(|(_, _, tf, _, s, half_opt, ..)| {
-                                (
-                                    tf.translation.truncate(),
-                                    half_opt
-                                        .map(|h| h.0)
-                                        .unwrap_or_else(|| s.kind.half_extents(&cfg)),
-                                )
-                            }),
-                    )
-                    .chain(
-                        nodes
-                            .waters_q
-                            .iter()
-                            .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
-                            .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
-                    )
-                    .chain(drones_q.iter().filter_map(
-                        |(_, _, _, tf, _, _, _, hs, _, _, _, _, _)| {
-                            hs.filter(|h| h.mode == HubMode::Building)
-                                .map(|_| (tf.translation.truncate(), hub_half))
-                        },
-                    ))
-                    .collect();
+            let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
+                .iter()
+                .filter(|(_, f, b, ..)| !(**f == Faction::Blue && b.kind == BuildingKind::Pipe))
+                .map(|(be, _, b, tf, ..)| {
+                    let bh = nodes
+                        .bldg_extras_q
+                        .get(be)
+                        .ok()
+                        .and_then(|e| e.0)
+                        .map(|h| h.0)
+                        .unwrap_or_else(|| b.kind.half_extents(&cfg));
+                    (tf.translation.truncate(), bh)
+                })
+                .chain(
+                    sites_q
+                        .iter()
+                        .filter(|(_, f, _, _, s, ..)| {
+                            !(**f == Faction::Blue && s.kind == BuildingKind::Pipe)
+                        })
+                        .map(|(_, _, tf, _, s, half_opt, ..)| {
+                            (
+                                tf.translation.truncate(),
+                                half_opt
+                                    .map(|h| h.0)
+                                    .unwrap_or_else(|| s.kind.half_extents(&cfg)),
+                            )
+                        }),
+                )
+                .chain(
+                    nodes
+                        .waters_q
+                        .iter()
+                        .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
+                        .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
+                )
+                .chain(drones_q.iter().filter_map(
+                    |(_, _, _, tf, _, _, _, hs, _, _, _, _, _, _)| {
+                        hs.filter(|h| h.mode == HubMode::Building)
+                            .map(|_| (tf.translation.truncate(), hub_half))
+                    },
+                ))
+                .collect();
             let is_blocked = |cell: (i32, i32)| -> bool {
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
                 overlaps_box_footprint(
@@ -1862,41 +1906,40 @@ fn draw_world_overlays(
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
                 )
                 .collect();
-            let box_obstacles: Vec<(Vec2, Vec2)> =
-                bldgs_q
-                    .iter()
-                    .map(|(be, _, b, tf, ..)| {
-                        let bh = nodes
-                            .bldg_extras_q
-                            .get(be)
-                            .ok()
-                            .and_then(|e| e.0)
+            let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
+                .iter()
+                .map(|(be, _, b, tf, ..)| {
+                    let bh = nodes
+                        .bldg_extras_q
+                        .get(be)
+                        .ok()
+                        .and_then(|e| e.0)
+                        .map(|h| h.0)
+                        .unwrap_or_else(|| b.kind.half_extents(&cfg));
+                    (tf.translation.truncate(), bh)
+                })
+                .chain(sites_q.iter().map(|(_, _, tf, _, s, half_opt, ..)| {
+                    (
+                        tf.translation.truncate(),
+                        half_opt
                             .map(|h| h.0)
-                            .unwrap_or_else(|| b.kind.half_extents(&cfg));
-                        (tf.translation.truncate(), bh)
-                    })
-                    .chain(sites_q.iter().map(|(_, _, tf, _, s, half_opt, ..)| {
-                        (
-                            tf.translation.truncate(),
-                            half_opt
-                                .map(|h| h.0)
-                                .unwrap_or_else(|| s.kind.half_extents(&cfg)),
-                        )
-                    }))
-                    .chain(
-                        nodes
-                            .waters_q
-                            .iter()
-                            .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
-                            .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
+                            .unwrap_or_else(|| s.kind.half_extents(&cfg)),
                     )
-                    .chain(drones_q.iter().filter_map(
-                        |(_, _, _, tf, _, _, _, hs, _, _, _, _, _)| {
-                            hs.filter(|h| h.mode == HubMode::Building)
-                                .map(|_| (tf.translation.truncate(), hub_half))
-                        },
-                    ))
-                    .collect();
+                }))
+                .chain(
+                    nodes
+                        .waters_q
+                        .iter()
+                        .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
+                        .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
+                )
+                .chain(drones_q.iter().filter_map(
+                    |(_, _, _, tf, _, _, _, hs, _, _, _, _, _, _)| {
+                        hs.filter(|h| h.mode == HubMode::Building)
+                            .map(|_| (tf.translation.truncate(), hub_half))
+                    },
+                ))
+                .collect();
             let mut existing_poles: HashSet<(i32, i32)> = HashSet::new();
             let mut plant_positions: Vec<Vec2> = Vec::new();
             for (be, f, b, tf, ..) in bldgs_q.iter() {
@@ -2026,40 +2069,39 @@ fn draw_world_overlays(
                         .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
                 );
             let hub_half = hub_half_extents(&cfg);
-            let box_obstacles =
-                bldgs_q
-                    .iter()
-                    .map(|(be, _, b, tf, ..)| {
-                        let bh = nodes
-                            .bldg_extras_q
-                            .get(be)
-                            .ok()
-                            .and_then(|e| e.0)
+            let box_obstacles = bldgs_q
+                .iter()
+                .map(|(be, _, b, tf, ..)| {
+                    let bh = nodes
+                        .bldg_extras_q
+                        .get(be)
+                        .ok()
+                        .and_then(|e| e.0)
+                        .map(|h| h.0)
+                        .unwrap_or_else(|| b.kind.half_extents(&cfg));
+                    (tf.translation.truncate(), bh)
+                })
+                .chain(sites_q.iter().map(|(_, _, tf, _, s, half_opt, ..)| {
+                    (
+                        tf.translation.truncate(),
+                        half_opt
                             .map(|h| h.0)
-                            .unwrap_or_else(|| b.kind.half_extents(&cfg));
-                        (tf.translation.truncate(), bh)
-                    })
-                    .chain(sites_q.iter().map(|(_, _, tf, _, s, half_opt, ..)| {
-                        (
-                            tf.translation.truncate(),
-                            half_opt
-                                .map(|h| h.0)
-                                .unwrap_or_else(|| s.kind.half_extents(&cfg)),
-                        )
-                    }))
-                    .chain(
-                        nodes
-                            .waters_q
-                            .iter()
-                            .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
-                            .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
+                            .unwrap_or_else(|| s.kind.half_extents(&cfg)),
                     )
-                    .chain(drones_q.iter().filter_map(
-                        |(_, _, _, tf, _, _, _, hs, _, _, _, _, _)| {
-                            hs.filter(|h| h.mode == HubMode::Building)
-                                .map(|_| (tf.translation.truncate(), hub_half))
-                        },
-                    ));
+                }))
+                .chain(
+                    nodes
+                        .waters_q
+                        .iter()
+                        .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
+                        .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
+                )
+                .chain(drones_q.iter().filter_map(
+                    |(_, _, _, tf, _, _, _, hs, _, _, _, _, _, _)| {
+                        hs.filter(|h| h.mode == HubMode::Building)
+                            .map(|_| (tf.translation.truncate(), hub_half))
+                    },
+                ));
             let blocked = overlaps_box_footprint(bpos, half, circle_obstacles, box_obstacles);
             let ghost_col = if blocked {
                 Color::srgba(1.0, 0.25, 0.22, 0.95)
@@ -2085,6 +2127,21 @@ fn draw_world_overlays(
                 (half * 2.0 - Vec2::splat(4.0)).max(Vec2::splat(6.0)),
                 ghost_col,
             );
+            if kind == BuildingKind::RecyclingPlant {
+                let (solid_c, solid_h) = BuildingKind::recycling_solid_box(bpos, &cfg);
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(solid_c),
+                    (solid_h * 2.0 - Vec2::splat(6.0)).max(Vec2::splat(8.0)),
+                    ghost_col,
+                );
+                for slot_pos in BuildingKind::recycling_work_slots(bpos, &cfg) {
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(slot_pos),
+                        6.0,
+                        ghost_col.with_alpha(0.75),
+                    );
+                }
+            }
             if blocked {
                 let sx = half.x * 0.7;
                 let sy = half.y * 0.7;
@@ -2132,6 +2189,14 @@ fn draw_world_overlays(
             Isometry2d::from_translation(cpos),
             22.0,
             Color::srgba(0.95, 0.78, 0.25, 0.9),
+        );
+    } else if control.assigning_recycling.is_some()
+        && let Some(cpos) = control.cursor_world
+    {
+        gizmos.circle_2d(
+            Isometry2d::from_translation(cpos),
+            22.0,
+            Color::srgba(0.35, 1.0, 0.65, 0.9),
         );
     }
 }

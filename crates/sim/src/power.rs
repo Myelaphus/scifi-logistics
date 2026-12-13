@@ -607,16 +607,24 @@ type DrainDroneQuery<'w, 's> = Query<
         Option<&'static HubState>,
         Option<&'static WorkerTask>,
         Option<&'static CarriedBy>,
+        Has<UnlimitedSupplies>,
     ),
 >;
 
 fn drain_drone_power(time: Res<Time>, cfg: Res<GameConfig>, mut drones_q: DrainDroneQuery) {
     let dt = time.delta_secs();
 
-    for (drone, mut power, mut moved_flag, hub_state, worker_task, carried) in drones_q.iter_mut() {
+    for (drone, mut power, mut moved_flag, hub_state, worker_task, carried, unlimited) in
+        drones_q.iter_mut()
+    {
         let was_moving = moved_flag.moved;
         moved_flag.last_moved = was_moving;
         moved_flag.moved = false;
+
+        if unlimited {
+            power.current = power.max;
+            continue;
+        }
 
         if carried.is_some() {
             continue;

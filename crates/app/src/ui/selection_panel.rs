@@ -189,6 +189,7 @@ type PanelDroneQuery<'w, 's> = Query<
         Option<&'static WorkerTask>,
         Option<&'static TransportAssignment>,
         Option<&'static MinerAssignment>,
+        Option<&'static RecyclingAssignment>,
         Option<&'static WorkerFocus>,
     ),
     Without<HubState>,
@@ -203,6 +204,7 @@ type PanelBuildingInfraQuery<'w, 's> = Query<
         Option<&'static PipeTile>,
         Option<&'static PowerPlantState>,
         Option<&'static PowerPoleNode>,
+        Option<&'static RecyclingPlantState>,
     ),
     With<Building>,
 >;
@@ -311,7 +313,7 @@ pub(crate) fn sync_selection_panel(
             {
                 let mut s = 1000 + b.kind as u64;
                 if let Some(lt) = line_tile {
-                    let has_drone = drone_q.iter().any(|(df, _, _, _, _, _, _, a, _, _)| {
+                    let has_drone = drone_q.iter().any(|(df, _, _, _, _, _, _, a, _, _, _)| {
                         *df == Faction::Blue && a.is_some_and(|asgn| asgn.line_id == lt.line_id)
                     });
                     s = s.wrapping_mul(31) ^ (lt.line_id << 1) ^ (has_drone as u64);
@@ -351,7 +353,19 @@ pub(crate) fn sync_selection_panel(
                 s
             } else if let Ok((_, _, _, s, line_tile)) = site_q.get(e) {
                 (2000 + line_tile.map(|t| t.line_id).unwrap_or(0)) ^ ((s.cancelled as u64) << 32)
-            } else if let Ok((_, d, _, _, inv, c, _, assign, miner_assign, wfocus)) = drone_q.get(e)
+            } else if let Ok((
+                _,
+                d,
+                _,
+                _,
+                inv,
+                c,
+                _,
+                assign,
+                miner_assign,
+                recycling_assign,
+                wfocus,
+            )) = drone_q.get(e)
             {
                 let mut s = 3000 + d.kind as u64;
                 if d.kind == DroneKind::Transport {
@@ -383,11 +397,17 @@ pub(crate) fn sync_selection_panel(
                 if let Some(ma) = miner_assign {
                     s = s.wrapping_mul(31) ^ ma.ore_deposit.to_bits();
                 }
+                if let Some(ra) = recycling_assign {
+                    s = s.wrapping_mul(31) ^ ra.plant.to_bits() ^ 0x5A5A;
+                }
                 if control.assigning_transport == Some(e) {
                     s ^= 0xCAFE;
                 }
                 if control.assigning_miner == Some(e) {
                     s ^= 0xF00D;
+                }
+                if control.assigning_recycling == Some(e) {
+                    s ^= 0xBEE5;
                 }
                 s
             } else if nodes.ores_q.get(e).is_ok() {
@@ -655,6 +675,14 @@ pub(crate) fn sync_selection_panel(
                             1.0
                         } else {
                             0.0
+                        }) + (if cfg.buildings.recycling_plant.light_ammo_chance > 0.0 {
+                            1.0
+                        } else {
+                            0.0
+                        }) + (if cfg.buildings.recycling_plant.copper_wire_chance > 0.0 {
+                            1.0
+                        } else {
+                            0.0
                         })),
                 ),
                 BuildingKind::Factory => match fac.and_then(|f| f.active) {
@@ -708,7 +736,21 @@ pub(crate) fn sync_selection_panel(
                 append_whitelist_status(&mut lines, inv, "All ammo accepted", "accepting nothing");
             }
         }
-        if let Ok((_, pump_opt, pipe_opt, plant_opt, pole_opt)) = nodes.bldg_infra_q.get(entity) {
+        if let Ok((_, pump_opt, pipe_opt, plant_opt, pole_opt, rp_opt)) =
+            nodes.bldg_infra_q.get(entity)
+        {
+            if let Some(rp) = rp_opt {
+                let max_w = cfg
+                    .buildings
+                    .recycling_plant
+                    .max_workers
+                    .clamp(1, BuildingKind::RECYCLING_MAX_SLOTS);
+                let assigned = rp.assigned_count();
+                lines.push_str(&format!(
+                    "\nStaffing: {}/{} sorting ({} assigned) | Speed: {:.2}x\nUnpowered (assign Worker or Harvester drones)",
+                    rp.active_workers, max_w, assigned, rp.active_sort_mult
+                ));
+            }
             if let Some(ps) = plant_opt {
                 let water_lbl = if ps.water_connected {
                     format!("Connected ({:.1}/s)", ps.water_flow)
@@ -838,7 +880,7 @@ pub(crate) fn sync_selection_panel(
             ));
         }
         let assigned_line_drone = line_tile.is_some_and(|lt| {
-            drone_q.iter().any(|(df, _, _, _, _, _, _, a, _, _)| {
+            drone_q.iter().any(|(df, _, _, _, _, _, _, a, _, _, _)| {
                 *df == Faction::Blue && a.is_some_and(|asgn| asgn.line_id == lt.line_id)
             })
         });
@@ -1092,9 +1134,26 @@ pub(crate) fn sync_selection_panel(
             format!("Queued: {}", site.kind.label())
         };
         body.0 = if site.cancelled {
+            if site.copper_wire_delivered > 0.05 {
+                format!(
+                    "Evacuating delivered Metal: {:.1}, Copper Wire: {:.1}\nConstructors will return materials to storage before removal.",
+                    site.metal_delivered, site.copper_wire_delivered
+                )
+            } else {
+                format!(
+                    "Evacuating delivered Metal: {:.1} remaining\nConstructors will return materials to storage before removal.",
+                    site.metal_delivered
+                )
+            }
+        } else if site.copper_wire_required > 0.0 {
             format!(
-                "Evacuating delivered Metal: {:.1} remaining\nConstructors will return materials to storage before removal.",
-                site.metal_delivered
+                "Queue #: {}\nMetal: {:.0}/{:.0} | Copper Wire: {:.0}/{:.0}\nBuild: {:.0}%",
+                site.queue_order + 1,
+                site.metal_delivered,
+                site.metal_required,
+                site.copper_wire_delivered,
+                site.copper_wire_required,
+                (site.work_done / site.work_required.max(0.1) * 100.0).min(100.0),
             )
         } else {
             format!(
@@ -1265,8 +1324,19 @@ pub(crate) fn sync_selection_panel(
     }
 
     // Other Drone (Worker, Transport, Support, Combat)
-    if let Ok((_, drone, health, power, inv, combat, worker, assign, miner_assign, wfocus)) =
-        drone_q.get(entity)
+    if let Ok((
+        _,
+        drone,
+        health,
+        power,
+        inv,
+        combat,
+        worker,
+        assign,
+        miner_assign,
+        recycling_assign,
+        wfocus,
+    )) = drone_q.get(entity)
     {
         header.0 = drone.kind.label().to_string();
         let mut lines = format!(
@@ -1359,8 +1429,13 @@ pub(crate) fn sync_selection_panel(
             }
             append_whitelist_status(&mut lines, inv, "All resources", "carrying nothing");
         }
+        if drone.kind == DroneKind::Worker && recycling_assign.is_some() {
+            lines.push_str("\nAssigned: Recycling Plant (Sorting Scrap)");
+        }
         if drone.kind == DroneKind::Miner || drone.kind == DroneKind::Harvester {
-            if let Some(ma) = miner_assign {
+            if recycling_assign.is_some() {
+                lines.push_str("\nAssigned: Recycling Plant (Sorting Scrap)");
+            } else if let Some(ma) = miner_assign {
                 if let Ok((_, ore)) = nodes.ores_q.get(ma.ore_deposit) {
                     lines.push_str(&format!(
                         "\nAssigned: Ore Deposit ({:.0} rem)",
@@ -1451,6 +1526,23 @@ pub(crate) fn sync_selection_panel(
                             a,
                             "Clear Assignment",
                             UiAction::ClearMinerAssignment,
+                            false,
+                        );
+                    }
+                }
+                if drone.kind == DroneKind::Worker || drone.kind == DroneKind::Harvester {
+                    let picking_rec = control.assigning_recycling == Some(entity);
+                    let rec_lbl = if picking_rec {
+                        "Click Recycling Plant..."
+                    } else {
+                        "Assign Recycling"
+                    };
+                    spawn_styled_button(a, rec_lbl, UiAction::StartAssignRecycling, picking_rec);
+                    if recycling_assign.is_some() {
+                        spawn_styled_button(
+                            a,
+                            "Clear Recycling",
+                            UiAction::ClearRecyclingAssignment,
                             false,
                         );
                     }
