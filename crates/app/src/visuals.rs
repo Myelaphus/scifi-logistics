@@ -56,8 +56,14 @@ pub struct VisualAssets {
     pub red_accent_mat: Handle<ColorMaterial>,
     pub red_dark_mat: Handle<ColorMaterial>,
     pub ore_mat: Handle<ColorMaterial>,
+    pub ore_mid_mat: Handle<ColorMaterial>,
+    pub ore_low_mat: Handle<ColorMaterial>,
     pub scrap_mat: Handle<ColorMaterial>,
+    pub scrap_mid_mat: Handle<ColorMaterial>,
+    pub scrap_low_mat: Handle<ColorMaterial>,
     pub forest_mat: Handle<ColorMaterial>,
+    pub forest_mid_mat: Handle<ColorMaterial>,
+    pub forest_low_mat: Handle<ColorMaterial>,
     pub water_shallow_mat: Handle<ColorMaterial>,
     pub water_mid_mat: Handle<ColorMaterial>,
     pub water_deep_mat: Handle<ColorMaterial>,
@@ -137,6 +143,7 @@ impl Plugin for VisualsPlugin {
                     toggle_fog_hotkey,
                     sync_fog_overlay_image,
                     sync_water_tile_materials,
+                    sync_resource_tile_materials,
                     sync_power_wire_visuals,
                     apply_fog_visibility,
                 )
@@ -167,9 +174,15 @@ fn init_visual_assets(
         red_mat: materials.add(Faction::Red.base_color()),
         red_accent_mat: materials.add(Faction::Red.accent_color()),
         red_dark_mat: materials.add(Faction::Red.dark_color()),
-        ore_mat: materials.add(Color::srgb(0.45, 0.36, 0.20)),
-        scrap_mat: materials.add(Color::srgb(0.38, 0.32, 0.30)),
-        forest_mat: materials.add(Color::srgb(0.14, 0.32, 0.14)),
+        ore_mat: materials.add(Color::srgb(0.46, 0.35, 0.16)),
+        ore_mid_mat: materials.add(Color::srgb(0.37, 0.29, 0.16)),
+        ore_low_mat: materials.add(Color::srgb(0.28, 0.23, 0.15)),
+        scrap_mat: materials.add(Color::srgb(0.36, 0.26, 0.22)),
+        scrap_mid_mat: materials.add(Color::srgb(0.30, 0.23, 0.20)),
+        scrap_low_mat: materials.add(Color::srgb(0.24, 0.20, 0.18)),
+        forest_mat: materials.add(Color::srgb(0.12, 0.30, 0.13)),
+        forest_mid_mat: materials.add(Color::srgb(0.15, 0.27, 0.14)),
+        forest_low_mat: materials.add(Color::srgb(0.18, 0.24, 0.15)),
         water_shallow_mat: materials.add(Color::srgb(0.22, 0.54, 0.78)),
         water_mid_mat: materials.add(Color::srgb(0.13, 0.38, 0.68)),
         water_deep_mat: materials.add(Color::srgb(0.08, 0.25, 0.52)),
@@ -314,14 +327,44 @@ fn on_construction_site_added(
     }
 }
 
+fn resource_density_material(
+    frac: f32,
+    high: &Handle<ColorMaterial>,
+    mid: &Handle<ColorMaterial>,
+    low: &Handle<ColorMaterial>,
+) -> Handle<ColorMaterial> {
+    if frac >= 0.65 {
+        high.clone()
+    } else if frac >= 0.30 {
+        mid.clone()
+    } else {
+        low.clone()
+    }
+}
+
 fn on_ore_deposit_added(
     trigger: On<Add<OreDeposit>>,
     mut commands: Commands,
+    cfg: Res<GameConfig>,
     assets: Res<VisualAssets>,
+    mut q: Query<(&OreDeposit, &mut Transform)>,
 ) {
+    let half = cfg.map.build_grid_size * 0.5;
+    let mat = if let Ok((ore, mut tf)) = q.get_mut(trigger.entity) {
+        tf.scale = Vec3::splat(half);
+        let frac = (ore.remaining / ore.max_ore.max(1.0)).clamp(0.0, 1.0);
+        resource_density_material(
+            frac,
+            &assets.ore_mat,
+            &assets.ore_mid_mat,
+            &assets.ore_low_mat,
+        )
+    } else {
+        assets.ore_mat.clone()
+    };
     commands.entity(trigger.entity).try_insert((
-        Mesh2d(assets.hex.clone()),
-        MeshMaterial2d(assets.ore_mat.clone()),
+        Mesh2d(assets.rect.clone()),
+        MeshMaterial2d(mat),
         Visibility::Visible,
     ));
 }
@@ -329,11 +372,26 @@ fn on_ore_deposit_added(
 fn on_scrap_heap_added(
     trigger: On<Add<ScrapHeap>>,
     mut commands: Commands,
+    cfg: Res<GameConfig>,
     assets: Res<VisualAssets>,
+    mut q: Query<(&ScrapHeap, &mut Transform)>,
 ) {
+    let half = cfg.map.build_grid_size * 0.5;
+    let mat = if let Ok((scrap, mut tf)) = q.get_mut(trigger.entity) {
+        tf.scale = Vec3::splat(half);
+        let frac = (scrap.remaining / scrap.max_scrap.max(1.0)).clamp(0.0, 1.0);
+        resource_density_material(
+            frac,
+            &assets.scrap_mat,
+            &assets.scrap_mid_mat,
+            &assets.scrap_low_mat,
+        )
+    } else {
+        assets.scrap_mat.clone()
+    };
     commands.entity(trigger.entity).try_insert((
-        Mesh2d(assets.diamond.clone()),
-        MeshMaterial2d(assets.scrap_mat.clone()),
+        Mesh2d(assets.rect.clone()),
+        MeshMaterial2d(mat),
         Visibility::Visible,
     ));
 }
@@ -341,13 +399,100 @@ fn on_scrap_heap_added(
 fn on_forest_tile_added(
     trigger: On<Add<ForestTile>>,
     mut commands: Commands,
+    cfg: Res<GameConfig>,
     assets: Res<VisualAssets>,
+    mut q: Query<(&ForestTile, &mut Transform)>,
 ) {
+    let half = cfg.map.build_grid_size * 0.5;
+    let mat = if let Ok((forest, mut tf)) = q.get_mut(trigger.entity) {
+        tf.scale = Vec3::splat(half);
+        let frac = (forest.remaining / forest.max_wood.max(1.0)).clamp(0.0, 1.0);
+        resource_density_material(
+            frac,
+            &assets.forest_mat,
+            &assets.forest_mid_mat,
+            &assets.forest_low_mat,
+        )
+    } else {
+        assets.forest_mat.clone()
+    };
     commands.entity(trigger.entity).try_insert((
-        Mesh2d(assets.circle.clone()),
-        MeshMaterial2d(assets.forest_mat.clone()),
+        Mesh2d(assets.rect.clone()),
+        MeshMaterial2d(mat),
         Visibility::Visible,
     ));
+}
+
+type OreMatSyncQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static OreDeposit,
+        &'static mut MeshMaterial2d<ColorMaterial>,
+    ),
+    (Changed<OreDeposit>, Without<ScrapHeap>, Without<ForestTile>),
+>;
+type ScrapMatSyncQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static ScrapHeap,
+        &'static mut MeshMaterial2d<ColorMaterial>,
+    ),
+    (Changed<ScrapHeap>, Without<OreDeposit>, Without<ForestTile>),
+>;
+type ForestMatSyncQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static ForestTile,
+        &'static mut MeshMaterial2d<ColorMaterial>,
+    ),
+    (Changed<ForestTile>, Without<OreDeposit>, Without<ScrapHeap>),
+>;
+
+fn sync_resource_tile_materials(
+    assets: Res<VisualAssets>,
+    mut ores_q: OreMatSyncQuery,
+    mut scraps_q: ScrapMatSyncQuery,
+    mut forests_q: ForestMatSyncQuery,
+) {
+    for (ore, mut mat) in ores_q.iter_mut() {
+        let frac = (ore.remaining / ore.max_ore.max(1.0)).clamp(0.0, 1.0);
+        let desired = resource_density_material(
+            frac,
+            &assets.ore_mat,
+            &assets.ore_mid_mat,
+            &assets.ore_low_mat,
+        );
+        if mat.0 != desired {
+            mat.0 = desired;
+        }
+    }
+    for (scrap, mut mat) in scraps_q.iter_mut() {
+        let frac = (scrap.remaining / scrap.max_scrap.max(1.0)).clamp(0.0, 1.0);
+        let desired = resource_density_material(
+            frac,
+            &assets.scrap_mat,
+            &assets.scrap_mid_mat,
+            &assets.scrap_low_mat,
+        );
+        if mat.0 != desired {
+            mat.0 = desired;
+        }
+    }
+    for (forest, mut mat) in forests_q.iter_mut() {
+        let frac = (forest.remaining / forest.max_wood.max(1.0)).clamp(0.0, 1.0);
+        let desired = resource_density_material(
+            frac,
+            &assets.forest_mat,
+            &assets.forest_mid_mat,
+            &assets.forest_low_mat,
+        );
+        if mat.0 != desired {
+            mat.0 = desired;
+        }
+    }
 }
 
 fn water_material_for_depth(assets: &VisualAssets, depth_fraction: f32) -> Handle<ColorMaterial> {

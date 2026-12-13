@@ -143,89 +143,253 @@ fn draw_world_overlays(
         }
     }
 
-    // 3. Ore deposit remaining ratio indicator + selection ring
-    for (entity, tf, ore) in nodes.ores_q.iter() {
-        let pos = tf.translation.truncate();
-        if !fog.is_revealed(Faction::Blue, pos) {
-            continue;
+    // 3. Contiguous Ore deposit patches (unified outer border + flowing golden mineral veins)
+    {
+        let g = cfg.map.build_grid_size.max(8.0);
+        let half = g * 0.5;
+        let mut active_ore_cells: HashSet<(i32, i32)> = HashSet::new();
+        let mut selected_patch_id: Option<u32> = None;
+        for (entity, tf, ore) in nodes.ores_q.iter() {
+            if ore.remaining > 0.05 {
+                let cell = world_to_build_grid(tf.translation.truncate(), &cfg);
+                active_ore_cells.insert(cell);
+                if control.selected == Some(entity) && ore.patch_id != 0 {
+                    selected_patch_id = Some(ore.patch_id);
+                }
+            }
         }
-        let frac = (ore.remaining / ore.max_ore.max(1.0)).clamp(0.0, 1.0);
-        if frac > 0.01 {
-            gizmos.circle_2d(
-                Isometry2d::from_translation(pos),
-                cfg.map.ore_deposit_radius * (0.35 + 0.55 * frac),
-                Color::srgb(0.86, 0.72, 0.30),
+        let border_col = Color::srgba(0.92, 0.76, 0.30, 0.85);
+        let sel_patch_col = Color::srgba(1.0, 0.95, 0.35, 0.92);
+        for (entity, tf, ore) in nodes.ores_q.iter() {
+            let pos = tf.translation.truncate();
+            if !fog.is_revealed(Faction::Blue, pos) {
+                continue;
+            }
+            let frac = (ore.remaining / ore.max_ore.max(1.0)).clamp(0.0, 1.0);
+            if frac <= 0.01 {
+                continue;
+            }
+            let cell = world_to_build_grid(pos, &cfg);
+            let is_patch_selected = ore.patch_id != 0 && selected_patch_id == Some(ore.patch_id);
+            let edge_col = if is_patch_selected {
+                sel_patch_col
+            } else {
+                border_col
+            };
+            draw_patch_perimeter_edges(&mut gizmos, pos, cell, half, &active_ore_cells, edge_col);
+
+            // Organic golden crystalline mineral veins inside the contiguous ore patch
+            let h1 = cell_hash(cell.0, cell.1, 1);
+            let h2 = cell_hash(cell.0, cell.1, 2);
+            let vein_col = Color::srgba(0.94, 0.78, 0.32, 0.45 + 0.45 * frac);
+            let glint_col = Color::srgba(1.0, 0.90, 0.48, 0.35 + 0.50 * frac);
+            let jitter = Vec2::new((h1 - 0.5) * half * 0.55, (h2 - 0.5) * half * 0.55);
+            let c = pos + jitter;
+            let s = half * (0.26 + 0.30 * frac);
+            // Small crystal facet diamond
+            gizmos.line_2d(
+                c + Vec2::new(-s, 0.0),
+                c + Vec2::new(0.0, s * 0.8),
+                glint_col,
             );
-        }
-        if control.selected == Some(entity) {
-            gizmos.circle_2d(
-                Isometry2d::from_translation(pos),
-                cfg.map.ore_deposit_radius + 6.0,
-                Color::srgb(1.0, 0.95, 0.3),
+            gizmos.line_2d(
+                c + Vec2::new(0.0, s * 0.8),
+                c + Vec2::new(s, 0.0),
+                glint_col,
             );
+            gizmos.line_2d(
+                c + Vec2::new(s, 0.0),
+                c + Vec2::new(0.0, -s * 0.8),
+                glint_col,
+            );
+            gizmos.line_2d(
+                c + Vec2::new(0.0, -s * 0.8),
+                c + Vec2::new(-s, 0.0),
+                glint_col,
+            );
+            // Cross-tile mineral seam connecting smoothly to adjacent Ore tiles
+            if active_ore_cells.contains(&(cell.0 + 1, cell.1)) && h1 > 0.32 {
+                gizmos.line_2d(c, pos + Vec2::new(half * 1.15, jitter.y * 0.5), vein_col);
+            }
+            if active_ore_cells.contains(&(cell.0, cell.1 + 1)) && h2 > 0.32 {
+                gizmos.line_2d(c, pos + Vec2::new(jitter.x * 0.5, half * 1.15), vein_col);
+            }
+
+            if control.selected == Some(entity) {
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(pos),
+                    Vec2::splat(g - 3.0),
+                    Color::srgb(1.0, 0.95, 0.3),
+                );
+            }
         }
     }
 
-    // 3b. Scrap heap remaining ratio indicator + selection ring
-    for (entity, tf, scrap) in nodes.scraps_q.iter() {
-        let pos = tf.translation.truncate();
-        if !fog.is_revealed(Faction::Blue, pos) {
-            continue;
+    // 3b. Contiguous Scrap heap patches (unified rusted perimeter + overlapping wreckage beams)
+    {
+        let g = cfg.map.build_grid_size.max(8.0);
+        let half = g * 0.5;
+        let mut active_scrap_cells: HashSet<(i32, i32)> = HashSet::new();
+        let mut selected_patch_id: Option<u32> = None;
+        for (entity, tf, scrap) in nodes.scraps_q.iter() {
+            if scrap.remaining > 0.05 {
+                let cell = world_to_build_grid(tf.translation.truncate(), &cfg);
+                active_scrap_cells.insert(cell);
+                if control.selected == Some(entity) && scrap.patch_id != 0 {
+                    selected_patch_id = Some(scrap.patch_id);
+                }
+            }
         }
-        let frac = (scrap.remaining / scrap.max_scrap.max(1.0)).clamp(0.0, 1.0);
-        if frac > 0.01 {
-            let r = cfg.map.scrap_heap_radius * (0.35 + 0.55 * frac);
-            let col = Color::srgb(0.82, 0.46, 0.24);
-            gizmos.circle_2d(Isometry2d::from_translation(pos), r, col);
-            let s = r * 0.45;
-            gizmos.line_2d(pos + Vec2::new(-s, -s), pos + Vec2::new(s, s), col);
-            gizmos.line_2d(pos + Vec2::new(-s, s), pos + Vec2::new(s, -s), col);
-        }
-        if control.selected == Some(entity) {
-            gizmos.circle_2d(
-                Isometry2d::from_translation(pos),
-                cfg.map.scrap_heap_radius + 6.0,
-                Color::srgb(1.0, 0.95, 0.3),
-            );
+        let border_col = Color::srgba(0.84, 0.48, 0.25, 0.85);
+        let sel_patch_col = Color::srgba(1.0, 0.95, 0.35, 0.92);
+        for (entity, tf, scrap) in nodes.scraps_q.iter() {
+            let pos = tf.translation.truncate();
+            if !fog.is_revealed(Faction::Blue, pos) {
+                continue;
+            }
+            let frac = (scrap.remaining / scrap.max_scrap.max(1.0)).clamp(0.0, 1.0);
+            if frac <= 0.01 {
+                continue;
+            }
+            let cell = world_to_build_grid(pos, &cfg);
+            let is_patch_selected =
+                scrap.patch_id != 0 && selected_patch_id == Some(scrap.patch_id);
+            let edge_col = if is_patch_selected {
+                sel_patch_col
+            } else {
+                border_col
+            };
+            draw_patch_perimeter_edges(&mut gizmos, pos, cell, half, &active_scrap_cells, edge_col);
+
+            // Overlapping wreckage girders & rusted metal shards spanning across the patch
+            let h1 = cell_hash(cell.0, cell.1, 11);
+            let h2 = cell_hash(cell.0, cell.1, 12);
+            let h3 = cell_hash(cell.0, cell.1, 13);
+            let beam_col = Color::srgba(0.85, 0.48, 0.25, 0.42 + 0.45 * frac);
+            let steel_col = Color::srgba(0.62, 0.56, 0.52, 0.35 + 0.40 * frac);
+            let off = Vec2::new((h1 - 0.5) * half * 0.50, (h2 - 0.5) * half * 0.50);
+            let c = pos + off;
+            let s = half * (0.28 + 0.34 * frac);
+            let ang1 = h3 * std::f32::consts::PI;
+            let d1 = Vec2::from_angle(ang1) * s;
+            let d2 = Vec2::from_angle(ang1 + 1.25) * (s * 0.82);
+            gizmos.line_2d(c - d1, c + d1, beam_col);
+            gizmos.line_2d(c - d2, c + d2, steel_col);
+            // Cross-tile wreckage beams tying adjacent scrap tiles into one unified heap
+            if active_scrap_cells.contains(&(cell.0 + 1, cell.1)) && h1 > 0.25 {
+                let bridge_y = (h2 - 0.5) * half * 0.7;
+                gizmos.line_2d(
+                    pos + Vec2::new(half * 0.35, bridge_y - 4.0),
+                    pos + Vec2::new(half * 1.45, bridge_y + 4.0),
+                    beam_col,
+                );
+            }
+            if active_scrap_cells.contains(&(cell.0, cell.1 + 1)) && h2 > 0.25 {
+                let bridge_x = (h1 - 0.5) * half * 0.7;
+                gizmos.line_2d(
+                    pos + Vec2::new(bridge_x - 4.0, half * 0.35),
+                    pos + Vec2::new(bridge_x + 4.0, half * 1.45),
+                    steel_col,
+                );
+            }
+
+            if control.selected == Some(entity) {
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(pos),
+                    Vec2::splat(g - 3.0),
+                    Color::srgb(1.0, 0.95, 0.3),
+                );
+            }
         }
     }
 
-    // 3b2. Forest tiles (layered green tree canopies scaling with remaining wood + selection ring)
-    for (entity, tf, forest) in nodes.forests_q.iter() {
-        let pos = tf.translation.truncate();
-        if !fog.is_revealed(Faction::Blue, pos) {
-            continue;
+    // 3b2. Contiguous Forest patches (unified canopy outline + overlapping organic tree crowns)
+    {
+        let g = cfg.map.build_grid_size.max(8.0);
+        let half = g * 0.5;
+        let mut active_forest_cells: HashSet<(i32, i32)> = HashSet::new();
+        let mut selected_patch_id: Option<u32> = None;
+        for (entity, tf, forest) in nodes.forests_q.iter() {
+            if forest.remaining > 0.05 {
+                let cell = world_to_build_grid(tf.translation.truncate(), &cfg);
+                active_forest_cells.insert(cell);
+                if control.selected == Some(entity) && forest.patch_id != 0 {
+                    selected_patch_id = Some(forest.patch_id);
+                }
+            }
         }
-        let frac = (forest.remaining / forest.max_wood.max(1.0)).clamp(0.0, 1.0);
-        if frac > 0.01 {
-            let r = cfg.map.forest_tile_radius * (0.40 + 0.55 * frac);
-            let outer_col = Color::srgb(0.24, 0.62, 0.24);
-            let inner_col = Color::srgb(0.36, 0.78, 0.30);
-            gizmos.circle_2d(Isometry2d::from_translation(pos), r, outer_col);
-            let sub_r = r * 0.42;
-            let off = r * 0.36;
+        let border_col = Color::srgba(0.28, 0.68, 0.26, 0.82);
+        let sel_patch_col = Color::srgba(1.0, 0.95, 0.35, 0.92);
+        for (entity, tf, forest) in nodes.forests_q.iter() {
+            let pos = tf.translation.truncate();
+            if !fog.is_revealed(Faction::Blue, pos) {
+                continue;
+            }
+            let frac = (forest.remaining / forest.max_wood.max(1.0)).clamp(0.0, 1.0);
+            if frac <= 0.01 {
+                continue;
+            }
+            let cell = world_to_build_grid(pos, &cfg);
+            let is_patch_selected =
+                forest.patch_id != 0 && selected_patch_id == Some(forest.patch_id);
+            let edge_col = if is_patch_selected {
+                sel_patch_col
+            } else {
+                border_col
+            };
+            draw_patch_perimeter_edges(
+                &mut gizmos,
+                pos,
+                cell,
+                half,
+                &active_forest_cells,
+                edge_col,
+            );
+
+            // Organic overlapping canopy clusters (no isolated per-tile ring)
+            let h1 = cell_hash(cell.0, cell.1, 21);
+            let h2 = cell_hash(cell.0, cell.1, 22);
+            let h3 = cell_hash(cell.0, cell.1, 23);
+            let canopy_col = Color::srgba(0.28, 0.68, 0.25, 0.42 + 0.38 * frac);
+            let highlight_col = Color::srgba(0.42, 0.82, 0.32, 0.32 + 0.42 * frac);
+            let crown_r = half * (0.28 + 0.32 * frac);
+            let off1 = Vec2::new((h1 - 0.5) * half * 0.55, (h2 - 0.5) * half * 0.55);
+            let off2 = Vec2::new((h2 - 0.5) * half * 0.65, (h3 - 0.5) * half * 0.65);
             gizmos.circle_2d(
-                Isometry2d::from_translation(pos + Vec2::new(-off, off * 0.6)),
-                sub_r,
-                inner_col,
+                Isometry2d::from_translation(pos + off1),
+                crown_r,
+                canopy_col,
             );
             gizmos.circle_2d(
-                Isometry2d::from_translation(pos + Vec2::new(off, off * 0.3)),
-                sub_r * 0.9,
-                inner_col,
+                Isometry2d::from_translation(pos - off2 * 0.85),
+                crown_r * 0.78,
+                highlight_col,
             );
-            gizmos.circle_2d(
-                Isometry2d::from_translation(pos + Vec2::new(0.0, -off * 0.7)),
-                sub_r * 0.85,
-                inner_col,
-            );
-        }
-        if control.selected == Some(entity) {
-            gizmos.circle_2d(
-                Isometry2d::from_translation(pos),
-                cfg.map.forest_tile_radius + 6.0,
-                Color::srgb(1.0, 0.95, 0.3),
-            );
+            // Seam-bridging canopy crown between adjacent forest tiles so woodlands merge seamlessly
+            if active_forest_cells.contains(&(cell.0 + 1, cell.1)) && h3 > 0.30 {
+                let by = (h1 - 0.5) * half * 0.70;
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(pos + Vec2::new(half, by)),
+                    crown_r * 0.72,
+                    canopy_col,
+                );
+            }
+            if active_forest_cells.contains(&(cell.0, cell.1 + 1)) && h1 > 0.30 {
+                let bx = (h2 - 0.5) * half * 0.70;
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(pos + Vec2::new(bx, half)),
+                    crown_r * 0.68,
+                    highlight_col,
+                );
+            }
+
+            if control.selected == Some(entity) {
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(pos),
+                    Vec2::splat(g - 3.0),
+                    Color::srgb(1.0, 0.95, 0.3),
+                );
+            }
         }
     }
 
@@ -261,34 +425,14 @@ fn draw_world_overlays(
             };
             // Shoreline edges bordering dry land
             let (gx, gy) = w.cell;
-            if !active_water_cells.contains(&(gx + 1, gy)) {
-                gizmos.line_2d(
-                    pos + Vec2::new(half, -half),
-                    pos + Vec2::new(half, half),
-                    edge_col,
-                );
-            }
-            if !active_water_cells.contains(&(gx - 1, gy)) {
-                gizmos.line_2d(
-                    pos + Vec2::new(-half, -half),
-                    pos + Vec2::new(-half, half),
-                    edge_col,
-                );
-            }
-            if !active_water_cells.contains(&(gx, gy + 1)) {
-                gizmos.line_2d(
-                    pos + Vec2::new(-half, half),
-                    pos + Vec2::new(half, half),
-                    edge_col,
-                );
-            }
-            if !active_water_cells.contains(&(gx, gy - 1)) {
-                gizmos.line_2d(
-                    pos + Vec2::new(-half, -half),
-                    pos + Vec2::new(half, -half),
-                    edge_col,
-                );
-            }
+            draw_patch_perimeter_edges(
+                &mut gizmos,
+                pos,
+                w.cell,
+                half,
+                &active_water_cells,
+                edge_col,
+            );
             // Subtle water ripple highlight on checkerboard tiles so large lakes read as water
             if (gx + gy).rem_euclid(2) == 0 {
                 let rip_col = Color::srgba(0.55, 0.82, 0.98, 0.25 + 0.20 * w.depth_fraction);
@@ -1990,6 +2134,56 @@ fn draw_world_overlays(
             Color::srgba(0.95, 0.78, 0.25, 0.9),
         );
     }
+}
+
+fn draw_patch_perimeter_edges(
+    gizmos: &mut Gizmos,
+    pos: Vec2,
+    cell: (i32, i32),
+    half: f32,
+    active_cells: &HashSet<(i32, i32)>,
+    edge_col: Color,
+) {
+    let (gx, gy) = cell;
+    if !active_cells.contains(&(gx + 1, gy)) {
+        gizmos.line_2d(
+            pos + Vec2::new(half, -half),
+            pos + Vec2::new(half, half),
+            edge_col,
+        );
+    }
+    if !active_cells.contains(&(gx - 1, gy)) {
+        gizmos.line_2d(
+            pos + Vec2::new(-half, -half),
+            pos + Vec2::new(-half, half),
+            edge_col,
+        );
+    }
+    if !active_cells.contains(&(gx, gy + 1)) {
+        gizmos.line_2d(
+            pos + Vec2::new(-half, half),
+            pos + Vec2::new(half, half),
+            edge_col,
+        );
+    }
+    if !active_cells.contains(&(gx, gy - 1)) {
+        gizmos.line_2d(
+            pos + Vec2::new(-half, -half),
+            pos + Vec2::new(half, -half),
+            edge_col,
+        );
+    }
+}
+
+/// Deterministic `[0.0, 1.0)` hash for organic, non-repetitive interior details on grid tiles.
+fn cell_hash(gx: i32, gy: i32, salt: u32) -> f32 {
+    let mut x = (gx as u32).wrapping_mul(0x9E37_79B1)
+        ^ (gy as u32).wrapping_mul(0x85EB_CA77)
+        ^ salt.wrapping_mul(0xC2B2_AE3D);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    (x & 0x00FF_FFFF) as f32 / 16_777_216.0
 }
 
 fn draw_mini_bar(gizmos: &mut Gizmos, center: Vec2, width: f32, frac: f32, color: Color) {
