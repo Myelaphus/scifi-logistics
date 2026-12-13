@@ -61,11 +61,36 @@ fn launch_station_is_passive_with_six_pads_and_factory_builds_surveillance_drone
 
     let recipe = FactoryRecipe::Drone(DroneKind::Surveillance);
     assert_eq!(recipe.section(), FactorySection::AerialDrones);
-    assert_eq!(
-        BuildingKind::launch_pad_slots(ls_pos, &cfg).len(),
-        BuildingKind::LAUNCH_PAD_COUNT
-    );
+    let pads = BuildingKind::launch_pad_slots(ls_pos, &cfg);
+    assert_eq!(pads.len(), BuildingKind::LAUNCH_PAD_COUNT);
     assert_eq!(BuildingKind::LAUNCH_PAD_COUNT, 6);
+
+    // Tick once more so NavGrid rebuilds with the completed LaunchStation, then verify
+    // leftmost 1x2 structure is impassable while all 6 launch pads on the right 3x2 are passable.
+    for _ in 0..10 {
+        app.update();
+    }
+    {
+        let nav = app.world().resource::<NavGrid>();
+        let (solid_c, solid_h) = BuildingKind::launch_station_solid_box(ls_pos, &cfg);
+        assert!(
+            (solid_h.x - cfg.map.build_grid_size * 0.5).abs() < 0.1
+                && (solid_h.y - cfg.map.build_grid_size).abs() < 0.1,
+            "LaunchStation solid structure must be 1x2 tiles (got half={solid_h:?})"
+        );
+        let (scx, scy) = nav.world_to_cell(solid_c);
+        assert!(
+            !nav.is_passable(scx, scy, cfg.drones.worker.body_radius),
+            "LaunchStation leftmost 1x2 structure must be impassable in NavGrid"
+        );
+        for (idx, &pad_pos) in pads.iter().enumerate() {
+            let (pcx, pcy) = nav.world_to_cell(pad_pos);
+            assert!(
+                nav.is_passable(pcx, pcy, cfg.drones.worker.body_radius),
+                "LaunchStation pad {idx} at {pad_pos:?} must remain passable in NavGrid"
+            );
+        }
+    }
 
     // Feed Metal + 1 Battery Pack into the Factory
     {

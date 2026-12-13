@@ -995,7 +995,8 @@ pub(crate) fn update_nav_grid(
     for (bldg, tf, br, half_opt) in bldgs_q.iter() {
         // Trenches, Transport Lines, and Pipes are passable ground structures, not solid walls.
         // RecyclingPlants and FuelingStations have a solid impassable 2x2 left structure
-        // and 4 passable 1x1 bays on the right.
+        // and 4 passable 1x1 bays on the right; LaunchStations have a solid impassable 1x2
+        // leftmost structure and 6 passable 1x1 launch pads on the right.
         if bldg.kind == BuildingKind::RecyclingPlant {
             box_obstacles.push(BuildingKind::recycling_solid_box(
                 tf.translation.truncate(),
@@ -1003,6 +1004,11 @@ pub(crate) fn update_nav_grid(
             ));
         } else if bldg.kind == BuildingKind::FuelingStation {
             box_obstacles.push(BuildingKind::fueling_solid_box(
+                tf.translation.truncate(),
+                &cfg,
+            ));
+        } else if bldg.kind == BuildingKind::LaunchStation {
+            box_obstacles.push(BuildingKind::launch_station_solid_box(
                 tf.translation.truncate(),
                 &cfg,
             ));
@@ -1110,6 +1116,11 @@ fn resolve_collisions(
             ));
         } else if bldg.kind == BuildingKind::FuelingStation {
             solid_boxes.push(BuildingKind::fueling_solid_box(
+                tf.translation.truncate(),
+                &cfg,
+            ));
+        } else if bldg.kind == BuildingKind::LaunchStation {
+            solid_boxes.push(BuildingKind::launch_station_solid_box(
                 tf.translation.truncate(),
                 &cfg,
             ));

@@ -181,11 +181,11 @@ build_time = 4.0
 max_health = 350.0
 storage_capacity = 300.0
 power_draw = 0.0
-grid_w = 2
+grid_w = 3
 grid_h = 2
-radius = 40.0
+radius = 60.0
 vision_radius = 180.0
-service_radius = 85.0
+service_radius = 105.0
 production_time = 0.0
 
 [buildings.supply_cache]
@@ -298,9 +298,9 @@ input_capacity = 60.0
 power_draw = 0.0
 # Power output capacity generated into connected Power Line networks (does NOT emit power directly)
 power_output = 110.0
-grid_w = 2
+grid_w = 3
 grid_h = 2
-radius = 40.0
+radius = 60.0
 vision_radius = 190.0
 service_radius = 0.0
 production_time = 0.0
@@ -563,10 +563,10 @@ build_time = 6.0
 max_health = 420.0
 storage_capacity = 0.0
 power_draw = 0.0
-# 3x2 footprint providing six 1-tile pads for aerial drones to launch from and return to
-grid_w = 3
+# 4x2 footprint: leftmost 1x2 is impassable structure, rightmost 3x2 provides six 1-tile launch pads
+grid_w = 4
 grid_h = 2
-radius = 60.0
+radius = 80.0
 vision_radius = 200.0
 service_radius = 120.0
 production_time = 0.0
@@ -900,7 +900,7 @@ artillery_per_lights = 7
 unlimited_ammo_and_power = true
 
 [enemy_ai.spawner.easy]
-grace_period_secs = 360.0
+grace_period_secs = 600.0
 light_interval_secs = 56.0
 heavy_unlock_secs = 960.0
 heavy_interval_secs = 180.0

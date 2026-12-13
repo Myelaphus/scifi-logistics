@@ -365,6 +365,21 @@ fn on_building_added(
                     Transform::from_xyz(-0.5, 0.0, 0.2).with_scale(Vec3::new(0.5, 1.0, 1.0)),
                 ));
             });
+        } else if bldg.kind == BuildingKind::LaunchStation {
+            // Full 4x2 footprint uses dark slate pad apron; leftmost 1x2 child is the impassable structure.
+            let solid_mat = faction_material(&assets, *faction, 1);
+            commands.entity(entity).try_insert((
+                Mesh2d(assets.rect.clone()),
+                MeshMaterial2d(assets.transport_line_mat.clone()),
+                Visibility::Visible,
+            ));
+            commands.entity(entity).with_children(|parent| {
+                parent.spawn((
+                    Mesh2d(assets.rect.clone()),
+                    MeshMaterial2d(solid_mat),
+                    Transform::from_xyz(-0.75, 0.0, 0.2).with_scale(Vec3::new(0.25, 1.0, 1.0)),
+                ));
+            });
         } else {
             let (mesh, mat) = building_mesh_and_mat(&assets, *faction, bldg.kind);
             commands.entity(entity).try_insert((

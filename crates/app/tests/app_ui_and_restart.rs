@@ -1406,8 +1406,8 @@ fn transport_lines_can_be_extended_from_end_and_start_around_buildings() {
     let g = cfg.map.build_grid_size;
 
     // Spawn a completed 3-tile Transport Line #1 running North: (-10, 6) -> (-10, 7) -> (-10, 8)
-    // terminating against the bottom face of a 2x2 Warehouse occupying cells (-10..-8, 9..11).
-    let wh_pos = Vec2::new(-9.0 * g, 10.0 * g);
+    // terminating against the bottom face of a 3x2 Warehouse occupying cells (-10..-7, 9..11).
+    let wh_pos = Vec2::new(-8.5 * g, 10.0 * g);
     let (tile0, tile1, tile2) = {
         let mut commands = app.world_mut().commands();
         spawn_completed_building(

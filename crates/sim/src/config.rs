@@ -795,8 +795,14 @@ mod tests {
         // Launch Station & Surveillance Drone invariants
         assert!(!BuildingKind::LaunchStation.requires_power());
         assert_eq!(cfg.buildings.launch_station.power_draw, 0.0);
+        assert_eq!(cfg.buildings.warehouse.grid_w, 3);
+        assert_eq!(cfg.buildings.warehouse.grid_h, 2);
+        assert_eq!(cfg.buildings.power_plant.grid_w, 3);
+        assert_eq!(cfg.buildings.power_plant.grid_h, 2);
+        assert_eq!(cfg.buildings.launch_station.grid_w, 4);
+        assert_eq!(cfg.buildings.launch_station.grid_h, 2);
         assert_eq!(
-            cfg.buildings.launch_station.grid_w * cfg.buildings.launch_station.grid_h,
+            (cfg.buildings.launch_station.grid_w - 1) * cfg.buildings.launch_station.grid_h,
             BuildingKind::LAUNCH_PAD_COUNT as u32
         );
         assert!(DroneKind::Surveillance.is_aerial());

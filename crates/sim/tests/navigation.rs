@@ -94,7 +94,7 @@ fn collision_resolution_prevents_unit_and_building_overlap() {
     let cfg = app.world().resource::<GameConfig>().clone();
     // Spawn a solid Warehouse and two overlapping LightCombat drones right on top of it
     let center = Vec2::new(0.0, 0.0);
-    let bldg_r = cfg.buildings.warehouse.radius;
+    let bldg_half = BuildingKind::Warehouse.half_extents(&cfg);
     let drone_r = cfg.drones.light_combat.body_radius;
     let mut commands = app.world_mut().commands();
     sim::map::spawn_completed_building(
@@ -138,14 +138,14 @@ fn collision_resolution_prevents_unit_and_building_overlap() {
         .translation
         .truncate();
     assert!(
-        p1.distance(center) >= bldg_r + drone_r,
-        "Drone 1 should be pushed outside building: dist={}",
-        p1.distance(center)
+        sim::types::box_signed_distance(p1, center, bldg_half) >= drone_r - 0.5,
+        "Drone 1 should be pushed outside building box: pos={p1:?}, signed_dist={}",
+        sim::types::box_signed_distance(p1, center, bldg_half)
     );
     assert!(
-        p2.distance(center) >= bldg_r + drone_r,
-        "Drone 2 should be pushed outside building: dist={}",
-        p2.distance(center)
+        sim::types::box_signed_distance(p2, center, bldg_half) >= drone_r - 0.5,
+        "Drone 2 should be pushed outside building box: pos={p2:?}, signed_dist={}",
+        sim::types::box_signed_distance(p2, center, bldg_half)
     );
     assert!(
         p1.distance(p2) >= drone_r * 2.0 - 0.5,
@@ -269,14 +269,20 @@ fn grid_matched_building_footprints_snap_scale_and_allow_flush_placement() {
         );
     }
 
-    // SupplyCache (1x1) is strictly smaller than Warehouse (2x2), and Factory (3x2) is larger still
+    // SupplyCache (1x1) < Smelter (2x2) < Warehouse (3x2) == PowerPlant (3x2) == Factory (3x2) < LaunchStation (4x2)
     let sc_half = BuildingKind::SupplyCache.half_extents(&cfg);
+    let sm_half = BuildingKind::Smelter.half_extents(&cfg);
     let wh_half = BuildingKind::Warehouse.half_extents(&cfg);
+    let pp_half = BuildingKind::PowerPlant.half_extents(&cfg);
     let fa_half = BuildingKind::Factory.half_extents(&cfg);
-    assert!(sc_half.x < wh_half.x && sc_half.y < wh_half.y);
-    assert!(fa_half.x > wh_half.x);
+    let ls_half = BuildingKind::LaunchStation.half_extents(&cfg);
+    assert!(sc_half.x < sm_half.x && sc_half.y < sm_half.y);
+    assert!(sm_half.x < wh_half.x && sm_half.y == wh_half.y);
+    assert_eq!(wh_half, fa_half);
+    assert_eq!(pp_half, fa_half);
+    assert!(ls_half.x > fa_half.x && ls_half.y == fa_half.y);
 
-    // Two adjacent 2x2 Warehouses sharing a grid border do NOT overlap, while shifting by 1 cell DOES
+    // Two adjacent 3x2 Warehouses sharing a grid border do NOT overlap, while shifting by 1 cell DOES
     let w1 = sim::map::snap_building_to_grid(Vec2::new(0.0, 0.0), BuildingKind::Warehouse, &cfg);
     let w_adj = w1 + Vec2::new(wh_half.x * 2.0, 0.0);
     let w_overlap = w1 + Vec2::new(g, 0.0);

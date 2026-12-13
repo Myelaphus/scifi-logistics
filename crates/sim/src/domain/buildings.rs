@@ -217,23 +217,35 @@ impl BuildingKind {
         ]
     }
 
-    /// Number of 1-tile launch/landing pads inside a `LaunchStation` (`3x2` footprint).
+    /// Number of 1-tile launch/landing pads inside a `LaunchStation` (`4x2` footprint:
+    /// leftmost `1x2` impassable structure, rightmost `3x2` passable launch pads).
     pub const LAUNCH_PAD_COUNT: usize = 6;
 
+    /// Returns `(center, half_extents)` of the impassable solid structure section of a
+    /// `LaunchStation` (the leftmost `1x2` column of its `4x2` footprint). The rightmost `3x2`
+    /// section consists of 6 passable 1x1 launch pads.
+    pub fn launch_station_solid_box(center: Vec2, cfg: &GameConfig) -> (Vec2, Vec2) {
+        let g = cfg.map.build_grid_size.max(8.0);
+        let full_half = BuildingKind::LaunchStation.half_extents(cfg);
+        let solid_half_w = (g * 0.5).min(full_half.x);
+        let solid_center = Vec2::new(center.x - full_half.x + solid_half_w, center.y);
+        (solid_center, Vec2::new(solid_half_w, full_half.y))
+    }
+
     /// Returns the world-space center of each of the 6 1x1 launch pads inside a `LaunchStation`
-    /// (`3x2` grid: top row left-to-right, then bottom row left-to-right).
+    /// (the rightmost `3x2` section: top row left-to-right, then bottom row left-to-right).
     pub fn launch_pad_slots(center: Vec2, cfg: &GameConfig) -> [Vec2; 6] {
         let g = cfg.map.build_grid_size.max(8.0);
         let half = BuildingKind::LaunchStation.half_extents(cfg);
-        let left = center.x - half.x;
+        let pad_left = center.x + half.x - 3.0 * g;
         let bottom = center.y - half.y;
         [
-            Vec2::new(left + 0.5 * g, bottom + 1.5 * g),
-            Vec2::new(left + 1.5 * g, bottom + 1.5 * g),
-            Vec2::new(left + 2.5 * g, bottom + 1.5 * g),
-            Vec2::new(left + 0.5 * g, bottom + 0.5 * g),
-            Vec2::new(left + 1.5 * g, bottom + 0.5 * g),
-            Vec2::new(left + 2.5 * g, bottom + 0.5 * g),
+            Vec2::new(pad_left + 0.5 * g, bottom + 1.5 * g),
+            Vec2::new(pad_left + 1.5 * g, bottom + 1.5 * g),
+            Vec2::new(pad_left + 2.5 * g, bottom + 1.5 * g),
+            Vec2::new(pad_left + 0.5 * g, bottom + 0.5 * g),
+            Vec2::new(pad_left + 1.5 * g, bottom + 0.5 * g),
+            Vec2::new(pad_left + 2.5 * g, bottom + 0.5 * g),
         ]
     }
 }

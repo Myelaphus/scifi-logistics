@@ -999,6 +999,25 @@ fn draw_world_overlays(
             BuildingKind::LaunchStation => {
                 let g = cfg.map.build_grid_size.max(8.0);
                 let ls_opt = extras.and_then(|e| e.6.5);
+                // Solid impassable 1x2 control/hangar structure on the leftmost column
+                let (solid_center, solid_half) = BuildingKind::launch_station_solid_box(pos, &cfg);
+                let tower_col = Color::srgba(0.68, 0.88, 1.0, 0.85);
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(solid_center),
+                    (solid_half * 2.0 - Vec2::splat(4.0)).max(Vec2::splat(8.0)),
+                    tower_col.with_alpha(0.75),
+                );
+                let sr = solid_half.x.min(solid_half.y);
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(solid_center + Vec2::new(0.0, g * 0.45)),
+                    sr * 0.45,
+                    tower_col,
+                );
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(solid_center + Vec2::new(0.0, -g * 0.45)),
+                    Vec2::splat(sr * 0.85),
+                    tower_col.with_alpha(0.75),
+                );
                 let pads = BuildingKind::launch_pad_slots(pos, &cfg);
                 for (idx, &pad_pos) in pads.iter().enumerate() {
                     let occupied = ls_opt.is_some_and(|st| st.pads[idx].is_some());
@@ -2635,6 +2654,12 @@ fn draw_world_overlays(
                 }
             } else if kind == BuildingKind::LaunchStation {
                 let g = cfg.map.build_grid_size.max(8.0);
+                let (solid_c, solid_h) = BuildingKind::launch_station_solid_box(bpos, &cfg);
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(solid_c),
+                    (solid_h * 2.0 - Vec2::splat(6.0)).max(Vec2::splat(8.0)),
+                    ghost_col,
+                );
                 for pad_pos in BuildingKind::launch_pad_slots(bpos, &cfg) {
                     gizmos.rect_2d(
                         Isometry2d::from_translation(pad_pos),
