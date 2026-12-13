@@ -716,7 +716,7 @@ fn capture_world_snapshot(
     let mut pending_line_ids: HashSet<(Faction, u64)> = HashSet::new();
     let mut sites: Vec<SiteSnap> = sites_q
         .iter()
-        .map(|(e, f, tf, _br, site, line_tile)| {
+        .map(|(e, f, tf, _br, site, half_opt, line_tile, _)| {
             if !site.cancelled
                 && site.kind == BuildingKind::TransportLine
                 && let Some(tile) = line_tile
@@ -728,7 +728,9 @@ fn capture_world_snapshot(
                 faction: *f,
                 kind: site.kind,
                 pos: tf.translation.truncate(),
-                half_extents: site.kind.half_extents(cfg),
+                half_extents: half_opt
+                    .map(|h| h.0)
+                    .unwrap_or_else(|| site.kind.half_extents(cfg)),
                 queue_order: site.queue_order,
                 cancelled: site.cancelled,
                 metal_delivered: site.metal_delivered,
@@ -863,11 +865,13 @@ fn capture_world_snapshot(
         match wt.state {
             WorkerBehavior::HarvestingScrap(_)
             | WorkerBehavior::Mining(_)
-            | WorkerBehavior::HarvestingWood(_)
             | WorkerBehavior::DepositingScrap(_)
-            | WorkerBehavior::DepositingOre(_)
-            | WorkerBehavior::DepositingWood(_) => {
+            | WorkerBehavior::DepositingOre(_) => {
                 *claims.harvest_workers.entry(*f).or_insert(0) += 1;
+            }
+            WorkerBehavior::HarvestingWood(_) | WorkerBehavior::DepositingWood(_) => {
+                *claims.harvest_workers.entry(*f).or_insert(0) += 1;
+                *claims.wood_workers.entry(*f).or_insert(0) += 1;
             }
             WorkerBehavior::Demolishing(_) => {
                 *claims.build_workers.entry(*f).or_insert(0) += 1;
@@ -1148,7 +1152,8 @@ fn dispatch_job_for_worker(
                     }
                 }
             });
-            pick_harvester_job(
+            let active_wood = snap.claims.wood_workers.get(&faction).copied().unwrap_or(0);
+            let job = pick_harvester_job(
                 faction,
                 pos,
                 inv,
@@ -1162,7 +1167,15 @@ fn dispatch_job_for_worker(
                 fog,
                 valid_assign,
                 false,
-            )
+                active_wood,
+            );
+            if matches!(
+                job,
+                Some(WorkerBehavior::HarvestingWood(_) | WorkerBehavior::DepositingWood(_))
+            ) {
+                *snap.claims.wood_workers.entry(faction).or_insert(0) += 1;
+            }
+            job
         }
         DroneKind::Miner => {
             let valid_assign = miner_assign.and_then(|a| {

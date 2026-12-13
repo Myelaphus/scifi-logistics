@@ -341,6 +341,7 @@ fn receiver_demand(
             BuildingKind::Factory
             | BuildingKind::Smelter
             | BuildingKind::RecyclingPlant
+            | BuildingKind::PowerPlant
             | BuildingKind::RepairStation => {
                 if b.is_paused {
                     6
@@ -350,7 +351,9 @@ fn receiver_demand(
             }
             BuildingKind::AmmoDepot | BuildingKind::SupplyCache => 4,
             BuildingKind::Warehouse => 5,
-            BuildingKind::PowerPlant
+            BuildingKind::WaterPump
+            | BuildingKind::Pipe
+            | BuildingKind::PowerPole
             | BuildingKind::RechargeStation
             | BuildingKind::ParkingStation
             | BuildingKind::Trench

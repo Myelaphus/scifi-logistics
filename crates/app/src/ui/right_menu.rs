@@ -11,8 +11,9 @@ use crate::ui::{
 };
 use crate::{PlayerControl, RightMenu};
 
-const BUILD_HOTKEYS: [&str; BuildingKind::ALL.len()] =
-    ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "="];
+const BUILD_HOTKEYS: [&str; BuildingKind::ALL.len()] = [
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "[", "]", "P",
+];
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_right_menu_panel(
@@ -118,13 +119,26 @@ pub(crate) fn sync_right_menu_panel(
         RightMenu::Buildings => {
             header.0 = "Buildings".into();
             if let Some(kind) = control.placing {
+                let hint = match kind {
+                    BuildingKind::WaterPump => {
+                        "Place straddling a lake shoreline (1 land + 1 water) | RMB/Esc: cancel"
+                    }
+                    BuildingKind::Pipe => {
+                        "LMB: start/lock waypoints | LMB terminus or Enter: build | RMB: cancel"
+                    }
+                    BuildingKind::PowerPole => {
+                        "LMB: place poles within wire range | LMB last or Enter: build | RMB: cancel"
+                    }
+                    _ => "Left-click to place (Shift: multi) | RMB/Esc: cancel",
+                };
                 body.0 = format!(
-                    "Placing: {} ({:.0}m)\nLeft-click to place (Shift: multi) | RMB/Esc: cancel",
+                    "Placing: {} ({:.0}m)\n{}",
                     kind.label(),
-                    kind.stats(&cfg).metal_cost
+                    kind.stats(&cfg).metal_cost,
+                    hint
                 );
             } else {
-                body.0 = "Select a structure to place (or press 1-9, 0, -).".into();
+                body.0 = "Select a structure to place (1-9, 0, -, =, [, ], P).".into();
             }
 
             if needs_rebuild {

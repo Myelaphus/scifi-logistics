@@ -115,7 +115,12 @@ impl BuildingSnap {
                     && self.accepts(kind)
             }
             BuildingKind::Warehouse => self.free_space >= min_space && self.accepts(kind),
-            BuildingKind::PowerPlant
+            BuildingKind::PowerPlant => {
+                kind == ResourceKind::Wood && self.free_space_for(kind) >= min_space
+            }
+            BuildingKind::WaterPump
+            | BuildingKind::Pipe
+            | BuildingKind::PowerPole
             | BuildingKind::RechargeStation
             | BuildingKind::ParkingStation
             | BuildingKind::Trench
@@ -140,6 +145,9 @@ impl BuildingSnap {
             BuildingKind::Factory => !self.factory_required_inputs().contains(kind),
             BuildingKind::Warehouse | BuildingKind::AmmoDepot | BuildingKind::SupplyCache => true,
             BuildingKind::PowerPlant
+            | BuildingKind::WaterPump
+            | BuildingKind::Pipe
+            | BuildingKind::PowerPole
             | BuildingKind::RechargeStation
             | BuildingKind::RepairStation
             | BuildingKind::ParkingStation
@@ -328,6 +336,7 @@ pub struct ClaimSets {
     pub worker_battery: HashSet<Entity>,
     pub drone_removal: HashSet<Entity>,
     pub harvest_workers: HashMap<Faction, usize>,
+    pub wood_workers: HashMap<Faction, usize>,
     pub build_workers: HashMap<Faction, usize>,
 }
 

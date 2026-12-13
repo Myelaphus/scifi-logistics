@@ -8,9 +8,11 @@ use sim::map::{
     build_grid_to_world, build_transport_line_cells, compute_best_transport_line_segment,
     compute_trench_line, is_trench_cell_blocked, overlaps_box_footprint, snap_building_to_grid,
     snap_to_build_grid, spawn_construction_site, spawn_construction_site_with_rotation,
-    spawn_transport_line_site, world_to_build_grid,
+    spawn_pipe_site, spawn_power_pole_site, spawn_transport_line_site, spawn_water_pump_site,
+    world_to_build_grid,
 };
 use sim::types::*;
+use sim::water::resolve_water_pump_placement;
 
 use crate::{
     PlayerControl, RightMenu, TransportLineEndpoints, TransportLineExtend, TransportLineExtendEnd,
@@ -26,6 +28,9 @@ pub(crate) fn handle_hotkeys(
             || control.trench_start.is_some()
             || !control.transport_line_points.is_empty()
             || control.extending_transport_line.is_some()
+            || !control.pipe_points.is_empty()
+            || !control.power_pole_points.is_empty()
+            || control.power_pole_anchor_existing.is_some()
             || control.assigning_transport.is_some()
             || control.assigning_miner.is_some()
         {
@@ -33,6 +38,9 @@ pub(crate) fn handle_hotkeys(
             control.trench_start = None;
             control.transport_line_points.clear();
             control.extending_transport_line = None;
+            control.pipe_points.clear();
+            control.power_pole_points.clear();
+            control.power_pole_anchor_existing = None;
             control.assigning_transport = None;
             control.assigning_miner = None;
         } else {
@@ -79,6 +87,9 @@ pub(crate) fn handle_hotkeys(
         (KeyCode::Digit0, BuildingKind::Trench),
         (KeyCode::Minus, BuildingKind::SupplyCache),
         (KeyCode::Equal, BuildingKind::TransportLine),
+        (KeyCode::BracketLeft, BuildingKind::WaterPump),
+        (KeyCode::BracketRight, BuildingKind::Pipe),
+        (KeyCode::KeyP, BuildingKind::PowerPole),
     ];
     for (kc, kind) in build_keys {
         if keys.just_pressed(kc) {
@@ -86,6 +97,9 @@ pub(crate) fn handle_hotkeys(
             control.trench_start = None;
             control.transport_line_points.clear();
             control.extending_transport_line = None;
+            control.pipe_points.clear();
+            control.power_pole_points.clear();
+            control.power_pole_anchor_existing = None;
             control.assigning_transport = None;
             control.assigning_miner = None;
         }
@@ -116,7 +130,10 @@ type InputBuildingQuery<'w, 's> = Query<
         &'static Building,
         &'static Transform,
         &'static BodyRadius,
+        Option<&'static BodyHalfExtents>,
         Option<&'static mut TransportLineTile>,
+        Option<&'static PipeTile>,
+        Option<&'static mut PowerPoleNode>,
     ),
     Without<ConstructionSite>,
 >;
@@ -130,7 +147,10 @@ type InputSiteQuery<'w, 's> = Query<
         &'static ConstructionSite,
         &'static Transform,
         &'static BodyRadius,
+        Option<&'static BodyHalfExtents>,
         Option<&'static mut TransportLineTile>,
+        Option<&'static PipeTile>,
+        Option<&'static mut PowerPoleNode>,
     ),
     Without<Building>,
 >;
@@ -205,32 +225,43 @@ pub(crate) fn handle_world_mouse_input(
                     .map(|(_, tf, _, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
             )
             .collect();
-        let box_obstacles: Vec<(Vec2, Vec2)> =
-            bldgs_q
-                .iter()
-                .map(|(_, _, b, tf, _, _)| (tf.translation.truncate(), b.kind.half_extents(&cfg)))
-                .chain(sites_q.iter().map(|(_, _, s, tf, _, _)| {
-                    (tf.translation.truncate(), s.kind.half_extents(&cfg))
-                }))
-                .chain(
-                    nodes
-                        .waters_q
-                        .iter()
-                        .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
-                        .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
+        let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
+            .iter()
+            .map(|(_, _, b, tf, _, half_opt, ..)| {
+                (
+                    tf.translation.truncate(),
+                    half_opt
+                        .map(|h| h.0)
+                        .unwrap_or_else(|| b.kind.half_extents(&cfg)),
                 )
-                .chain(hubs_q.iter().filter_map(|(_, _, tf, _, hs)| {
-                    if hs.mode == HubMode::Building {
-                        Some((tf.translation.truncate(), hub_half))
-                    } else {
-                        None
-                    }
-                }))
-                .collect();
+            })
+            .chain(sites_q.iter().map(|(_, _, s, tf, _, half_opt, ..)| {
+                (
+                    tf.translation.truncate(),
+                    half_opt
+                        .map(|h| h.0)
+                        .unwrap_or_else(|| s.kind.half_extents(&cfg)),
+                )
+            }))
+            .chain(
+                nodes
+                    .waters_q
+                    .iter()
+                    .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
+                    .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
+            )
+            .chain(hubs_q.iter().filter_map(|(_, _, tf, _, hs)| {
+                if hs.mode == HubMode::Building {
+                    Some((tf.translation.truncate(), hub_half))
+                } else {
+                    None
+                }
+            }))
+            .collect();
 
         // Collect Start/End cells & orders for every existing Blue Transport Line
         let mut line_endpoints: HashMap<u64, TransportLineEndpoints> = HashMap::new();
-        for (_, f, _, _, _, tile) in bldgs_q.iter() {
+        for (_, f, _, _, _, _, tile, ..) in bldgs_q.iter() {
             if *f == Faction::Blue
                 && let Some(t) = tile
             {
@@ -240,7 +271,7 @@ pub(crate) fn handle_world_mouse_input(
                     .or_insert_with(|| TransportLineEndpoints::from_tile(t.order, t.cell));
             }
         }
-        for (_, f, s, _, _, tile) in sites_q.iter() {
+        for (_, f, s, _, _, _, tile, ..) in sites_q.iter() {
             if *f == Faction::Blue
                 && !s.cancelled
                 && let Some(t) = tile
@@ -294,7 +325,7 @@ pub(crate) fn handle_world_mouse_input(
                         }
                         TransportLineExtendEnd::Start => {
                             let k = new_cells.len();
-                            for (_, f, _, _, _, tile) in bldgs_q.iter_mut() {
+                            for (_, f, _, _, _, _, tile, ..) in bldgs_q.iter_mut() {
                                 if *f == Faction::Blue
                                     && let Some(mut t) = tile
                                     && t.line_id == ext.line_id
@@ -302,7 +333,7 @@ pub(crate) fn handle_world_mouse_input(
                                     t.order += k;
                                 }
                             }
-                            for (_, f, _, _, _, tile) in sites_q.iter_mut() {
+                            for (_, f, _, _, _, _, tile, ..) in sites_q.iter_mut() {
                                 if *f == Faction::Blue
                                     && let Some(mut t) = tile
                                     && t.line_id == ext.line_id
@@ -429,6 +460,407 @@ pub(crate) fn handle_world_mouse_input(
         return;
     }
 
+    // Interactive Pipe drawing controls (orthogonal 1x1 path like Transport Lines; joins existing Pipes):
+    if control.placing == Some(BuildingKind::Pipe) {
+        if mouse.just_pressed(MouseButton::Right) {
+            control.pipe_points.clear();
+            control.placing = None;
+            return;
+        }
+        let half = BuildingKind::Pipe.half_extents(&cfg);
+        let hub_half = hub_half_extents(&cfg);
+        let water_half = Vec2::splat(cfg.map.build_grid_size * 0.5);
+        let circle_obstacles: Vec<(Vec2, f32)> = nodes
+            .ores_q
+            .iter()
+            .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+            .chain(
+                nodes
+                    .scraps_q
+                    .iter()
+                    .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+            )
+            .chain(
+                nodes
+                    .forests_q
+                    .iter()
+                    .filter(|(_, _, _, f)| f.remaining > 0.05)
+                    .map(|(_, tf, _, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
+            )
+            .collect();
+        let mut existing_blue_pipes: std::collections::HashSet<(i32, i32)> =
+            std::collections::HashSet::new();
+        for (_, f, b, tf, _, _, _, pipe_opt, _) in bldgs_q.iter() {
+            if *f == Faction::Blue && b.kind == BuildingKind::Pipe {
+                existing_blue_pipes.insert(
+                    pipe_opt
+                        .map(|p| p.cell)
+                        .unwrap_or_else(|| world_to_build_grid(tf.translation.truncate(), &cfg)),
+                );
+            }
+        }
+        for (_, f, s, tf, _, _, _, pipe_opt, _) in sites_q.iter() {
+            if *f == Faction::Blue && !s.cancelled && s.kind == BuildingKind::Pipe {
+                existing_blue_pipes.insert(
+                    pipe_opt
+                        .map(|p| p.cell)
+                        .unwrap_or_else(|| world_to_build_grid(tf.translation.truncate(), &cfg)),
+                );
+            }
+        }
+        let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
+            .iter()
+            .filter(|(_, f, b, ..)| !(**f == Faction::Blue && b.kind == BuildingKind::Pipe))
+            .map(|(_, _, b, tf, _, half_opt, ..)| {
+                (
+                    tf.translation.truncate(),
+                    half_opt
+                        .map(|h| h.0)
+                        .unwrap_or_else(|| b.kind.half_extents(&cfg)),
+                )
+            })
+            .chain(
+                sites_q
+                    .iter()
+                    .filter(|(_, f, s, ..)| !(**f == Faction::Blue && s.kind == BuildingKind::Pipe))
+                    .map(|(_, _, s, tf, _, half_opt, ..)| {
+                        (
+                            tf.translation.truncate(),
+                            half_opt
+                                .map(|h| h.0)
+                                .unwrap_or_else(|| s.kind.half_extents(&cfg)),
+                        )
+                    }),
+            )
+            .chain(
+                nodes
+                    .waters_q
+                    .iter()
+                    .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
+                    .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
+            )
+            .chain(hubs_q.iter().filter_map(|(_, _, tf, _, hs)| {
+                if hs.mode == HubMode::Building {
+                    Some((tf.translation.truncate(), hub_half))
+                } else {
+                    None
+                }
+            }))
+            .collect();
+        let is_cell_blocked = |cell: (i32, i32)| -> bool {
+            let pos = build_grid_to_world(cell.0, cell.1, &cfg);
+            overlaps_box_footprint(
+                pos,
+                half,
+                circle_obstacles.iter().copied(),
+                box_obstacles.iter().copied(),
+            )
+        };
+        let finalize_pipes = |points: &[(i32, i32)],
+                              control: &mut PlayerControl,
+                              commands: &mut Commands,
+                              queue_counter: &mut BuildQueueCounter| {
+            for cell in build_transport_line_cells(points, None) {
+                if !existing_blue_pipes.contains(&cell) && !is_cell_blocked(cell) {
+                    spawn_pipe_site(commands, &cfg, queue_counter, Faction::Blue, cell);
+                }
+            }
+            control.pipe_points.clear();
+            let keep_placing =
+                keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+            if !keep_placing {
+                control.placing = None;
+            }
+        };
+
+        if (keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter))
+            && !control.pipe_points.is_empty()
+        {
+            let pts = control.pipe_points.clone();
+            finalize_pipes(&pts, &mut control, &mut commands, &mut queue_counter);
+            return;
+        }
+        if control.pointer_over_ui {
+            return;
+        }
+        let Some(wpos) = control.cursor_world else {
+            return;
+        };
+        if mouse.just_pressed(MouseButton::Left) {
+            let clicked_cell = world_to_build_grid(wpos, &cfg);
+            if control.pipe_points.is_empty() {
+                if !is_cell_blocked(clicked_cell) {
+                    control.pipe_points.push(clicked_cell);
+                }
+            } else if control.pipe_points.last() == Some(&clicked_cell) {
+                let pts = control.pipe_points.clone();
+                finalize_pipes(&pts, &mut control, &mut commands, &mut queue_counter);
+            } else if let Some(&last) = control.pipe_points.last() {
+                let (seg, elbow_opt) =
+                    compute_best_transport_line_segment(last, clicked_cell, is_cell_blocked);
+                if !seg.is_empty() && seg.iter().all(|&c| !is_cell_blocked(c)) {
+                    if let Some(elbow) = elbow_opt {
+                        control.pipe_points.push(elbow);
+                    }
+                    control.pipe_points.push(clicked_cell);
+                }
+            }
+        }
+        return;
+    }
+
+    // Interactive Power Line (Power Pole sequence with `wire_max_distance` span limit):
+    if control.placing == Some(BuildingKind::PowerPole) {
+        if mouse.just_pressed(MouseButton::Right) {
+            control.power_pole_points.clear();
+            control.power_pole_anchor_existing = None;
+            control.placing = None;
+            return;
+        }
+        let wire_max = cfg.buildings.power_pole.wire_max_distance.max(40.0);
+        let half = BuildingKind::PowerPole.half_extents(&cfg);
+        let hub_half = hub_half_extents(&cfg);
+        let water_half = Vec2::splat(cfg.map.build_grid_size * 0.5);
+        let circle_obstacles: Vec<(Vec2, f32)> = nodes
+            .ores_q
+            .iter()
+            .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+            .chain(
+                nodes
+                    .scraps_q
+                    .iter()
+                    .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+            )
+            .chain(
+                nodes
+                    .forests_q
+                    .iter()
+                    .filter(|(_, _, _, f)| f.remaining > 0.05)
+                    .map(|(_, tf, _, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
+            )
+            .collect();
+        let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
+            .iter()
+            .map(|(_, _, b, tf, _, half_opt, ..)| {
+                (
+                    tf.translation.truncate(),
+                    half_opt
+                        .map(|h| h.0)
+                        .unwrap_or_else(|| b.kind.half_extents(&cfg)),
+                )
+            })
+            .chain(sites_q.iter().map(|(_, _, s, tf, _, half_opt, ..)| {
+                (
+                    tf.translation.truncate(),
+                    half_opt
+                        .map(|h| h.0)
+                        .unwrap_or_else(|| s.kind.half_extents(&cfg)),
+                )
+            }))
+            .chain(
+                nodes
+                    .waters_q
+                    .iter()
+                    .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
+                    .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
+            )
+            .chain(hubs_q.iter().filter_map(|(_, _, tf, _, hs)| {
+                if hs.mode == HubMode::Building {
+                    Some((tf.translation.truncate(), hub_half))
+                } else {
+                    None
+                }
+            }))
+            .collect();
+        let mut existing_blue_poles: std::collections::HashSet<(i32, i32)> =
+            std::collections::HashSet::new();
+        for (_, f, b, tf, _, _, _, _, pole_opt) in bldgs_q.iter() {
+            if *f == Faction::Blue && b.kind == BuildingKind::PowerPole {
+                existing_blue_poles.insert(
+                    pole_opt
+                        .map(|p| p.cell)
+                        .unwrap_or_else(|| world_to_build_grid(tf.translation.truncate(), &cfg)),
+                );
+            }
+        }
+        for (_, f, s, tf, _, _, _, _, pole_opt) in sites_q.iter() {
+            if *f == Faction::Blue && !s.cancelled && s.kind == BuildingKind::PowerPole {
+                existing_blue_poles.insert(
+                    pole_opt
+                        .map(|p| p.cell)
+                        .unwrap_or_else(|| world_to_build_grid(tf.translation.truncate(), &cfg)),
+                );
+            }
+        }
+        let is_cell_blocked = |cell: (i32, i32)| -> bool {
+            let pos = build_grid_to_world(cell.0, cell.1, &cfg);
+            overlaps_box_footprint(
+                pos,
+                half,
+                circle_obstacles.iter().copied(),
+                box_obstacles.iter().copied(),
+            )
+        };
+        let finalize_poles = |points: &[(i32, i32)],
+                              control: &mut PlayerControl,
+                              commands: &mut Commands,
+                              queue_counter: &mut BuildQueueCounter,
+                              bldgs_q: &mut InputBuildingQuery,
+                              sites_q: &mut InputSiteQuery| {
+            if points.is_empty() {
+                control.power_pole_points.clear();
+                control.power_pole_anchor_existing = None;
+                return;
+            }
+            // Build per-cell link sets across the drawn sequence
+            let mut link_map: HashMap<(i32, i32), Vec<(i32, i32)>> = HashMap::new();
+            for pair in points.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                if a != b {
+                    let la = link_map.entry(a).or_default();
+                    if !la.contains(&b) {
+                        la.push(b);
+                    }
+                    let lb = link_map.entry(b).or_default();
+                    if !lb.contains(&a) {
+                        lb.push(a);
+                    }
+                }
+            }
+            // If placing a single standalone pole near an existing friendly pole, auto-link to nearest
+            if points.len() == 1 && !existing_blue_poles.contains(&points[0]) {
+                let p0 = build_grid_to_world(points[0].0, points[0].1, &cfg);
+                if let Some(&nearest_existing) = existing_blue_poles
+                    .iter()
+                    .filter(|&&ec| {
+                        build_grid_to_world(ec.0, ec.1, &cfg).distance(p0) <= wire_max + 0.5
+                    })
+                    .min_by(|&&a, &&b| {
+                        build_grid_to_world(a.0, a.1, &cfg)
+                            .distance(p0)
+                            .total_cmp(&build_grid_to_world(b.0, b.1, &cfg).distance(p0))
+                    })
+                {
+                    link_map
+                        .entry(points[0])
+                        .or_default()
+                        .push(nearest_existing);
+                    link_map
+                        .entry(nearest_existing)
+                        .or_default()
+                        .push(points[0]);
+                }
+            }
+            // Update links on any existing friendly poles referenced by the sequence
+            for (&cell, new_links) in &link_map {
+                if existing_blue_poles.contains(&cell) {
+                    for (_, f, b, _, _, _, _, _, pole_opt) in bldgs_q.iter_mut() {
+                        if *f == Faction::Blue
+                            && b.kind == BuildingKind::PowerPole
+                            && let Some(mut pn) = pole_opt
+                            && pn.cell == cell
+                        {
+                            for &nb in new_links {
+                                pn.add_link(nb);
+                            }
+                        }
+                    }
+                    for (_, f, s, _, _, _, _, _, pole_opt) in sites_q.iter_mut() {
+                        if *f == Faction::Blue
+                            && !s.cancelled
+                            && s.kind == BuildingKind::PowerPole
+                            && let Some(mut pn) = pole_opt
+                            && pn.cell == cell
+                        {
+                            for &nb in new_links {
+                                pn.add_link(nb);
+                            }
+                        }
+                    }
+                }
+            }
+            // Spawn construction sites for each new pole in the sequence (deduplicated)
+            let mut spawned: std::collections::HashSet<(i32, i32)> =
+                std::collections::HashSet::new();
+            for &cell in points {
+                if existing_blue_poles.contains(&cell) || !spawned.insert(cell) {
+                    continue;
+                }
+                if !is_cell_blocked(cell) {
+                    let links = link_map.get(&cell).cloned().unwrap_or_default();
+                    spawn_power_pole_site(
+                        commands,
+                        &cfg,
+                        queue_counter,
+                        Faction::Blue,
+                        PowerPoleNode::new(cell, links),
+                    );
+                }
+            }
+            control.power_pole_points.clear();
+            control.power_pole_anchor_existing = None;
+            let keep_placing =
+                keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+            if !keep_placing {
+                control.placing = None;
+            }
+        };
+
+        if (keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter))
+            && !control.power_pole_points.is_empty()
+        {
+            let pts = control.power_pole_points.clone();
+            finalize_poles(
+                &pts,
+                &mut control,
+                &mut commands,
+                &mut queue_counter,
+                &mut bldgs_q,
+                &mut sites_q,
+            );
+            return;
+        }
+        if control.pointer_over_ui {
+            return;
+        }
+        let Some(wpos) = control.cursor_world else {
+            return;
+        };
+        if mouse.just_pressed(MouseButton::Left) {
+            let clicked_cell = world_to_build_grid(wpos, &cfg);
+            if control.power_pole_points.is_empty() {
+                if existing_blue_poles.contains(&clicked_cell) {
+                    control.power_pole_anchor_existing = Some(clicked_cell);
+                    control.power_pole_points.push(clicked_cell);
+                } else if !is_cell_blocked(clicked_cell) {
+                    control.power_pole_anchor_existing = None;
+                    control.power_pole_points.push(clicked_cell);
+                }
+            } else if control.power_pole_points.last() == Some(&clicked_cell) {
+                let pts = control.power_pole_points.clone();
+                finalize_poles(
+                    &pts,
+                    &mut control,
+                    &mut commands,
+                    &mut queue_counter,
+                    &mut bldgs_q,
+                    &mut sites_q,
+                );
+            } else if let Some(&last) = control.power_pole_points.last() {
+                let last_pos = build_grid_to_world(last.0, last.1, &cfg);
+                let cand_pos = build_grid_to_world(clicked_cell.0, clicked_cell.1, &cfg);
+                let in_range = last_pos.distance(cand_pos) <= wire_max + 0.5;
+                let valid_target = existing_blue_poles.contains(&clicked_cell)
+                    || (!is_cell_blocked(clicked_cell)
+                        && !control.power_pole_points.contains(&clicked_cell));
+                if in_range && valid_target {
+                    control.power_pole_points.push(clicked_cell);
+                }
+            }
+        }
+        return;
+    }
+
     if control.pointer_over_ui {
         return;
     }
@@ -478,14 +910,14 @@ pub(crate) fn handle_world_mouse_input(
                                 .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
                                 .map(|(_, tf, _)| (tf.translation.truncate(), water_trench_r)),
                         )
-                        .chain(bldgs_q.iter().filter_map(|(_, _, b, tf, br, _)| {
+                        .chain(bldgs_q.iter().filter_map(|(_, _, b, tf, br, ..)| {
                             if b.kind != BuildingKind::Trench {
                                 Some((tf.translation.truncate(), br.0))
                             } else {
                                 None
                             }
                         }))
-                        .chain(sites_q.iter().filter_map(|(_, _, s, tf, br, _)| {
+                        .chain(sites_q.iter().filter_map(|(_, _, s, tf, br, ..)| {
                             if s.kind != BuildingKind::Trench {
                                 Some((tf.translation.truncate(), br.0))
                             } else {
@@ -503,14 +935,14 @@ pub(crate) fn handle_world_mouse_input(
 
                 let mut existing_trenches: Vec<Vec2> = bldgs_q
                     .iter()
-                    .filter_map(|(_, _, b, tf, _, _)| {
+                    .filter_map(|(_, _, b, tf, ..)| {
                         if b.kind == BuildingKind::Trench {
                             Some(tf.translation.truncate())
                         } else {
                             None
                         }
                     })
-                    .chain(sites_q.iter().filter_map(|(_, _, s, tf, _, _)| {
+                    .chain(sites_q.iter().filter_map(|(_, _, s, tf, ..)| {
                         if s.kind == BuildingKind::Trench {
                             Some(tf.translation.truncate())
                         } else {
@@ -579,7 +1011,7 @@ pub(crate) fn handle_world_mouse_input(
         if let Some(transport_e) = control.assigning_transport {
             // Find clicked Blue Transport Line tile (completed or queued construction site)
             let mut best_line: Option<(u64, f32)> = None;
-            for (_, f, b, tf, _, tile_opt) in bldgs_q.iter() {
+            for (_, f, b, tf, _, _, tile_opt, ..) in bldgs_q.iter() {
                 if *f == Faction::Blue
                     && b.kind == BuildingKind::TransportLine
                     && let Some(tile) = tile_opt
@@ -591,7 +1023,7 @@ pub(crate) fn handle_world_mouse_input(
                     }
                 }
             }
-            for (_, f, site, tf, _, tile_opt) in sites_q.iter() {
+            for (_, f, site, tf, _, _, tile_opt, ..) in sites_q.iter() {
                 if *f == Faction::Blue
                     && site.kind == BuildingKind::TransportLine
                     && let Some(tile) = tile_opt
@@ -682,6 +1114,95 @@ pub(crate) fn handle_world_mouse_input(
         }
 
         if let Some(kind) = control.placing {
+            if kind == BuildingKind::WaterPump {
+                let g = cfg.map.build_grid_size.max(8.0);
+                let tile_half = Vec2::splat(g * 0.5);
+                let hub_half = hub_half_extents(&cfg);
+                let water_map: HashMap<(i32, i32), u32> = nodes
+                    .waters_q
+                    .iter()
+                    .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
+                    .map(|(_, _, w)| (w.cell, w.body_id))
+                    .collect();
+                let circle_obstacles: Vec<(Vec2, f32)> =
+                    nodes
+                        .ores_q
+                        .iter()
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+                        .chain(nodes.scraps_q.iter().map(|(_, tf, _)| {
+                            (tf.translation.truncate(), cfg.map.scrap_heap_radius)
+                        }))
+                        .chain(
+                            nodes
+                                .forests_q
+                                .iter()
+                                .filter(|(_, _, _, f)| f.remaining > 0.05)
+                                .map(|(_, tf, _, _)| {
+                                    (tf.translation.truncate(), cfg.map.forest_tile_radius)
+                                }),
+                        )
+                        .collect();
+                let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
+                    .iter()
+                    .map(|(_, _, b, tf, _, half_opt, ..)| {
+                        (
+                            tf.translation.truncate(),
+                            half_opt
+                                .map(|h| h.0)
+                                .unwrap_or_else(|| b.kind.half_extents(&cfg)),
+                        )
+                    })
+                    .chain(sites_q.iter().map(|(_, _, s, tf, _, half_opt, ..)| {
+                        (
+                            tf.translation.truncate(),
+                            half_opt
+                                .map(|h| h.0)
+                                .unwrap_or_else(|| s.kind.half_extents(&cfg)),
+                        )
+                    }))
+                    .chain(hubs_q.iter().filter_map(|(_, _, tf, _, hs)| {
+                        if hs.mode == HubMode::Building {
+                            Some((tf.translation.truncate(), hub_half))
+                        } else {
+                            None
+                        }
+                    }))
+                    .collect();
+                let is_land_blocked = |cell: (i32, i32)| -> bool {
+                    let pos = build_grid_to_world(cell.0, cell.1, &cfg);
+                    overlaps_box_footprint(
+                        pos,
+                        tile_half,
+                        circle_obstacles.iter().copied(),
+                        box_obstacles.iter().copied(),
+                    )
+                };
+                let is_water_blocked = |cell: (i32, i32)| -> bool {
+                    let pos = build_grid_to_world(cell.0, cell.1, &cfg);
+                    overlaps_box_footprint(pos, tile_half, [], box_obstacles.iter().copied())
+                };
+                if let Some((land_cell, water_cell, body_id)) = resolve_water_pump_placement(
+                    wpos,
+                    &water_map,
+                    is_land_blocked,
+                    is_water_blocked,
+                    &cfg,
+                ) {
+                    spawn_water_pump_site(
+                        &mut commands,
+                        &cfg,
+                        &mut queue_counter,
+                        Faction::Blue,
+                        WaterPumpState::new(land_cell, water_cell, body_id),
+                    );
+                    let keep_placing =
+                        keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+                    if !keep_placing {
+                        control.placing = None;
+                    }
+                }
+                return;
+            }
             let snapped = snap_building_to_grid(wpos, kind, &cfg);
             let half = kind.half_extents(&cfg);
             let hub_half = hub_half_extents(&cfg);
@@ -707,9 +1228,21 @@ pub(crate) fn handle_world_mouse_input(
                 );
             let box_obstacles = bldgs_q
                 .iter()
-                .map(|(_, _, b, tf, _, _)| (tf.translation.truncate(), b.kind.half_extents(&cfg)))
-                .chain(sites_q.iter().map(|(_, _, s, tf, _, _)| {
-                    (tf.translation.truncate(), s.kind.half_extents(&cfg))
+                .map(|(_, _, b, tf, _, half_opt, ..)| {
+                    (
+                        tf.translation.truncate(),
+                        half_opt
+                            .map(|h| h.0)
+                            .unwrap_or_else(|| b.kind.half_extents(&cfg)),
+                    )
+                })
+                .chain(sites_q.iter().map(|(_, _, s, tf, _, half_opt, ..)| {
+                    (
+                        tf.translation.truncate(),
+                        half_opt
+                            .map(|h| h.0)
+                            .unwrap_or_else(|| s.kind.half_extents(&cfg)),
+                    )
                 }))
                 .chain(
                     nodes
@@ -756,32 +1289,40 @@ pub(crate) fn handle_world_mouse_input(
             }
         };
 
-        for (e, f, b, tf, _, _) in bldgs_q.iter() {
+        for (e, f, b, tf, _, half_opt, ..) in bldgs_q.iter() {
             if *f == Faction::Blue {
                 let pos = tf.translation.truncate();
-                let half = b.kind.half_extents(&cfg);
+                let half = half_opt
+                    .map(|h| h.0)
+                    .unwrap_or_else(|| b.kind.half_extents(&cfg));
                 if box_signed_distance(wpos, pos, half) <= 8.0 {
-                    let tier =
-                        if matches!(b.kind, BuildingKind::TransportLine | BuildingKind::Trench) {
-                            2
-                        } else {
-                            1
-                        };
+                    let tier = if matches!(
+                        b.kind,
+                        BuildingKind::TransportLine | BuildingKind::Trench | BuildingKind::Pipe
+                    ) {
+                        2
+                    } else {
+                        1
+                    };
                     consider_ranked(e, tier, pos.distance(wpos));
                 }
             }
         }
-        for (e, f, s, tf, _, _) in sites_q.iter() {
+        for (e, f, s, tf, _, half_opt, ..) in sites_q.iter() {
             if *f == Faction::Blue {
                 let pos = tf.translation.truncate();
-                let half = s.kind.half_extents(&cfg);
+                let half = half_opt
+                    .map(|h| h.0)
+                    .unwrap_or_else(|| s.kind.half_extents(&cfg));
                 if box_signed_distance(wpos, pos, half) <= 8.0 {
-                    let tier =
-                        if matches!(s.kind, BuildingKind::TransportLine | BuildingKind::Trench) {
-                            2
-                        } else {
-                            1
-                        };
+                    let tier = if matches!(
+                        s.kind,
+                        BuildingKind::TransportLine | BuildingKind::Trench | BuildingKind::Pipe
+                    ) {
+                        2
+                    } else {
+                        1
+                    };
                     consider_ranked(e, tier, pos.distance(wpos));
                 }
             }

@@ -229,16 +229,16 @@ fn recharge_drone_and_station_simultaneous_charging_limits() {
     );
 
     // 2. Recharge Station with 4 low-power drones in service_radius -> charges 3 at once
+    let base = Vec2::new(-1800.0, -1200.0);
+    common::clear_procedural_terrain_near(&mut app, base, 500.0);
+    common::spawn_supplied_power_grid(
+        &mut app,
+        Faction::Blue,
+        base + Vec2::new(160.0, 0.0),
+        &[base + Vec2::new(80.0, 80.0)],
+    );
     let (s1, s2, s3, s4) = {
         let mut commands = app.world_mut().commands();
-        let base = Vec2::new(-1800.0, -1200.0);
-        sim::map::spawn_completed_building(
-            &mut commands,
-            &cfg,
-            Faction::Blue,
-            BuildingKind::PowerPlant,
-            base + Vec2::new(100.0, 0.0),
-        );
         sim::map::spawn_completed_building(
             &mut commands,
             &cfg,
@@ -988,6 +988,8 @@ fn factory_evacuates_unused_resources_and_only_requests_current_recipe_inputs() 
 
     let cfg = app.world().resource::<GameConfig>().clone();
     let base = Vec2::new(-1400.0, 1400.0);
+    common::clear_procedural_terrain_near(&mut app, base, 500.0);
+    app.update();
 
     // Despawn starting Blue Worker so only the local test Worker services this isolated setup
     let starting_workers: Vec<Entity> = app
@@ -1279,18 +1281,18 @@ fn transport_line_snaps_charges_blocks_pushing_and_delivers_directed_warehouse_t
     let wh_src_pos = Vec2::new(-11.0 * grid, 13.0 * grid);
     // Destination Warehouse (2x2) flush north of end tile (-5, 15)
     let wh_dst_pos = Vec2::new(-5.0 * grid, 17.0 * grid);
-    // PowerPlant (2x2) near ONLY the start end of the line (electrifies whole line via conduction)
-    let plant_pos = Vec2::new(-11.0 * grid, 9.0 * grid);
+    // PowerPlant + PowerPole near ONLY the start end of the line (electrifies whole line via conduction)
+    let plant_pos = Vec2::new(-11.0 * grid, 7.0 * grid);
+    common::clear_procedural_terrain_near(&mut app, wh_src_pos, 600.0);
+    common::spawn_supplied_power_grid(
+        &mut app,
+        Faction::Blue,
+        plant_pos,
+        &[Vec2::new(-10.5 * grid, 10.5 * grid)],
+    );
 
     let (wh_src, wh_dst, line_tiles, t1, t2, heavy) = {
         let mut commands = app.world_mut().commands();
-        spawn_completed_building(
-            &mut commands,
-            &cfg,
-            Faction::Blue,
-            BuildingKind::PowerPlant,
-            plant_pos,
-        );
         let wh_src = spawn_completed_building(
             &mut commands,
             &cfg,

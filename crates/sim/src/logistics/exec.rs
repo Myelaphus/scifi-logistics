@@ -53,7 +53,9 @@ pub type SiteQuery<'w, 's> = Query<
         &'static Transform,
         &'static BodyRadius,
         &'static mut ConstructionSite,
+        Option<&'static BodyHalfExtents>,
         Option<&'static TransportLineTile>,
+        Option<&'static WaterPumpState>,
     ),
     Without<Drone>,
 >;
@@ -284,19 +286,25 @@ pub fn execute_worker_behavior(
             }
         }
         WorkerBehavior::BuildingSite(site_e) => {
-            if let Ok((_, _, stf, _sbr, mut site, _)) = sites_q.get_mut(site_e) {
+            if let Ok((_, _, stf, _sbr, mut site, shalf_opt, _, pump_opt)) = sites_q.get_mut(site_e)
+            {
                 if site.cancelled {
                     task.state = WorkerBehavior::Idle;
                     return;
                 }
                 let spos = stf.translation.truncate();
-                let shalf = site.kind.half_extents(ctx.cfg);
+                let shalf = shalf_opt
+                    .map(|h| h.0)
+                    .unwrap_or_else(|| site.kind.half_extents(ctx.cfg));
+                let approach_pos = pump_opt
+                    .map(|p| crate::map::build_grid_to_world(p.land_cell.0, p.land_cell.1, ctx.cfg))
+                    .unwrap_or(spos);
                 if box_signed_distance(*pos, spos, shalf) > ctx.stats.body_radius + 18.0 {
                     *pos = move_toward(
                         ctx.nav,
                         nav_path,
                         *pos,
-                        spos,
+                        approach_pos,
                         ctx.speed,
                         ctx.dt,
                         ctx.cfg,
@@ -563,7 +571,7 @@ pub fn execute_worker_behavior(
                 ctx,
                 dest_e,
                 ResourceKind::Wood,
-                None,
+                Some(BuildingKind::PowerPlant),
                 pos,
                 inv,
                 task,
@@ -878,7 +886,7 @@ fn exec_transport_pickup(
         } else {
             hinv.free_space_for(resource)
         }
-    } else if let Ok((_, _, _, _, site, _)) = sites_q.get(dest) {
+    } else if let Ok((_, _, _, _, site, _, _, _)) = sites_q.get(dest) {
         if resource == ResourceKind::Metal && !site.cancelled {
             (site.metal_required - site.metal_delivered - inv.amount(ResourceKind::Metal)).max(0.0)
         } else {
@@ -899,7 +907,7 @@ fn exec_transport_pickup(
     }
 
     let step = remaining.min(ctx.xfer_budget);
-    let taken = if let Ok((_, _, _, _, mut site, _)) = sites_q.get_mut(source) {
+    let taken = if let Ok((_, _, _, _, mut site, _, _, _)) = sites_q.get_mut(source) {
         if site.cancelled && resource == ResourceKind::Metal {
             let take = step.min(site.metal_delivered);
             site.metal_delivered = (site.metal_delivered - take).max(0.0);
@@ -1048,7 +1056,7 @@ fn exec_transport_deliver(
                 task.state = WorkerBehavior::Idle;
             }
         }
-    } else if let Ok((_, _, stf, _, mut site, _)) = sites_q.get_mut(dest) {
+    } else if let Ok((_, _, stf, _, mut site, dhalf_opt, _, pump_opt)) = sites_q.get_mut(dest) {
         if resource != ResourceKind::Metal || site.cancelled {
             task.state = WorkerBehavior::Idle;
             return;
@@ -1059,7 +1067,12 @@ fn exec_transport_deliver(
             return;
         }
         let dpos = stf.translation.truncate();
-        let dhalf = site.kind.half_extents(ctx.cfg);
+        let dhalf = dhalf_opt
+            .map(|h| h.0)
+            .unwrap_or_else(|| site.kind.half_extents(ctx.cfg));
+        let approach_pos = pump_opt
+            .map(|p| crate::map::build_grid_to_world(p.land_cell.0, p.land_cell.1, ctx.cfg))
+            .unwrap_or(dpos);
         if ctx.assigned_line.is_none()
             && box_signed_distance(*pos, dpos, dhalf) > ctx.stats.body_radius + 18.0
         {
@@ -1067,7 +1080,7 @@ fn exec_transport_deliver(
                 ctx.nav,
                 nav_path,
                 *pos,
-                dpos,
+                approach_pos,
                 ctx.speed,
                 ctx.dt,
                 ctx.cfg,

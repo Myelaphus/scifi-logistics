@@ -123,6 +123,9 @@ pub(crate) fn process_pending_ui_actions(
                 state.control.trench_start = None;
                 state.control.transport_line_points.clear();
                 state.control.extending_transport_line = None;
+                state.control.pipe_points.clear();
+                state.control.power_pole_points.clear();
+                state.control.power_pole_anchor_existing = None;
                 state.control.placing = Some(kind);
             }
             UiAction::CancelPlacement => {
@@ -130,6 +133,9 @@ pub(crate) fn process_pending_ui_actions(
                 state.control.trench_start = None;
                 state.control.transport_line_points.clear();
                 state.control.extending_transport_line = None;
+                state.control.pipe_points.clear();
+                state.control.power_pole_points.clear();
+                state.control.power_pole_anchor_existing = None;
                 state.control.assigning_transport = None;
                 state.control.assigning_miner = None;
             }

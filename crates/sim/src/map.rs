@@ -199,6 +199,60 @@ pub fn spawn_initial_match_entities(
         }
     }
 
+    // Guaranteed small starting forest grove within each Hub's initial vision radius
+    // (placed on the third quadrant away from starting scrap and starting lake so both
+    // players and Red AI can immediately gather Wood fuel for their first Power Plant)
+    let start_forest_min_t = cfg.map.starting_forest_tiles_min.max(4);
+    let start_forest_max_t = cfg.map.starting_forest_tiles_max.max(start_forest_min_t);
+    let starting_forest_tiles = rng.random_range(start_forest_min_t..=start_forest_max_t);
+    let start_forest_keep_clear = [(blue_start, 140.0), (red_start, 140.0)];
+
+    for (center, angle_bias) in [
+        (blue_start, 2.35_f32),
+        (red_start, std::f32::consts::PI - 2.35),
+    ] {
+        let mid_dist = (cfg.map.starting_forest_min_dist + cfg.map.starting_forest_max_dist) * 0.5;
+        let mut anchor_cell = world_to_build_grid(
+            clamp_to_map(center + Vec2::from_angle(angle_bias) * mid_dist, cfg, 110.0),
+            cfg,
+        );
+        for _ in 0..32 {
+            let dist = rng
+                .random_range(cfg.map.starting_forest_min_dist..=cfg.map.starting_forest_max_dist);
+            let angle = angle_bias + rng.random_range(-0.45..=0.45);
+            let raw = clamp_to_map(center + Vec2::from_angle(angle) * dist, cfg, 110.0);
+            let cell = world_to_build_grid(raw, cfg);
+            let snapped = build_grid_to_world(cell.0, cell.1, cfg);
+            let sd = snapped.distance(center);
+            if sd >= cfg.map.starting_forest_min_dist
+                && sd <= cfg.map.starting_forest_max_dist
+                && !occupied_cells.contains(&cell)
+            {
+                anchor_cell = cell;
+                break;
+            }
+        }
+        let cells = generate_patch_cells(
+            anchor_cell,
+            starting_forest_tiles,
+            &occupied_cells,
+            &start_forest_keep_clear,
+            cfg,
+            rng,
+        );
+        if !cells.is_empty() {
+            let pid = next_patch_id;
+            next_patch_id += 1;
+            let anchor_pos = build_grid_to_world(anchor_cell.0, anchor_cell.1, cfg);
+            patch_centers.push(anchor_pos);
+            reserve_patch_cells(&cells, &mut occupied_cells);
+            for (gx, gy) in cells {
+                let pos = build_grid_to_world(gx, gy, cfg);
+                spawn_forest_tile_in_patch(commands, cfg, pos, cfg.map.forest_tile_wood, pid);
+            }
+        }
+    }
+
     // Semi-random ore deposit patches (placed in mirror-ish pairs for fair layout)
     let half_w = cfg.map.width * 0.5 - 160.0;
     let half_h = cfg.map.height * 0.5 - 160.0;
@@ -789,6 +843,8 @@ pub fn spawn_construction_site_with_rotation(
     let pos = snap_building_to_grid(pos, kind, cfg);
     let scale = if kind == BuildingKind::Trench {
         Vec3::splat(stats.radius)
+    } else if kind == BuildingKind::PowerPole {
+        Vec3::splat(stats.radius.min(half.x - 4.0).max(6.0))
     } else {
         Vec3::new((half.x - 2.0).max(4.0), (half.y - 2.0).max(4.0), 1.0)
     };
@@ -869,6 +925,146 @@ pub fn spawn_completed_transport_line_tile(
     e
 }
 
+pub fn spawn_water_pump_site(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    queue_counter: &mut BuildQueueCounter,
+    faction: Faction,
+    pump: WaterPumpState,
+) -> Entity {
+    let stats = BuildingKind::WaterPump.stats(cfg);
+    let half = pump.half_extents(cfg);
+    let pos = pump.world_center(cfg);
+    let scale = Vec3::new((half.x - 2.0).max(4.0), (half.y - 2.0).max(4.0), 1.0);
+    commands
+        .spawn((
+            MatchEntity,
+            faction,
+            ConstructionSite {
+                kind: BuildingKind::WaterPump,
+                queue_order: queue_counter.next_id(),
+                metal_required: stats.metal_cost,
+                metal_delivered: 0.0,
+                work_done: 0.0,
+                work_required: stats.build_time,
+                rotation: 0.0,
+                cancelled: false,
+            },
+            pump,
+            Health::new((stats.max_health * 0.25).max(30.0)),
+            BodyRadius(half.x.max(half.y)),
+            BodyHalfExtents(half),
+            Transform::from_xyz(pos.x, pos.y, 1.5).with_scale(scale),
+        ))
+        .id()
+}
+
+pub fn spawn_completed_water_pump(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    faction: Faction,
+    pump: WaterPumpState,
+) -> Entity {
+    let half = pump.half_extents(cfg);
+    let pos = pump.world_center(cfg);
+    let scale = Vec3::new((half.x - 2.0).max(4.0), (half.y - 2.0).max(4.0), 1.0);
+    let e = spawn_completed_building_with_rotation(
+        commands,
+        cfg,
+        faction,
+        BuildingKind::WaterPump,
+        pos,
+        0.0,
+    );
+    commands.entity(e).try_insert((
+        pump,
+        BodyRadius(half.x.max(half.y)),
+        BodyHalfExtents(half),
+        Transform::from_xyz(pos.x, pos.y, 2.0).with_scale(scale),
+    ));
+    e
+}
+
+pub fn spawn_pipe_site(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    queue_counter: &mut BuildQueueCounter,
+    faction: Faction,
+    cell: (i32, i32),
+) -> Entity {
+    let pos = build_grid_to_world(cell.0, cell.1, cfg);
+    let e = spawn_construction_site_with_rotation(
+        commands,
+        cfg,
+        queue_counter,
+        faction,
+        BuildingKind::Pipe,
+        pos,
+        0.0,
+    );
+    commands.entity(e).try_insert(PipeTile { cell });
+    e
+}
+
+pub fn spawn_completed_pipe(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    faction: Faction,
+    cell: (i32, i32),
+) -> Entity {
+    let pos = build_grid_to_world(cell.0, cell.1, cfg);
+    let e = spawn_completed_building_with_rotation(
+        commands,
+        cfg,
+        faction,
+        BuildingKind::Pipe,
+        pos,
+        0.0,
+    );
+    commands.entity(e).try_insert(PipeTile { cell });
+    e
+}
+
+pub fn spawn_power_pole_site(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    queue_counter: &mut BuildQueueCounter,
+    faction: Faction,
+    node: PowerPoleNode,
+) -> Entity {
+    let pos = build_grid_to_world(node.cell.0, node.cell.1, cfg);
+    let e = spawn_construction_site_with_rotation(
+        commands,
+        cfg,
+        queue_counter,
+        faction,
+        BuildingKind::PowerPole,
+        pos,
+        0.0,
+    );
+    commands.entity(e).try_insert(node);
+    e
+}
+
+pub fn spawn_completed_power_pole(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    faction: Faction,
+    node: PowerPoleNode,
+) -> Entity {
+    let pos = build_grid_to_world(node.cell.0, node.cell.1, cfg);
+    let e = spawn_completed_building_with_rotation(
+        commands,
+        cfg,
+        faction,
+        BuildingKind::PowerPole,
+        pos,
+        0.0,
+    );
+    commands.entity(e).try_insert(node);
+    e
+}
+
 pub fn spawn_completed_building(
     commands: &mut Commands,
     cfg: &GameConfig,
@@ -891,11 +1087,15 @@ pub fn spawn_completed_building_with_rotation(
     let half = kind.half_extents(cfg);
     let z = match kind {
         BuildingKind::Trench => 1.0,
+        BuildingKind::Pipe => 1.05,
         BuildingKind::TransportLine => 1.1,
+        BuildingKind::PowerPole => 2.2,
         _ => 2.0,
     };
     let scale = if kind == BuildingKind::Trench {
         Vec3::splat(stats.radius)
+    } else if kind == BuildingKind::PowerPole {
+        Vec3::splat(stats.radius.min(half.x - 4.0).max(6.0))
     } else {
         Vec3::new((half.x - 2.0).max(4.0), (half.y - 2.0).max(4.0), 1.0)
     };
@@ -916,6 +1116,11 @@ pub fn spawn_completed_building_with_rotation(
             stats.input_capacity,
             stats.output_capacity,
         ),
+        BuildingKind::PowerPlant => {
+            let mut pp_inv = Inventory::new(stats.storage_capacity);
+            pp_inv.set_allowed_slice(&[ResourceKind::Wood]);
+            pp_inv
+        }
         _ => Inventory::new(stats.storage_capacity),
     };
     if kind == BuildingKind::AmmoDepot {
@@ -951,6 +1156,20 @@ pub fn spawn_completed_building_with_rotation(
         }
         BuildingKind::Factory => {
             cmd.insert((FactoryState::default(), ProductionPaused::default()));
+        }
+        BuildingKind::PowerPlant => {
+            cmd.insert((PowerPlantState::default(), ProductionPaused::default()));
+        }
+        BuildingKind::Pipe => {
+            cmd.insert(PipeTile {
+                cell: world_to_build_grid(pos, cfg),
+            });
+        }
+        BuildingKind::PowerPole => {
+            cmd.insert(PowerPoleNode::new(
+                world_to_build_grid(pos, cfg),
+                Vec::new(),
+            ));
         }
         BuildingKind::ParkingStation => {
             cmd.insert(ParkingStationState::default());

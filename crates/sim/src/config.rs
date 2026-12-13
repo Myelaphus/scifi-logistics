@@ -57,6 +57,10 @@ pub struct MapConfig {
     pub extra_ore_tiles_max: usize,
     pub extra_ore_amount: f32,
     pub ore_deposit_radius: f32,
+    pub starting_forest_min_dist: f32,
+    pub starting_forest_max_dist: f32,
+    pub starting_forest_tiles_min: usize,
+    pub starting_forest_tiles_max: usize,
     pub forest_patches: usize,
     pub forest_tiles_min: usize,
     pub forest_tiles_max: usize,
@@ -191,6 +195,14 @@ pub struct BuildingStats {
     #[serde(default)]
     pub power_output: f32,
     #[serde(default)]
+    pub fuel_consumption_rate: f32,
+    #[serde(default)]
+    pub water_consumption_rate: f32,
+    #[serde(default)]
+    pub pump_rate: f32,
+    #[serde(default)]
+    pub wire_max_distance: f32,
+    #[serde(default)]
     pub recharge_rate: f32,
     #[serde(default)]
     pub repair_rate: f32,
@@ -218,6 +230,9 @@ pub struct BuildingsConfig {
     pub recycling_plant: BuildingStats,
     pub factory: BuildingStats,
     pub power_plant: BuildingStats,
+    pub water_pump: BuildingStats,
+    pub pipe: BuildingStats,
+    pub power_pole: BuildingStats,
     pub recharge_station: BuildingStats,
     pub repair_station: BuildingStats,
     pub ammo_depot: BuildingStats,
@@ -366,9 +381,29 @@ mod tests {
         assert!(!BuildingKind::SupplyCache.requires_power());
         assert!(!BuildingKind::AmmoDepot.requires_power());
         assert!(!BuildingKind::ParkingStation.requires_power());
+        assert!(!BuildingKind::WaterPump.requires_power());
+        assert!(!BuildingKind::Pipe.requires_power());
+        assert!(!BuildingKind::PowerPole.requires_power());
         assert!(BuildingKind::Smelter.requires_power());
         assert!(BuildingKind::RecyclingPlant.requires_power());
         assert!(BuildingKind::Factory.requires_power());
+        assert!(
+            cfg.buildings.power_plant.fuel_consumption_rate > 0.0
+                && cfg.buildings.power_plant.water_consumption_rate > 0.0
+                && cfg.buildings.power_plant.storage_capacity > 0.0
+                && cfg.buildings.power_plant.service_radius == 0.0,
+            "Power Plant must require Wood fuel and Water and not emit power directly"
+        );
+        assert!(
+            cfg.buildings.water_pump.pump_rate >= cfg.buildings.power_plant.water_consumption_rate
+                && cfg.buildings.water_pump.grid_w * cfg.buildings.water_pump.grid_h == 2,
+            "Water Pump must be 1x2 and pump enough water for at least one Power Plant"
+        );
+        assert!(
+            cfg.buildings.power_pole.service_radius > 0.0
+                && cfg.buildings.power_pole.wire_max_distance > cfg.map.build_grid_size,
+            "Power Pole must have positive coverage radius and wire max span"
+        );
         // Supply Cache footprint must be smaller than Warehouse
         let sc = &cfg.buildings.supply_cache;
         let wh = &cfg.buildings.warehouse;

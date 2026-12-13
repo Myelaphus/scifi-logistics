@@ -2,7 +2,7 @@ use bevy::prelude::*;
 
 use crate::buildings::building_prod_mult;
 use crate::config::GameConfig;
-use crate::map::spawn_completed_building_with_rotation;
+use crate::map::{spawn_completed_building_with_rotation, spawn_completed_water_pump};
 use crate::types::*;
 
 type DepotQuery<'w, 's> = Query<
@@ -201,6 +201,9 @@ type FinishedSiteQuery<'w, 's> = Query<
         &'static Health,
         &'static ConstructionSite,
         Option<&'static TransportLineTile>,
+        Option<&'static WaterPumpState>,
+        Option<&'static PipeTile>,
+        Option<&'static PowerPoleNode>,
     ),
 >;
 
@@ -209,7 +212,9 @@ pub fn complete_finished_constructions(
     cfg: Res<GameConfig>,
     sites_q: FinishedSiteQuery,
 ) {
-    for (entity, faction, tf, health, site, line_tile) in sites_q.iter() {
+    for (entity, faction, tf, health, site, line_tile, pump_state, pipe_tile, pole_node) in
+        sites_q.iter()
+    {
         if health.is_destroyed() {
             continue;
         }
@@ -226,17 +231,32 @@ pub fn complete_finished_constructions(
             let kind = site.kind;
             let rot = site.rotation;
             let tile_copy = line_tile.copied();
+            let pump_copy = pump_state.copied();
+            let pipe_copy = pipe_tile.copied();
+            let pole_copy = pole_node.cloned();
             commands.entity(entity).try_despawn();
-            let completed = spawn_completed_building_with_rotation(
-                &mut commands,
-                &cfg,
-                *faction,
-                kind,
-                pos,
-                rot,
-            );
+            let completed = if kind == BuildingKind::WaterPump
+                && let Some(pump) = pump_copy
+            {
+                spawn_completed_water_pump(&mut commands, &cfg, *faction, pump)
+            } else {
+                spawn_completed_building_with_rotation(
+                    &mut commands,
+                    &cfg,
+                    *faction,
+                    kind,
+                    pos,
+                    rot,
+                )
+            };
             if let Some(tile) = tile_copy {
                 commands.entity(completed).try_insert(tile);
+            }
+            if let Some(pipe) = pipe_copy {
+                commands.entity(completed).try_insert(pipe);
+            }
+            if let Some(pole) = pole_copy {
+                commands.entity(completed).try_insert(pole);
             }
         }
     }

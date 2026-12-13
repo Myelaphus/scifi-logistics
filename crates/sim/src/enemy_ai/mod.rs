@@ -1,4 +1,5 @@
 mod economy;
+mod infra;
 pub mod roles;
 
 use bevy::ecs::system::SystemParam;
@@ -10,21 +11,27 @@ use crate::core::{MatchResetWorld, SimSet};
 use crate::enemy_ai::economy::{
     AiWorldEval, find_build_spot, pick_build_anchor, pick_next_building, pick_next_worker_for_hub,
 };
+use crate::enemy_ai::infra::{
+    find_red_water_pump_spot, queue_missing_red_pipes, queue_red_power_pole,
+};
 use crate::enemy_ai::roles::{
     AiFactoryRole, AiWarehouseRole, assign_and_configure_specialized_buildings, prune_dead_roles,
 };
 use crate::fog::FogOfWar;
-use crate::map::{overlaps_ore_deposit, spawn_construction_site};
+use crate::map::{
+    build_grid_to_world, overlaps_ore_deposit, spawn_construction_site, spawn_water_pump_site,
+    world_to_build_grid,
+};
 use crate::power::PowerSummary;
 use crate::territory::TerritoryState;
 use crate::types::*;
 
 #[derive(SystemParam)]
-struct EnemyAiNodes<'w, 's> {
-    ore_q: Query<'w, 's, (&'static Transform, &'static OreDeposit)>,
-    scrap_q: Query<'w, 's, (&'static Transform, &'static ScrapHeap)>,
-    forest_q: Query<'w, 's, (&'static Transform, &'static ForestTile)>,
-    water_q: Query<'w, 's, (&'static Transform, &'static WaterTile)>,
+pub(crate) struct EnemyAiNodes<'w, 's> {
+    pub ore_q: Query<'w, 's, (&'static Transform, &'static OreDeposit)>,
+    pub scrap_q: Query<'w, 's, (&'static Transform, &'static ScrapHeap)>,
+    pub forest_q: Query<'w, 's, (&'static Transform, &'static ForestTile)>,
+    pub water_q: Query<'w, 's, (&'static Transform, &'static WaterTile)>,
 }
 
 #[derive(Resource, Default)]
@@ -62,8 +69,27 @@ pub(crate) type EnemyAiBuildingQuery<'w, 's> = Query<
         &'static mut Inventory,
         Option<&'static mut FactoryState>,
         Option<&'static mut ProductionPaused>,
+        Option<&'static BodyHalfExtents>,
+        Option<&'static WaterPumpState>,
+        Option<&'static PipeTile>,
+        Option<&'static mut PowerPoleNode>,
     ),
-    Without<Drone>,
+    (Without<Drone>, Without<ConstructionSite>),
+>;
+
+pub(crate) type EnemyAiSiteQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Transform,
+        &'static ConstructionSite,
+        Option<&'static BodyHalfExtents>,
+        Option<&'static WaterPumpState>,
+        Option<&'static PipeTile>,
+        Option<&'static mut PowerPoleNode>,
+    ),
+    Without<Building>,
 >;
 
 #[allow(clippy::too_many_arguments)]
@@ -79,7 +105,7 @@ fn run_enemy_ai(
     nodes: EnemyAiNodes,
     mut hub_q: Query<(&Faction, &Transform, &mut HubState, &Inventory), With<Drone>>,
     drones_q: Query<(&Faction, &Drone, &Health, Option<&CombatUnit>)>,
-    sites_q: Query<(&Faction, &Transform, &ConstructionSite)>,
+    mut sites_q: EnemyAiSiteQuery,
     mut bldgs_q: EnemyAiBuildingQuery,
 ) {
     let dt = time.delta_secs();
@@ -198,7 +224,7 @@ fn run_enemy_ai(
     // 2. Tally Red's current state & prune despawned specialized buildings
     // -------------------------------------------------------------------------
     let mut alive_red_bldgs = HashSet::new();
-    for (e, f, _, _, _, _, _, _) in bldgs_q.iter() {
+    for (e, f, _, _, _, _, _, _, _, _, _, _) in bldgs_q.iter() {
         if *f == Faction::Red {
             alive_red_bldgs.insert(e);
         }
@@ -231,41 +257,70 @@ fn run_enemy_ai(
     }
 
     // -------------------------------------------------------------------------
-    // 4. Specialized structure placement (no hard caps)
+    // 4. Pipe connectivity between Red WaterPumps and Red PowerPlants
+    // -------------------------------------------------------------------------
+    queue_missing_red_pipes(
+        &mut commands,
+        &cfg,
+        &mut queue_counter,
+        &eval,
+        &nodes,
+        &bldgs_q,
+        &sites_q,
+    );
+
+    // -------------------------------------------------------------------------
+    // 5. Specialized structure placement (no hard caps)
     // -------------------------------------------------------------------------
     if let Some(kind) = pick_next_building(&ai, &eval, &power_sum, &cfg) {
-        let pp_service = cfg.buildings.power_plant.service_radius;
-        let anchor = pick_build_anchor(kind, &eval, &territory);
-        let (min_r, max_r) = match kind {
-            BuildingKind::Trench => (15.0, 90.0),
-            BuildingKind::PowerPlant => (55.0, 280.0),
-            BuildingKind::AmmoDepot | BuildingKind::SupplyCache => (45.0, 240.0),
-            _ if kind.requires_power() && !eval.power_plants.is_empty() => (85.0, 340.0),
-            _ => (110.0, 360.0),
-        };
-        let require_power_cover = if kind.requires_power() && !eval.power_plants.is_empty() {
-            Some((eval.power_plants.as_slice(), pp_service - 20.0))
-        } else {
-            None
-        };
-        if let Some(spot) = find_build_spot(
-            anchor,
-            kind,
-            min_r,
-            max_r,
-            &eval.occupied_circles,
-            &eval.occupied_boxes,
-            require_power_cover,
-            &cfg,
-        ) {
-            spawn_construction_site(
+        if kind == BuildingKind::WaterPump {
+            if let Some(pump) = find_red_water_pump_spot(hub_pos, &fog, &eval, &nodes, &cfg) {
+                spawn_water_pump_site(&mut commands, &cfg, &mut queue_counter, Faction::Red, pump);
+            }
+        } else if kind == BuildingKind::PowerPole {
+            queue_red_power_pole(
                 &mut commands,
                 &cfg,
                 &mut queue_counter,
-                Faction::Red,
-                kind,
-                spot,
+                &eval,
+                &mut bldgs_q,
+                &mut sites_q,
             );
+        } else {
+            let pole_service = cfg.buildings.power_pole.service_radius;
+            let anchor = pick_build_anchor(kind, &eval, &territory);
+            let (min_r, max_r) = match kind {
+                BuildingKind::Trench => (15.0, 90.0),
+                BuildingKind::PowerPlant => (45.0, 220.0),
+                BuildingKind::AmmoDepot | BuildingKind::SupplyCache => (45.0, 240.0),
+                _ if kind.requires_power() && !eval.power_poles.is_empty() => (45.0, 180.0),
+                _ => (110.0, 360.0),
+            };
+            let pole_positions: Vec<Vec2> = eval.power_poles.iter().map(|&(p, _)| p).collect();
+            let require_power_cover = if kind.requires_power() && !pole_positions.is_empty() {
+                Some((pole_positions.as_slice(), (pole_service - 20.0).max(40.0)))
+            } else {
+                None
+            };
+            if let Some(spot) = find_build_spot(
+                anchor,
+                kind,
+                min_r,
+                max_r,
+                &eval.occupied_circles,
+                &eval.occupied_boxes,
+                require_power_cover,
+                &cfg,
+            ) {
+                spawn_construction_site(
+                    &mut commands,
+                    &cfg,
+                    &mut queue_counter,
+                    Faction::Red,
+                    kind,
+                    spot,
+                );
+            }
         }
     }
 
@@ -298,7 +353,7 @@ fn evaluate_red_world(
     all_node_positions: &[Vec2],
     node_radius: f32,
     drones_q: &Query<(&Faction, &Drone, &Health, Option<&CombatUnit>)>,
-    sites_q: &Query<(&Faction, &Transform, &ConstructionSite)>,
+    sites_q: &EnemyAiSiteQuery,
     bldgs_q: &EnemyAiBuildingQuery,
 ) -> AiWorldEval {
     let mut drone_counts = HashMap::<DroneKind, usize>::new();
@@ -394,6 +449,9 @@ fn evaluate_red_world(
     }
 
     let mut power_plants = Vec::new();
+    let mut water_pumps: Vec<(Vec2, (i32, i32))> = Vec::new();
+    let mut has_active_water_pump = false;
+    let mut power_poles: Vec<(Vec2, (i32, i32))> = Vec::new();
     let mut ammo_depots = Vec::new();
     let mut powered_bldg_positions = Vec::new();
     let mut underpowered_positions = Vec::new();
@@ -412,9 +470,14 @@ fn evaluate_red_world(
     let mut comp_wh_count = 0usize;
     let mut comp_wh_full_count = 0usize;
 
-    for (e, f, b, tf, pstatus, inv, fac_state, prod_paused) in bldgs_q.iter() {
+    for (e, f, b, tf, pstatus, inv, fac_state, prod_paused, half_opt, pump_opt, _, pole_opt) in
+        bldgs_q.iter()
+    {
         let p = tf.translation.truncate();
-        occupied_boxes.push((p, b.kind.half_extents(cfg)));
+        let bhalf = half_opt
+            .map(|h| h.0)
+            .unwrap_or_else(|| b.kind.half_extents(cfg));
+        occupied_boxes.push((p, bhalf));
         if *f != Faction::Red {
             continue;
         }
@@ -436,6 +499,21 @@ fn evaluate_red_world(
 
         match b.kind {
             BuildingKind::PowerPlant => power_plants.push(p),
+            BuildingKind::WaterPump => {
+                if let Some(wp) = pump_opt
+                    && wp.has_water
+                {
+                    let lpos = build_grid_to_world(wp.land_cell.0, wp.land_cell.1, cfg);
+                    water_pumps.push((lpos, wp.land_cell));
+                    has_active_water_pump = true;
+                }
+            }
+            BuildingKind::PowerPole => {
+                let cell = pole_opt
+                    .map(|pn| pn.cell)
+                    .unwrap_or_else(|| world_to_build_grid(p, cfg));
+                power_poles.push((p, cell));
+            }
             BuildingKind::Smelter => {
                 if inv.amount(ResourceKind::Ore) + inv.amount(ResourceKind::ScrapMetal) >= 45.0 {
                     saturated_smelters += 1;
@@ -498,16 +576,57 @@ fn evaluate_red_world(
     let mut red_queued_sites = 0usize;
     let mut pending_power_plants = 0usize;
     let mut pending_power_demand = 0.0_f32;
-    for (f, tf, site) in sites_q.iter() {
-        occupied_boxes.push((tf.translation.truncate(), site.kind.half_extents(cfg)));
+    for (f, tf, site, half_opt, pump_opt, _, pole_opt) in sites_q.iter() {
+        let p = tf.translation.truncate();
+        let shalf = half_opt
+            .map(|h| h.0)
+            .unwrap_or_else(|| site.kind.half_extents(cfg));
+        occupied_boxes.push((p, shalf));
         if *f == Faction::Red && !site.cancelled {
-            red_queued_sites += 1;
+            // Cheap Pipe tiles don't stall Red's concurrent building site budget
+            if site.kind != BuildingKind::Pipe {
+                red_queued_sites += 1;
+            }
             if site.kind == BuildingKind::PowerPlant {
                 pending_power_plants += 1;
+                power_plants.push(p);
+            } else if site.kind == BuildingKind::WaterPump {
+                if let Some(wp) = pump_opt {
+                    let lpos = build_grid_to_world(wp.land_cell.0, wp.land_cell.1, cfg);
+                    water_pumps.push((lpos, wp.land_cell));
+                    has_active_water_pump = true;
+                }
+            } else if site.kind == BuildingKind::PowerPole {
+                let cell = pole_opt
+                    .map(|pn| pn.cell)
+                    .unwrap_or_else(|| world_to_build_grid(p, cfg));
+                power_poles.push((p, cell));
             } else if site.kind.requires_power() {
                 pending_power_demand += site.kind.stats(cfg).power_draw;
+                powered_bldg_positions.push(p);
             }
             *bldg_counts.entry(site.kind).or_insert(0) += 1;
+        }
+    }
+
+    let pole_cover_r = cfg.buildings.power_pole.service_radius;
+    let wire_max = cfg.buildings.power_pole.wire_max_distance.max(80.0);
+    let mut uncovered_powered_positions: Vec<Vec2> = powered_bldg_positions
+        .iter()
+        .copied()
+        .filter(|&bp| {
+            !power_poles
+                .iter()
+                .any(|&(pp, _)| pp.distance(bp) <= pole_cover_r - 4.0)
+        })
+        .collect();
+    // Ensure every PowerPlant is wired into at least one PowerPole within `wire_max_distance`
+    for &plant_pos in &power_plants {
+        if !power_poles
+            .iter()
+            .any(|&(pp, _)| pp.distance(plant_pos) <= wire_max - 8.0)
+        {
+            uncovered_powered_positions.push(plant_pos);
         }
     }
 
@@ -554,6 +673,10 @@ fn evaluate_red_world(
         revealed_ore_nodes,
         nearest_resource_pos,
         power_plants,
+        water_pumps,
+        has_active_water_pump,
+        power_poles,
+        uncovered_powered_positions,
         ammo_depots,
         powered_bldg_positions,
         underpowered_positions,

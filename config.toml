@@ -37,6 +37,12 @@ extra_ore_tiles_max = 9
 extra_ore_amount = 1500.0
 # Visual & mining interaction radius of each ore tile (fits inside build_grid_size)
 ore_deposit_radius = 18.0
+# Guaranteed starting small forest grove distance range from each player's Hub
+starting_forest_min_dist = 200.0
+starting_forest_max_dist = 310.0
+# Number of grid tiles in each starting small forest grove (randomized min..=max)
+starting_forest_tiles_min = 12
+starting_forest_tiles_max = 20
 # Number of procedurally generated forest patches scattered across the map (mirrored pairs)
 forest_patches = 6
 # Number of grid tiles in each forest patch (randomized min..=max; much larger than scrap/ore patches)
@@ -258,15 +264,64 @@ section_switch_downtime = 12.0
 metal_cost = 40.0
 build_time = 4.5
 max_health = 280.0
-storage_capacity = 0.0
+storage_capacity = 60.0
+input_capacity = 60.0
 power_draw = 0.0
-# Power output capacity shared among buildings in service_radius
+# Power output capacity generated into connected Power Line networks (does NOT emit power directly)
 power_output = 110.0
 grid_w = 2
 grid_h = 2
 radius = 40.0
 vision_radius = 190.0
-service_radius = 380.0
+service_radius = 0.0
+production_time = 0.0
+# Wood fuel consumed per second while generating power
+fuel_consumption_rate = 0.45
+# Water consumed per second via connected Pipes from a Water Pump while generating power
+water_consumption_rate = 1.5
+
+[buildings.water_pump]
+metal_cost = 25.0
+build_time = 3.0
+max_health = 240.0
+storage_capacity = 0.0
+power_draw = 0.0
+grid_w = 1
+grid_h = 2
+radius = 30.0
+vision_radius = 150.0
+service_radius = 0.0
+production_time = 0.0
+# Maximum water units/sec pumped from the lake into connected Pipes
+pump_rate = 6.0
+
+[buildings.pipe]
+metal_cost = 3.0
+build_time = 0.6
+max_health = 90.0
+storage_capacity = 0.0
+power_draw = 0.0
+grid_w = 1
+grid_h = 1
+radius = 20.0
+vision_radius = 70.0
+service_radius = 0.0
+production_time = 0.0
+
+[buildings.power_pole]
+metal_cost = 12.0
+build_time = 1.5
+max_health = 140.0
+storage_capacity = 0.0
+power_draw = 0.0
+grid_w = 1
+grid_h = 1
+radius = 16.0
+vision_radius = 120.0
+# Radius around each Power Pole within which powered buildings receive electricity
+service_radius = 190.0
+# Maximum wire span distance between consecutive poles or from a Power Plant to a pole
+wire_max_distance = 280.0
 production_time = 0.0
 
 [buildings.recharge_station]

@@ -42,6 +42,10 @@ pub struct AiWorldEval {
     pub revealed_ore_nodes: Vec<Vec2>,
     pub nearest_resource_pos: Option<Vec2>,
     pub power_plants: Vec<Vec2>,
+    pub water_pumps: Vec<(Vec2, (i32, i32))>,
+    pub has_active_water_pump: bool,
+    pub power_poles: Vec<(Vec2, (i32, i32))>,
+    pub uncovered_powered_positions: Vec<Vec2>,
     pub ammo_depots: Vec<Vec2>,
     pub powered_bldg_positions: Vec<Vec2>,
     pub underpowered_positions: Vec<Vec2>,
@@ -66,9 +70,9 @@ pub fn pick_next_worker_for_hub(eval: &AiWorldEval, cfg: &GameConfig) -> Option<
     let miners = eval.count_d(DroneKind::Miner);
     let constructors = eval.count_d(DroneKind::Constructor);
 
-    // Opening bootstrap: print 6 early Workers so Red builds, harvests, and hauls quickly
+    // Opening bootstrap: print 6 early Workers so Red builds, harvests Scrap & Wood, and hauls quickly
     // while keeping Metal & Battery Packs available for opening LightCombat drones.
-    if workers < 5 {
+    if workers < 6 {
         return Some(DroneKind::Worker);
     }
     if eval.lights < 2 {
@@ -83,7 +87,7 @@ pub fn pick_next_worker_for_hub(eval: &AiWorldEval, cfg: &GameConfig) -> Option<
         + eval.count_b(BuildingKind::AmmoDepot)
         + eval.count_b(BuildingKind::SupplyCache);
 
-    let desired_workers = (6 + logistics_bldgs * 2).max(
+    let desired_workers = (6 + (logistics_bldgs * 3) / 2).max(
         cfg.enemy_ai.target_constructors
             + cfg.enemy_ai.target_harvesters
             + cfg.enemy_ai.target_transports,
@@ -117,15 +121,31 @@ pub fn pick_next_building(
     let total_combat = eval.lights + eval.heavies + eval.artys;
 
     let has_bootstrap_econ = workers >= 2 || (harvesters >= 1 && transports >= 1);
-    let projected_supply = power_sum.red_supply
-        + eval.pending_power_plants as f32 * cfg.buildings.power_plant.power_output;
     let projected_demand = power_sum.red_demand + eval.pending_power_demand;
-    let needs_power = eval.pending_power_plants == 0
-        && (projected_demand > projected_supply * 0.78 || !eval.underpowered_positions.is_empty());
+    // Only request an extra PowerPlant when total generation capacity is genuinely approached
+    // (coverage gaps are solved by PowerPoles, and unwatered/unfueled plants need pipes/wood).
+    let built_plants_cap =
+        eval.count_b(BuildingKind::PowerPlant) as f32 * cfg.buildings.power_plant.power_output;
+    let needs_power_plant = eval.pending_power_plants == 0
+        && eval.count_b(BuildingKind::PowerPlant) > 0
+        && projected_demand > built_plants_cap * 0.90;
 
-    // 1. Opening bootstrap sequence
+    // 1. Opening bootstrap sequence: WaterPump(s) -> PowerPlant -> PowerPole -> RecyclingPlant -> Smelter
+    let desired_water_pumps = ((eval.count_b(BuildingKind::PowerPlant).max(1) as f32
+        * cfg.buildings.power_plant.water_consumption_rate)
+        / cfg.buildings.water_pump.pump_rate.max(0.1))
+    .ceil() as usize;
+    if !eval.has_active_water_pump || eval.water_pumps.len() < desired_water_pumps {
+        return Some(BuildingKind::WaterPump);
+    }
     if eval.count_b(BuildingKind::PowerPlant) == 0 {
         return Some(BuildingKind::PowerPlant);
+    }
+    if eval.count_b(BuildingKind::PowerPole) == 0 {
+        return Some(BuildingKind::PowerPole);
+    }
+    if !eval.uncovered_powered_positions.is_empty() {
+        return Some(BuildingKind::PowerPole);
     }
     if eval.count_b(BuildingKind::RecyclingPlant) == 0 {
         return Some(BuildingKind::RecyclingPlant);
@@ -135,9 +155,6 @@ pub fn pick_next_building(
     }
     if !has_bootstrap_econ {
         return None;
-    }
-    if needs_power {
-        return Some(BuildingKind::PowerPlant);
     }
     if eval.count_b(BuildingKind::Factory) == 0 {
         // Factory #1: dedicated LightCombat
@@ -161,29 +178,42 @@ pub fn pick_next_building(
         // Depot #1: dedicated LightAmmo (Hub starts with 0 LightAmmo, so arm LightCombat early)
         return Some(BuildingKind::AmmoDepot);
     }
+    if needs_power_plant {
+        return Some(BuildingKind::PowerPlant);
+    }
+    if eval.lights < 4 {
+        return None;
+    }
     if eval.count_b(BuildingKind::SupplyCache) == 0 {
         // Dedicated BatteryPack staging cache for worker-class + LightCombat drones
         return Some(BuildingKind::SupplyCache);
     }
-    if eval.count_b(BuildingKind::RechargeStation) == 0 && eval.lights >= 4 {
+    if eval.count_b(BuildingKind::RechargeStation) == 0 {
         return Some(BuildingKind::RechargeStation);
     }
 
-    // 2. Dynamic processing & storage scaling (no caps)
+    // 2. Dynamic processing & storage scaling (no caps; driven by gatherers & actual saturation)
     let recyclers = eval.count_b(BuildingKind::RecyclingPlant);
     let smelters = eval.count_b(BuildingKind::Smelter);
     let desired_recyclers = if eval.revealed_scrap_nodes.is_empty() {
         recyclers
     } else {
-        let by_harv = (harvesters + workers / 3).div_ceil(2).max(1);
+        let by_harv = (harvesters + workers / 4).div_ceil(2).max(1);
         let extra = if eval.saturated_recyclers >= recyclers && eval.red_metal < 180.0 {
             1
         } else {
             0
         };
-        by_harv + extra
+        by_harv.max(recyclers) + extra
     };
-    if recyclers < desired_recyclers {
+    let core_ready =
+        eval.count_b(BuildingKind::Factory) >= 5 && eval.count_b(BuildingKind::AmmoDepot) >= 2;
+    let recycler_limit = if core_ready {
+        desired_recyclers
+    } else {
+        desired_recyclers.min(2)
+    };
+    if recyclers < recycler_limit {
         return Some(BuildingKind::RecyclingPlant);
     }
 
@@ -194,9 +224,14 @@ pub fn pick_next_building(
         } else {
             0
         };
-        by_flow + extra
+        by_flow.max(smelters) + extra
     };
-    if smelters < desired_smelters {
+    let smelter_limit = if core_ready {
+        desired_smelters
+    } else {
+        desired_smelters.min(2)
+    };
+    if smelters < smelter_limit {
         return Some(BuildingKind::Smelter);
     }
 
@@ -325,22 +360,9 @@ pub fn pick_build_anchor(
             }
         }
         BuildingKind::PowerPlant => {
-            if let Some(&first_underpowered) = eval.underpowered_positions.first() {
-                // Anchor directly on an underpowered building so distant outliers always get covered.
-                first_underpowered
-            } else if !eval.powered_bldg_positions.is_empty() {
-                let sum = eval
-                    .powered_bldg_positions
-                    .iter()
-                    .copied()
-                    .fold(Vec2::ZERO, |a, b| a + b);
-                let centroid = sum / eval.powered_bldg_positions.len() as f32;
-                // Slightly nudge new expansion PowerPlants toward revealed ore / west front
-                if let Some(&ore) = eval.revealed_ore_nodes.first() {
-                    centroid.lerp(ore, 0.25)
-                } else {
-                    centroid
-                }
+            if let Some(&(pump_pos, _)) = eval.water_pumps.first() {
+                // Anchor PowerPlant close to the shoreline WaterPump so only a short Pipe is needed
+                pump_pos.lerp(hub_pos, 0.22)
             } else if let Some(res_pos) = eval.nearest_resource_pos {
                 res_pos.lerp(hub_pos, 0.5)
             } else {
@@ -359,13 +381,12 @@ pub fn pick_build_anchor(
             } else {
                 hub_pos + Vec2::new(-90.0, -90.0)
             };
-            if let Some(near_pp) = eval
-                .power_plants
-                .iter()
-                .copied()
-                .min_by(|a, b| res_anchor.distance(*a).total_cmp(&res_anchor.distance(*b)))
-            {
-                res_anchor.lerp(near_pp, 0.45)
+            if let Some((near_pole, _)) = eval.power_poles.iter().copied().min_by(|a, b| {
+                res_anchor
+                    .distance(a.0)
+                    .total_cmp(&res_anchor.distance(b.0))
+            }) {
+                res_anchor.lerp(near_pole, 0.55)
             } else {
                 res_anchor
             }
@@ -376,12 +397,12 @@ pub fn pick_build_anchor(
             } else {
                 hub_pos + Vec2::new(-90.0, -90.0)
             };
-            if let Some(near_pp) = eval.power_plants.iter().copied().min_by(|a, b| {
+            if let Some((near_pole, _)) = eval.power_poles.iter().copied().min_by(|a, b| {
                 econ_anchor
-                    .distance(*a)
-                    .total_cmp(&econ_anchor.distance(*b))
+                    .distance(a.0)
+                    .total_cmp(&econ_anchor.distance(b.0))
             }) {
-                econ_anchor.lerp(near_pp, 0.45)
+                econ_anchor.lerp(near_pole, 0.55)
             } else {
                 econ_anchor
             }
@@ -414,25 +435,27 @@ pub fn pick_build_anchor(
             if eval.count_b(BuildingKind::Factory) == 1
                 && let Some(&dp) = eval.ammo_depots.first()
             {
-                let near_pp = eval
-                    .power_plants
+                let near_pole = eval
+                    .power_poles
                     .iter()
                     .copied()
-                    .min_by(|a, b| dp.distance(*a).total_cmp(&dp.distance(*b)))
+                    .min_by(|a, b| dp.distance(a.0).total_cmp(&dp.distance(b.0)))
+                    .map(|(p, _)| p)
                     .unwrap_or(hub_pos);
-                dp.lerp(near_pp, 0.5)
-            } else if !eval.power_plants.is_empty() {
-                let idx = eval.count_b(BuildingKind::Factory) % eval.power_plants.len();
-                eval.power_plants[idx]
+                dp.lerp(near_pole, 0.5)
+            } else if !eval.power_poles.is_empty() {
+                let idx = eval.count_b(BuildingKind::Factory) % eval.power_poles.len();
+                eval.power_poles[idx].0
             } else {
                 hub_pos
             }
         }
         _ => eval
-            .power_plants
+            .power_poles
             .iter()
             .copied()
-            .min_by(|a, b| hub_pos.distance(*a).total_cmp(&hub_pos.distance(*b)))
+            .min_by(|a, b| hub_pos.distance(a.0).total_cmp(&hub_pos.distance(b.0)))
+            .map(|(p, _)| p)
             .unwrap_or(hub_pos),
     }
 }

@@ -130,6 +130,13 @@ fn pick_routine_transport_job(
         return Some(job);
     }
 
+    // 2.25 Keep active Power Plants fueled with Wood from Warehouses so the grid never browns out
+    if allowed.contains(ResourceKind::Wood)
+        && let Some(job) = feed_power_plant_wood(faction, pos, cap, bldgs, false, None)
+    {
+        return Some(job);
+    }
+
     // 2.3 Critically low active (unpaused) Factory inputs so production never stalls
     if allowed.contains(ResourceKind::BatteryPack)
         && let Some(job) =
@@ -243,6 +250,11 @@ fn pick_routine_transport_job(
     }
     if allowed.contains(ResourceKind::Scrap)
         && let Some(job) = feed_recycling_plant(faction, pos, cap, bldgs, true, None)
+    {
+        return Some(job);
+    }
+    if allowed.contains(ResourceKind::Wood)
+        && let Some(job) = feed_power_plant_wood(faction, pos, cap, bldgs, true, None)
     {
         return Some(job);
     }
@@ -376,6 +388,26 @@ pub(crate) fn find_best_delivery_dest(
         {
             return Some(sc.entity);
         }
+    }
+
+    if res == ResourceKind::Wood
+        && let Some(pp) = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && !b.has_demo
+                    && not_excluded(b.entity)
+                    && b.kind == BuildingKind::PowerPlant
+                    && b.free_space_for(res) >= 0.5
+            })
+            .min_by(|a, b| {
+                (a.is_paused as u8)
+                    .cmp(&(b.is_paused as u8))
+                    .then_with(|| a.amount(res).total_cmp(&b.amount(res)))
+                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            })
+    {
+        return Some(pp.entity);
     }
 
     if matches!(res, ResourceKind::Ore | ResourceKind::ScrapMetal)
@@ -1003,6 +1035,54 @@ fn feed_smelter(
         }
     }
     None
+}
+
+fn feed_power_plant_wood(
+    faction: Faction,
+    pos: Vec2,
+    cap: f32,
+    bldgs: &[BuildingSnap],
+    want_paused: bool,
+    only_dest: Option<Entity>,
+) -> Option<WorkerBehavior> {
+    let res = ResourceKind::Wood;
+    let pp = bldgs
+        .iter()
+        .filter(|b| {
+            b.faction == faction
+                && !b.has_demo
+                && only_dest.is_none_or(|e| e == b.entity)
+                && b.kind == BuildingKind::PowerPlant
+                && b.is_paused == want_paused
+                && b.free_space_for(res) >= 4.0
+        })
+        .min_by(|a, b| {
+            a.amount(res)
+                .total_cmp(&b.amount(res))
+                .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+        })?;
+
+    let wh = bldgs
+        .iter()
+        .filter(|b| {
+            b.faction == faction
+                && !b.has_demo
+                && b.kind == BuildingKind::Warehouse
+                && b.amount(res) >= 1.0
+        })
+        .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))?;
+
+    let amt = cap.min(pp.free_space_for(res)).min(wh.amount(res));
+    if amt >= 1.0 {
+        Some(WorkerBehavior::TransportPickup {
+            source: wh.entity,
+            dest: pp.entity,
+            resource: res,
+            amount: amt,
+        })
+    } else {
+        None
+    }
 }
 
 fn feed_recycling_plant(

@@ -194,6 +194,19 @@ type PanelDroneQuery<'w, 's> = Query<
     Without<HubState>,
 >;
 
+type PanelBuildingInfraQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Option<&'static BodyHalfExtents>,
+        Option<&'static WaterPumpState>,
+        Option<&'static PipeTile>,
+        Option<&'static PowerPlantState>,
+        Option<&'static PowerPoleNode>,
+    ),
+    With<Building>,
+>;
+
 #[derive(SystemParam)]
 pub(crate) struct PanelWorldNodes<'w, 's> {
     ores_q: Query<'w, 's, (&'static Transform, &'static OreDeposit)>,
@@ -201,6 +214,8 @@ pub(crate) struct PanelWorldNodes<'w, 's> {
     forests_q: Query<'w, 's, (&'static Transform, &'static ForestTile)>,
     waters_q: Query<'w, 's, (&'static Transform, &'static WaterTile)>,
     water_bodies: Res<'w, WaterBodies>,
+    pipe_net: Res<'w, PipeNetworkState>,
+    bldg_infra_q: PanelBuildingInfraQuery<'w, 's>,
     piles_q: Query<'w, 's, &'static ResourcePile>,
 }
 
@@ -691,6 +706,63 @@ pub(crate) fn sync_selection_panel(
                 );
             } else if bldg.kind == BuildingKind::AmmoDepot {
                 append_whitelist_status(&mut lines, inv, "All ammo accepted", "accepting nothing");
+            }
+        }
+        if let Ok((_, pump_opt, pipe_opt, plant_opt, pole_opt)) = nodes.bldg_infra_q.get(entity) {
+            if let Some(ps) = plant_opt {
+                let water_lbl = if ps.water_connected {
+                    format!("Connected ({:.1}/s)", ps.water_flow)
+                } else {
+                    "NO WATER (connect Pipe to Water Pump)".to_string()
+                };
+                let gen_lbl = if ps.generating {
+                    format!(
+                        "Generating {:.0} MW ({:.1} wood/s)",
+                        ps.current_output, ps.fuel_flow
+                    )
+                } else {
+                    "Offline (requires Wood fuel + Water via Pipe)".to_string()
+                };
+                lines.push_str(&format!(
+                    "\nWater: {}\nOutput: {}\nDistribute via Power Lines [P]",
+                    water_lbl, gen_lbl
+                ));
+            }
+            if let Some(wp) = pump_opt {
+                let status_lbl = if wp.has_water {
+                    format!(
+                        "Active ({:.1}/s, max {:.0}/s)",
+                        wp.last_pumped_rate, cfg.buildings.water_pump.pump_rate
+                    )
+                } else {
+                    "DRY (lake receded past intake!)".to_string()
+                };
+                lines.push_str(&format!(
+                    "\nLake: Water Body #{}\nPump: {}",
+                    wp.body_id, status_lbl
+                ));
+            }
+            if let Some(pt) = pipe_opt {
+                let wet = nodes.pipe_net.pressurized_cells.contains(&pt.cell);
+                lines.push_str(if wet {
+                    "\nFlow: Pressurized (Water flowing)"
+                } else {
+                    "\nFlow: Dry (connect to an active Water Pump)"
+                });
+            }
+            if let Some(pn) = pole_opt {
+                let status_lbl = if pn.energized {
+                    "Energized"
+                } else {
+                    "Unpowered (connect to active Power Plant)"
+                };
+                lines.push_str(&format!(
+                    "\nGrid: {}\nCoverage Radius: {:.0} | Max Span: {:.0} | Links: {}",
+                    status_lbl,
+                    cfg.buildings.power_pole.service_radius,
+                    cfg.buildings.power_pole.wire_max_distance,
+                    pn.linked_cells.len()
+                ));
             }
         }
         if let Some(f) = fac {

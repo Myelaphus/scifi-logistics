@@ -389,34 +389,44 @@ pub fn pick_worker_job(
             && b.kind == BuildingKind::RecyclingPlant
             && b.amount(ResourceKind::ScrapMetal) >= 10.0
     });
-    let hungry_processor = bldgs.iter().any(|b| {
-        if b.faction != faction || b.has_demo || b.is_paused || b.power_eff <= 0.05 {
-            return false;
-        }
-        match b.kind {
-            BuildingKind::RecyclingPlant => {
-                let out_total = b.amount(ResourceKind::ScrapMetal)
-                    + b.amount(ResourceKind::BatteryPack)
-                    + b.amount(ResourceKind::LightAmmo);
-                b.amount(ResourceKind::Scrap) < 20.0 && out_total < 45.0
-            }
-            BuildingKind::Smelter => {
-                !has_recycler_scrap_metal
-                    && b.amount(ResourceKind::Ore) + b.amount(ResourceKind::ScrapMetal) < 15.0
-                    && b.amount(ResourceKind::Metal) < 45.0
-            }
-            _ => false,
-        }
+    let hungry_power_plant = bldgs.iter().any(|b| {
+        b.faction == faction
+            && !b.has_demo
+            && !b.is_paused
+            && b.kind == BuildingKind::PowerPlant
+            && b.amount(ResourceKind::Wood) < 25.0
     });
+    let hungry_processor = hungry_power_plant
+        || bldgs.iter().any(|b| {
+            if b.faction != faction || b.has_demo || b.is_paused || b.power_eff <= 0.05 {
+                return false;
+            }
+            match b.kind {
+                BuildingKind::RecyclingPlant => {
+                    let out_total = b.amount(ResourceKind::ScrapMetal)
+                        + b.amount(ResourceKind::BatteryPack)
+                        + b.amount(ResourceKind::LightAmmo);
+                    b.amount(ResourceKind::Scrap) < 20.0 && out_total < 45.0
+                }
+                BuildingKind::Smelter => {
+                    !has_recycler_scrap_metal
+                        && b.amount(ResourceKind::Ore) + b.amount(ResourceKind::ScrapMetal) < 15.0
+                        && b.amount(ResourceKind::Metal) < 45.0
+                }
+                _ => false,
+            }
+        });
     let desired_gatherers = (faction_workers / 3).max(1);
 
     let require_dropoff = allow_trans || allow_const;
 
-    // 2.5 If a powered RecyclingPlant/Smelter is hungry and too few drones are gathering,
-    //     let an unfocused Worker harvest Scrap/Ore before piling onto build/transport.
+    let active_wood = claims.wood_workers.get(&faction).copied().unwrap_or(0);
+    // 2.5 If a PowerPlant needs Wood (with no Wood gatherer active) or a powered
+    //     RecyclingPlant/Smelter is hungry and too few drones are gathering, let an
+    //     unfocused Worker harvest before piling onto build/transport.
     if allow_harv
-        && hungry_processor
-        && active_harvesters < desired_gatherers
+        && ((hungry_power_plant && active_wood == 0)
+            || (hungry_processor && active_harvesters < desired_gatherers))
         && let Some(job) = pick_harvester_job(
             faction,
             pos,
@@ -431,16 +441,29 @@ pub fn pick_worker_job(
             fog,
             None,
             require_dropoff,
+            active_wood,
         )
     {
         *claims.harvest_workers.entry(faction).or_insert(0) += 1;
+        if matches!(
+            job,
+            WorkerBehavior::HarvestingWood(_) | WorkerBehavior::DepositingWood(_)
+        ) {
+            *claims.wood_workers.entry(faction).or_insert(0) += 1;
+        }
         return Some(job);
     }
 
     // 3. Construction, demolition, cancelled site evacuation, and building repair
-    //    (If 2+ builders are already active and hauling is allowed, try hauling first so
-    //     factories & refineries keep flowing alongside construction.)
-    let defer_const_for_haul = allow_const && allow_trans && active_builders >= 2;
+    //    (Cap concurrent generalist builders before hauling so factories & refineries keep
+    //     flowing alongside construction; scale up slightly when many sites are queued.)
+    let pending_sites = sites
+        .iter()
+        .filter(|s| s.faction == faction && !s.cancelled)
+        .count();
+    let max_priority_builders = if pending_sites >= 5 { 4 } else { 2 };
+    let defer_const_for_haul =
+        allow_const && allow_trans && active_builders >= max_priority_builders;
     if allow_const
         && !defer_const_for_haul
         && let Some(job) = pick_constructor_job(
@@ -533,9 +556,16 @@ pub fn pick_worker_job(
             fog,
             None,
             require_dropoff,
+            claims.wood_workers.get(&faction).copied().unwrap_or(0),
         )
     {
         *claims.harvest_workers.entry(faction).or_insert(0) += 1;
+        if matches!(
+            job,
+            WorkerBehavior::HarvestingWood(_) | WorkerBehavior::DepositingWood(_)
+        ) {
+            *claims.wood_workers.entry(faction).or_insert(0) += 1;
+        }
         return Some(job);
     }
 
@@ -829,7 +859,16 @@ fn find_raw_dropoff(
                 && b.kind == processor_kind
                 && b.free_space_for(res) >= 1.0
         })
-        .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+        .min_by(|a, b| {
+            // Prefer unpaused processors and feed emptiest buffers first (bucketed by 12 units)
+            // so a nearer PowerPlant/RecyclingPlant/Smelter never starves a second one.
+            let a_bucket = (a.amount(res) / 12.0).floor() as i32;
+            let b_bucket = (b.amount(res) / 12.0).floor() as i32;
+            a.is_paused
+                .cmp(&b.is_paused)
+                .then_with(|| a_bucket.cmp(&b_bucket))
+                .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+        })
         .or_else(|| {
             bldgs
                 .iter()
@@ -928,6 +967,7 @@ pub fn pick_harvester_job(
     fog: &FogOfWar,
     assigned_node: Option<Entity>,
     require_dropoff: bool,
+    active_wood_workers: usize,
 ) -> Option<WorkerBehavior> {
     let carrying_scrap = inv.amount(ResourceKind::Scrap);
     let carrying_ore = inv.amount(ResourceKind::Ore);
@@ -947,17 +987,13 @@ pub fn pick_harvester_job(
         ResourceKind::Ore,
         BuildingKind::Smelter,
     );
-    let wood_dropoff = bldgs
-        .iter()
-        .filter(|b| {
-            b.faction == faction
-                && !b.has_demo
-                && b.kind == BuildingKind::Warehouse
-                && b.accepts(ResourceKind::Wood)
-                && b.free_space_for(ResourceKind::Wood) >= 1.0
-        })
-        .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
-        .map(|b| b.entity);
+    let wood_dropoff = find_raw_dropoff(
+        faction,
+        pos,
+        bldgs,
+        ResourceKind::Wood,
+        BuildingKind::PowerPlant,
+    );
 
     if inv.free_space() <= 0.5 {
         if carrying_scrap > 0.1 {
@@ -1056,37 +1092,36 @@ pub fn pick_harvester_job(
             .filter(|f| f.remaining > 0.05 && fog.is_revealed(faction, f.pos))
             .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
 
-        if let Some(s) = nearest_scrap {
-            if carrying_ore > 0.1
-                && let Some(d) = ore_dropoff
-            {
-                return Some(WorkerBehavior::DepositingOre(d));
-            }
-            if carrying_wood > 0.1
-                && let Some(d) = wood_dropoff
-            {
-                return Some(WorkerBehavior::DepositingWood(d));
-            }
-            if scrap_dropoff.is_some() || (!require_dropoff && inv.free_space() > 0.5) {
-                return Some(WorkerBehavior::HarvestingScrap(s.entity));
-            }
-        }
-        if let Some(o) = nearest_ore {
-            if carrying_scrap > 0.1
-                && let Some(d) = scrap_dropoff
-            {
-                return Some(WorkerBehavior::DepositingScrap(d));
-            }
-            if carrying_wood > 0.1
-                && let Some(d) = wood_dropoff
-            {
-                return Some(WorkerBehavior::DepositingWood(d));
-            }
-            if ore_dropoff.is_some() || (!require_dropoff && inv.free_space() > 0.5) {
-                return Some(WorkerBehavior::Mining(o.entity));
-            }
-        }
-        if let Some(f) = nearest_forest {
+        // Prioritize Wood fuel only up to a proportional Wood-gatherer quota (1 per 2 PowerPlants)
+        // so multiple idle Workers don't all abandon Scrap/Metal to swarm one PowerPlant.
+        let active_plants: Vec<&BuildingSnap> = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && !b.has_demo
+                    && !b.is_paused
+                    && b.kind == BuildingKind::PowerPlant
+            })
+            .collect();
+        let plants_needing_wood = active_plants
+            .iter()
+            .filter(|b| b.amount(ResourceKind::Wood) < 28.0)
+            .count();
+        let all_plants_critical_wood = !active_plants.is_empty()
+            && active_plants
+                .iter()
+                .all(|b| b.amount(ResourceKind::Wood) < 18.0);
+        let desired_wood_workers = plants_needing_wood.min(active_plants.len().div_ceil(2));
+        let recycler_starved_scrap = bldgs.iter().any(|b| {
+            b.faction == faction
+                && !b.has_demo
+                && !b.is_paused
+                && b.kind == BuildingKind::RecyclingPlant
+                && b.amount(ResourceKind::Scrap) < 12.0
+        });
+        let prioritize_wood = active_wood_workers < desired_wood_workers
+            && (all_plants_critical_wood || !recycler_starved_scrap);
+        if prioritize_wood && let Some(f) = nearest_forest {
             if carrying_scrap > 0.1
                 && let Some(d) = scrap_dropoff
             {
@@ -1098,6 +1133,66 @@ pub fn pick_harvester_job(
                 return Some(WorkerBehavior::DepositingOre(d));
             }
             if wood_dropoff.is_some() || (!require_dropoff && inv.free_space() > 0.5) {
+                return Some(WorkerBehavior::HarvestingWood(f.entity));
+            }
+        }
+
+        // First pass: prefer resource types that actually have an accepting dropoff building
+        if let Some(s) = nearest_scrap
+            && scrap_dropoff.is_some()
+        {
+            if carrying_ore > 0.1
+                && let Some(d) = ore_dropoff
+            {
+                return Some(WorkerBehavior::DepositingOre(d));
+            }
+            if carrying_wood > 0.1
+                && let Some(d) = wood_dropoff
+            {
+                return Some(WorkerBehavior::DepositingWood(d));
+            }
+            return Some(WorkerBehavior::HarvestingScrap(s.entity));
+        }
+        if let Some(o) = nearest_ore
+            && ore_dropoff.is_some()
+        {
+            if carrying_scrap > 0.1
+                && let Some(d) = scrap_dropoff
+            {
+                return Some(WorkerBehavior::DepositingScrap(d));
+            }
+            if carrying_wood > 0.1
+                && let Some(d) = wood_dropoff
+            {
+                return Some(WorkerBehavior::DepositingWood(d));
+            }
+            return Some(WorkerBehavior::Mining(o.entity));
+        }
+        if let Some(f) = nearest_forest
+            && wood_dropoff.is_some()
+        {
+            if carrying_scrap > 0.1
+                && let Some(d) = scrap_dropoff
+            {
+                return Some(WorkerBehavior::DepositingScrap(d));
+            }
+            if carrying_ore > 0.1
+                && let Some(d) = ore_dropoff
+            {
+                return Some(WorkerBehavior::DepositingOre(d));
+            }
+            return Some(WorkerBehavior::HarvestingWood(f.entity));
+        }
+
+        // Second pass (harvest-only drones when no dropoff building exists yet): gather into cargo
+        if !require_dropoff && inv.free_space() > 0.5 {
+            if let Some(s) = nearest_scrap {
+                return Some(WorkerBehavior::HarvestingScrap(s.entity));
+            }
+            if let Some(o) = nearest_ore {
+                return Some(WorkerBehavior::Mining(o.entity));
+            }
+            if let Some(f) = nearest_forest {
                 return Some(WorkerBehavior::HarvestingWood(f.entity));
             }
         }

@@ -36,6 +36,9 @@ fn build_app_headless() -> App {
 #[test]
 fn grid_based_building_and_interactive_trench_drawing_work() {
     let mut app = build_app_headless();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
     app.update();
 
     let cfg = app.world().resource::<GameConfig>().clone();
@@ -112,6 +115,24 @@ fn grid_based_building_and_interactive_trench_drawing_work() {
     assert_eq!(sites_after_cancel, 0);
 
     // Now Left-click #1 at (-800, 600), move to (-640, 600), Left-click #2 to finalize!
+    // Clear any randomly generated terrain along the test trench segment first.
+    let clear_trench: Vec<Entity> = app
+        .world_mut()
+        .query_filtered::<(Entity, &Transform), Or<(
+            With<sim::types::WaterTile>,
+            With<sim::types::ForestTile>,
+            With<sim::types::OreDeposit>,
+            With<sim::types::ScrapHeap>,
+        )>>()
+        .iter(app.world())
+        .filter(|(_, tf)| tf.translation.truncate().distance(Vec2::new(-720.0, 600.0)) < 260.0)
+        .map(|(e, _)| e)
+        .collect();
+    for e in clear_trench {
+        app.world_mut().entity_mut(e).despawn();
+    }
+    app.update();
+
     app.world_mut().resource_mut::<PlayerControl>().cursor_world = Some(Vec2::new(-800.0, 600.0));
     app.world_mut()
         .resource_mut::<ButtonInput<MouseButton>>()
@@ -156,6 +177,9 @@ fn play_again_restart_rebuilds_world_size_and_config_settings() {
     );
 
     let mut app = build_app_headless();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
     app.update();
 
     // Simulate post-victory state + modified world size / config settings
@@ -377,6 +401,9 @@ fn restart_with_next_seed_generates_new_map_and_updates_hud_seed() {
     use sim::core::SimRng;
 
     let mut app = build_app_headless();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
     app.update();
 
     let seed1 = app.world().resource::<SimRng>().seed;
@@ -441,6 +468,9 @@ fn bottom_taskbar_opens_right_side_buildings_and_army_menus() {
     use sim::types::{MovementStance, PerimeterFormation};
 
     let mut app = build_app_headless();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
     app.update();
 
     let click_button_with_text = |app: &mut App, needle: &str| {
@@ -573,6 +603,9 @@ fn transport_line_multi_waypoint_drawing_cancel_and_exclusive_assignment() {
     use sim::types::{ConstructionSite, TransportAssignment, TransportLineTile};
 
     let mut app = build_app_headless();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
     app.update();
     let cfg = app.world().resource::<GameConfig>().clone();
 
@@ -828,6 +861,9 @@ fn warehouse_whitelist_checkbox_defaults_empty_and_toggles_resource_buttons() {
     use sim::types::{BuildingKind, Faction, Inventory, ResourceKind};
 
     let mut app = build_app_headless();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
     app.update();
     let cfg = app.world().resource::<GameConfig>().clone();
     let wh = {
@@ -1051,6 +1087,9 @@ fn hub_worker_only_factory_three_drone_categories_worker_focus_and_removal_marks
     use sim::types::{FactoryRecipe, FactoryState, HubState, Inventory, ResourceKind, WorkerFocus};
 
     let mut app = build_app_headless();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
     app.update();
 
     let cfg = app.world().resource::<GameConfig>().clone();
@@ -1355,6 +1394,9 @@ fn transport_lines_can_be_extended_from_end_and_start_around_buildings() {
     use sim::types::{ConstructionSite, TransportLineTile};
 
     let mut app = build_app_headless();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
     app.update();
     let cfg = app.world().resource::<GameConfig>().clone();
     let g = cfg.map.build_grid_size;
@@ -1497,4 +1539,182 @@ fn transport_lines_can_be_extended_from_end_and_start_around_buildings() {
             .order,
         4
     );
+}
+
+#[test]
+fn water_pump_pipe_and_power_line_interactive_drawing_and_overhead_wire_layer() {
+    use scifi_logistics::visuals::PowerWireVisual;
+    use sim::map::{build_grid_to_world, spawn_completed_power_pole};
+    use sim::types::{ConstructionSite, PipeTile, PowerPoleNode, WaterBodies, WaterPumpState};
+    use sim::water::spawn_water_body;
+
+    let mut app = build_app_headless();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
+    app.update();
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let g = cfg.map.build_grid_size;
+
+    // Clear a clean arena around grid cells (0..20, -25..-15) and spawn a small 3x3 lake
+    let arena_center = build_grid_to_world(8, -20, &cfg);
+    let clear_entities: Vec<Entity> = app
+        .world_mut()
+        .query_filtered::<(Entity, &Transform), Or<(
+            With<sim::types::WaterTile>,
+            With<sim::types::ForestTile>,
+            With<sim::types::OreDeposit>,
+            With<sim::types::ScrapHeap>,
+        )>>()
+        .iter(app.world())
+        .filter(|(_, tf)| tf.translation.truncate().distance(arena_center) < 700.0)
+        .map(|(e, _)| e)
+        .collect();
+    for e in clear_entities {
+        app.world_mut().entity_mut(e).despawn();
+    }
+    let mut lake_cells = Vec::new();
+    for gx in 1..=3 {
+        for gy in -21..=-19 {
+            lake_cells.push((gx, gy));
+        }
+    }
+    {
+        let mut wb = app.world().resource::<WaterBodies>().clone();
+        let mut commands = app.world_mut().commands();
+        spawn_water_body(&mut commands, &cfg, &mut wb, &lake_cells, 400.0);
+        *app.world_mut().resource_mut::<WaterBodies>() = wb;
+    }
+    app.world_mut().flush();
+    app.update();
+
+    let click_cell = |app: &mut App, cell: (i32, i32)| {
+        let wp = build_grid_to_world(cell.0, cell.1, &cfg);
+        app.world_mut().resource_mut::<PlayerControl>().cursor_world = Some(wp);
+        app.world_mut()
+            .resource_mut::<PlayerControl>()
+            .pointer_over_ui = false;
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear_just_pressed(MouseButton::Left);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        app.update();
+    };
+
+    // 1. WaterPump placement rejects pure land (8, -20) and accepts shoreline (4, -20) straddling (3, -20)
+    app.world_mut().resource_mut::<PlayerControl>().placing = Some(BuildingKind::WaterPump);
+    click_cell(&mut app, (8, -20));
+    let pumps_on_land = app
+        .world_mut()
+        .query::<(&ConstructionSite, &WaterPumpState)>()
+        .iter(app.world())
+        .count();
+    assert_eq!(pumps_on_land, 0, "WaterPump must reject pure-land clicks");
+
+    click_cell(&mut app, (4, -20));
+    let pump_sites: Vec<WaterPumpState> = app
+        .world_mut()
+        .query::<(&ConstructionSite, &WaterPumpState)>()
+        .iter(app.world())
+        .map(|(_, wp)| *wp)
+        .collect();
+    assert_eq!(pump_sites.len(), 1);
+    assert_eq!(pump_sites[0].land_cell, (4, -20));
+    assert_eq!(pump_sites[0].water_cell, (3, -20));
+
+    // 2. Interactive Pipe drawing from (5, -20) -> (7, -20) -> click terminus to build 3 pipe sites
+    app.world_mut().resource_mut::<PlayerControl>().placing = Some(BuildingKind::Pipe);
+    click_cell(&mut app, (5, -20));
+    click_cell(&mut app, (7, -20));
+    click_cell(&mut app, (7, -20));
+    let pipe_cells: Vec<(i32, i32)> = app
+        .world_mut()
+        .query::<(&ConstructionSite, &PipeTile)>()
+        .iter(app.world())
+        .map(|(_, pt)| pt.cell)
+        .collect();
+    assert_eq!(pipe_cells.len(), 3);
+    assert!(pipe_cells.contains(&(5, -20)));
+    assert!(pipe_cells.contains(&(6, -20)));
+    assert!(pipe_cells.contains(&(7, -20)));
+
+    // 3. Interactive Power Line (PowerPole) drawing enforces `wire_max_distance`
+    app.world_mut().resource_mut::<PlayerControl>().placing = Some(BuildingKind::PowerPole);
+    click_cell(&mut app, (6, -18));
+    // Attempt to click 12 cells away (480px > wire_max_distance=280px) -> rejected!
+    click_cell(&mut app, (18, -18));
+    assert_eq!(
+        app.world()
+            .resource::<PlayerControl>()
+            .power_pole_points
+            .len(),
+        1,
+        "PowerPole click beyond wire_max_distance must be rejected"
+    );
+    // Click 5 cells away (200px <= 280px) -> accepted, then click terminus to finalize!
+    click_cell(&mut app, (11, -18));
+    click_cell(&mut app, (11, -18));
+    let pole_sites: Vec<PowerPoleNode> = app
+        .world_mut()
+        .query::<(&ConstructionSite, &PowerPoleNode)>()
+        .iter(app.world())
+        .map(|(_, pn)| pn.clone())
+        .collect();
+    assert_eq!(pole_sites.len(), 2);
+    assert!(
+        pole_sites
+            .iter()
+            .any(|p| p.cell == (6, -18) && p.linked_cells.contains(&(11, -18))),
+        "First PowerPole must link bidirectionally to second PowerPole"
+    );
+    assert!(
+        pole_sites
+            .iter()
+            .any(|p| p.cell == (11, -18) && p.linked_cells.contains(&(6, -18))),
+        "Second PowerPole must link bidirectionally to first PowerPole"
+    );
+
+    // 4. Completed linked PowerPoles spawn non-colliding overhead wire visuals above unit z-layer (`z > 4.0`)
+    {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_power_pole(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            PowerPoleNode::new((6, -15), vec![(10, -15)]),
+        );
+        spawn_completed_power_pole(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            PowerPoleNode::new((10, -15), vec![(6, -15)]),
+        );
+    }
+    app.world_mut().flush();
+    app.update();
+    app.update();
+
+    let wire_zs: Vec<f32> = app
+        .world_mut()
+        .query_filtered::<&Transform, With<PowerWireVisual>>()
+        .iter(app.world())
+        .map(|tf| tf.translation.z)
+        .collect();
+    assert!(
+        !wire_zs.is_empty(),
+        "Completed linked PowerPoles must spawn visual PowerWireVisual segments"
+    );
+    for z in wire_zs {
+        assert!(
+            z > 4.0 && z < 20.0,
+            "Power wires must render above units (z > 4.0) and below Fog of War (z < 20.0), got z={z}"
+        );
+    }
+    let _ = g;
 }

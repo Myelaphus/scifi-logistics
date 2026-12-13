@@ -96,6 +96,12 @@ pub struct PlayerControl {
     pub transport_line_points: Vec<(i32, i32)>,
     /// When `Some`, drawn Transport Line tiles extend an existing line instead of creating a new one.
     pub extending_transport_line: Option<TransportLineExtend>,
+    /// Locked grid waypoints while drawing a multi-segment Pipe run.
+    pub pipe_points: Vec<(i32, i32)>,
+    /// Locked grid pole positions while drawing a Power Line chain (constrained by `wire_max_distance`).
+    pub power_pole_points: Vec<(i32, i32)>,
+    /// Optional existing Power Pole or Power Plant cell anchoring the start of a Power Line chain.
+    pub power_pole_anchor_existing: Option<(i32, i32)>,
     /// If Some(transport_entity), the next left-click on a friendly Transport Line assigns that transport.
     pub assigning_transport: Option<Entity>,
     /// If Some(miner_entity), the next left-click on a revealed ore deposit assigns that miner.

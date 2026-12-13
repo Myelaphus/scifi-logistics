@@ -65,6 +65,9 @@ pub struct VisualAssets {
     pub ghost_red_mat: Handle<ColorMaterial>,
     pub trench_mat: Handle<ColorMaterial>,
     pub transport_line_mat: Handle<ColorMaterial>,
+    pub pipe_mat: Handle<ColorMaterial>,
+    pub wire_on_mat: Handle<ColorMaterial>,
+    pub wire_off_mat: Handle<ColorMaterial>,
     pub shrouded_red_mat: Handle<ColorMaterial>,
     pub pile_mats: [Handle<ColorMaterial>; ResourceKind::COUNT],
 }
@@ -87,6 +90,18 @@ pub fn resource_pile_color(kind: ResourceKind) -> Color {
     }
 }
 
+/// Marker for non-colliding overhead power wire quads rendered in a layer above units (`z = 6.5`).
+#[derive(Component)]
+pub struct PowerWireVisual {
+    pub faction: Faction,
+    pub mid: Vec2,
+}
+
+#[derive(Resource, Default)]
+struct PowerWireVisualTracker {
+    last_version: u64,
+}
+
 /// Marker for the world-space Fog of War overlay sprite.
 #[derive(Component)]
 pub struct FogOverlay;
@@ -103,7 +118,8 @@ pub struct VisualsPlugin;
 
 impl Plugin for VisualsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(PreStartup, init_visual_assets)
+        app.init_resource::<PowerWireVisualTracker>()
+            .add_systems(PreStartup, init_visual_assets)
             .add_systems(PostStartup, setup_fog_overlay)
             .add_observer(on_drone_added)
             .add_observer(on_building_added)
@@ -121,6 +137,7 @@ impl Plugin for VisualsPlugin {
                     toggle_fog_hotkey,
                     sync_fog_overlay_image,
                     sync_water_tile_materials,
+                    sync_power_wire_visuals,
                     apply_fog_visibility,
                 )
                     .chain(),
@@ -160,6 +177,9 @@ fn init_visual_assets(
         ghost_red_mat: materials.add(Color::srgba(0.92, 0.30, 0.28, 0.45)),
         trench_mat: materials.add(Color::srgb(0.36, 0.28, 0.19)),
         transport_line_mat: materials.add(Color::srgb(0.18, 0.24, 0.32)),
+        pipe_mat: materials.add(Color::srgb(0.20, 0.30, 0.40)),
+        wire_on_mat: materials.add(Color::srgb(0.98, 0.88, 0.30)),
+        wire_off_mat: materials.add(Color::srgb(0.38, 0.42, 0.48)),
         shrouded_red_mat: materials.add(Color::srgba(0.55, 0.28, 0.28, 0.65)),
         pile_mats: std::array::from_fn(|i| {
             let base = resource_pile_color(ResourceKind::ALL[i]).to_srgba();
@@ -221,7 +241,12 @@ pub fn building_mesh_and_mat(
     match kind {
         BuildingKind::Trench => (assets.trench_rect.clone(), assets.trench_mat.clone()),
         BuildingKind::TransportLine => (assets.rect.clone(), assets.transport_line_mat.clone()),
-        BuildingKind::PowerPlant | BuildingKind::RechargeStation | BuildingKind::ParkingStation => {
+        BuildingKind::Pipe => (assets.rect.clone(), assets.pipe_mat.clone()),
+        BuildingKind::PowerPole => (assets.circle.clone(), faction_material(assets, faction, 1)),
+        BuildingKind::PowerPlant
+        | BuildingKind::WaterPump
+        | BuildingKind::RechargeStation
+        | BuildingKind::ParkingStation => {
             (assets.rect.clone(), faction_material(assets, faction, 1))
         }
         BuildingKind::RepairStation
@@ -364,6 +389,65 @@ fn sync_water_tile_materials(
     }
 }
 
+fn sync_power_wire_visuals(
+    mut commands: Commands,
+    assets: Res<VisualAssets>,
+    fog: Res<FogOfWar>,
+    wire_graph: Res<PowerWireGraph>,
+    mut tracker: ResMut<PowerWireVisualTracker>,
+    mut existing_q: Query<(Entity, &PowerWireVisual, &mut Visibility)>,
+) {
+    if tracker.last_version != wire_graph.version {
+        tracker.last_version = wire_graph.version;
+        for (e, _, _) in existing_q.iter() {
+            commands.entity(e).try_despawn();
+        }
+        // Overhead wire layer at z = 6.5 (strictly above units z=3..4 and below Fog of War z=20)
+        for seg in &wire_graph.segments {
+            let delta = seg.b - seg.a;
+            let len = delta.length();
+            if len < 1.0 {
+                continue;
+            }
+            let mid = (seg.a + seg.b) * 0.5;
+            let angle = delta.y.atan2(delta.x);
+            let mat = if seg.energized {
+                assets.wire_on_mat.clone()
+            } else {
+                assets.wire_off_mat.clone()
+            };
+            let vis = if seg.faction == Faction::Blue || fog.is_revealed(Faction::Blue, mid) {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            commands.spawn((
+                PowerWireVisual {
+                    faction: seg.faction,
+                    mid,
+                },
+                Mesh2d(assets.rect.clone()),
+                MeshMaterial2d(mat),
+                vis,
+                Transform::from_xyz(mid.x, mid.y, 6.5)
+                    .with_rotation(Quat::from_rotation_z(angle))
+                    .with_scale(Vec3::new(len * 0.5, 1.5, 1.0)),
+            ));
+        }
+    } else {
+        for (_, wv, mut vis) in existing_q.iter_mut() {
+            let desired = if wv.faction == Faction::Blue || fog.is_revealed(Faction::Blue, wv.mid) {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            if *vis != desired {
+                *vis = desired;
+            }
+        }
+    }
+}
+
 fn on_resource_pile_added(
     trigger: On<Add<ResourcePile>>,
     mut commands: Commands,
@@ -392,21 +476,32 @@ fn on_match_entity_removed(trigger: On<Remove<MatchEntity>>, mut control: ResMut
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn on_match_reset_visuals(
     _trigger: On<MatchResetWorld>,
+    mut commands: Commands,
     cfg: Res<GameConfig>,
     mut control: ResMut<PlayerControl>,
     mut overlay: ResMut<FogOverlayVisual>,
+    mut wire_tracker: ResMut<PowerWireVisualTracker>,
     mut images: ResMut<Assets<Image>>,
     mut fog_overlay_q: Query<&mut Sprite, With<FogOverlay>>,
+    wires_q: Query<Entity, With<PowerWireVisual>>,
 ) {
     control.selected = None;
     control.placing = None;
     control.trench_start = None;
     control.transport_line_points.clear();
     control.extending_transport_line = None;
+    control.pipe_points.clear();
+    control.power_pole_points.clear();
+    control.power_pole_anchor_existing = None;
     control.assigning_transport = None;
     control.assigning_miner = None;
+    wire_tracker.last_version = u64::MAX;
+    for we in wires_q.iter() {
+        commands.entity(we).try_despawn();
+    }
 
     let cell = cfg.fog_of_war.cell_size;
     let cols = (cfg.map.width / cell).ceil() as usize;

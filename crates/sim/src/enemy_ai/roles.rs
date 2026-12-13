@@ -205,11 +205,14 @@ fn desired_support_drone(eval: &AiWorldEval, cfg: &GameConfig) -> Option<DroneKi
     let target_repair = (1 + total_combat / 18).max(cfg.enemy_ai.target_repair_drones.min(1));
     let target_haulers = (1 + total_combat / 25).max(cfg.enemy_ai.target_haulers);
 
-    if eval.lights < 4 {
+    if eval.lights < 6 {
         return None;
     }
     if eval.count_d(DroneKind::Recharge) < 1 {
         return Some(DroneKind::Recharge);
+    }
+    if eval.lights < 14 {
+        return None;
     }
     if has_ammo_drop && eval.count_d(DroneKind::Supply) < 1 {
         return Some(DroneKind::Supply);
@@ -256,7 +259,7 @@ pub fn assign_and_configure_specialized_buildings(
     let mut new_warehouses = Vec::new();
     let mut new_depots = Vec::new();
     let mut new_factories = Vec::new();
-    for (e, f, b, _, _, _, _, _) in bldgs_q.iter() {
+    for (e, f, b, _, _, _, _, _, _, _, _, _) in bldgs_q.iter() {
         if *f != Faction::Red {
             continue;
         }
@@ -292,7 +295,7 @@ pub fn assign_and_configure_specialized_buildings(
     let heavy_facs = count_factory_role(&ai.factory_roles, AiFactoryRole::HeavyCombat).max(1);
 
     // Apply filters, recipes, and per-line pausing to all built Red structures.
-    for (e, f, b, _, _, mut inv, fac_state, prod_paused) in bldgs_q.iter_mut() {
+    for (e, f, b, _, _, mut inv, fac_state, prod_paused, _, _, _, _) in bldgs_q.iter_mut() {
         if *f != Faction::Red {
             continue;
         }

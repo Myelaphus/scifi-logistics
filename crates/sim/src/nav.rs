@@ -993,7 +993,7 @@ pub(crate) fn update_nav_grid(
         // Trenches and Transport Lines are passable ground structures, not solid walls
         if !matches!(
             bldg.kind,
-            BuildingKind::Trench | BuildingKind::TransportLine
+            BuildingKind::Trench | BuildingKind::TransportLine | BuildingKind::Pipe
         ) {
             if let Some(half) = half_opt {
                 box_obstacles.push((tf.translation.truncate(), half.0));
@@ -1083,7 +1083,7 @@ fn resolve_collisions(
     for (bldg, tf, br, half_opt) in bldgs_q.iter() {
         if !matches!(
             bldg.kind,
-            BuildingKind::Trench | BuildingKind::TransportLine
+            BuildingKind::Trench | BuildingKind::TransportLine | BuildingKind::Pipe
         ) {
             if let Some(half) = half_opt {
                 solid_boxes.push((tf.translation.truncate(), half.0));

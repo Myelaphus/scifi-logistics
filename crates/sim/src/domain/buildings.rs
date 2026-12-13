@@ -3,6 +3,7 @@ use std::collections::HashSet;
 
 use crate::config::{BuildingStats, GameConfig};
 use crate::domain::drones::DroneKind;
+use crate::domain::faction::Faction;
 use crate::domain::resources::{ResourceKind, ResourceMask};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -11,6 +12,9 @@ pub enum BuildingKind {
     Smelter,
     Factory,
     PowerPlant,
+    WaterPump,
+    Pipe,
+    PowerPole,
     RechargeStation,
     RepairStation,
     AmmoDepot,
@@ -22,7 +26,7 @@ pub enum BuildingKind {
 }
 
 impl BuildingKind {
-    pub const ALL: [BuildingKind; 12] = [
+    pub const ALL: [BuildingKind; 15] = [
         BuildingKind::Warehouse,
         BuildingKind::Smelter,
         BuildingKind::Factory,
@@ -35,6 +39,9 @@ impl BuildingKind {
         BuildingKind::Trench,
         BuildingKind::SupplyCache,
         BuildingKind::TransportLine,
+        BuildingKind::WaterPump,
+        BuildingKind::Pipe,
+        BuildingKind::PowerPole,
     ];
 
     pub fn label(self) -> &'static str {
@@ -44,6 +51,9 @@ impl BuildingKind {
             BuildingKind::Smelter => "Smelter",
             BuildingKind::Factory => "Factory",
             BuildingKind::PowerPlant => "Power Plant",
+            BuildingKind::WaterPump => "Water Pump",
+            BuildingKind::Pipe => "Pipe",
+            BuildingKind::PowerPole => "Power Line",
             BuildingKind::RechargeStation => "Recharge Station",
             BuildingKind::RepairStation => "Repair Station",
             BuildingKind::AmmoDepot => "Ammo Depot",
@@ -61,6 +71,9 @@ impl BuildingKind {
             BuildingKind::Smelter => "SM",
             BuildingKind::Factory => "FA",
             BuildingKind::PowerPlant => "PP",
+            BuildingKind::WaterPump => "WP",
+            BuildingKind::Pipe => "PI",
+            BuildingKind::PowerPole => "PL",
             BuildingKind::RechargeStation => "RC",
             BuildingKind::RepairStation => "RP",
             BuildingKind::AmmoDepot => "AD",
@@ -79,6 +92,9 @@ impl BuildingKind {
                 | BuildingKind::AmmoDepot
                 | BuildingKind::ParkingStation
                 | BuildingKind::PowerPlant
+                | BuildingKind::WaterPump
+                | BuildingKind::Pipe
+                | BuildingKind::PowerPole
                 | BuildingKind::Trench
         )
     }
@@ -91,6 +107,9 @@ impl BuildingKind {
             BuildingKind::RecyclingPlant => &cfg.buildings.recycling_plant,
             BuildingKind::Factory => &cfg.buildings.factory,
             BuildingKind::PowerPlant => &cfg.buildings.power_plant,
+            BuildingKind::WaterPump => &cfg.buildings.water_pump,
+            BuildingKind::Pipe => &cfg.buildings.pipe,
+            BuildingKind::PowerPole => &cfg.buildings.power_pole,
             BuildingKind::RechargeStation => &cfg.buildings.recharge_station,
             BuildingKind::RepairStation => &cfg.buildings.repair_station,
             BuildingKind::AmmoDepot => &cfg.buildings.ammo_depot,
@@ -375,4 +394,125 @@ impl TransportLineCounter {
         self.next_id += 1;
         self.next_id
     }
+}
+
+/// Shoreline placement & fluid state for a 1x2 `BuildingKind::WaterPump`
+/// (attached to both `ConstructionSite` and completed `Building`).
+#[derive(Component, Clone, Copy, Debug)]
+pub struct WaterPumpState {
+    /// Grid cell on dry land (housing & pipe outlet side).
+    pub land_cell: (i32, i32),
+    /// Grid cell submerged on the lake edge (water intake side).
+    pub water_cell: (i32, i32),
+    /// ID of the `WaterBody` under `water_cell`.
+    pub body_id: u32,
+    /// True while `water_cell` still holds active water.
+    pub has_water: bool,
+    /// Water units/sec pumped during the most recent simulation tick.
+    pub last_pumped_rate: f32,
+}
+
+impl WaterPumpState {
+    pub fn new(land_cell: (i32, i32), water_cell: (i32, i32), body_id: u32) -> Self {
+        Self {
+            land_cell,
+            water_cell,
+            body_id,
+            has_water: true,
+            last_pumped_rate: 0.0,
+        }
+    }
+
+    /// World-space half-extents of this 1x2 or 2x1 shoreline pump.
+    pub fn half_extents(&self, cfg: &GameConfig) -> Vec2 {
+        let g = cfg.map.build_grid_size.max(8.0);
+        if self.land_cell.0 == self.water_cell.0 {
+            Vec2::new(g * 0.5, g)
+        } else {
+            Vec2::new(g, g * 0.5)
+        }
+    }
+
+    /// World-space center straddling `land_cell` and `water_cell`.
+    pub fn world_center(&self, cfg: &GameConfig) -> Vec2 {
+        let g = cfg.map.build_grid_size.max(8.0);
+        let lp = Vec2::new(
+            (self.land_cell.0 as f32 + 0.5) * g,
+            (self.land_cell.1 as f32 + 0.5) * g,
+        );
+        let wp = Vec2::new(
+            (self.water_cell.0 as f32 + 0.5) * g,
+            (self.water_cell.1 as f32 + 0.5) * g,
+        );
+        (lp + wp) * 0.5
+    }
+}
+
+/// Identifies a 1x1 `BuildingKind::Pipe` grid tile (present on both sites and completed pipes).
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PipeTile {
+    pub cell: (i32, i32),
+}
+
+/// Live fuel, water, and generation state for a completed `BuildingKind::PowerPlant`.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct PowerPlantState {
+    /// True if connected via completed Pipes (or directly adjacent) to an active wet WaterPump.
+    pub water_connected: bool,
+    /// True if actively generating power into connected Power Lines this tick.
+    pub generating: bool,
+    /// Current power output (MW) supplied into connected Power Line grid(s).
+    pub current_output: f32,
+    /// Water consumed per second during the most recent tick.
+    pub water_flow: f32,
+    /// Wood fuel consumed per second during the most recent tick.
+    pub fuel_flow: f32,
+}
+
+/// Grid cell and explicit wire links for a `BuildingKind::PowerPole` (both sites and completed poles).
+#[derive(Component, Clone, Debug, Default)]
+pub struct PowerPoleNode {
+    pub cell: (i32, i32),
+    /// Explicitly wired neighbor pole cells (bidirectional, within `wire_max_distance`).
+    pub linked_cells: Vec<(i32, i32)>,
+    /// True if this pole is energized by at least one actively generating Power Plant.
+    pub energized: bool,
+}
+
+impl PowerPoleNode {
+    pub fn new(cell: (i32, i32), linked_cells: Vec<(i32, i32)>) -> Self {
+        Self {
+            cell,
+            linked_cells,
+            energized: false,
+        }
+    }
+
+    pub fn add_link(&mut self, other: (i32, i32)) {
+        if other != self.cell && !self.linked_cells.contains(&other) {
+            self.linked_cells.push(other);
+        }
+    }
+}
+
+/// Snapshot of pipe cells currently pressurized with water from an active Water Pump.
+#[derive(Resource, Default, Clone, Debug)]
+pub struct PipeNetworkState {
+    pub pressurized_cells: HashSet<(i32, i32)>,
+}
+
+/// Single visual power wire connecting a Power Plant or Power Pole to another Power Pole.
+#[derive(Clone, Copy, Debug)]
+pub struct PowerWireSegment {
+    pub faction: Faction,
+    pub a: Vec2,
+    pub b: Vec2,
+    pub energized: bool,
+}
+
+/// Authoritative list of active visual power wire segments (maintained in `SimSet::PowerNetwork`).
+#[derive(Resource, Default, Clone, Debug)]
+pub struct PowerWireGraph {
+    pub segments: Vec<PowerWireSegment>,
+    pub version: u64,
 }

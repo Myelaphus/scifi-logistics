@@ -68,8 +68,9 @@ fn enemy_ai_bootstraps_economy_and_produces_light_combat_drones() {
     ));
     app.update();
 
-    // Advance simulation with deterministic fixed dt (0.1s per step * 1200 steps = 120s game time)
-    for _ in 0..1200 {
+    // Advance simulation with deterministic fixed dt (0.1s per step * 1500 steps = 150s game time;
+    // accounts for Red building WaterPump -> Pipes -> Wood-fueled PowerPlant -> PowerPoles -> Factory)
+    for _ in 0..1500 {
         app.update();
     }
     let lights_at_2m = app
@@ -139,11 +140,27 @@ fn enemy_ai_bootstraps_economy_and_produces_light_combat_drones() {
     }
     assert!(
         pp_at_2m <= 2,
-        "Red AI should not over-build duplicate PowerPlants by 2:00 (got {pp_at_2m})"
+        "Red AI should not over-build duplicate PowerPlants by 2:30 (got {pp_at_2m})"
+    );
+    let red_pumps = app
+        .world_mut()
+        .query::<(&Faction, &sim::types::Building)>()
+        .iter(app.world())
+        .filter(|(f, b)| **f == Faction::Red && b.kind == BuildingKind::WaterPump)
+        .count();
+    let red_poles = app
+        .world_mut()
+        .query::<(&Faction, &sim::types::Building)>()
+        .iter(app.world())
+        .filter(|(f, b)| **f == Faction::Red && b.kind == BuildingKind::PowerPole)
+        .count();
+    assert!(
+        red_pumps >= 1 && red_poles >= 1,
+        "Red AI should build WaterPump ({red_pumps}) and PowerPole ({red_poles}) power infrastructure"
     );
 
-    // Continue to 260s total game time (Hub now starts with 0 LightAmmo, so Red builds LightAmmo Factory + AmmoDepot first)
-    for _ in 0..1400 {
+    // Continue to 280s total game time (accounts for WaterPump + Pipes + Wood + PowerPole + LightAmmo bootstrap)
+    for _ in 0..1600 {
         app.update();
     }
 
@@ -331,16 +348,16 @@ fn unified_factory_retool_penalties_armor_plates_and_red_arc_default() {
     assert!((cross_metals - fstats.section_switch_downtime).abs() < 0.01);
     assert!(cross_sec > same_sec);
 
-    // 3. Spawn a powered Factory + PowerPlant and test Metals -> ArmorPlate + HeavyCombat plate requirement
+    // 3. Spawn a powered Factory + supplied PowerPlant/PowerPole grid and test Metals -> ArmorPlate + HeavyCombat plate requirement
+    common::clear_procedural_terrain_near(&mut app, Vec2::new(40.0, 500.0), 450.0);
+    common::spawn_supplied_power_grid(
+        &mut app,
+        Faction::Blue,
+        Vec2::new(-80.0, 500.0),
+        &[Vec2::new(20.0, 580.0)],
+    );
     let fac = {
         let mut commands = app.world_mut().commands();
-        sim::map::spawn_completed_building(
-            &mut commands,
-            &cfg,
-            Faction::Blue,
-            BuildingKind::PowerPlant,
-            Vec2::new(0.0, 500.0),
-        );
         sim::map::spawn_completed_building(
             &mut commands,
             &cfg,
@@ -660,30 +677,18 @@ fn scrap_economy_harvester_recycling_smelter_and_light_combat_battery_requiremen
 
     let cfg = app.world().resource::<GameConfig>().clone();
     let base = Vec2::new(-1800.0, 1200.0);
-
-    // Keep the synthetic test arena clear of any randomly generated lakes
-    let nearby_water: Vec<Entity> = app
-        .world_mut()
-        .query_filtered::<(Entity, &Transform), With<sim::types::WaterTile>>()
-        .iter(app.world())
-        .filter(|(_, tf)| tf.translation.truncate().distance(base) < 500.0)
-        .map(|(e, _)| e)
-        .collect();
-    for e in nearby_water {
-        app.world_mut().entity_mut(e).despawn();
-    }
+    common::clear_procedural_terrain_near(&mut app, base, 550.0);
+    common::spawn_supplied_power_grid(
+        &mut app,
+        Faction::Blue,
+        base + Vec2::new(40.0, 160.0),
+        &[base + Vec2::new(40.0, 80.0)],
+    );
     app.update();
 
     // 1. Test Harvester harvesting Scrap vs mining Ore (slower than Miner)
     let (scrap_heap, ore_node, harvester_scrap, harvester_ore, miner_ore, rp, smelter, fac) = {
         let mut commands = app.world_mut().commands();
-        sim::map::spawn_completed_building(
-            &mut commands,
-            &cfg,
-            Faction::Blue,
-            BuildingKind::PowerPlant,
-            base + Vec2::new(0.0, 90.0),
-        );
         let sh =
             sim::map::spawn_scrap_heap(&mut commands, &cfg, base + Vec2::new(-120.0, 0.0), 1000.0);
         let on =
@@ -1129,6 +1134,8 @@ fn procedural_forest_patches_spawn_large_clusters_and_workers_and_harvesters_gat
         .debug_reveal_all = true;
 
     let base = Vec2::new(-1600.0, 1400.0);
+    common::clear_procedural_terrain_near(&mut app, base, 500.0);
+    app.update();
     let (wh, worker, harvester, f_worker, f_harv1, f_harv2) = {
         let mut commands = app.world_mut().commands();
         let wh = spawn_completed_building(
@@ -1241,4 +1248,377 @@ fn procedural_forest_patches_spawn_large_clusters_and_workers_and_harvesters_gat
         wh_wood >= 20.0,
         "Wood harvested by Worker/Harvester should be deposited in Warehouse (wh_wood={wh_wood:.1})"
     );
+}
+
+#[test]
+fn water_pump_shoreline_pipe_flow_wood_power_plant_and_power_pole_grid() {
+    use sim::map::{
+        build_grid_to_world, snap_building_to_grid, spawn_completed_building, spawn_completed_pipe,
+        spawn_completed_power_pole, spawn_completed_water_pump, spawn_drone, spawn_forest_tile,
+    };
+    use sim::nav::NavGrid;
+    use sim::types::{
+        Inventory, PipeNetworkState, PowerPlantState, PowerPoleNode, PowerStatus, PowerWireGraph,
+        ResourceKind, WaterBodies, WaterPumpState, WorkerFocus,
+    };
+    use sim::water::{resolve_water_pump_placement, spawn_water_body};
+    use std::collections::HashMap;
+
+    let mut app = common::build_sim_app();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let g = cfg.map.build_grid_size;
+    let base = Vec2::new(0.0, -1400.0);
+    common::clear_procedural_terrain_near(&mut app, base, 900.0);
+    app.update();
+
+    // 1. Spawn a 3x3 lake at grid cells (-1..=1, -36..=-34) and verify WaterPump shoreline placement rules
+    let cy = -35i32;
+    let mut lake_cells = Vec::new();
+    for gx in -1..=1 {
+        for gy in (cy - 1)..=(cy + 1) {
+            lake_cells.push((gx, gy));
+        }
+    }
+    let lake_id = {
+        let mut wb = app.world().resource::<WaterBodies>().clone();
+        let mut commands = app.world_mut().commands();
+        let id = spawn_water_body(&mut commands, &cfg, &mut wb, &lake_cells, 400.0);
+        *app.world_mut().resource_mut::<WaterBodies>() = wb;
+        id
+    };
+    app.world_mut().flush();
+    app.update();
+
+    let water_map: HashMap<(i32, i32), u32> = lake_cells.iter().map(|&c| (c, lake_id)).collect();
+    // Deep water center (0, cy) has no adjacent dry land -> rejected
+    assert!(
+        resolve_water_pump_placement(
+            build_grid_to_world(0, cy, &cfg),
+            &water_map,
+            |_| false,
+            |_| false,
+            &cfg
+        )
+        .is_none(),
+        "WaterPump must NOT be placeable on interior water with no adjacent land"
+    );
+    // Pure land far from water (5, cy) -> rejected
+    assert!(
+        resolve_water_pump_placement(
+            build_grid_to_world(5, cy, &cfg),
+            &water_map,
+            |_| false,
+            |_| false,
+            &cfg
+        )
+        .is_none(),
+        "WaterPump must NOT be placeable on dry land away from a lake"
+    );
+    // East shoreline (2, cy) straddles land (2, cy) + water (1, cy) -> accepted!
+    let resolved = resolve_water_pump_placement(
+        build_grid_to_world(2, cy, &cfg),
+        &water_map,
+        |_| false,
+        |_| false,
+        &cfg,
+    );
+    assert_eq!(resolved, Some(((2, cy), (1, cy), lake_id)));
+
+    // 2. Build WaterPump on east shore ((2, cy) land, (1, cy) water), PowerPlant at (6, cy) (not touching pump!),
+    //    adjacent Factory right next to PowerPlant (NO pole covering it!), and distant Factory covered by a 2-pole chain.
+    let plant_pos = snap_building_to_grid(
+        build_grid_to_world(6, cy, &cfg),
+        BuildingKind::PowerPlant,
+        &cfg,
+    );
+    let near_fac_pos = snap_building_to_grid(
+        plant_pos + Vec2::new(0.0, -3.0 * g),
+        BuildingKind::Factory,
+        &cfg,
+    );
+    let pole1_cell = (11, cy);
+    let pole2_cell = (16, cy);
+    let far_fac_pos = snap_building_to_grid(
+        build_grid_to_world(17, cy + 2, &cfg),
+        BuildingKind::Factory,
+        &cfg,
+    );
+
+    let (pump_e, plant_e, near_fac_e, far_fac_e, pole1_e, pole2_e, worker_e) = {
+        let mut commands = app.world_mut().commands();
+        let wp = spawn_completed_water_pump(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            WaterPumpState::new((2, cy), (1, cy), lake_id),
+        );
+        let pp = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::PowerPlant,
+            plant_pos,
+        );
+        let nf = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Factory,
+            near_fac_pos,
+        );
+        let ff = spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Factory,
+            far_fac_pos,
+        );
+        let p1 = spawn_completed_power_pole(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            PowerPoleNode::new(pole1_cell, vec![pole2_cell]),
+        );
+        let p2 = spawn_completed_power_pole(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            PowerPoleNode::new(pole2_cell, vec![pole1_cell]),
+        );
+        spawn_forest_tile(
+            &mut commands,
+            &cfg,
+            plant_pos + Vec2::new(0.0, 3.5 * g),
+            400.0,
+        );
+        let w = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Worker,
+            plant_pos + Vec2::new(0.0, 2.5 * g),
+        );
+        commands.entity(w).insert(WorkerFocus {
+            harvest: true,
+            ..Default::default()
+        });
+        (wp, pp, nf, ff, p1, p2, w)
+    };
+    app.world_mut().flush();
+    app.world_mut()
+        .resource_mut::<sim::fog::FogOfWar>()
+        .debug_reveal_all = true;
+    app.update();
+
+    // Without Pipes, PowerPlant has NO water and generates 0 power
+    {
+        let ps = app
+            .world()
+            .entity(plant_e)
+            .get::<PowerPlantState>()
+            .unwrap();
+        assert!(!ps.water_connected && !ps.generating && ps.current_output == 0.0);
+        assert_eq!(
+            app.world()
+                .entity(far_fac_e)
+                .get::<PowerStatus>()
+                .unwrap()
+                .efficiency,
+            0.0
+        );
+    }
+
+    // 3. Connect Pipes along (3, cy) -> (4, cy) -> (5, cy) between WaterPump and PowerPlant
+    let pipe_mid = {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (3, cy));
+        let mid = spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (4, cy));
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (5, cy));
+        mid
+    };
+    app.world_mut().flush();
+    app.update();
+
+    // Pipes are pressurized and PowerPlant sees water, but still offline with 0 Wood!
+    assert!(
+        app.world()
+            .resource::<PipeNetworkState>()
+            .pressurized_cells
+            .contains(&(4, cy))
+    );
+    {
+        let ps = app
+            .world()
+            .entity(plant_e)
+            .get::<PowerPlantState>()
+            .unwrap();
+        assert!(
+            ps.water_connected,
+            "PowerPlant should receive water via Pipes"
+        );
+        assert!(
+            !ps.generating,
+            "PowerPlant must NOT generate power without Wood fuel"
+        );
+    }
+
+    // 4. Tick ~10s so the Worker harvests Wood and delivers it directly to the PowerPlant
+    let lake_before = app
+        .world()
+        .resource::<WaterBodies>()
+        .get(lake_id)
+        .unwrap()
+        .remaining;
+    for _ in 0..100 {
+        app.update();
+    }
+
+    // PowerPlant is now actively generating, consuming Wood & draining Water from the lake!
+    let ps = *app
+        .world()
+        .entity(plant_e)
+        .get::<PowerPlantState>()
+        .unwrap();
+    assert!(
+        ps.water_connected && ps.generating && ps.current_output > 100.0,
+        "Fueled & watered PowerPlant should generate power, got {ps:?}"
+    );
+    let lake_after = app
+        .world()
+        .resource::<WaterBodies>()
+        .get(lake_id)
+        .unwrap()
+        .remaining;
+    assert!(
+        lake_after < lake_before - 1.0,
+        "Running PowerPlant must drain water from the connected lake ({lake_before:.1} -> {lake_after:.1})"
+    );
+    assert!(
+        app.world()
+            .entity(pole1_e)
+            .get::<PowerPoleNode>()
+            .unwrap()
+            .energized
+    );
+    assert!(
+        app.world()
+            .entity(pole2_e)
+            .get::<PowerPoleNode>()
+            .unwrap()
+            .energized
+    );
+    assert!(
+        !app.world().resource::<PowerWireGraph>().segments.is_empty(),
+        "PowerWireGraph should publish active wire segments"
+    );
+
+    // PowerPlant does NOT emit power directly: near_fac (no pole in radius) has 0% power,
+    // while far_fac (covered by pole2 via the 2-pole chain) has 100% power!
+    assert_eq!(
+        app.world()
+            .entity(near_fac_e)
+            .get::<PowerStatus>()
+            .unwrap()
+            .efficiency,
+        0.0,
+        "PowerPlant must NOT emit power directly to nearby buildings without a PowerPole"
+    );
+    assert!(
+        app.world()
+            .entity(far_fac_e)
+            .get::<PowerStatus>()
+            .unwrap()
+            .efficiency
+            >= 0.99,
+        "Distant Factory covered by chained PowerPole must receive 100% power"
+    );
+
+    // Ground units have completely clear line-of-sight passing underneath overhead wires!
+    let wire_mid = (build_grid_to_world(pole1_cell.0, pole1_cell.1, &cfg)
+        + build_grid_to_world(pole2_cell.0, pole2_cell.1, &cfg))
+        * 0.5;
+    assert!(
+        app.world().resource::<NavGrid>().line_of_sight_clear(
+            wire_mid + Vec2::new(0.0, -60.0),
+            wire_mid + Vec2::new(0.0, 60.0),
+            cfg.drones.light_combat.body_radius,
+        ),
+        "Overhead power wires must not block ground unit movement"
+    );
+
+    // 5. Removing one Pipe segment immediately breaks water supply and cuts power!
+    app.world_mut().entity_mut(pipe_mid).despawn();
+    app.update();
+    assert!(
+        !app.world()
+            .entity(plant_e)
+            .get::<PowerPlantState>()
+            .unwrap()
+            .generating,
+        "Breaking the Pipe must stop PowerPlant generation"
+    );
+    assert_eq!(
+        app.world()
+            .entity(far_fac_e)
+            .get::<PowerStatus>()
+            .unwrap()
+            .efficiency,
+        0.0,
+        "Cutting water to PowerPlant must drop downstream PowerPole grid to 0%"
+    );
+
+    // 6. Restore Pipe, then drain lake until rim water_cell (1, cy) dries -> WaterPump goes dry & cuts power!
+    {
+        let mut commands = app.world_mut().commands();
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (4, cy));
+    }
+    app.world_mut().flush();
+    app.world_mut()
+        .entity_mut(plant_e)
+        .get_mut::<Inventory>()
+        .unwrap()
+        .add_unfiltered(ResourceKind::Wood, 30.0);
+    app.update();
+    assert!(
+        app.world()
+            .entity(plant_e)
+            .get::<PowerPlantState>()
+            .unwrap()
+            .generating
+    );
+
+    let rem_vol = app
+        .world()
+        .resource::<WaterBodies>()
+        .get(lake_id)
+        .unwrap()
+        .remaining;
+    // Drain 90% so outer rim (1, cy) recedes toward center (0, cy)
+    app.world_mut()
+        .resource_mut::<WaterBodies>()
+        .drain(lake_id, rem_vol * 0.90);
+    app.update();
+    app.update();
+    assert!(
+        !app.world()
+            .entity(pump_e)
+            .get::<WaterPumpState>()
+            .unwrap()
+            .has_water,
+        "WaterPump must lose water when the lake recedes past its water_cell"
+    );
+    assert!(
+        !app.world()
+            .entity(plant_e)
+            .get::<PowerPlantState>()
+            .unwrap()
+            .generating,
+        "PowerPlant must stop generating when its WaterPump's shoreline dries up"
+    );
+    let _ = worker_e;
 }

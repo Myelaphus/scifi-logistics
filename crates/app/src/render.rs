@@ -11,6 +11,7 @@ use sim::map::{
 };
 use sim::territory::TerritoryState;
 use sim::types::*;
+use sim::water::{footprint_grid_cells, resolve_water_pump_placement};
 
 use crate::visuals::FactionColors;
 use crate::{PlayerControl, TransportLineEndpoints, TransportLineExtendEnd};
@@ -51,7 +52,10 @@ type RenderSiteQuery<'w, 's> = Query<
         &'static Transform,
         &'static BodyRadius,
         &'static ConstructionSite,
+        Option<&'static BodyHalfExtents>,
         Option<&'static TransportLineTile>,
+        Option<&'static PipeTile>,
+        Option<&'static PowerPoleNode>,
     ),
 >;
 
@@ -75,6 +79,19 @@ type RenderDroneQuery<'w, 's> = Query<
     ),
 >;
 
+type RenderBuildingExtrasQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Option<&'static BodyHalfExtents>,
+        Option<&'static WaterPumpState>,
+        Option<&'static PipeTile>,
+        Option<&'static PowerPlantState>,
+        Option<&'static PowerPoleNode>,
+    ),
+    With<Building>,
+>;
+
 #[derive(SystemParam)]
 struct RenderWorldNodes<'w, 's> {
     ores_q: Query<'w, 's, (Entity, &'static Transform, &'static OreDeposit)>,
@@ -91,6 +108,8 @@ struct RenderWorldNodes<'w, 's> {
             &'static ResourcePile,
         ),
     >,
+    bldg_extras_q: RenderBuildingExtrasQuery<'w, 's>,
+    pipe_net: Res<'w, PipeNetworkState>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -319,12 +338,14 @@ fn draw_world_overlays(
     }
 
     // 4. Construction sites (progress & metal bars + grid-matched rectangle outline)
-    for (entity, faction, tf, _br, site, _) in sites_q.iter() {
+    for (entity, faction, tf, _br, site, half_opt, _, _, pole_opt) in sites_q.iter() {
         let pos = tf.translation.truncate();
         if *faction == Faction::Red && !fog.is_visible(Faction::Blue, pos) {
             continue;
         }
-        let half = site.kind.half_extents(&cfg);
+        let half = half_opt
+            .map(|h| h.0)
+            .unwrap_or_else(|| site.kind.half_extents(&cfg));
         let size = (half * 2.0 - Vec2::splat(2.0)).max(Vec2::splat(8.0));
         gizmos.rect_2d(
             Isometry2d::from_translation(pos),
@@ -335,6 +356,16 @@ fn draw_world_overlays(
                 Color::srgba(0.95, 0.95, 0.95, 0.55)
             },
         );
+        // Preview planned wire links for queued PowerPole construction sites
+        if !site.cancelled
+            && site.kind == BuildingKind::PowerPole
+            && let Some(pn) = pole_opt
+        {
+            for &lc in &pn.linked_cells {
+                let lpos = build_grid_to_world(lc.0, lc.1, &cfg);
+                gizmos.line_2d(pos, lpos, Color::srgba(0.95, 0.88, 0.35, 0.35));
+            }
+        }
         if site.cancelled {
             let sx = half.x * 0.72;
             let sy = half.y * 0.72;
@@ -376,9 +407,40 @@ fn draw_world_overlays(
     }
 
     // 5. Completed buildings: type emblems, bars, power deficit, selection radius
+    let mut fluid_connect_cells: HashSet<(Faction, (i32, i32))> = HashSet::new();
+    for (entity, faction, bldg, tf, ..) in bldgs_q.iter() {
+        let extras = nodes.bldg_extras_q.get(entity).ok();
+        match bldg.kind {
+            BuildingKind::Pipe => {
+                let c = extras
+                    .and_then(|e| e.2)
+                    .map(|p| p.cell)
+                    .unwrap_or_else(|| world_to_build_grid(tf.translation.truncate(), &cfg));
+                fluid_connect_cells.insert((*faction, c));
+            }
+            BuildingKind::WaterPump => {
+                if let Some(wp) = extras.and_then(|e| e.1) {
+                    fluid_connect_cells.insert((*faction, wp.land_cell));
+                    fluid_connect_cells.insert((*faction, wp.water_cell));
+                }
+            }
+            BuildingKind::PowerPlant => {
+                let half = extras
+                    .and_then(|e| e.0)
+                    .map(|h| h.0)
+                    .unwrap_or_else(|| bldg.kind.half_extents(&cfg));
+                for c in footprint_grid_cells(tf.translation.truncate(), half, &cfg) {
+                    fluid_connect_cells.insert((*faction, c));
+                }
+            }
+            _ => {}
+        }
+    }
+
     type LineTrackMap = HashMap<(Faction, u64), Vec<(usize, Vec2, f32)>>;
     let mut line_tracks: LineTrackMap = HashMap::new();
     let mut selected_line_id: Option<u64> = None;
+    let placing_power_pole = control.placing == Some(BuildingKind::PowerPole);
     for (
         entity,
         faction,
@@ -399,7 +461,11 @@ fn draw_world_overlays(
         if !is_vis {
             continue;
         }
-        let half = bldg.kind.half_extents(&cfg);
+        let extras = nodes.bldg_extras_q.get(entity).ok();
+        let half = extras
+            .and_then(|e| e.0)
+            .map(|h| h.0)
+            .unwrap_or_else(|| bldg.kind.half_extents(&cfg));
         let r = half.x.min(half.y);
         let selected = control.selected == Some(entity);
         if let Some(lt) = line_tile {
@@ -415,7 +481,10 @@ fn draw_world_overlays(
         // Crisp border matching the exact grid footprint occupied by this building
         if !matches!(
             bldg.kind,
-            BuildingKind::Trench | BuildingKind::TransportLine
+            BuildingKind::Trench
+                | BuildingKind::TransportLine
+                | BuildingKind::Pipe
+                | BuildingKind::PowerPole
         ) {
             gizmos.rect_2d(
                 Isometry2d::from_translation(pos),
@@ -427,16 +496,90 @@ fn draw_world_overlays(
         // Distinctive crisp inner geometric symbols so buildings are readable at a glance
         match bldg.kind {
             BuildingKind::PowerPlant => {
+                let pstate = extras.and_then(|e| e.3);
+                let col = if pstate.is_some_and(|ps| ps.generating) {
+                    Color::srgb(1.0, 0.92, 0.25)
+                } else if pstate.is_some_and(|ps| ps.water_connected) {
+                    Color::srgb(0.95, 0.56, 0.18)
+                } else {
+                    Color::srgb(0.95, 0.32, 0.28)
+                };
+                gizmos.circle_2d(Isometry2d::from_translation(pos), r * 0.48, col);
                 gizmos.circle_2d(
                     Isometry2d::from_translation(pos),
-                    r * 0.48,
-                    Color::srgb(1.0, 0.92, 0.25),
+                    r * 0.24,
+                    if pstate.is_some_and(|ps| ps.water_connected) {
+                        Color::srgb(0.28, 0.78, 1.0)
+                    } else {
+                        Color::srgba(0.6, 0.3, 0.3, 0.8)
+                    },
                 );
-                if selected {
+            }
+            BuildingKind::WaterPump => {
+                if let Some(wp) = extras.and_then(|e| e.1) {
+                    let lpos = build_grid_to_world(wp.land_cell.0, wp.land_cell.1, &cfg);
+                    let wpos = build_grid_to_world(wp.water_cell.0, wp.water_cell.1, &cfg);
+                    let intake_col = if wp.has_water {
+                        Color::srgb(0.32, 0.88, 1.0)
+                    } else {
+                        Color::srgb(0.75, 0.38, 0.32)
+                    };
+                    gizmos.circle_2d(Isometry2d::from_translation(wpos), r * 0.52, intake_col);
+                    gizmos.rect_2d(
+                        Isometry2d::from_translation(lpos),
+                        Vec2::splat(r * 0.95),
+                        Color::srgb(0.82, 0.90, 0.98),
+                    );
+                    gizmos.line_2d(wpos, lpos, intake_col);
+                }
+            }
+            BuildingKind::Pipe => {
+                let cell = extras
+                    .and_then(|e| e.2)
+                    .map(|p| p.cell)
+                    .unwrap_or_else(|| world_to_build_grid(pos, &cfg));
+                let wet = nodes.pipe_net.pressurized_cells.contains(&cell);
+                let pipe_col = if wet {
+                    Color::srgb(0.32, 0.82, 1.0)
+                } else {
+                    Color::srgb(0.54, 0.62, 0.70)
+                };
+                let half_g = cfg.map.build_grid_size * 0.5;
+                gizmos.circle_2d(Isometry2d::from_translation(pos), 5.5, pipe_col);
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    if fluid_connect_cells.contains(&(*faction, (cell.0 + dx, cell.1 + dy))) {
+                        let edge = pos + Vec2::new(dx as f32 * half_g, dy as f32 * half_g);
+                        let perp = Vec2::new(-dy as f32, dx as f32) * 3.5;
+                        gizmos.line_2d(pos + perp, edge + perp, pipe_col);
+                        gizmos.line_2d(pos - perp, edge - perp, pipe_col);
+                        if wet {
+                            gizmos.line_2d(pos, edge, Color::srgba(0.62, 0.94, 1.0, 0.85));
+                        }
+                    }
+                }
+            }
+            BuildingKind::PowerPole => {
+                let energized = extras.and_then(|e| e.4).is_some_and(|pn| pn.energized);
+                let col = if energized {
+                    Color::srgb(1.0, 0.92, 0.25)
+                } else {
+                    Color::srgb(0.55, 0.60, 0.66)
+                };
+                let pr = bldg.kind.stats(&cfg).radius.min(r - 4.0).max(7.0);
+                gizmos.circle_2d(Isometry2d::from_translation(pos), pr * 0.72, col);
+                let s = pr * 0.45;
+                gizmos.line_2d(pos + Vec2::new(-s, 0.0), pos + Vec2::new(s, 0.0), col);
+                gizmos.line_2d(pos + Vec2::new(0.0, -s), pos + Vec2::new(0.0, s), col);
+                if selected || (placing_power_pole && *faction == Faction::Blue) {
+                    let ring_col = if selected {
+                        Color::srgba(1.0, 0.92, 0.30, 0.45)
+                    } else {
+                        Color::srgba(1.0, 0.92, 0.30, 0.22)
+                    };
                     gizmos.circle_2d(
                         Isometry2d::from_translation(pos),
                         bldg.kind.stats(&cfg).service_radius,
-                        Color::srgba(1.0, 0.92, 0.3, 0.45),
+                        ring_col,
                     );
                 }
             }
@@ -924,7 +1067,7 @@ fn draw_world_overlays(
                         (*bf == Faction::Blue && lt.is_some_and(|t| t.line_id == asgn.line_id))
                             .then_some(btf.translation.truncate())
                     })
-                    .chain(sites_q.iter().filter_map(|(_, sf, stf, _, _, lt)| {
+                    .chain(sites_q.iter().filter_map(|(_, sf, stf, _, _, _, lt, ..)| {
                         (*sf == Faction::Blue && lt.is_some_and(|t| t.line_id == asgn.line_id))
                             .then_some(stf.translation.truncate())
                     }))
@@ -1061,7 +1204,7 @@ fn draw_world_overlays(
                         None
                     }
                 }))
-                .chain(sites_q.iter().filter_map(|(_, _, tf, br, s, _)| {
+                .chain(sites_q.iter().filter_map(|(_, _, tf, br, s, ..)| {
                     if s.kind != BuildingKind::Trench {
                         Some((tf.translation.truncate(), br.0))
                     } else {
@@ -1087,7 +1230,7 @@ fn draw_world_overlays(
                         None
                     }
                 })
-                .chain(sites_q.iter().filter_map(|(_, _, tf, _, s, _)| {
+                .chain(sites_q.iter().filter_map(|(_, _, tf, _, s, ..)| {
                     if s.kind == BuildingKind::Trench {
                         Some(tf.translation.truncate())
                     } else {
@@ -1159,9 +1302,23 @@ fn draw_world_overlays(
             let box_obstacles: Vec<(Vec2, Vec2)> =
                 bldgs_q
                     .iter()
-                    .map(|(_, _, b, tf, ..)| (tf.translation.truncate(), b.kind.half_extents(&cfg)))
-                    .chain(sites_q.iter().map(|(_, _, tf, _, s, _)| {
-                        (tf.translation.truncate(), s.kind.half_extents(&cfg))
+                    .map(|(be, _, b, tf, ..)| {
+                        let bh = nodes
+                            .bldg_extras_q
+                            .get(be)
+                            .ok()
+                            .and_then(|e| e.0)
+                            .map(|h| h.0)
+                            .unwrap_or_else(|| b.kind.half_extents(&cfg));
+                        (tf.translation.truncate(), bh)
+                    })
+                    .chain(sites_q.iter().map(|(_, _, tf, _, s, half_opt, ..)| {
+                        (
+                            tf.translation.truncate(),
+                            half_opt
+                                .map(|h| h.0)
+                                .unwrap_or_else(|| s.kind.half_extents(&cfg)),
+                        )
                     }))
                     .chain(
                         nodes
@@ -1199,7 +1356,7 @@ fn draw_world_overlays(
                         .or_insert_with(|| TransportLineEndpoints::from_tile(t.order, t.cell));
                 }
             }
-            for (_, f, _, _, s, tile) in sites_q.iter() {
+            for (_, f, _, _, s, _, tile, ..) in sites_q.iter() {
                 if *f == Faction::Blue
                     && !s.cancelled
                     && let Some(t) = tile
@@ -1293,6 +1450,415 @@ fn draw_world_overlays(
                 }
                 prev_live = Some(p);
             }
+        } else if kind == BuildingKind::WaterPump {
+            let tile_half = Vec2::splat(g * 0.5);
+            let hub_half = hub_half_extents(&cfg);
+            let water_map: HashMap<(i32, i32), u32> = nodes
+                .waters_q
+                .iter()
+                .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
+                .map(|(_, _, w)| (w.cell, w.body_id))
+                .collect();
+            let circle_obstacles: Vec<(Vec2, f32)> = nodes
+                .ores_q
+                .iter()
+                .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+                .chain(
+                    nodes
+                        .scraps_q
+                        .iter()
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+                )
+                .chain(
+                    nodes
+                        .forests_q
+                        .iter()
+                        .filter(|(_, _, f)| f.remaining > 0.05)
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
+                )
+                .collect();
+            let box_obstacles: Vec<(Vec2, Vec2)> =
+                bldgs_q
+                    .iter()
+                    .map(|(be, _, b, tf, ..)| {
+                        let bh = nodes
+                            .bldg_extras_q
+                            .get(be)
+                            .ok()
+                            .and_then(|e| e.0)
+                            .map(|h| h.0)
+                            .unwrap_or_else(|| b.kind.half_extents(&cfg));
+                        (tf.translation.truncate(), bh)
+                    })
+                    .chain(sites_q.iter().map(|(_, _, tf, _, s, half_opt, ..)| {
+                        (
+                            tf.translation.truncate(),
+                            half_opt
+                                .map(|h| h.0)
+                                .unwrap_or_else(|| s.kind.half_extents(&cfg)),
+                        )
+                    }))
+                    .chain(drones_q.iter().filter_map(
+                        |(_, _, _, tf, _, _, _, hs, _, _, _, _, _)| {
+                            hs.filter(|h| h.mode == HubMode::Building)
+                                .map(|_| (tf.translation.truncate(), hub_half))
+                        },
+                    ))
+                    .collect();
+            let is_land_blocked = |cell: (i32, i32)| -> bool {
+                let p = build_grid_to_world(cell.0, cell.1, &cfg);
+                overlaps_box_footprint(
+                    p,
+                    tile_half,
+                    circle_obstacles.iter().copied(),
+                    box_obstacles.iter().copied(),
+                )
+            };
+            let is_water_blocked = |cell: (i32, i32)| -> bool {
+                let p = build_grid_to_world(cell.0, cell.1, &cfg);
+                overlaps_box_footprint(p, tile_half, [], box_obstacles.iter().copied())
+            };
+            if let Some((land_cell, water_cell, _)) = resolve_water_pump_placement(
+                raw_cpos,
+                &water_map,
+                is_land_blocked,
+                is_water_blocked,
+                &cfg,
+            ) {
+                let lp = build_grid_to_world(land_cell.0, land_cell.1, &cfg);
+                let wp = build_grid_to_world(water_cell.0, water_cell.1, &cfg);
+                let center = (lp + wp) * 0.5;
+                let half = if land_cell.0 == water_cell.0 {
+                    Vec2::new(g * 0.5, g)
+                } else {
+                    Vec2::new(g, g * 0.5)
+                };
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(lp),
+                    Vec2::splat(g - 3.0),
+                    Color::srgba(0.45, 0.95, 0.55, 0.85),
+                );
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(wp),
+                    Vec2::splat(g - 3.0),
+                    Color::srgba(0.32, 0.88, 1.0, 0.90),
+                );
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(wp),
+                    g * 0.28,
+                    Color::srgba(0.32, 0.88, 1.0, 0.95),
+                );
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(center),
+                    half * 2.0 - Vec2::splat(2.0),
+                    Color::srgba(0.45, 0.95, 0.55, 0.95),
+                );
+            } else {
+                let half = kind.half_extents(&cfg);
+                let bpos = snap_building_to_grid(raw_cpos, kind, &cfg);
+                let col = Color::srgba(1.0, 0.25, 0.22, 0.95);
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(bpos),
+                    half * 2.0 - Vec2::splat(4.0),
+                    col,
+                );
+                gizmos.line_2d(
+                    bpos + Vec2::new(-half.x * 0.65, -half.y * 0.65),
+                    bpos + Vec2::new(half.x * 0.65, half.y * 0.65),
+                    col,
+                );
+                gizmos.line_2d(
+                    bpos + Vec2::new(-half.x * 0.65, half.y * 0.65),
+                    bpos + Vec2::new(half.x * 0.65, -half.y * 0.65),
+                    col,
+                );
+            }
+        } else if kind == BuildingKind::Pipe {
+            let half = kind.half_extents(&cfg);
+            let water_half = Vec2::splat(g * 0.5);
+            let hub_half = hub_half_extents(&cfg);
+            let circle_obstacles: Vec<(Vec2, f32)> = nodes
+                .ores_q
+                .iter()
+                .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+                .chain(
+                    nodes
+                        .scraps_q
+                        .iter()
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+                )
+                .chain(
+                    nodes
+                        .forests_q
+                        .iter()
+                        .filter(|(_, _, f)| f.remaining > 0.05)
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
+                )
+                .collect();
+            let box_obstacles: Vec<(Vec2, Vec2)> =
+                bldgs_q
+                    .iter()
+                    .filter(|(_, f, b, ..)| !(**f == Faction::Blue && b.kind == BuildingKind::Pipe))
+                    .map(|(be, _, b, tf, ..)| {
+                        let bh = nodes
+                            .bldg_extras_q
+                            .get(be)
+                            .ok()
+                            .and_then(|e| e.0)
+                            .map(|h| h.0)
+                            .unwrap_or_else(|| b.kind.half_extents(&cfg));
+                        (tf.translation.truncate(), bh)
+                    })
+                    .chain(
+                        sites_q
+                            .iter()
+                            .filter(|(_, f, _, _, s, ..)| {
+                                !(**f == Faction::Blue && s.kind == BuildingKind::Pipe)
+                            })
+                            .map(|(_, _, tf, _, s, half_opt, ..)| {
+                                (
+                                    tf.translation.truncate(),
+                                    half_opt
+                                        .map(|h| h.0)
+                                        .unwrap_or_else(|| s.kind.half_extents(&cfg)),
+                                )
+                            }),
+                    )
+                    .chain(
+                        nodes
+                            .waters_q
+                            .iter()
+                            .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
+                            .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
+                    )
+                    .chain(drones_q.iter().filter_map(
+                        |(_, _, _, tf, _, _, _, hs, _, _, _, _, _)| {
+                            hs.filter(|h| h.mode == HubMode::Building)
+                                .map(|_| (tf.translation.truncate(), hub_half))
+                        },
+                    ))
+                    .collect();
+            let is_blocked = |cell: (i32, i32)| -> bool {
+                let p = build_grid_to_world(cell.0, cell.1, &cfg);
+                overlaps_box_footprint(
+                    p,
+                    half,
+                    circle_obstacles.iter().copied(),
+                    box_obstacles.iter().copied(),
+                )
+            };
+            let cursor_cell = (cgx, cgy);
+            let locked_cells = build_transport_line_cells(&control.pipe_points, None);
+            let live_cells = if let Some(&last) = control.pipe_points.last() {
+                compute_best_transport_line_segment(last, cursor_cell, is_blocked).0
+            } else {
+                vec![cursor_cell]
+            };
+            for (idx, &cell) in locked_cells.iter().enumerate() {
+                let p = build_grid_to_world(cell.0, cell.1, &cfg);
+                let col = if is_blocked(cell) {
+                    Color::srgba(1.0, 0.25, 0.22, 0.95)
+                } else {
+                    Color::srgba(0.32, 0.85, 1.0, 0.95)
+                };
+                gizmos.rect_2d(Isometry2d::from_translation(p), Vec2::splat(g - 6.0), col);
+                if idx > 0 {
+                    let prev_p =
+                        build_grid_to_world(locked_cells[idx - 1].0, locked_cells[idx - 1].1, &cfg);
+                    gizmos.line_2d(prev_p, p, col);
+                }
+            }
+            if let Some(&term) = control.pipe_points.last() {
+                let tp = build_grid_to_world(term.0, term.1, &cfg);
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(tp),
+                    g * 0.35,
+                    Color::srgba(1.0, 0.95, 0.35, 0.95),
+                );
+            }
+            let mut prev_live = control
+                .pipe_points
+                .last()
+                .map(|&(x, y)| build_grid_to_world(x, y, &cfg));
+            for cell in live_cells {
+                let p = build_grid_to_world(cell.0, cell.1, &cfg);
+                let blocked = is_blocked(cell);
+                let col = if blocked {
+                    Color::srgba(1.0, 0.25, 0.22, 0.95)
+                } else {
+                    Color::srgba(0.38, 0.88, 1.0, 0.82)
+                };
+                gizmos.rect_2d(Isometry2d::from_translation(p), Vec2::splat(g - 6.0), col);
+                if let Some(pp) = prev_live {
+                    gizmos.line_2d(pp, p, col);
+                }
+                prev_live = Some(p);
+            }
+        } else if kind == BuildingKind::PowerPole {
+            let stats = kind.stats(&cfg);
+            let wire_max = stats.wire_max_distance.max(40.0);
+            let half = kind.half_extents(&cfg);
+            let water_half = Vec2::splat(g * 0.5);
+            let hub_half = hub_half_extents(&cfg);
+            let circle_obstacles: Vec<(Vec2, f32)> = nodes
+                .ores_q
+                .iter()
+                .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+                .chain(
+                    nodes
+                        .scraps_q
+                        .iter()
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+                )
+                .chain(
+                    nodes
+                        .forests_q
+                        .iter()
+                        .filter(|(_, _, f)| f.remaining > 0.05)
+                        .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
+                )
+                .collect();
+            let box_obstacles: Vec<(Vec2, Vec2)> =
+                bldgs_q
+                    .iter()
+                    .map(|(be, _, b, tf, ..)| {
+                        let bh = nodes
+                            .bldg_extras_q
+                            .get(be)
+                            .ok()
+                            .and_then(|e| e.0)
+                            .map(|h| h.0)
+                            .unwrap_or_else(|| b.kind.half_extents(&cfg));
+                        (tf.translation.truncate(), bh)
+                    })
+                    .chain(sites_q.iter().map(|(_, _, tf, _, s, half_opt, ..)| {
+                        (
+                            tf.translation.truncate(),
+                            half_opt
+                                .map(|h| h.0)
+                                .unwrap_or_else(|| s.kind.half_extents(&cfg)),
+                        )
+                    }))
+                    .chain(
+                        nodes
+                            .waters_q
+                            .iter()
+                            .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS)
+                            .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
+                    )
+                    .chain(drones_q.iter().filter_map(
+                        |(_, _, _, tf, _, _, _, hs, _, _, _, _, _)| {
+                            hs.filter(|h| h.mode == HubMode::Building)
+                                .map(|_| (tf.translation.truncate(), hub_half))
+                        },
+                    ))
+                    .collect();
+            let mut existing_poles: HashSet<(i32, i32)> = HashSet::new();
+            let mut plant_positions: Vec<Vec2> = Vec::new();
+            for (be, f, b, tf, ..) in bldgs_q.iter() {
+                if *f != Faction::Blue {
+                    continue;
+                }
+                if b.kind == BuildingKind::PowerPole {
+                    let c = nodes
+                        .bldg_extras_q
+                        .get(be)
+                        .ok()
+                        .and_then(|e| e.4)
+                        .map(|pn| pn.cell)
+                        .unwrap_or_else(|| world_to_build_grid(tf.translation.truncate(), &cfg));
+                    existing_poles.insert(c);
+                } else if b.kind == BuildingKind::PowerPlant {
+                    plant_positions.push(tf.translation.truncate());
+                }
+            }
+            for (_, f, tf, _, s, _, _, _, pole_opt) in sites_q.iter() {
+                if *f != Faction::Blue || s.cancelled {
+                    continue;
+                }
+                if s.kind == BuildingKind::PowerPole {
+                    let c = pole_opt
+                        .map(|pn| pn.cell)
+                        .unwrap_or_else(|| world_to_build_grid(tf.translation.truncate(), &cfg));
+                    existing_poles.insert(c);
+                } else if s.kind == BuildingKind::PowerPlant {
+                    plant_positions.push(tf.translation.truncate());
+                }
+            }
+            let is_blocked = |cell: (i32, i32)| -> bool {
+                let p = build_grid_to_world(cell.0, cell.1, &cfg);
+                overlaps_box_footprint(
+                    p,
+                    half,
+                    circle_obstacles.iter().copied(),
+                    box_obstacles.iter().copied(),
+                )
+            };
+
+            for (idx, &cell) in control.power_pole_points.iter().enumerate() {
+                let p = build_grid_to_world(cell.0, cell.1, &cfg);
+                let col = Color::srgba(1.0, 0.92, 0.30, 0.95);
+                gizmos.circle_2d(Isometry2d::from_translation(p), 12.0, col);
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(p),
+                    stats.service_radius,
+                    Color::srgba(1.0, 0.92, 0.30, 0.28),
+                );
+                if idx > 0 {
+                    let prev_c = control.power_pole_points[idx - 1];
+                    let prev_p = build_grid_to_world(prev_c.0, prev_c.1, &cfg);
+                    gizmos.line_2d(prev_p, p, col);
+                }
+            }
+
+            let cursor_cell = (cgx, cgy);
+            let cursor_p = build_grid_to_world(cursor_cell.0, cursor_cell.1, &cfg);
+            let in_span = control.power_pole_points.last().is_none_or(|&last| {
+                build_grid_to_world(last.0, last.1, &cfg).distance(cursor_p) <= wire_max + 0.5
+            });
+            let valid_cursor = in_span
+                && (existing_poles.contains(&cursor_cell)
+                    || (!is_blocked(cursor_cell)
+                        && !control.power_pole_points.contains(&cursor_cell)));
+            let col = if valid_cursor {
+                Color::srgba(0.45, 0.95, 0.55, 0.92)
+            } else {
+                Color::srgba(1.0, 0.25, 0.22, 0.95)
+            };
+
+            if let Some(&last) = control.power_pole_points.last() {
+                let lp = build_grid_to_world(last.0, last.1, &cfg);
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(lp),
+                    wire_max,
+                    Color::srgba(0.95, 0.88, 0.35, 0.38),
+                );
+                gizmos.line_2d(lp, cursor_p, col);
+            }
+            for &pp in &plant_positions {
+                if pp.distance(cursor_p) <= wire_max + 0.5 {
+                    gizmos.line_2d(pp, cursor_p, Color::srgba(1.0, 0.92, 0.30, 0.70));
+                }
+            }
+            gizmos.circle_2d(Isometry2d::from_translation(cursor_p), 12.0, col);
+            gizmos.circle_2d(
+                Isometry2d::from_translation(cursor_p),
+                stats.service_radius,
+                col.with_alpha(0.32),
+            );
+            if !valid_cursor {
+                let s = 12.0;
+                gizmos.line_2d(
+                    cursor_p + Vec2::new(-s, -s),
+                    cursor_p + Vec2::new(s, s),
+                    col,
+                );
+                gizmos.line_2d(
+                    cursor_p + Vec2::new(-s, s),
+                    cursor_p + Vec2::new(s, -s),
+                    col,
+                );
+            }
         } else {
             let stats = kind.stats(&cfg);
             let bpos = snap_building_to_grid(raw_cpos, kind, &cfg);
@@ -1319,9 +1885,23 @@ fn draw_world_overlays(
             let box_obstacles =
                 bldgs_q
                     .iter()
-                    .map(|(_, _, b, tf, ..)| (tf.translation.truncate(), b.kind.half_extents(&cfg)))
-                    .chain(sites_q.iter().map(|(_, _, tf, _, s, _)| {
-                        (tf.translation.truncate(), s.kind.half_extents(&cfg))
+                    .map(|(be, _, b, tf, ..)| {
+                        let bh = nodes
+                            .bldg_extras_q
+                            .get(be)
+                            .ok()
+                            .and_then(|e| e.0)
+                            .map(|h| h.0)
+                            .unwrap_or_else(|| b.kind.half_extents(&cfg));
+                        (tf.translation.truncate(), bh)
+                    })
+                    .chain(sites_q.iter().map(|(_, _, tf, _, s, half_opt, ..)| {
+                        (
+                            tf.translation.truncate(),
+                            half_opt
+                                .map(|h| h.0)
+                                .unwrap_or_else(|| s.kind.half_extents(&cfg)),
+                        )
                     }))
                     .chain(
                         nodes
