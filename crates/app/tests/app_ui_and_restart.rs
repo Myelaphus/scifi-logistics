@@ -2815,7 +2815,18 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
             .has_hold_sector_line(),
         "BG 2 must not be assignable to sectors already assigned to BG 1"
     );
-    let bg2_hold_drag = [(hold_col, hub_row + 1), (hold_col, hub_row + 2)];
+    let bg2_hold_drag = [(hold_col, hub_row + 1)];
+    // Press [R] while assigning BG 2 to rotate single-sector orientation to E/W before placing
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyR);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .clear_just_pressed(KeyCode::KeyR);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .release(KeyCode::KeyR);
     drag_sectors(&mut app, &bg2_hold_drag);
     assert_eq!(
         app.world()
@@ -2825,6 +2836,46 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
             .hold_sector_line,
         bg2_hold_drag.to_vec()
     );
+    assert_eq!(
+        app.world()
+            .resource::<BattleGroupsState>()
+            .group(Faction::Blue, 2)
+            .unwrap()
+            .hold_single_orientation,
+        sim::battle_groups::SectorLineOrientation::EastWest,
+        "Pressing [R] while drawing single-sector Hold line must commit E/W orientation"
+    );
+    // Army menu exposes clickable 'Hold: E/W' and 'Hold Face: N/S' buttons for E/W Hold lines
+    let labels = button_labels(&mut app);
+    assert!(labels.contains(&"Hold: E/W".to_string()));
+    let face_btn = if labels.contains(&"Hold Face: N".to_string()) {
+        "Hold Face: N"
+    } else {
+        "Hold Face: S"
+    };
+    assert!(
+        labels.contains(&face_btn.to_string()),
+        "E/W Hold line must expose Hold Face button, got {labels:?}"
+    );
+    click_button(&mut app, face_btn);
+    assert!(
+        app.world()
+            .resource::<BattleGroupsState>()
+            .group(Faction::Blue, 2)
+            .unwrap()
+            .hold_flip_facing,
+        "Clicking Hold Face button must flip hold_flip_facing"
+    );
+    click_button(&mut app, "Hold: E/W");
+    assert_eq!(
+        app.world()
+            .resource::<BattleGroupsState>()
+            .group(Faction::Blue, 2)
+            .unwrap()
+            .hold_single_orientation,
+        sim::battle_groups::SectorLineOrientation::NorthSouth
+    );
+    assert!(button_labels(&mut app).contains(&"Hold: N/S".to_string()));
 
     // 6. Switching back to BG 1 and clicking Clear Hold also clears BG 1 Retreat
     click_button(&mut app, &bg1_btn);

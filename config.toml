@@ -180,6 +180,9 @@ wreckage_metal_max_frac = 0.50
 wreckage_battery_chance = 0.22
 wreckage_other_resource_chance = 0.35
 wreckage_inventory_keep_chance = 0.50
+# Combine overlapping wreckage scrap piles within this radius once a local cluster reaches threshold
+wreckage_merge_radius = 40.0
+wreckage_merge_threshold = 3
 
 # ==============================================================================
 # Buildable Structures
@@ -995,11 +998,13 @@ stance = "rapid_advance"
 # Battle Groups (Per-Group Sector Hold & Retreat Assignment)
 # ==============================================================================
 [battle_groups]
+# Maximum number of battle groups allowed per faction
+max_groups = 8
 # Maximum combat units per class inside a single battle group
 max_light_combat = 20
 max_heavy_combat = 5
 max_artillery = 2
-# Fraction of total group capacity occupied before new units create a new battle group (0.75 = 75%)
+# Fraction of Light Combat capacity filled before excess Light Combat drones create a new battle group (0.75 = 75%)
 spawn_new_group_threshold = 0.75
 # Minimum and maximum contiguous (non-diagonal) sectors assignable per battle group
 min_sectors_per_group = 1

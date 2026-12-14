@@ -436,12 +436,13 @@ pub(crate) fn update_top_hud_text(
             .to_string()
     } else if let Some((group_id, sm)) = control.assigning_sector {
         let max_s = cfg.battle_groups.max_sectors_per_group;
+        let orient = control.single_sector_orientation.label();
         match sm {
             SectorAssignMode::Hold => format!(
-                " | BG {group_id} HOLD LINE: Click & drag 1-{max_s} contiguous sectors (Esc/RMB cancel)"
+                " | BG {group_id} HOLD LINE: Click & drag 1-{max_s} sectors | [R] 1-sector: {orient} (Esc/RMB cancel)"
             ),
             SectorAssignMode::Retreat => format!(
-                " | BG {group_id} RETREAT LINE: Click & drag 1-{max_s} sectors between Hub & Hold (Esc/RMB cancel)"
+                " | BG {group_id} RETREAT LINE: Click & drag 1-{max_s} sectors between Hub & Hold | [R] 1-sector: {orient} (Esc/RMB cancel)"
             ),
         }
     } else if control.placing == Some(BuildingKind::Trench) {

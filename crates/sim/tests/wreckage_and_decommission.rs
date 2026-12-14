@@ -659,3 +659,167 @@ fn hauler_delivers_immobile_marked_drone_and_salvages_safe_enemy_below_friendly_
         "Hauler must haul immobile friendly drone marked for decommission to RecyclingPlant bay for dismantling"
     );
 }
+
+#[test]
+fn clustered_wreckage_scrap_piles_merge_at_threshold_preserving_inventories_and_worker_targets() {
+    use sim::map::spawn_wreckage_pile;
+
+    let mut app = common::build_sim_app();
+    app.update();
+    clear_non_hub_entities(&mut app);
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    assert_eq!(cfg.health.wreckage_merge_threshold, 3);
+    let anchor_pos = Vec2::new(120.0, -80.0);
+    let distant_pos = anchor_pos + Vec2::new(cfg.health.wreckage_merge_radius * 3.0, 0.0);
+
+    let make_amounts = |metal: f32, bat: f32, plates: f32| {
+        let mut a = [0.0f32; ResourceKind::COUNT];
+        a[ResourceKind::Metal.index()] = metal;
+        a[ResourceKind::BatteryPack.index()] = bat;
+        a[ResourceKind::ArmorPlate.index()] = plates;
+        a
+    };
+
+    // 1. Two nearby wreckage piles (below threshold 3) remain separate
+    let (p1, p2, p_far) = {
+        let mut commands = app.world_mut().commands();
+        let e1 = spawn_wreckage_pile(
+            &mut commands,
+            &cfg,
+            anchor_pos,
+            make_amounts(10.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let e2 = spawn_wreckage_pile(
+            &mut commands,
+            &cfg,
+            anchor_pos + Vec2::new(14.0, -8.0),
+            make_amounts(12.0, 0.0, 2.0),
+        )
+        .unwrap();
+        let ef = spawn_wreckage_pile(
+            &mut commands,
+            &cfg,
+            distant_pos,
+            make_amounts(9.0, 0.0, 0.0),
+        )
+        .unwrap();
+        (e1, e2, ef)
+    };
+    app.world_mut().flush();
+    step(&mut app, 2);
+
+    let count_before = app
+        .world_mut()
+        .query::<&ResourcePile>()
+        .iter(app.world())
+        .count();
+    assert_eq!(
+        count_before, 3,
+        "2 nearby piles (< threshold 3) + 1 distant pile must not merge yet"
+    );
+
+    // Point a worker at `p2` (which will be absorbed when `p3` pushes the cluster to 3)
+    let worker = {
+        let mut commands = app.world_mut().commands();
+        let w = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Worker,
+            anchor_pos + Vec2::new(-180.0, 0.0),
+        );
+        commands.entity(w).insert(WorkerTask {
+            state: WorkerBehavior::TransportPickup {
+                source: p2,
+                dest: p_far,
+                resource: ResourceKind::Metal,
+                amount: 10.0,
+            },
+            ..Default::default()
+        });
+        w
+    };
+
+    // 2. Spawning a 3rd nearby pile reaches threshold -> merges all 3 into `p1`
+    let p3 = {
+        let mut commands = app.world_mut().commands();
+        spawn_wreckage_pile(
+            &mut commands,
+            &cfg,
+            anchor_pos + Vec2::new(-10.0, 12.0),
+            make_amounts(8.0, 1.0, 1.0),
+        )
+        .unwrap()
+    };
+    app.world_mut().flush();
+    step(&mut app, 2);
+
+    assert!(
+        app.world().get_entity(p1).is_ok(),
+        "Anchor pile p1 must survive"
+    );
+    assert!(
+        app.world().get_entity(p2).is_err(),
+        "Victim pile p2 must despawn"
+    );
+    assert!(
+        app.world().get_entity(p3).is_err(),
+        "Victim pile p3 must despawn"
+    );
+    assert!(
+        app.world().get_entity(p_far).is_ok(),
+        "Distant pile outside merge radius must remain separate"
+    );
+
+    let merged = *app.world().entity(p1).get::<ResourcePile>().unwrap();
+    assert_eq!(merged.merged_count, 3);
+    assert!((merged.amount_of(ResourceKind::Metal) - 30.0).abs() < 0.05);
+    assert!((merged.amount_of(ResourceKind::BatteryPack) - 2.0).abs() < 0.05);
+    assert!((merged.amount_of(ResourceKind::ArmorPlate) - 3.0).abs() < 0.05);
+    let base_r = cfg.map.build_grid_size * 0.36;
+    assert!(
+        app.world().entity(p1).get::<BodyRadius>().unwrap().0 > base_r,
+        "Merged scrap pile radius should scale up gently"
+    );
+
+    // Worker targeting absorbed `p2` must be seamlessly redirected to surviving `p1`
+    match app
+        .world()
+        .entity(worker)
+        .get::<WorkerTask>()
+        .unwrap()
+        .state
+    {
+        WorkerBehavior::TransportPickup { source, .. } => {
+            assert_eq!(
+                source, p1,
+                "In-flight worker targeting absorbed pile p2 must redirect to surviving pile p1"
+            );
+        }
+        ref other => panic!("Expected redirected TransportPickup, got {other:?}"),
+    }
+
+    // 3. A 4th nearby pile immediately merges into the already-consolidated pile `p1`
+    let p4 = {
+        let mut commands = app.world_mut().commands();
+        spawn_wreckage_pile(
+            &mut commands,
+            &cfg,
+            anchor_pos + Vec2::new(6.0, 6.0),
+            make_amounts(5.0, 0.0, 0.0),
+        )
+        .unwrap()
+    };
+    app.world_mut().flush();
+    step(&mut app, 2);
+
+    assert!(
+        app.world().get_entity(p4).is_err(),
+        "4th nearby pile should merge into existing consolidated pile"
+    );
+    let merged4 = *app.world().entity(p1).get::<ResourcePile>().unwrap();
+    assert_eq!(merged4.merged_count, 4);
+    assert!((merged4.amount_of(ResourceKind::Metal) - 35.0).abs() < 0.05);
+}

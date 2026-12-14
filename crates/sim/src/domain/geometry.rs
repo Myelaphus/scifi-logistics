@@ -53,6 +53,8 @@ pub struct ResourcePile {
     pub amounts: [f32; ResourceKind::COUNT],
     /// True if spawned as wreckage when a drone or building was destroyed.
     pub is_wreckage: bool,
+    /// Number of individual wreckage piles consolidated into this pile (`1` for a single wreck).
+    pub merged_count: u32,
     pub cell: (i32, i32),
 }
 
@@ -66,6 +68,7 @@ impl ResourcePile {
             amount: a,
             amounts,
             is_wreckage: false,
+            merged_count: 1,
             cell,
         }
     }
@@ -80,6 +83,7 @@ impl ResourcePile {
             amount: 0.0,
             amounts,
             is_wreckage,
+            merged_count: 1,
             cell,
         };
         pile.recompute_summary();
@@ -96,6 +100,18 @@ impl ResourcePile {
             return;
         }
         self.amounts[kind.index()] += amt;
+        self.recompute_summary();
+    }
+
+    /// Merges all resource amounts and consolidated count from `other` into `self`.
+    pub fn merge_from(&mut self, other: &Self) {
+        for &rk in &ResourceKind::ALL {
+            let a = other.amounts[rk.index()];
+            if a > 0.0 {
+                self.amounts[rk.index()] += a;
+            }
+        }
+        self.merged_count = self.merged_count.saturating_add(other.merged_count.max(1));
         self.recompute_summary();
     }
 

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bevy::prelude::*;
+use sim::battle_groups::SectorLineOrientation;
 use sim::types::BuildingKind;
 
 use crate::camera::CameraPlugin;
@@ -123,6 +124,8 @@ pub struct PlayerControl {
     pub assigning_sector: Option<(u32, SectorAssignMode)>,
     /// Live contiguous (non-diagonal) sector cells currently being drawn while LMB is held.
     pub sector_line_draft: Vec<(usize, usize)>,
+    /// Active single-sector line orientation (`N/S` or `E/W`) toggled via `[R]` while drawing.
+    pub single_sector_orientation: SectorLineOrientation,
     pub cursor_world: Option<Vec2>,
     pub pointer_over_ui: bool,
 }

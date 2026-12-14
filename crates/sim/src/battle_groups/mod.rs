@@ -1,0 +1,686 @@
+mod geometry;
+mod hold_front;
+mod obstacle_line;
+mod sector_grid;
+
+pub use geometry::*;
+pub use hold_front::*;
+pub use obstacle_line::*;
+pub use sector_grid::*;
+
+use bevy::prelude::*;
+
+use crate::config::GameConfig;
+use crate::core::MatchResetWorld;
+use crate::types::*;
+
+/// Component attached to every combat drone indicating which faction battle group it belongs to.
+#[derive(Component, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct BattleGroupMember {
+    pub group_id: u32,
+}
+
+/// Orientation for a single-sector Hold or Retreat line (North-South vertical or East-West horizontal).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum SectorLineOrientation {
+    #[default]
+    NorthSouth,
+    EastWest,
+}
+
+impl SectorLineOrientation {
+    #[inline]
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::NorthSouth => Self::EastWest,
+            Self::EastWest => Self::NorthSouth,
+        }
+    }
+
+    #[inline]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NorthSouth => "N/S",
+            Self::EastWest => "E/W",
+        }
+    }
+}
+
+/// Strategic battle group holding a bounded roster of combat drones and optional per-group
+/// Hold and Retreat sector lines (1..=max_sectors_per_group contiguous orthogonal sectors).
+#[derive(Clone, Debug)]
+pub struct BattleGroup {
+    pub id: u32,
+    pub faction: Faction,
+    /// Peak alive member count ever reached by this group (tracks losses for priority reinforcement).
+    pub peak_count: usize,
+    /// Live counts reconciled each tick from active combat drones.
+    pub light_count: usize,
+    pub heavy_count: usize,
+    pub artillery_count: usize,
+    /// Contiguous (non-diagonal) Hold sector line assigned to this battle group.
+    pub hold_sector_line: Vec<(usize, usize)>,
+    /// Orientation used when `hold_sector_line` consists of a single sector (N/S or E/W).
+    pub hold_single_orientation: SectorLineOrientation,
+    /// Flips the automatic North/South enemy-facing side on horizontal (E/W) Hold segments.
+    pub hold_flip_facing: bool,
+    /// Contiguous (non-diagonal) Retreat sector line assigned to this battle group.
+    pub retreat_sector_line: Vec<(usize, usize)>,
+    /// Orientation used when `retreat_sector_line` consists of a single sector (N/S or E/W).
+    pub retreat_single_orientation: SectorLineOrientation,
+    /// Flips the automatic North/South enemy-facing side on horizontal (E/W) Retreat segments.
+    pub retreat_flip_facing: bool,
+}
+
+impl BattleGroup {
+    pub fn new(id: u32, faction: Faction) -> Self {
+        Self {
+            id,
+            faction,
+            peak_count: 0,
+            light_count: 0,
+            heavy_count: 0,
+            artillery_count: 0,
+            hold_sector_line: Vec::new(),
+            hold_single_orientation: SectorLineOrientation::NorthSouth,
+            hold_flip_facing: false,
+            retreat_sector_line: Vec::new(),
+            retreat_single_orientation: SectorLineOrientation::NorthSouth,
+            retreat_flip_facing: false,
+        }
+    }
+
+    #[inline]
+    pub fn total_alive(&self) -> usize {
+        self.light_count + self.heavy_count + self.artillery_count
+    }
+
+    #[inline]
+    pub fn count_of(&self, kind: DroneKind) -> usize {
+        match kind {
+            DroneKind::LightCombat => self.light_count,
+            DroneKind::HeavyCombat => self.heavy_count,
+            DroneKind::Artillery => self.artillery_count,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub fn capacity_of(kind: DroneKind, cfg: &GameConfig) -> usize {
+        match kind {
+            DroneKind::LightCombat => cfg.battle_groups.max_light_combat,
+            DroneKind::HeavyCombat => cfg.battle_groups.max_heavy_combat,
+            DroneKind::Artillery => cfg.battle_groups.max_artillery,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub fn has_room_for(&self, kind: DroneKind, cfg: &GameConfig) -> bool {
+        self.count_of(kind) < Self::capacity_of(kind, cfg)
+    }
+
+    #[inline]
+    pub fn occupancy(&self, cfg: &GameConfig) -> f32 {
+        let cap = cfg.battle_groups.total_capacity().max(1) as f32;
+        self.total_alive() as f32 / cap
+    }
+
+    /// True if this battle group's Light Combat count is strictly below the configured threshold
+    /// (default 75% of `max_light_combat`) at which excess Lights create a new battle group.
+    #[inline]
+    pub fn is_below_light_threshold(&self, cfg: &GameConfig) -> bool {
+        self.light_count < cfg.battle_groups.light_threshold_count()
+    }
+
+    /// Unreplaced losses below this group's peak size.
+    #[inline]
+    pub fn losses(&self) -> usize {
+        self.peak_count.saturating_sub(self.total_alive())
+    }
+
+    #[inline]
+    pub fn has_hold_sector_line(&self) -> bool {
+        !self.hold_sector_line.is_empty()
+    }
+
+    #[inline]
+    pub fn has_retreat_sector_line(&self) -> bool {
+        !self.retreat_sector_line.is_empty()
+    }
+
+    /// Returns whether this battle group has an active sector line for `stance`.
+    #[inline]
+    pub fn has_active_stance_line(&self, stance: MovementStance) -> bool {
+        match stance {
+            MovementStance::Hold => !self.hold_sector_line.is_empty(),
+            MovementStance::Retreat => !self.retreat_sector_line.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Deterministic hash of this group's active hold-line boundary for nav cache invalidation.
+    pub fn hold_constraint_hash(&self, stance: MovementStance, layout_version: u64) -> u64 {
+        if !matches!(stance, MovementStance::Hold | MovementStance::Retreat)
+            || self.hold_sector_line.is_empty()
+        {
+            return 0;
+        }
+        let mut h = (self.id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ ((stance as u64).wrapping_add(1) << 40)
+            ^ ((self.hold_single_orientation as u64) << 48)
+            ^ ((self.hold_flip_facing as u64) << 52)
+            ^ layout_version.wrapping_mul(0x517C_C1B7_2722_0A95);
+        for &(c, r) in &self.hold_sector_line {
+            h = h
+                .wrapping_mul(131)
+                .wrapping_add(((c as u64) << 16) ^ (r as u64) ^ 0x55AA);
+        }
+        h.max(1)
+    }
+}
+
+/// Resource storing all active battle groups for Blue and Red factions.
+#[derive(Resource, Clone, Debug)]
+pub struct BattleGroupsState {
+    pub blue_groups: Vec<BattleGroup>,
+    pub red_groups: Vec<BattleGroup>,
+    pub next_blue_id: u32,
+    pub next_red_id: u32,
+    /// Monotonic counter bumped whenever any Hold/Retreat line, orientation, or facing changes.
+    pub layout_version: u64,
+}
+
+impl Default for BattleGroupsState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BattleGroupsState {
+    pub fn new() -> Self {
+        Self {
+            blue_groups: Vec::new(),
+            red_groups: Vec::new(),
+            next_blue_id: 1,
+            next_red_id: 1,
+            layout_version: 1,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    pub fn groups(&self, faction: Faction) -> &[BattleGroup] {
+        match faction {
+            Faction::Blue => &self.blue_groups,
+            Faction::Red => &self.red_groups,
+        }
+    }
+
+    pub fn groups_mut(&mut self, faction: Faction) -> &mut Vec<BattleGroup> {
+        match faction {
+            Faction::Blue => &mut self.blue_groups,
+            Faction::Red => &mut self.red_groups,
+        }
+    }
+
+    pub fn group(&self, faction: Faction, id: u32) -> Option<&BattleGroup> {
+        self.groups(faction).iter().find(|g| g.id == id)
+    }
+
+    pub fn group_mut(&mut self, faction: Faction, id: u32) -> Option<&mut BattleGroup> {
+        self.groups_mut(faction).iter_mut().find(|g| g.id == id)
+    }
+
+    fn bump_layout(&mut self) {
+        self.layout_version = self.layout_version.wrapping_add(1).max(1);
+    }
+
+    /// Assigns a combat drone of `kind` to an appropriate battle group based on per-type unit
+    /// levels, returning `None` if the unit is excess reserve that must idle at home until a new
+    /// battle group is created or an existing slot opens:
+    /// - **Light Combat:** Prioritizes existing groups below the Light fill threshold (default 75%
+    ///   of `max_light_combat`) with the **fewest Light Combat** drones. If all existing groups
+    ///   meet that threshold (or none exist), creates a new battle group if under `max_groups`.
+    ///   Once at `max_groups`, fills remaining Light slots up to `max_light_combat` (fewest first);
+    ///   returns `None` only when all `max_groups` are at full Light cap.
+    /// - **Heavy Combat / Artillery:** NEVER creates a new battle group. Assigns to the existing
+    ///   group with room (`count_of(kind) < capacity_of(kind)`) that has the **fewest** units of
+    ///   that type. Returns `None` when no existing group has room (idles at home in reserve).
+    pub fn assign_unit_to_group(
+        &mut self,
+        faction: Faction,
+        kind: DroneKind,
+        cfg: &GameConfig,
+    ) -> Option<u32> {
+        let max_groups = cfg.battle_groups.max_groups.max(1);
+        let target_idx = match kind {
+            DroneKind::LightCombat => {
+                // 1. Existing group below light threshold with the fewest Light Combat drones
+                let below_thresh = self
+                    .groups(faction)
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| g.has_room_for(kind, cfg) && g.is_below_light_threshold(cfg))
+                    .min_by_key(|(_, g)| (g.light_count, g.id))
+                    .map(|(i, _)| i);
+
+                if let Some(idx) = below_thresh {
+                    Some(idx)
+                } else if self.groups(faction).len() < max_groups {
+                    // 2. Excess Light Combat creates a new battle group (up to max_groups)
+                    let id = match faction {
+                        Faction::Blue => {
+                            let id = self.next_blue_id;
+                            self.next_blue_id += 1;
+                            id
+                        }
+                        Faction::Red => {
+                            let id = self.next_red_id;
+                            self.next_red_id += 1;
+                            id
+                        }
+                    };
+                    let groups = self.groups_mut(faction);
+                    groups.push(BattleGroup::new(id, faction));
+                    Some(groups.len() - 1)
+                } else {
+                    // 3. Already at max_groups: top up existing groups up to max_light_combat
+                    self.groups(faction)
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, g)| g.has_room_for(kind, cfg))
+                        .min_by_key(|(_, g)| (g.light_count, g.id))
+                        .map(|(i, _)| i)
+                }
+            }
+            DroneKind::HeavyCombat | DroneKind::Artillery => {
+                // Heavy & Artillery only fill existing battle groups (fewest of that type first);
+                // excess units idle at home until a new BG is created or a slot opens.
+                self.groups(faction)
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| g.has_room_for(kind, cfg))
+                    .min_by_key(|(_, g)| (g.count_of(kind), g.id))
+                    .map(|(i, _)| i)
+            }
+            _ => None,
+        }?;
+
+        let g = &mut self.groups_mut(faction)[target_idx];
+        match kind {
+            DroneKind::LightCombat => g.light_count += 1,
+            DroneKind::HeavyCombat => g.heavy_count += 1,
+            DroneKind::Artillery => g.artillery_count += 1,
+            _ => {}
+        }
+        g.peak_count = g.peak_count.max(g.total_alive());
+        Some(g.id)
+    }
+
+    /// Returns `true` if `cell` is already assigned (as Hold or Retreat) to any OTHER battle group
+    /// of the same faction.
+    pub fn is_sector_taken_by_other_group(
+        &self,
+        faction: Faction,
+        exclude_group_id: u32,
+        cell: (usize, usize),
+    ) -> bool {
+        self.groups(faction).iter().any(|g| {
+            g.id != exclude_group_id
+                && (g.hold_sector_line.contains(&cell) || g.retreat_sector_line.contains(&cell))
+        })
+    }
+
+    /// Sets or clears the Hold sector line for battle group `group_id`.
+    /// Enforces 1..=max_sectors_per_group length, 4-connected (no-diagonal) contiguity, and
+    /// same-faction sector exclusivity. Clearing Hold also clears Retreat; moving Hold clears
+    /// Retreat if any Retreat sector is no longer valid relative to the new Hold line.
+    pub fn set_group_hold_line(
+        &mut self,
+        faction: Faction,
+        group_id: u32,
+        cells: Vec<(usize, usize)>,
+        hub_pos: Option<Vec2>,
+        cfg: &GameConfig,
+    ) -> bool {
+        if self.group(faction, group_id).is_none() {
+            return false;
+        }
+        if cells.is_empty() {
+            if let Some(g) = self.group_mut(faction, group_id) {
+                g.hold_sector_line.clear();
+                g.hold_flip_facing = false;
+                g.retreat_sector_line.clear();
+                g.retreat_flip_facing = false;
+            }
+            self.bump_layout();
+            return true;
+        }
+        let min_len = cfg.battle_groups.min_sectors_per_group.max(1);
+        let max_len = cfg.battle_groups.max_sectors_per_group.max(min_len);
+        if cells.len() < min_len
+            || cells.len() > max_len
+            || !is_contiguous_sector_line(&cells, cfg)
+            || cells
+                .iter()
+                .any(|&c| self.is_sector_taken_by_other_group(faction, group_id, c))
+        {
+            return false;
+        }
+        if let Some(g) = self.group_mut(faction, group_id) {
+            g.hold_sector_line = cells;
+            g.hold_flip_facing = false;
+            if !g.retreat_sector_line.is_empty()
+                && hub_pos.is_none_or(|h| {
+                    !is_valid_retreat_sector_line(
+                        h,
+                        &g.hold_sector_line,
+                        &g.retreat_sector_line,
+                        cfg,
+                    )
+                })
+            {
+                g.retreat_sector_line.clear();
+                g.retreat_flip_facing = false;
+            }
+        }
+        self.bump_layout();
+        true
+    }
+
+    /// Sets or clears the Retreat sector line for battle group `group_id`.
+    /// Requires the group's Hold line to be set first, enforces 1..=max_sectors_per_group length,
+    /// 4-connected contiguity, Retreat placement strictly between Hub and Hold, and same-faction
+    /// sector exclusivity.
+    pub fn set_group_retreat_line(
+        &mut self,
+        faction: Faction,
+        group_id: u32,
+        cells: Vec<(usize, usize)>,
+        hub_pos: Option<Vec2>,
+        cfg: &GameConfig,
+    ) -> bool {
+        let Some(hold_snapshot) = self
+            .group(faction, group_id)
+            .map(|g| g.hold_sector_line.clone())
+        else {
+            return false;
+        };
+        if cells.is_empty() {
+            if let Some(g) = self.group_mut(faction, group_id) {
+                g.retreat_sector_line.clear();
+                g.retreat_flip_facing = false;
+            }
+            self.bump_layout();
+            return true;
+        }
+        if hold_snapshot.is_empty() {
+            return false;
+        }
+        let Some(hub) = hub_pos else {
+            return false;
+        };
+        let min_len = cfg.battle_groups.min_sectors_per_group.max(1);
+        let max_len = cfg.battle_groups.max_sectors_per_group.max(min_len);
+        if cells.len() < min_len
+            || cells.len() > max_len
+            || !is_valid_retreat_sector_line(hub, &hold_snapshot, &cells, cfg)
+            || cells
+                .iter()
+                .any(|&c| self.is_sector_taken_by_other_group(faction, group_id, c))
+        {
+            return false;
+        }
+        if let Some(g) = self.group_mut(faction, group_id) {
+            g.retreat_sector_line = cells;
+            g.retreat_flip_facing = false;
+        }
+        self.bump_layout();
+        true
+    }
+
+    /// Sets the single-sector Hold orientation for battle group `group_id`.
+    pub fn set_group_hold_orientation(
+        &mut self,
+        faction: Faction,
+        group_id: u32,
+        orientation: SectorLineOrientation,
+    ) {
+        if let Some(g) = self.group_mut(faction, group_id) {
+            g.hold_single_orientation = orientation;
+            self.bump_layout();
+        }
+    }
+
+    /// Toggles the single-sector Hold orientation (N/S <-> E/W) for battle group `group_id`.
+    pub fn toggle_group_hold_orientation(&mut self, faction: Faction, group_id: u32) {
+        if let Some(g) = self.group_mut(faction, group_id) {
+            g.hold_single_orientation = g.hold_single_orientation.toggle();
+            self.bump_layout();
+        }
+    }
+
+    /// Sets the single-sector Retreat orientation for battle group `group_id`.
+    pub fn set_group_retreat_orientation(
+        &mut self,
+        faction: Faction,
+        group_id: u32,
+        orientation: SectorLineOrientation,
+    ) {
+        if let Some(g) = self.group_mut(faction, group_id) {
+            g.retreat_single_orientation = orientation;
+            self.bump_layout();
+        }
+    }
+
+    /// Toggles the single-sector Retreat orientation (N/S <-> E/W) for battle group `group_id`.
+    pub fn toggle_group_retreat_orientation(&mut self, faction: Faction, group_id: u32) {
+        if let Some(g) = self.group_mut(faction, group_id) {
+            g.retreat_single_orientation = g.retreat_single_orientation.toggle();
+            self.bump_layout();
+        }
+    }
+
+    /// Flips the North/South enemy-facing normal for a battle group's horizontal Hold segments.
+    pub fn flip_group_hold_facing(&mut self, faction: Faction, group_id: u32) {
+        if let Some(g) = self.group_mut(faction, group_id) {
+            g.hold_flip_facing = !g.hold_flip_facing;
+            self.bump_layout();
+        }
+    }
+
+    /// Flips the North/South enemy-facing normal for a battle group's horizontal Retreat segments.
+    pub fn flip_group_retreat_facing(&mut self, faction: Faction, group_id: u32) {
+        if let Some(g) = self.group_mut(faction, group_id) {
+            g.retreat_flip_facing = !g.retreat_flip_facing;
+            self.bump_layout();
+        }
+    }
+
+    /// Resolves the connected world-space polyline and per-segment enemy-facing normals for
+    /// `group_id`'s Hold (`is_retreat = false`) or Retreat (`is_retreat = true`) line, taking
+    /// neighboring battle groups of the same faction into account so adjacent lines join cleanly
+    /// at L-corners and inherit consistent E/W facing normals.
+    pub fn resolve_group_line(
+        &self,
+        faction: Faction,
+        group_id: u32,
+        is_retreat: bool,
+        enemy_hub_pos: Option<Vec2>,
+        default_front_dir: Vec2,
+        cfg: &GameConfig,
+    ) -> Option<ResolvedSectorLine> {
+        let groups = self.groups(faction);
+        let lines: Vec<GroupLineRef<'_>> = groups
+            .iter()
+            .filter_map(|g| {
+                let (cells, orient, flip) = if is_retreat {
+                    (
+                        g.retreat_sector_line.as_slice(),
+                        g.retreat_single_orientation,
+                        g.retreat_flip_facing,
+                    )
+                } else {
+                    (
+                        g.hold_sector_line.as_slice(),
+                        g.hold_single_orientation,
+                        g.hold_flip_facing,
+                    )
+                };
+                if cells.is_empty() {
+                    None
+                } else {
+                    Some(GroupLineRef {
+                        id: g.id,
+                        cells,
+                        single_orient: orient,
+                        flip_facing: flip,
+                    })
+                }
+            })
+            .collect();
+        resolve_line_in_faction(&lines, group_id, enemy_hub_pos, default_front_dir, cfg)
+    }
+
+    /// Builds the unified faction-wide Hold front covering every friendly battle group with an
+    /// active Hold line. Returns `None` if no battle group of `faction` has a Hold line set.
+    pub fn build_faction_hold_front(
+        &self,
+        faction: Faction,
+        enemy_hub_pos: Option<Vec2>,
+        default_front_dir: Vec2,
+        cfg: &GameConfig,
+    ) -> Option<FactionHoldFront> {
+        let lines: Vec<GroupLineRef<'_>> = self
+            .groups(faction)
+            .iter()
+            .filter_map(|g| {
+                if g.hold_sector_line.is_empty() {
+                    None
+                } else {
+                    Some(GroupLineRef {
+                        id: g.id,
+                        cells: g.hold_sector_line.as_slice(),
+                        single_orient: g.hold_single_orientation,
+                        flip_facing: g.hold_flip_facing,
+                    })
+                }
+            })
+            .collect();
+        if lines.is_empty() {
+            return None;
+        }
+        let resolved: Vec<ResolvedSectorLine> = lines
+            .iter()
+            .filter_map(|l| {
+                resolve_line_in_faction(&lines, l.id, enemy_hub_pos, default_front_dir, cfg)
+            })
+            .collect();
+        FactionHoldFront::from_resolved_lines(&resolved, default_front_dir)
+    }
+
+    /// Deterministic hash representing the faction-wide Hold front for nav path cache invalidation.
+    pub fn faction_hold_constraint_hash(&self, faction: Faction, stance: MovementStance) -> u64 {
+        if !matches!(stance, MovementStance::Hold | MovementStance::Retreat)
+            || !self
+                .groups(faction)
+                .iter()
+                .any(|g| !g.hold_sector_line.is_empty())
+        {
+            return 0;
+        }
+        let h = ((faction as u64).wrapping_add(1) << 56)
+            ^ ((stance as u64).wrapping_add(1) << 40)
+            ^ self.layout_version.wrapping_mul(0x517C_C1B7_2722_0A95);
+        h.max(1)
+    }
+}
+
+pub fn init_battle_groups_resource(mut commands: Commands) {
+    commands.insert_resource(BattleGroupsState::new());
+}
+
+pub fn on_match_reset_battle_groups(
+    _trigger: On<MatchResetWorld>,
+    mut bg_state: ResMut<BattleGroupsState>,
+) {
+    bg_state.reset();
+}
+
+type BattleGroupSyncQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Faction,
+        &'static Drone,
+        &'static Health,
+        Option<&'static BattleGroupMember>,
+        Has<MarkedForDecommission>,
+    ),
+>;
+
+/// Reconciles live combat unit rosters per battle group and assigns any newly created combat
+/// drones (factory-built or spawner-created) to a battle group according to the 75% fill threshold
+/// and heaviest-losses-first reinforcement policy.
+pub fn sync_battle_groups(
+    mut commands: Commands,
+    cfg: Res<GameConfig>,
+    mut bg_state: ResMut<BattleGroupsState>,
+    combat_q: BattleGroupSyncQuery,
+) {
+    for g in &mut bg_state.blue_groups {
+        g.light_count = 0;
+        g.heavy_count = 0;
+        g.artillery_count = 0;
+    }
+    for g in &mut bg_state.red_groups {
+        g.light_count = 0;
+        g.heavy_count = 0;
+        g.artillery_count = 0;
+    }
+
+    let mut unassigned: Vec<(Entity, Faction, DroneKind)> = Vec::new();
+    for (e, faction, drone, health, member_opt, marked_decomm) in combat_q.iter() {
+        if !drone.kind.is_combat() || health.is_destroyed() || marked_decomm {
+            continue;
+        }
+        if let Some(member) = member_opt {
+            if let Some(g) = bg_state.group_mut(*faction, member.group_id) {
+                match drone.kind {
+                    DroneKind::LightCombat => g.light_count += 1,
+                    DroneKind::HeavyCombat => g.heavy_count += 1,
+                    DroneKind::Artillery => g.artillery_count += 1,
+                    _ => {}
+                }
+                g.peak_count = g.peak_count.max(g.total_alive());
+            } else {
+                commands.entity(e).try_remove::<BattleGroupMember>();
+                unassigned.push((e, *faction, drone.kind));
+            }
+        } else {
+            unassigned.push((e, *faction, drone.kind));
+        }
+    }
+
+    // Process LightCombat before Heavy/Artillery so excess Lights creating a new BG immediately
+    // unlock open Heavy/Artillery slots for reserve units waiting at home on the same tick.
+    unassigned.sort_by_key(|(e, _, kind)| {
+        let prio = if *kind == DroneKind::LightCombat {
+            0u8
+        } else {
+            1u8
+        };
+        (prio, e.index())
+    });
+    for (e, faction, kind) in unassigned {
+        if let Some(group_id) = bg_state.assign_unit_to_group(faction, kind, &cfg) {
+            commands
+                .entity(e)
+                .try_insert(BattleGroupMember { group_id });
+        }
+    }
+}

@@ -81,6 +81,9 @@ pub(crate) fn handle_hotkeys(
             Some(RightMenu::Army)
         };
     }
+    if keys.just_pressed(KeyCode::KeyR) && control.assigning_sector.is_some() {
+        control.single_sector_orientation = control.single_sector_orientation.toggle();
+    }
     if keys.just_pressed(KeyCode::Space) {
         sim.paused = !sim.paused;
     }
@@ -353,21 +356,42 @@ pub(crate) fn handle_world_mouse_input(
                 }
             } else {
                 let draft = std::mem::take(&mut control.sector_line_draft);
+                let orient = control.single_sector_orientation;
                 let committed = match sector_mode {
-                    SectorAssignMode::Hold => battle_groups.set_group_hold_line(
-                        Faction::Blue,
-                        group_id,
-                        draft,
-                        Some(blue_hub_pos),
-                        &cfg,
-                    ),
-                    SectorAssignMode::Retreat => battle_groups.set_group_retreat_line(
-                        Faction::Blue,
-                        group_id,
-                        draft,
-                        Some(blue_hub_pos),
-                        &cfg,
-                    ),
+                    SectorAssignMode::Hold => {
+                        let ok = battle_groups.set_group_hold_line(
+                            Faction::Blue,
+                            group_id,
+                            draft,
+                            Some(blue_hub_pos),
+                            &cfg,
+                        );
+                        if ok {
+                            battle_groups.set_group_hold_orientation(
+                                Faction::Blue,
+                                group_id,
+                                orient,
+                            );
+                        }
+                        ok
+                    }
+                    SectorAssignMode::Retreat => {
+                        let ok = battle_groups.set_group_retreat_line(
+                            Faction::Blue,
+                            group_id,
+                            draft,
+                            Some(blue_hub_pos),
+                            &cfg,
+                        );
+                        if ok {
+                            battle_groups.set_group_retreat_orientation(
+                                Faction::Blue,
+                                group_id,
+                                orient,
+                            );
+                        }
+                        ok
+                    }
                 };
                 if committed {
                     control.assigning_sector = None;

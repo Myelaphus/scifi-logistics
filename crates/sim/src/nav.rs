@@ -661,8 +661,33 @@ impl NavGrid {
         is_forbidden: &impl Fn(Vec2) -> bool,
         allow_retreat_step: &impl Fn(Vec2, Vec2) -> bool,
     ) -> VecDeque<Vec2> {
+        self.find_path_weighted(
+            start_world,
+            goal_world,
+            body_radius,
+            is_forbidden,
+            allow_retreat_step,
+            &|_| 0,
+        )
+    }
+
+    /// Like `find_path_filtered`, additionally adding `extra_cell_cost(wp)` as a soft traversal
+    /// penalty (e.g. routing transiting troops cleanly behind holding frontline units) and
+    /// preserving the low-cost corridor during fast-path and string-pull smoothing.
+    pub fn find_path_weighted(
+        &self,
+        start_world: Vec2,
+        goal_world: Vec2,
+        body_radius: f32,
+        is_forbidden: &impl Fn(Vec2) -> bool,
+        allow_retreat_step: &impl Fn(Vec2, Vec2) -> bool,
+        extra_cell_cost: &impl Fn(Vec2) -> u32,
+    ) -> VecDeque<Vec2> {
         let mut result = VecDeque::new();
-        if self.line_of_sight_clear_filtered(start_world, goal_world, body_radius, is_forbidden) {
+        if self.line_of_sight_clear_filtered(start_world, goal_world, body_radius, &|p| {
+            is_forbidden(p)
+                || (p.distance_squared(start_world) > 28.0 * 28.0 && extra_cell_cost(p) > 0)
+        }) {
             result.push_back(goal_world);
             return result;
         }
@@ -793,7 +818,12 @@ impl NavGrid {
                     0
                 };
                 let hostile_penalty = if next_forbidden { 25 } else { 0 };
-                let ng = cur.g_cost + step_cost + wall_penalty + hostile_penalty;
+                let transit_penalty = if next_forbidden {
+                    0
+                } else {
+                    extra_cell_cost(next_w)
+                };
+                let ng = cur.g_cost + step_cost + wall_penalty + hostile_penalty + transit_penalty;
                 let prev_g = if visited_gen[n_idx] == gen_id {
                     g_scores[n_idx]
                 } else {
@@ -854,8 +884,12 @@ impl NavGrid {
         }
         while i < raw.len() {
             let mut farthest = i;
+            let anchor_penalized = extra_cell_cost(anchor) > 0;
             for (j, &cand) in raw.iter().enumerate().skip(i + 1) {
-                if self.line_of_sight_clear_filtered(anchor, cand, body_radius, is_forbidden) {
+                let avoid_transit = !anchor_penalized && extra_cell_cost(cand) == 0;
+                if self.line_of_sight_clear_filtered(anchor, cand, body_radius, &|p| {
+                    is_forbidden(p) || (avoid_transit && extra_cell_cost(p) > 0)
+                }) {
                     farthest = j;
                 } else {
                     break;
@@ -915,6 +949,39 @@ pub fn steer_with_nav_filtered(
     is_forbidden: &impl Fn(Vec2) -> bool,
     allow_retreat_step: &impl Fn(Vec2, Vec2) -> bool,
 ) -> (Vec2, Vec2) {
+    steer_with_nav_weighted(
+        nav,
+        path,
+        pos,
+        goal,
+        speed,
+        dt,
+        cfg,
+        body_radius,
+        constraint_hash,
+        is_forbidden,
+        allow_retreat_step,
+        &|_| 0,
+    )
+}
+
+/// Like `steer_with_nav_filtered`, additionally respecting a soft cell-cost avoidance function
+/// (`extra_cell_cost`) so transiting troops stay cleanly behind holding frontline units.
+#[allow(clippy::too_many_arguments)]
+pub fn steer_with_nav_weighted(
+    nav: &NavGrid,
+    path: &mut NavPath,
+    pos: Vec2,
+    goal: Vec2,
+    speed: f32,
+    dt: f32,
+    cfg: &GameConfig,
+    body_radius: f32,
+    constraint_hash: u64,
+    is_forbidden: &impl Fn(Vec2) -> bool,
+    allow_retreat_step: &impl Fn(Vec2, Vec2) -> bool,
+    extra_cell_cost: &impl Fn(Vec2) -> u32,
+) -> (Vec2, Vec2) {
     if pos.distance(goal) <= 0.5 {
         path.waypoints.clear();
         path.goal = None;
@@ -938,9 +1005,12 @@ pub fn steer_with_nav_filtered(
         path.stuck_timer = 0.0;
     }
 
-    // Fast path: straight line is clear of buildings, immobile drones, and forbidden territory
+    // Fast path: straight line is clear of buildings, immobile drones, forbidden territory,
+    // and penalized frontline transit zones.
     if path.sidestep_timer <= 0.0
-        && nav.line_of_sight_clear_filtered(pos, goal, body_radius, is_forbidden)
+        && nav.line_of_sight_clear_filtered(pos, goal, body_radius, &|p| {
+            is_forbidden(p) || (p.distance_squared(pos) > 28.0 * 28.0 && extra_cell_cost(p) > 0)
+        })
     {
         path.waypoints.clear();
         path.goal = Some(goal);
@@ -961,15 +1031,22 @@ pub fn steer_with_nav_filtered(
         || path.nav_version != nav.version
         || (path.waypoints.is_empty() && path.repath_timer <= 0.0)
     {
-        path.waypoints =
-            nav.find_path_filtered(pos, goal, body_radius, is_forbidden, allow_retreat_step);
+        path.waypoints = nav.find_path_weighted(
+            pos,
+            goal,
+            body_radius,
+            is_forbidden,
+            allow_retreat_step,
+            extra_cell_cost,
+        );
         path.goal = Some(goal);
         path.nav_version = nav.version;
         path.constraint_hash = constraint_hash;
         path.repath_timer = 0.50;
     }
 
-    // Pop reached waypoints without cutting corners back into narrow gaps or hostile territory
+    // Pop reached waypoints without cutting corners back into narrow gaps, hostile territory,
+    // or penalized frontline troop bands.
     while let Some(&wp) = path.waypoints.front() {
         let d_wp = pos.distance(wp);
         if path.waypoints.len() == 1 {
@@ -982,9 +1059,12 @@ pub fn steer_with_nav_filtered(
         } else {
             let next_wp = path.waypoints[1];
             let reach_r = (body_radius * 0.9).max(14.0);
+            let avoid_transit = extra_cell_cost(pos) == 0 && extra_cell_cost(next_wp) == 0;
             let can_pop = d_wp <= 6.0
                 || (d_wp <= reach_r
-                    && nav.line_of_sight_clear_filtered(pos, next_wp, body_radius, is_forbidden));
+                    && nav.line_of_sight_clear_filtered(pos, next_wp, body_radius, &|p| {
+                        is_forbidden(p) || (avoid_transit && extra_cell_cost(p) > 0)
+                    }));
             if can_pop {
                 path.waypoints.pop_front();
             } else {
@@ -1271,6 +1351,7 @@ fn resolve_collisions(
     struct MobileUnit {
         entity: Entity,
         pos: Vec2,
+        heading: Vec2,
         radius: f32,
         inv_mass: f32,
         is_moving: bool,
@@ -1326,9 +1407,11 @@ fn resolve_collisions(
         } else {
             1.0 / size_weight(drone.kind.size_class())
         };
+        let heading = (tf.rotation * Vec3::X).truncate().normalize_or_zero();
         mobiles.push(MobileUnit {
             entity,
             pos,
+            heading,
             radius: br.0,
             inv_mass,
             is_moving: mflag.moved || mflag.last_moved,
@@ -1385,9 +1468,14 @@ fn resolve_collisions(
                                 let ratio_j = imj / total_im;
                                 mobiles[i].pos -= dir * (overlap * ratio_i);
                                 mobiles[j].pos += dir * (overlap * ratio_j);
-                                // Apply right-hand-rule passing slide ONLY when both units are actively moving
-                                // so stationary waiting clusters never spin like a pinwheel!
-                                if both_moving {
+                                // Apply right-hand-rule passing slide ONLY when both units are actively
+                                // moving head-on toward each other, so nearby drones converging on
+                                // adjacent slots never spin around each other like a pinwheel.
+                                let is_opposing = both_moving
+                                    && mobiles[i].heading.dot(mobiles[j].heading) < -0.25
+                                    && mobiles[i].heading.dot(dir) > 0.20
+                                    && mobiles[j].heading.dot(-dir) > 0.20;
+                                if is_opposing {
                                     let right_slide = Vec2::new(dir.y, -dir.x);
                                     let slide_mag = overlap * 0.70;
                                     mobiles[i].pos += right_slide * (slide_mag * ratio_i);

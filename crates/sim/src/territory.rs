@@ -2,8 +2,9 @@ use bevy::prelude::*;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use crate::battle_groups::{
-    BattleGroupMember, BattleGroupsState, init_battle_groups_resource, is_beyond_hold_line,
-    on_match_reset_battle_groups, sector_line_polyline, sync_battle_groups,
+    BattleGroupMember, BattleGroupsState, init_battle_groups_resource, offset_passable_spans,
+    offset_resolved_line, on_match_reset_battle_groups, resolve_effective_spans,
+    sample_ranked_slots_from_spans, sector_cell_for_pos, sync_battle_groups,
 };
 use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimSet};
@@ -73,13 +74,6 @@ fn polyline_arc_param(p: Vec2, pts: &[Vec2]) -> f32 {
         accum += len;
     }
     best_s
-}
-
-/// Translates every vertex of `pts` by `shift` and clamps inside map bounds.
-fn offset_polyline_points(pts: &[Vec2], shift: Vec2, cfg: &GameConfig, margin: f32) -> Vec<Vec2> {
-    pts.iter()
-        .map(|&p| clamp_to_map(p + shift, cfg, margin))
-        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -1308,15 +1302,16 @@ fn assign_combat_positions(
         //   directly along their own drawn line (stable 1D order-preserving spread).
         // - Remaining units deploy along the faction's default Arc/Circle/Line formation.
         type GroupBucket = (
-            Vec<(Entity, Vec2, Option<Entity>)>,
-            Vec<(Entity, Vec2)>,
-            Vec<(Entity, Vec2)>,
+            Vec<(Entity, Vec2, Option<Entity>, bool)>,
+            Vec<(Entity, Vec2, bool)>,
+            Vec<(Entity, Vec2, bool)>,
         );
         let mut group_buckets: BTreeMap<u32, GroupBucket> = BTreeMap::new();
         let mut lights: Vec<(Entity, Vec2, Option<Entity>, bool)> = Vec::new();
         let mut heavies: Vec<(Entity, Vec2, bool)> = Vec::new();
         let mut artys: Vec<(Entity, Vec2, bool)> = Vec::new();
         let mut waiting_ammo: Vec<(Entity, Vec2, ResourceKind, f32)> = Vec::new();
+        let mut reserve_at_home: Vec<(Entity, Vec2, f32)> = Vec::new();
         let mut seeking_fuel: Vec<(Entity, Vec2)> = Vec::new();
 
         for (
@@ -1372,20 +1367,30 @@ fn assign_combat_positions(
                 }
             }
 
+            // Excess combat units not assigned to any battle group (e.g. Heavy/Artillery exceeding
+            // existing BGs' caps, or excess units at max_groups) idle calmly at home around the Hub
+            // until a new battle group is created by excess Lights or an existing slot opens.
+            if battle_groups.is_some() && bg_mem.is_none() {
+                c.on_frontline = false;
+                c.trench = None;
+                reserve_at_home.push((e, pos, d.kind.stats(&cfg).body_radius));
+                continue;
+            }
+
             let active_group_id = bg_mem.and_then(|m| {
                 battle_groups
                     .as_deref()
                     .and_then(|bgs| bgs.group(faction, m.group_id))
-                    .filter(|g| g.active_stance_sector_line(front.stance).is_some())
+                    .filter(|g| g.has_active_stance_line(front.stance))
                     .map(|g| g.id)
             });
 
             if let Some(gid) = active_group_id {
                 let bucket = group_buckets.entry(gid).or_default();
                 match d.kind {
-                    DroneKind::LightCombat => bucket.0.push((e, pos, c.trench)),
-                    DroneKind::HeavyCombat => bucket.1.push((e, pos)),
-                    DroneKind::Artillery => bucket.2.push((e, pos)),
+                    DroneKind::LightCombat => bucket.0.push((e, pos, c.trench, c.on_frontline)),
+                    DroneKind::HeavyCombat => bucket.1.push((e, pos, c.on_frontline)),
+                    DroneKind::Artillery => bucket.2.push((e, pos, c.on_frontline)),
                     _ => {}
                 }
             } else {
@@ -1485,6 +1490,28 @@ fn assign_combat_positions(
             }
         }
 
+        // Stage unassigned reserve combat units (excess Heavy/Artillery/Light waiting for a new
+        // battle group or an open slot) calmly in concentric rings around their home Hub.
+        if !reserve_at_home.is_empty() {
+            reserve_at_home.sort_by_key(|(e, _, _)| e.index());
+            for (idx, (e, pos, body_r)) in reserve_at_home.into_iter().enumerate() {
+                let (ring, pos_in_ring, ring_cap) = concentric_ring_slot(idx, 10, 6);
+                let r = 120.0 + ring as f32 * 44.0;
+                let angle = (pos_in_ring as f32 / ring_cap as f32) * std::f32::consts::TAU
+                    + ring as f32 * 0.35;
+                let raw_slot =
+                    clamp_to_map(hub_pos + Vec2::from_angle(angle) * r, &cfg, body_r + 12.0);
+                let slot = nav.nearest_clear_point(raw_slot, body_r, Some(pos));
+                if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
+                    if pos.distance(slot) <= 14.0 {
+                        c.move_target = None;
+                    } else {
+                        c.move_target = Some(slot);
+                    }
+                }
+            }
+        }
+
         // 0. Per-Battle-Group drawn Hold / Retreat sector line deployment:
         //    Each group spreads its Light, Heavy, and Artillery units evenly across its own 1-3
         //    sector line using centered midpoint spacing and 1D order-preserving matching (no
@@ -1510,169 +1537,517 @@ fn assign_combat_positions(
                 trench_list.iter().map(|&(e, _, c)| (e, c)).collect();
             let max_occ = cfg.buildings.trench.max_occupancy.max(1);
 
-            for (gid, (mut grp_lights, mut grp_heavies, mut grp_artys)) in group_buckets {
+            let is_retreat = front.stance == MovementStance::Retreat;
+            let faction_hold_front =
+                bgs.build_faction_hold_front(faction, enemy_hub_pos, fwd, &cfg);
+            let is_hostile = |p: Vec2| {
+                faction_hold_front
+                    .as_ref()
+                    .is_some_and(|hf| hf.is_beyond(p))
+            };
+
+            for (gid, (grp_lights, grp_heavies, grp_artys)) in group_buckets {
                 let Some(group) = bgs.group(faction, gid) else {
                     continue;
                 };
-                let Some(active_cells) = group.active_stance_sector_line(front.stance) else {
+                let active_cells = if is_retreat {
+                    group.retreat_sector_line.as_slice()
+                } else {
+                    group.hold_sector_line.as_slice()
+                };
+                let Some(active_res) =
+                    bgs.resolve_group_line(faction, gid, is_retreat, enemy_hub_pos, fwd, &cfg)
+                else {
                     continue;
                 };
-                let hold_boundary = group.hold_sector_line.as_slice();
-                let line_poly = sector_line_polyline(active_cells, fwd, &cfg);
 
-                // Light Combat: spread along the battle group's drawn sector line
+                // Extract obstacle-trimmed passable dry spans (or friendly shoreline pullback
+                // when >60% of the line sits in a lake) so units spread cleanly across dry ground
+                // instead of clumping at shorelines.
+                let (light_spans, used_pullback) = resolve_effective_spans(
+                    &active_res.points,
+                    &active_res,
+                    active_cells,
+                    &nav,
+                    light_r,
+                    &is_hostile,
+                    24.0,
+                    &cfg,
+                );
+                let mut extra_light_rank_back = 0.0_f32;
+
+                // Light Combat: only fold units into the formation once they reach their assigned
+                // sector(s); en-route units march toward the nearest clear entry point on the line
+                // without shifting holding troops.
                 if !grp_lights.is_empty() {
-                    let raw_slots = sample_polyline_centered_slots(&line_poly, grp_lights.len());
-                    let slots: Vec<Vec2> = raw_slots
-                        .into_iter()
-                        .map(|raw_pt| {
-                            let clamped = clamp_to_map(raw_pt, &cfg, 24.0);
-                            let friendly_bias = clamped - fwd * 45.0;
-                            let clear = nav.nearest_clear_point_filtered(
-                                clamped,
-                                light_r,
-                                Some(friendly_bias),
-                                &|p| is_beyond_hold_line(p, fwd, hold_boundary, &cfg),
+                    let mut arrived_lights: Vec<(Entity, Vec2, Option<Entity>)> = Vec::new();
+                    let mut enroute_lights: Vec<(Entity, Vec2, Option<Entity>)> = Vec::new();
+                    for (e, pos, cur_trench, was_on_fl) in grp_lights {
+                        let in_sector = active_cells.contains(&sector_cell_for_pos(pos, &cfg));
+                        let (nearest_pt, dist_poly) =
+                            nearest_point_on_polyline(pos, &active_res.points, false);
+                        if in_sector
+                            || dist_poly <= 45.0
+                            || (was_on_fl && dist_poly <= FRONTLINE_JOIN_DIST)
+                        {
+                            arrived_lights.push((e, pos, cur_trench));
+                        } else {
+                            let clamped = clamp_to_map(nearest_pt, &cfg, 24.0);
+                            let friendly_bias = clamped - active_res.nearest_normal(clamped) * 45.0;
+                            let clear = clamp_to_map(
+                                nav.nearest_clear_point_filtered(
+                                    clamped,
+                                    light_r,
+                                    Some(friendly_bias),
+                                    &is_hostile,
+                                ),
+                                &cfg,
+                                24.0,
                             );
-                            clamp_to_map(clear, &cfg, 24.0)
-                        })
-                        .collect();
+                            enroute_lights.push((e, clear, cur_trench));
+                        }
+                    }
 
-                    grp_lights.sort_by(|a, b| {
-                        polyline_arc_param(a.1, &line_poly)
-                            .total_cmp(&polyline_arc_param(b.1, &line_poly))
-                            .then_with(|| a.0.index().cmp(&b.0.index()))
-                    });
-
-                    for ((e, _pos, cur_trench), slot_pos) in grp_lights.into_iter().zip(slots) {
-                        let mut chosen_trench: Option<(Entity, Vec2)> = None;
-                        if let Some(te) = cur_trench
-                            && let Some(&(_, tpos, _)) =
-                                trench_list.iter().find(|&&(e2, _, _)| e2 == te)
-                            && tpos.distance(slot_pos) <= cfg.territory.trench_search_radius
-                            && !is_beyond_hold_line(tpos, fwd, hold_boundary, &cfg)
+                    for (e, approach_pos, cur_trench) in enroute_lights {
+                        if let Some(old_te) = cur_trench
+                            && let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(old_te)
                         {
-                            chosen_trench = Some((te, tpos));
+                            ts.occupants.retain(|&u| u != e);
                         }
-                        if chosen_trench.is_none()
-                            && let Some(&(te, tpos, _)) = trench_list
-                                .iter()
-                                .filter(|&&(te, tpos, _)| {
-                                    tpos.distance(slot_pos) <= cfg.territory.trench_search_radius
-                                        && trench_counts.get(&te).copied().unwrap_or(0) < max_occ
-                                        && !is_beyond_hold_line(tpos, fwd, hold_boundary, &cfg)
-                                })
-                                .min_by(|a, b| {
-                                    a.1.distance(slot_pos).total_cmp(&b.1.distance(slot_pos))
-                                })
-                        {
-                            *trench_counts.entry(te).or_insert(0) += 1;
-                            chosen_trench = Some((te, tpos));
-                        }
-
-                        if cur_trench != chosen_trench.map(|x| x.0) {
-                            if let Some(old_te) = cur_trench
-                                && let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(old_te)
-                            {
-                                ts.occupants.retain(|&u| u != e);
-                            }
-                            if let Some((new_te, _)) = chosen_trench
-                                && let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(new_te)
-                                && !ts.occupants.contains(&e)
-                            {
-                                ts.occupants.push(e);
-                            }
-                        }
-
                         if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
-                            c.on_frontline = true;
-                            if let Some((te, tpos)) = chosen_trench {
-                                c.trench = Some(te);
-                                c.move_target = Some(tpos);
-                            } else {
-                                c.trench = None;
+                            c.on_frontline = false;
+                            c.trench = None;
+                            c.move_target = Some(approach_pos);
+                        }
+                    }
+
+                    if !arrived_lights.is_empty() {
+                        let rank_spacing = 34.0;
+                        let mut light_ranks = sample_ranked_slots_from_spans(
+                            &light_spans,
+                            arrived_lights.len(),
+                            light_r,
+                            rank_spacing,
+                            true,
+                            &nav,
+                            &is_hostile,
+                            24.0,
+                            &cfg,
+                        );
+                        if light_ranks.is_empty() {
+                            let raw_slots = sample_polyline_centered_slots(
+                                &active_res.points,
+                                arrived_lights.len(),
+                            );
+                            let min_sep_sq = (light_r * 2.0 + 3.0).powi(2);
+                            let mut chosen_slots: Vec<Vec2> = Vec::with_capacity(raw_slots.len());
+                            let mut fallback_rank = Vec::with_capacity(raw_slots.len());
+                            for raw_pt in raw_slots {
+                                let clamped = clamp_to_map(raw_pt, &cfg, 24.0);
+                                let n = active_res.nearest_normal(clamped);
+                                let friendly_bias = clamped - n * 45.0;
+                                let clear = nav.nearest_clear_point_filtered(
+                                    clamped,
+                                    light_r,
+                                    Some(friendly_bias),
+                                    &|p| {
+                                        is_hostile(p)
+                                            || chosen_slots
+                                                .iter()
+                                                .any(|&s| p.distance_squared(s) < min_sep_sq)
+                                    },
+                                );
+                                let pt = clamp_to_map(clear, &cfg, 24.0);
+                                chosen_slots.push(pt);
+                                fallback_rank.push((pt, n));
+                            }
+                            light_ranks.push(fallback_rank);
+                        }
+                        extra_light_rank_back =
+                            light_ranks.len().saturating_sub(1) as f32 * rank_spacing;
+
+                        if light_ranks.len() > 1 {
+                            arrived_lights.sort_by(|a, b| {
+                                let da = {
+                                    let (np, _) =
+                                        nearest_point_on_polyline(a.1, &active_res.points, false);
+                                    (a.1 - np).dot(active_res.nearest_normal(a.1))
+                                };
+                                let db = {
+                                    let (np, _) =
+                                        nearest_point_on_polyline(b.1, &active_res.points, false);
+                                    (b.1 - np).dot(active_res.nearest_normal(b.1))
+                                };
+                                db.total_cmp(&da)
+                                    .then_with(|| a.0.index().cmp(&b.0.index()))
+                            });
+                        }
+
+                        let mut remaining_lights = arrived_lights;
+                        let mut paired_lights = Vec::with_capacity(remaining_lights.len());
+                        for rank in light_ranks {
+                            let take_n = rank.len().min(remaining_lights.len());
+                            let mut rank_units: Vec<_> =
+                                remaining_lights.drain(0..take_n).collect();
+                            rank_units.sort_by(|a, b| {
+                                polyline_arc_param(a.1, &active_res.points)
+                                    .total_cmp(&polyline_arc_param(b.1, &active_res.points))
+                                    .then_with(|| a.0.index().cmp(&b.0.index()))
+                            });
+                            let mut rank_slots: Vec<Vec2> =
+                                rank.into_iter().map(|(p, _)| p).collect();
+                            rank_slots.sort_by(|a, b| {
+                                polyline_arc_param(*a, &active_res.points)
+                                    .total_cmp(&polyline_arc_param(*b, &active_res.points))
+                            });
+                            for (u, s) in rank_units.into_iter().zip(rank_slots) {
+                                paired_lights.push((u, s));
+                            }
+                        }
+
+                        for ((e, _pos, cur_trench), slot_pos) in paired_lights {
+                            let mut chosen_trench: Option<(Entity, Vec2)> = None;
+                            if let Some(te) = cur_trench
+                                && let Some(&(_, tpos, _)) =
+                                    trench_list.iter().find(|&&(e2, _, _)| e2 == te)
+                                && tpos.distance(slot_pos) <= cfg.territory.trench_search_radius
+                                && !is_hostile(tpos)
+                            {
+                                chosen_trench = Some((te, tpos));
+                            }
+                            if chosen_trench.is_none()
+                                && let Some(&(te, tpos, _)) = trench_list
+                                    .iter()
+                                    .filter(|&&(te, tpos, _)| {
+                                        tpos.distance(slot_pos)
+                                            <= cfg.territory.trench_search_radius
+                                            && trench_counts.get(&te).copied().unwrap_or(0)
+                                                < max_occ
+                                            && !is_hostile(tpos)
+                                    })
+                                    .min_by(|a, b| {
+                                        a.1.distance(slot_pos).total_cmp(&b.1.distance(slot_pos))
+                                    })
+                            {
+                                *trench_counts.entry(te).or_insert(0) += 1;
+                                chosen_trench = Some((te, tpos));
+                            }
+
+                            if cur_trench != chosen_trench.map(|x| x.0) {
+                                if let Some(old_te) = cur_trench
+                                    && let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(old_te)
+                                {
+                                    ts.occupants.retain(|&u| u != e);
+                                }
+                                if let Some((new_te, _)) = chosen_trench
+                                    && let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(new_te)
+                                    && !ts.occupants.contains(&e)
+                                {
+                                    ts.occupants.push(e);
+                                }
+                            }
+
+                            if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
+                                c.on_frontline = true;
+                                if let Some((te, tpos)) = chosen_trench {
+                                    c.trench = Some(te);
+                                    c.move_target = Some(tpos);
+                                } else {
+                                    c.trench = None;
+                                    c.move_target = Some(slot_pos);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Heavy Combat: spread cleanly across dry rear spans behind the deepest Light rank
+                if !grp_heavies.is_empty() {
+                    let eff_heavy_offset = heavy_offset - extra_light_rank_back;
+                    let heavy_poly =
+                        offset_resolved_line(&active_res, eff_heavy_offset, &cfg, 30.0);
+                    let heavy_spans = if used_pullback {
+                        let pulled = offset_passable_spans(
+                            &light_spans,
+                            eff_heavy_offset,
+                            &nav,
+                            heavy_r,
+                            &is_hostile,
+                            30.0,
+                            &cfg,
+                        );
+                        if pulled.is_empty() {
+                            resolve_effective_spans(
+                                &heavy_poly,
+                                &active_res,
+                                active_cells,
+                                &nav,
+                                heavy_r,
+                                &is_hostile,
+                                30.0,
+                                &cfg,
+                            )
+                            .0
+                        } else {
+                            pulled
+                        }
+                    } else {
+                        resolve_effective_spans(
+                            &heavy_poly,
+                            &active_res,
+                            active_cells,
+                            &nav,
+                            heavy_r,
+                            &is_hostile,
+                            30.0,
+                            &cfg,
+                        )
+                        .0
+                    };
+
+                    let mut arrived_heavies: Vec<(Entity, Vec2)> = Vec::new();
+                    let mut enroute_heavies: Vec<(Entity, Vec2)> = Vec::new();
+                    for (e, pos, was_on_fl) in grp_heavies {
+                        let in_sector = active_cells.contains(&sector_cell_for_pos(pos, &cfg));
+                        let (nearest_pt, dist_poly) =
+                            nearest_point_on_polyline(pos, &heavy_poly, false);
+                        if in_sector
+                            || dist_poly <= 45.0
+                            || (was_on_fl && dist_poly <= FRONTLINE_JOIN_DIST)
+                        {
+                            arrived_heavies.push((e, pos));
+                        } else {
+                            let clamped = clamp_to_map(nearest_pt, &cfg, 30.0);
+                            let friendly_bias = clamped - active_res.nearest_normal(clamped) * 45.0;
+                            let clear = clamp_to_map(
+                                nav.nearest_clear_point_filtered(
+                                    clamped,
+                                    heavy_r,
+                                    Some(friendly_bias),
+                                    &is_hostile,
+                                ),
+                                &cfg,
+                                30.0,
+                            );
+                            enroute_heavies.push((e, clear));
+                        }
+                    }
+
+                    for (e, approach_pos) in enroute_heavies {
+                        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
+                            c.on_frontline = false;
+                            c.move_target = Some(approach_pos);
+                        }
+                    }
+
+                    if !arrived_heavies.is_empty() {
+                        let heavy_ranks = sample_ranked_slots_from_spans(
+                            &heavy_spans,
+                            arrived_heavies.len(),
+                            heavy_r,
+                            44.0,
+                            true,
+                            &nav,
+                            &is_hostile,
+                            30.0,
+                            &cfg,
+                        );
+                        let mut slots: Vec<Vec2> =
+                            heavy_ranks.into_iter().flatten().map(|(p, _)| p).collect();
+                        if slots.is_empty() {
+                            let raw_slots =
+                                sample_polyline_centered_slots(&heavy_poly, arrived_heavies.len());
+                            let min_sep_sq = (heavy_r * 2.0 + 3.0).powi(2);
+                            for raw_pt in raw_slots {
+                                let clamped = clamp_to_map(raw_pt, &cfg, 30.0);
+                                let friendly_bias =
+                                    clamped - active_res.nearest_normal(clamped) * 45.0;
+                                let clear = nav.nearest_clear_point_filtered(
+                                    clamped,
+                                    heavy_r,
+                                    Some(friendly_bias),
+                                    &|p| {
+                                        is_hostile(p)
+                                            || slots
+                                                .iter()
+                                                .any(|&s| p.distance_squared(s) < min_sep_sq)
+                                    },
+                                );
+                                slots.push(clamp_to_map(clear, &cfg, 30.0));
+                            }
+                        }
+
+                        arrived_heavies.sort_by(|a, b| {
+                            polyline_arc_param(a.1, &heavy_poly)
+                                .total_cmp(&polyline_arc_param(b.1, &heavy_poly))
+                                .then_with(|| a.0.index().cmp(&b.0.index()))
+                        });
+                        slots.sort_by(|a, b| {
+                            polyline_arc_param(*a, &heavy_poly)
+                                .total_cmp(&polyline_arc_param(*b, &heavy_poly))
+                        });
+
+                        for ((e, _), slot_pos) in arrived_heavies.into_iter().zip(slots) {
+                            if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
+                                c.on_frontline = true;
                                 c.move_target = Some(slot_pos);
                             }
                         }
                     }
                 }
 
-                // Heavy Combat: spread behind the battle group's drawn sector line
-                if !grp_heavies.is_empty() {
-                    let heavy_poly =
-                        offset_polyline_points(&line_poly, fwd * heavy_offset, &cfg, 30.0);
-                    let raw_slots = sample_polyline_centered_slots(&heavy_poly, grp_heavies.len());
-                    let slots: Vec<Vec2> = raw_slots
-                        .into_iter()
-                        .map(|raw_pt| {
-                            let clamped = clamp_to_map(raw_pt, &cfg, 30.0);
-                            let friendly_bias = clamped - fwd * 45.0;
-                            clamp_to_map(
-                                nav.nearest_clear_point_filtered(
-                                    clamped,
-                                    heavy_r,
-                                    Some(friendly_bias),
-                                    &|p| is_beyond_hold_line(p, fwd, hold_boundary, &cfg),
-                                ),
-                                &cfg,
-                                30.0,
-                            )
-                        })
-                        .collect();
-
-                    grp_heavies.sort_by(|a, b| {
-                        polyline_arc_param(a.1, &heavy_poly)
-                            .total_cmp(&polyline_arc_param(b.1, &heavy_poly))
-                            .then_with(|| a.0.index().cmp(&b.0.index()))
-                    });
-
-                    for ((e, _), slot_pos) in grp_heavies.into_iter().zip(slots) {
-                        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
-                            c.on_frontline = true;
-                            c.move_target = Some(slot_pos);
-                        }
-                    }
-                }
-
-                // Artillery: spread behind Heavies, aiming forward across the battle group's line
+                // Artillery: spread cleanly across dry rear spans behind Heavies, aiming forward
                 if !grp_artys.is_empty() {
-                    let arty_poly =
-                        offset_polyline_points(&line_poly, fwd * (-desired_behind), &cfg, 34.0);
-                    let aim_poly =
-                        offset_polyline_points(&line_poly, fwd * target_beyond, &cfg, 24.0);
-                    let raw_pos = sample_polyline_centered_slots(&arty_poly, grp_artys.len());
-                    let raw_aim = sample_polyline_centered_slots(&aim_poly, grp_artys.len());
-                    let slots: Vec<(Vec2, Vec2)> = raw_pos
-                        .into_iter()
-                        .zip(raw_aim)
-                        .map(|(rp, ra)| {
-                            let clamped = clamp_to_map(rp, &cfg, 34.0);
-                            let friendly_bias = clamped - fwd * 45.0;
-                            let pos_pt = clamp_to_map(
+                    let eff_arty_behind = desired_behind + extra_light_rank_back;
+                    let arty_poly = offset_resolved_line(&active_res, -eff_arty_behind, &cfg, 34.0);
+                    let aim_poly = offset_resolved_line(&active_res, target_beyond, &cfg, 24.0);
+                    let arty_spans = if used_pullback {
+                        let pulled = offset_passable_spans(
+                            &light_spans,
+                            -eff_arty_behind,
+                            &nav,
+                            arty_r,
+                            &is_hostile,
+                            34.0,
+                            &cfg,
+                        );
+                        if pulled.is_empty() {
+                            resolve_effective_spans(
+                                &arty_poly,
+                                &active_res,
+                                active_cells,
+                                &nav,
+                                arty_r,
+                                &is_hostile,
+                                34.0,
+                                &cfg,
+                            )
+                            .0
+                        } else {
+                            pulled
+                        }
+                    } else {
+                        resolve_effective_spans(
+                            &arty_poly,
+                            &active_res,
+                            active_cells,
+                            &nav,
+                            arty_r,
+                            &is_hostile,
+                            34.0,
+                            &cfg,
+                        )
+                        .0
+                    };
+
+                    let mut arrived_artys: Vec<(Entity, Vec2)> = Vec::new();
+                    let mut enroute_artys: Vec<(Entity, Vec2, Vec2)> = Vec::new();
+                    for (e, pos, was_on_fl) in grp_artys {
+                        let in_sector = active_cells.contains(&sector_cell_for_pos(pos, &cfg));
+                        let (nearest_pt, dist_poly) =
+                            nearest_point_on_polyline(pos, &arty_poly, false);
+                        if in_sector
+                            || dist_poly <= 45.0
+                            || (was_on_fl && dist_poly <= FRONTLINE_JOIN_DIST)
+                        {
+                            arrived_artys.push((e, pos));
+                        } else {
+                            let clamped = clamp_to_map(nearest_pt, &cfg, 34.0);
+                            let friendly_bias = clamped - active_res.nearest_normal(clamped) * 45.0;
+                            let clear = clamp_to_map(
                                 nav.nearest_clear_point_filtered(
                                     clamped,
                                     arty_r,
                                     Some(friendly_bias),
-                                    &|p| is_beyond_hold_line(p, fwd, hold_boundary, &cfg),
+                                    &is_hostile,
                                 ),
                                 &cfg,
                                 34.0,
                             );
-                            (pos_pt, clamp_to_map(ra, &cfg, 24.0))
-                        })
-                        .collect();
+                            let (aim_pt, _) = nearest_point_on_polyline(clear, &aim_poly, false);
+                            enroute_artys.push((e, clear, clamp_to_map(aim_pt, &cfg, 24.0)));
+                        }
+                    }
 
-                    grp_artys.sort_by(|a, b| {
-                        polyline_arc_param(a.1, &arty_poly)
-                            .total_cmp(&polyline_arc_param(b.1, &arty_poly))
-                            .then_with(|| a.0.index().cmp(&b.0.index()))
-                    });
-
-                    for ((e, _), (pos_pt, aim_pt)) in grp_artys.into_iter().zip(slots) {
+                    for (e, approach_pos, aim_pt) in enroute_artys {
                         if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
-                            c.on_frontline = true;
-                            c.move_target = Some(pos_pt);
+                            c.on_frontline = false;
+                            c.move_target = Some(approach_pos);
                             c.artillery_sector_target = Some(aim_pt);
+                        }
+                    }
+
+                    if !arrived_artys.is_empty() {
+                        let arty_ranks = sample_ranked_slots_from_spans(
+                            &arty_spans,
+                            arrived_artys.len(),
+                            arty_r,
+                            46.0,
+                            false,
+                            &nav,
+                            &is_hostile,
+                            34.0,
+                            &cfg,
+                        );
+                        let mut slots: Vec<(Vec2, Vec2)> = arty_ranks
+                            .into_iter()
+                            .flatten()
+                            .map(|(p, n)| {
+                                let aim = clamp_to_map(
+                                    p + n * (eff_arty_behind + target_beyond),
+                                    &cfg,
+                                    24.0,
+                                );
+                                (p, aim)
+                            })
+                            .collect();
+                        if slots.is_empty() {
+                            let raw_pos =
+                                sample_polyline_centered_slots(&arty_poly, arrived_artys.len());
+                            let raw_aim =
+                                sample_polyline_centered_slots(&aim_poly, arrived_artys.len());
+                            let min_sep_sq = (arty_r * 2.0 + 3.0).powi(2);
+                            let mut chosen_pos: Vec<Vec2> = Vec::with_capacity(raw_pos.len());
+                            for (rp, ra) in raw_pos.into_iter().zip(raw_aim) {
+                                let clamped = clamp_to_map(rp, &cfg, 34.0);
+                                let friendly_bias =
+                                    clamped - active_res.nearest_normal(clamped) * 45.0;
+                                let pos_pt = clamp_to_map(
+                                    nav.nearest_clear_point_filtered(
+                                        clamped,
+                                        arty_r,
+                                        Some(friendly_bias),
+                                        &|p| {
+                                            is_hostile(p)
+                                                || chosen_pos
+                                                    .iter()
+                                                    .any(|&s| p.distance_squared(s) < min_sep_sq)
+                                        },
+                                    ),
+                                    &cfg,
+                                    34.0,
+                                );
+                                chosen_pos.push(pos_pt);
+                                slots.push((pos_pt, clamp_to_map(ra, &cfg, 24.0)));
+                            }
+                        }
+
+                        arrived_artys.sort_by(|a, b| {
+                            polyline_arc_param(a.1, &arty_poly)
+                                .total_cmp(&polyline_arc_param(b.1, &arty_poly))
+                                .then_with(|| a.0.index().cmp(&b.0.index()))
+                        });
+                        slots.sort_by(|a, b| {
+                            polyline_arc_param(a.0, &arty_poly)
+                                .total_cmp(&polyline_arc_param(b.0, &arty_poly))
+                        });
+
+                        for ((e, _), (pos_pt, aim_pt)) in arrived_artys.into_iter().zip(slots) {
+                            if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
+                                c.on_frontline = true;
+                                c.move_target = Some(pos_pt);
+                                c.artillery_sector_target = Some(aim_pt);
+                            }
                         }
                     }
                 }
@@ -2844,6 +3219,7 @@ pub fn sample_arc_length_slots_with_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::battle_groups::is_beyond_resolved_hold_line;
 
     #[test]
     fn territory_is_persistent_and_only_changes_on_enemy_capture() {
@@ -4234,89 +4610,221 @@ mod tests {
         let hold_col = hub_col + 5;
         let retreat_col = hub_col + 2;
 
-        // 1. Capacity (20L/5H/2A = 27) & 75% fill threshold (21/27 >= 75%) spawns BG 2
+        // 1. Only excess Light Combat can create Battle Groups: Heavy/Artillery with 0 Lights
+        //    must NOT create a BG (they return None and idle at home in reserve).
         let mut bgs = BattleGroupsState::new();
-        for _ in 0..16 {
-            assert_eq!(
-                bgs.assign_unit_to_group(Faction::Blue, DroneKind::LightCombat, &cfg),
-                1
-            );
-        }
-        for _ in 0..4 {
-            assert_eq!(
-                bgs.assign_unit_to_group(Faction::Blue, DroneKind::HeavyCombat, &cfg),
-                1
-            );
-        }
-        // At 20/27 = 74.1% (< 75%), next unit still goes to BG 1 (reaching 21/27 = 77.8% >= 75%)
+        assert_eq!(
+            bgs.assign_unit_to_group(Faction::Blue, DroneKind::HeavyCombat, &cfg),
+            None,
+            "HeavyCombat must NOT create a new battle group when no groups exist"
+        );
         assert_eq!(
             bgs.assign_unit_to_group(Faction::Blue, DroneKind::Artillery, &cfg),
-            1
+            None,
+            "Artillery must NOT create a new battle group when no groups exist"
+        );
+        assert_eq!(bgs.blue_groups.len(), 0);
+
+        // First 15 Lights (75% of 20 = light_threshold_count) create & fill BG 1
+        let light_thresh = cfg.battle_groups.light_threshold_count();
+        assert_eq!(light_thresh, 15);
+        for _ in 0..light_thresh {
+            assert_eq!(
+                bgs.assign_unit_to_group(Faction::Blue, DroneKind::LightCombat, &cfg),
+                Some(1)
+            );
+        }
+        assert_eq!(bgs.blue_groups.len(), 1);
+        assert!(!bgs.blue_groups[0].is_below_light_threshold(&cfg));
+
+        // Heavy and Artillery fill BG 1 up to their per-type caps (5H / 2A), and excess returns None
+        // (never spawns BG 2 without excess Light Combat!).
+        for _ in 0..cfg.battle_groups.max_heavy_combat {
+            assert_eq!(
+                bgs.assign_unit_to_group(Faction::Blue, DroneKind::HeavyCombat, &cfg),
+                Some(1)
+            );
+        }
+        assert_eq!(
+            bgs.assign_unit_to_group(Faction::Blue, DroneKind::HeavyCombat, &cfg),
+            None,
+            "Excess HeavyCombat beyond BG 1 cap must NOT create BG 2"
+        );
+        for _ in 0..cfg.battle_groups.max_artillery {
+            assert_eq!(
+                bgs.assign_unit_to_group(Faction::Blue, DroneKind::Artillery, &cfg),
+                Some(1)
+            );
+        }
+        assert_eq!(
+            bgs.assign_unit_to_group(Faction::Blue, DroneKind::Artillery, &cfg),
+            None,
+            "Excess Artillery beyond BG 1 cap must NOT create BG 2"
         );
         assert_eq!(bgs.blue_groups.len(), 1);
-        assert!(!bgs.blue_groups[0].is_below_threshold(&cfg));
 
-        // Now BG 1 is >= 75% occupied -> next unit creates BG 2!
+        // Next excess Light Combat creates BG 2!
         assert_eq!(
             bgs.assign_unit_to_group(Faction::Blue, DroneKind::LightCombat, &cfg),
-            2
+            Some(2)
         );
         assert_eq!(bgs.blue_groups.len(), 2);
 
-        // Fill BG 2 up to 75% too (21/27), then create BG 3
-        for _ in 0..15 {
-            assert_eq!(
-                bgs.assign_unit_to_group(Faction::Blue, DroneKind::LightCombat, &cfg),
-                2
-            );
-        }
+        // 2. Per-type fewest-first priority:
+        //    - Heavy/Artillery go to BG 2 (0H / 0A) while BG 1 is at 5H / 2A.
+        //    - Simulate BG 1 losing 2 Heavies (3H) and BG 2 having 4H -> next Heavy goes to BG 1 (fewest)!
+        //    - Simulate BG 1 losing 10 Lights (5L) while BG 2 has 1L -> first 4 Lights go to BG 2 (fewest)!
         for _ in 0..4 {
             assert_eq!(
                 bgs.assign_unit_to_group(Faction::Blue, DroneKind::HeavyCombat, &cfg),
-                2
+                Some(2)
             );
         }
+        bgs.blue_groups[0].heavy_count = 3;
+        assert_eq!(
+            bgs.assign_unit_to_group(Faction::Blue, DroneKind::HeavyCombat, &cfg),
+            Some(1),
+            "Existing BG with fewest Heavies (BG 1: 3H vs BG 2: 4H) must get next Heavy"
+        );
         assert_eq!(
             bgs.assign_unit_to_group(Faction::Blue, DroneKind::Artillery, &cfg),
-            2
+            Some(2),
+            "Existing BG with fewest Artillery (BG 2: 0A vs BG 1: 2A) must get next Artillery"
         );
-        assert_eq!(
-            bgs.assign_unit_to_group(Faction::Blue, DroneKind::LightCombat, &cfg),
-            3
-        );
-        assert_eq!(bgs.blue_groups.len(), 3);
 
-        // 2. Heaviest losses get replacements FIRST up to 75% before filling BG 3 or creating BG 4
-        // Simulate BG 1 losing 3 Lights (18/27, losses=3) and BG 2 losing 7 Lights (14/27, losses=7)
-        bgs.blue_groups[0].light_count -= 3;
-        bgs.blue_groups[1].light_count -= 7;
-        assert_eq!(bgs.blue_groups[0].losses(), 3);
-        assert_eq!(bgs.blue_groups[1].losses(), 7);
-        // First 4 replacements must go to BG 2 (heaviest losses: 7 -> 3)
+        bgs.blue_groups[0].light_count = 5;
+        // BG 2 has 1 Light, BG 1 has 5 Lights -> next 4 Lights go to BG 2 (bringing it to 5)
         for _ in 0..4 {
             assert_eq!(
                 bgs.assign_unit_to_group(Faction::Blue, DroneKind::LightCombat, &cfg),
-                2,
-                "BG 2 has heavier losses and must receive replacements first"
+                Some(2),
+                "Existing BG with fewest Lights must receive new Lights first"
             );
         }
-        // Remaining 6 replacements bring both BG 1 and BG 2 back up to 21/27 (75%) before BG 3
-        for _ in 0..6 {
-            let gid = bgs.assign_unit_to_group(Faction::Blue, DroneKind::LightCombat, &cfg);
+        assert_eq!(bgs.blue_groups[0].light_count, 5);
+        assert_eq!(bgs.blue_groups[1].light_count, 5);
+
+        // 3. Configurable max_groups cap (default 8): creating groups stops at max_groups,
+        //    excess Lights top up existing groups to max_light_combat (20), then return None.
+        let mut cap_bgs = BattleGroupsState::new();
+        let max_groups = cfg.battle_groups.max_groups;
+        assert_eq!(max_groups, 8);
+        let total_light_slots = max_groups * cfg.battle_groups.max_light_combat;
+        for _ in 0..total_light_slots {
             assert!(
-                gid == 1 || gid == 2,
-                "Losses in BG 1/BG 2 must be replaced up to 75% before assigning to BG 3 (got BG {gid})"
+                cap_bgs
+                    .assign_unit_to_group(Faction::Blue, DroneKind::LightCombat, &cfg)
+                    .is_some()
             );
         }
-        assert!(!bgs.blue_groups[0].is_below_threshold(&cfg));
-        assert!(!bgs.blue_groups[1].is_below_threshold(&cfg));
-        // Now both BG 1 and BG 2 are >= 75%, so next unit goes to BG 3!
         assert_eq!(
-            bgs.assign_unit_to_group(Faction::Blue, DroneKind::LightCombat, &cfg),
-            3
+            cap_bgs.blue_groups.len(),
+            max_groups,
+            "Battle groups must never exceed configured max_groups ({max_groups})"
+        );
+        assert_eq!(
+            cap_bgs.assign_unit_to_group(Faction::Blue, DroneKind::LightCombat, &cfg),
+            None,
+            "Excess LightCombat beyond max_groups * max_light_combat must wait in reserve"
         );
 
-        // 3. Sector line rules: 1-3 sectors, 4-connected no diagonals, backtracking, Retreat rules, exclusivity
+        // 4. ECS check: excess Heavy/Artillery idle at home around Hub, then automatically
+        //    assign & deploy once excess Light Combat creates a new battle group!
+        {
+            let mut app = App::new();
+            app.insert_resource(cfg.clone());
+            app.insert_resource(NavGrid::new(&cfg));
+            let mut terr = TerritoryState::new(&cfg);
+            terr.blue_front.init(blue_hub, Faction::Blue, &cfg);
+            terr.blue_front.stance = MovementStance::Hold;
+            app.insert_resource(terr);
+            app.insert_resource(BattleGroupsState::new());
+            app.add_systems(
+                Update,
+                (sync_battle_groups, assign_combat_positions).chain(),
+            );
+
+            let heavy_stats = DroneKind::HeavyCombat.stats(&cfg);
+            let mut h_cu = CombatUnit::new(DroneKind::HeavyCombat, heavy_stats.storage_capacity);
+            h_cu.ammo = h_cu.max_ammo;
+            h_cu.ready_to_deploy = true;
+            let heavy_e = app
+                .world_mut()
+                .spawn((
+                    Faction::Blue,
+                    Drone {
+                        kind: DroneKind::HeavyCombat,
+                    },
+                    Transform::from_xyz(blue_hub.x + 600.0, blue_hub.y, 1.0),
+                    Health::new(heavy_stats.max_health),
+                    Fuel::new(heavy_stats.max_power),
+                    h_cu,
+                ))
+                .id();
+            app.update();
+            app.update();
+
+            // With 0 Lights: 0 battle groups, Heavy has no BattleGroupMember and stages near Hub
+            assert_eq!(
+                app.world()
+                    .resource::<BattleGroupsState>()
+                    .blue_groups
+                    .len(),
+                0
+            );
+            assert!(
+                app.world()
+                    .entity(heavy_e)
+                    .get::<BattleGroupMember>()
+                    .is_none()
+            );
+            let reserve_target = app
+                .world()
+                .entity(heavy_e)
+                .get::<CombatUnit>()
+                .unwrap()
+                .move_target
+                .expect("Reserve Heavy far from Hub should move to Hub staging ring");
+            assert!(
+                reserve_target.distance(blue_hub) < 220.0,
+                "Reserve Heavy must stage near Hub ({blue_hub:?}), got {reserve_target:?}"
+            );
+
+            // Spawn 1 Light Combat drone -> creates BG 1 and immediately absorbs the waiting Heavy!
+            let light_stats = DroneKind::LightCombat.stats(&cfg);
+            let mut l_cu = CombatUnit::new(DroneKind::LightCombat, light_stats.storage_capacity);
+            l_cu.ammo = l_cu.max_ammo;
+            l_cu.ready_to_deploy = true;
+            app.world_mut().spawn((
+                Faction::Blue,
+                Drone {
+                    kind: DroneKind::LightCombat,
+                },
+                Transform::from_xyz(blue_hub.x + 80.0, blue_hub.y, 1.0),
+                Health::new(light_stats.max_health),
+                Power::new(light_stats.max_power),
+                l_cu,
+            ));
+            app.update();
+            app.update();
+            assert_eq!(
+                app.world()
+                    .resource::<BattleGroupsState>()
+                    .blue_groups
+                    .len(),
+                1
+            );
+            assert_eq!(
+                app.world()
+                    .entity(heavy_e)
+                    .get::<BattleGroupMember>()
+                    .copied(),
+                Some(BattleGroupMember { group_id: 1 }),
+                "Reserve Heavy idling at home must join BG 1 as soon as Lights create it"
+            );
+        }
+
+        // 5. Sector line rules: 1-3 sectors, 4-connected no diagonals, backtracking, Retreat rules, exclusivity
         let mut draft = vec![(hold_col, hub_row)];
         extend_sector_draft_orthogonally(&mut draft, (hold_col + 1, hub_row + 1), 3, &cfg, |_| {
             true
@@ -4559,8 +5067,138 @@ mod tests {
         }
         app.update();
 
-        // 1. In Hold stance: all 4 Lights spread along BG 1's Hold polyline, never beyond Hold line
-        let hold_poly = sector_line_polyline(&hold_line, Vec2::X, &cfg);
+        // 1. Arrival gating: place 2 Lights inside BG 1's Hold sector while 2 remain back at Hub.
+        //    The 2 holding Lights must take the 2-unit formation without adjusting for en-route
+        //    reinforcements until those reinforcements reach BG 1's assigned sectors.
+        let hold_sector_0 = sector_cell_center(hold_line[0], &cfg);
+        let hold_sector_1 = sector_cell_center(hold_line[1], &cfg);
+        app.world_mut()
+            .entity_mut(light_es[0])
+            .get_mut::<Transform>()
+            .unwrap()
+            .translation = (hold_sector_0 + Vec2::new(-20.0, 0.0)).extend(1.0);
+        app.world_mut()
+            .entity_mut(light_es[1])
+            .get_mut::<Transform>()
+            .unwrap()
+            .translation = (hold_sector_1 + Vec2::new(-20.0, 0.0)).extend(1.0);
+        app.update();
+
+        assert!(
+            app.world()
+                .entity(light_es[0])
+                .get::<CombatUnit>()
+                .unwrap()
+                .on_frontline
+                && app
+                    .world()
+                    .entity(light_es[1])
+                    .get::<CombatUnit>()
+                    .unwrap()
+                    .on_frontline,
+            "Lights inside assigned Hold sector must join the BG formation"
+        );
+        assert!(
+            !app.world()
+                .entity(light_es[2])
+                .get::<CombatUnit>()
+                .unwrap()
+                .on_frontline
+                && !app
+                    .world()
+                    .entity(light_es[3])
+                    .get::<CombatUnit>()
+                    .unwrap()
+                    .on_frontline,
+            "En-route Lights still back at Hub must stay off-frontline until reaching assigned sectors"
+        );
+        let t0_before = app
+            .world()
+            .entity(light_es[0])
+            .get::<CombatUnit>()
+            .unwrap()
+            .move_target
+            .unwrap();
+        let t1_before = app
+            .world()
+            .entity(light_es[1])
+            .get::<CombatUnit>()
+            .unwrap()
+            .move_target
+            .unwrap();
+        // Spawning a 5th Light back at Hub must NOT shift the 2 holding Lights' slots!
+        let mut extra_cu = CombatUnit::new(
+            DroneKind::LightCombat,
+            cfg.drones.light_combat.storage_capacity,
+        );
+        extra_cu.ammo = extra_cu.max_ammo;
+        extra_cu.ready_to_deploy = true;
+        let extra_e = app
+            .world_mut()
+            .spawn((
+                Faction::Blue,
+                Drone {
+                    kind: DroneKind::LightCombat,
+                },
+                Transform::from_translation(Vec2::new(blue_hub.x + 120.0, 50.0).extend(1.0)),
+                Health::new(cfg.drones.light_combat.max_health),
+                Power::new(cfg.drones.light_combat.max_power),
+                extra_cu,
+            ))
+            .id();
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world()
+                .entity(light_es[0])
+                .get::<CombatUnit>()
+                .unwrap()
+                .move_target
+                .unwrap(),
+            t0_before,
+            "Holding Light 0 slot must NOT shift while new BG unit is still en route"
+        );
+        assert_eq!(
+            app.world()
+                .entity(light_es[1])
+                .get::<CombatUnit>()
+                .unwrap()
+                .move_target
+                .unwrap(),
+            t1_before,
+            "Holding Light 1 slot must NOT shift while new BG unit is still en route"
+        );
+        app.world_mut().entity_mut(extra_e).despawn();
+
+        // Now move remaining Lights, Heavies, and Artillery into BG 1's assigned Hold sectors ->
+        // all 4 Lights fold into the formation and spread across the 3-sector line!
+        let hold_sector_2 = sector_cell_center(hold_line[2], &cfg);
+        app.world_mut()
+            .entity_mut(light_es[2])
+            .get_mut::<Transform>()
+            .unwrap()
+            .translation = (hold_sector_1 + Vec2::new(-20.0, 60.0)).extend(1.0);
+        app.world_mut()
+            .entity_mut(light_es[3])
+            .get_mut::<Transform>()
+            .unwrap()
+            .translation = (hold_sector_2 + Vec2::new(0.0, 20.0)).extend(1.0);
+        for (idx, &he) in heavy_es.iter().enumerate() {
+            app.world_mut()
+                .entity_mut(he)
+                .get_mut::<Transform>()
+                .unwrap()
+                .translation =
+                (hold_sector_1 + Vec2::new(-80.0, -40.0 + idx as f32 * 80.0)).extend(1.0);
+        }
+        app.world_mut()
+            .entity_mut(arty_e)
+            .get_mut::<Transform>()
+            .unwrap()
+            .translation = (hold_sector_1 + Vec2::new(-140.0, 0.0)).extend(1.0);
+        app.update();
+
+        // In Hold stance: all 4 arrived Lights spread along BG 1's Hold polyline, never beyond Hold line
         let light_targets: Vec<Vec2> = light_es
             .iter()
             .map(|&e| {
@@ -4572,13 +5210,20 @@ mod tests {
                     .expect("Light in BG 1 must get Hold target")
             })
             .collect();
+        let red_hub_opt = app.world().resource::<TerritoryState>().red_front.hub_pos;
+        let hold_res = app
+            .world()
+            .resource::<BattleGroupsState>()
+            .resolve_group_line(Faction::Blue, 1, false, red_hub_opt, Vec2::X, &cfg)
+            .expect("BG 1 Hold line must resolve");
+        let hold_poly = hold_res.points.clone();
         for &lt in &light_targets {
             assert!(
                 dist_to_polyline(lt, &hold_poly, false) < 25.0,
                 "Light target {lt:?} must lie on BG 1 Hold polyline"
             );
             assert!(
-                !is_beyond_hold_line(lt, Vec2::X, &hold_line, &cfg),
+                !is_beyond_resolved_hold_line(lt, &hold_res, Vec2::X),
                 "Light target {lt:?} must never be beyond Hold line"
             );
         }
@@ -4600,7 +5245,7 @@ mod tests {
                 .unwrap()
                 .move_target
                 .unwrap();
-            assert!(!is_beyond_hold_line(ht, Vec2::X, &hold_line, &cfg));
+            assert!(!is_beyond_resolved_hold_line(ht, &hold_res, Vec2::X));
         }
         let at = app
             .world()
@@ -4609,7 +5254,7 @@ mod tests {
             .unwrap()
             .move_target
             .unwrap();
-        assert!(!is_beyond_hold_line(at, Vec2::X, &hold_line, &cfg));
+        assert!(!is_beyond_resolved_hold_line(at, &hold_res, Vec2::X));
 
         // 2. Hostile-territory pathing: moving from top end (hold_col, hub_row-1) to far bend
         //    (hold_col+1, hub_row) must NEVER cross through hostile sector (hold_col+1, hub_row-1)!
@@ -4617,18 +5262,19 @@ mod tests {
         let start_pt = sector_cell_center((hold_col, hub_row - 1), &cfg);
         let end_pt = sector_cell_center((hold_col + 1, hub_row), &cfg);
         let hostile_mid = (start_pt + end_pt) * 0.5;
+        let ns = crate::battle_groups::SectorLineOrientation::NorthSouth;
+        let ew = crate::battle_groups::SectorLineOrientation::EastWest;
         assert!(
-            is_beyond_hold_line(
+            is_beyond_resolved_hold_line(
                 sector_cell_center((hold_col + 1, hub_row - 1), &cfg),
+                &hold_res,
                 Vec2::X,
-                &hold_line,
-                &cfg
             ),
             "Sector beyond concave bend must be treated as hostile territory"
         );
         assert!(
             !nav.line_of_sight_clear_filtered(start_pt, end_pt, 12.0, &|p| {
-                is_beyond_hold_line(p, Vec2::X, &hold_line, &cfg)
+                is_beyond_resolved_hold_line(p, &hold_res, Vec2::X)
             }),
             "Direct diagonal shortcut across hostile bend ({hostile_mid:?}) must be blocked"
         );
@@ -4636,8 +5282,8 @@ mod tests {
             start_pt,
             end_pt,
             12.0,
-            &|p| is_beyond_hold_line(p, Vec2::X, &hold_line, &cfg),
-            &|cur, nxt| (nxt - cur).dot(Vec2::X) <= 0.1,
+            &|p| is_beyond_resolved_hold_line(p, &hold_res, Vec2::X),
+            &|cur, nxt| (nxt - cur).dot(hold_res.nearest_normal(cur)) <= 0.1,
         );
         assert!(
             path.len() >= 2,
@@ -4648,20 +5294,125 @@ mod tests {
             for step in 1..=20 {
                 let sample = prev.lerp(wp, step as f32 / 20.0);
                 assert!(
-                    !is_beyond_hold_line(sample, Vec2::X, &hold_line, &cfg),
+                    !is_beyond_resolved_hold_line(sample, &hold_res, Vec2::X),
                     "Path segment {prev:?} -> {wp:?} crossed hostile territory at {sample:?}"
                 );
             }
             prev = wp;
         }
 
-        // 3. In Retreat stance: BG 1 units move to BG 1's Retreat polyline
+        // 3. Single-sector East-West vs North-South orientation:
+        //    Setting a single southern flank sector to E/W faces North toward the enemy lane,
+        //    aligns Lights horizontally, places Heavies south behind them, and treats north as hostile.
+        let south_sector = vec![(hold_col, hub_row.saturating_sub(2))];
+        let south_center = sector_cell_center(south_sector[0], &cfg);
+        {
+            let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+            assert!(bgs.set_group_hold_line(
+                Faction::Blue,
+                1,
+                south_sector.clone(),
+                Some(blue_hub),
+                &cfg
+            ));
+            bgs.set_group_hold_orientation(Faction::Blue, 1, ew);
+        }
+        // Move units into `south_sector` so they arrive and form up along the single-sector E/W line
+        for (i, &le) in light_es.iter().enumerate() {
+            app.world_mut()
+                .entity_mut(le)
+                .get_mut::<Transform>()
+                .unwrap()
+                .translation =
+                (south_center + Vec2::new(-90.0 + i as f32 * 60.0, -20.0)).extend(1.0);
+        }
+        for &he in &heavy_es {
+            app.world_mut()
+                .entity_mut(he)
+                .get_mut::<Transform>()
+                .unwrap()
+                .translation = (south_center + Vec2::new(0.0, -70.0)).extend(1.0);
+        }
+        app.update();
+        let ew_res = app
+            .world()
+            .resource::<BattleGroupsState>()
+            .resolve_group_line(Faction::Blue, 1, false, red_hub_opt, Vec2::X, &cfg)
+            .expect("Single-sector E/W line must resolve");
+        let ew_targets: Vec<Vec2> = light_es
+            .iter()
+            .map(|&e| {
+                app.world()
+                    .entity(e)
+                    .get::<CombatUnit>()
+                    .unwrap()
+                    .move_target
+                    .unwrap()
+            })
+            .collect();
+        let x_span = ew_targets
+            .iter()
+            .map(|p| p.x)
+            .fold(f32::NEG_INFINITY, f32::max)
+            - ew_targets.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let y_span = ew_targets
+            .iter()
+            .map(|p| p.y)
+            .fold(f32::NEG_INFINITY, f32::max)
+            - ew_targets.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        assert!(
+            x_span > 200.0 && y_span < 20.0,
+            "Single-sector E/W Hold line must spread Lights horizontally (x_span={x_span:.1}, y_span={y_span:.1})"
+        );
+        let ew_heavy = app
+            .world()
+            .entity(heavy_es[0])
+            .get::<CombatUnit>()
+            .unwrap()
+            .move_target
+            .unwrap();
+        assert!(
+            ew_heavy.y < south_center.y - 30.0,
+            "Heavies behind a North-facing southern E/W Hold line must deploy south, got {ew_heavy:?} vs center {south_center:?}"
+        );
+        assert!(
+            is_beyond_resolved_hold_line(south_center + Vec2::new(0.0, 80.0), &ew_res, Vec2::X),
+            "Area north of North-facing E/W Hold line must be hostile"
+        );
+        assert!(
+            !is_beyond_resolved_hold_line(south_center + Vec2::new(150.0, 0.0), &ew_res, Vec2::X),
+            "East end of single-sector E/W Hold line itself must NOT be treated as hostile"
+        );
+
+        // Restore Hold + Retreat and verify Retreat stance moves units onto BG 1 Retreat polyline
+        {
+            let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+            assert!(bgs.set_group_hold_line(
+                Faction::Blue,
+                1,
+                hold_line.clone(),
+                Some(blue_hub),
+                &cfg
+            ));
+            bgs.set_group_hold_orientation(Faction::Blue, 1, ns);
+            assert!(bgs.set_group_retreat_line(
+                Faction::Blue,
+                1,
+                retreat_line.clone(),
+                Some(blue_hub),
+                &cfg
+            ));
+        }
         app.world_mut()
             .resource_mut::<TerritoryState>()
             .blue_front
             .stance = MovementStance::Retreat;
         app.update();
-        let retreat_poly = sector_line_polyline(&retreat_line, Vec2::X, &cfg);
+        let retreat_res = app
+            .world()
+            .resource::<BattleGroupsState>()
+            .resolve_group_line(Faction::Blue, 1, true, red_hub_opt, Vec2::X, &cfg)
+            .expect("BG 1 Retreat line must resolve");
         for &e in &light_es {
             let rt = app
                 .world()
@@ -4671,9 +5422,868 @@ mod tests {
                 .move_target
                 .unwrap();
             assert!(
-                dist_to_polyline(rt, &retreat_poly, false) < 25.0,
+                dist_to_polyline(rt, &retreat_res.points, false) < 25.0,
                 "Retreating BG 1 unit target {rt:?} must lie on BG 1 Retreat polyline"
             );
+        }
+    }
+
+    #[test]
+    fn battle_group_l_corner_and_ew_multi_sector_orientation_and_pathing() {
+        use crate::battle_groups::{BattleGroupMember, BattleGroupsState, sector_cell_center};
+
+        let cfg = GameConfig::load_from_disk();
+        let mut app = App::new();
+        app.insert_resource(cfg.clone());
+        app.insert_resource(NavGrid::new(&cfg));
+        let blue_hub = Vec2::new(-1400.0, 0.0);
+        let red_hub = Vec2::new(1400.0, 0.0);
+        let mut terr = TerritoryState::new(&cfg);
+        terr.blue_front.init(blue_hub, Faction::Blue, &cfg);
+        terr.red_front.init(red_hub, Faction::Red, &cfg);
+        terr.blue_front.stance = MovementStance::Hold;
+        app.insert_resource(terr);
+
+        // Build exact 3-group L-corner scenario from screenshot:
+        // BG 1 (vertical 2-sector): [(c, r+2), (c, r+1)]
+        // BG 2 (1-sector corner):   [(c, r)]
+        // BG 3 (horizontal 2-sec):  [(c+1, r), (c+2, r)]
+        let c = 8usize;
+        let r = 2usize;
+        let mut bgs = BattleGroupsState::new();
+        bgs.blue_groups
+            .push(crate::battle_groups::BattleGroup::new(1, Faction::Blue));
+        bgs.blue_groups
+            .push(crate::battle_groups::BattleGroup::new(2, Faction::Blue));
+        bgs.blue_groups
+            .push(crate::battle_groups::BattleGroup::new(3, Faction::Blue));
+        bgs.next_blue_id = 4;
+        assert!(bgs.set_group_hold_line(
+            Faction::Blue,
+            1,
+            vec![(c, r + 2), (c, r + 1)],
+            Some(blue_hub),
+            &cfg
+        ));
+        assert!(bgs.set_group_hold_line(Faction::Blue, 2, vec![(c, r)], Some(blue_hub), &cfg));
+        assert!(bgs.set_group_hold_line(
+            Faction::Blue,
+            3,
+            vec![(c + 1, r), (c + 2, r)],
+            Some(blue_hub),
+            &cfg
+        ));
+
+        let res1 = bgs
+            .resolve_group_line(Faction::Blue, 1, false, Some(red_hub), Vec2::X, &cfg)
+            .unwrap();
+        let res2 = bgs
+            .resolve_group_line(Faction::Blue, 2, false, Some(red_hub), Vec2::X, &cfg)
+            .unwrap();
+        let res3 = bgs
+            .resolve_group_line(Faction::Blue, 3, false, Some(red_hub), Vec2::X, &cfg)
+            .unwrap();
+
+        // 1. BG 2 auto-forms an L-shape connecting seamlessly to BG 1 (North) and BG 3 (East)
+        assert!(res2.is_auto_corner, "Corner BG 2 must auto-form an L-shape");
+        assert_eq!(
+            res2.points.len(),
+            3,
+            "1-sector L-corner must have 3 vertices"
+        );
+        assert!(res2.has_vertical && res2.has_horizontal);
+        let bg1_south = *res1.points.last().unwrap();
+        let bg2_north = res2.points[0];
+        let bg2_east = *res2.points.last().unwrap();
+        let bg3_west = res3.points[0];
+        assert!(
+            bg1_south.distance(bg2_north) < 1.0,
+            "BG 1 south end ({bg1_south:?}) must connect seamlessly to BG 2 north end ({bg2_north:?})"
+        );
+        assert!(
+            bg2_east.distance(bg3_west) < 1.0,
+            "BG 2 east end ({bg2_east:?}) must connect seamlessly to BG 3 west end ({bg3_west:?})"
+        );
+        // Continuous handedness: both BG 2 and BG 3 face North (+Y)
+        assert!(
+            res2.ew_normal.y > 0.9,
+            "Corner BG 2 E/W leg must face North"
+        );
+        assert!(
+            res3.ew_normal.y > 0.9,
+            "Connected horizontal BG 3 must inherit North facing"
+        );
+
+        // 2. Deploy Lights, Heavies, and Artillery in BG 2 & BG 3 and verify proper perpendicular offsets
+        app.insert_resource(bgs);
+        app.add_systems(Update, assign_combat_positions);
+
+        let mut spawn_unit = |kind: DroneKind, gid: u32, pos: Vec2| -> Entity {
+            let stats = kind.stats(&cfg);
+            let mut cu = CombatUnit::new(kind, stats.storage_capacity);
+            cu.ammo = cu.max_ammo;
+            cu.ready_to_deploy = true;
+            let e = app
+                .world_mut()
+                .spawn((
+                    Faction::Blue,
+                    Drone { kind },
+                    Transform::from_xyz(pos.x, pos.y, 1.0),
+                    Health::new(stats.max_health),
+                    cu,
+                    BattleGroupMember { group_id: gid },
+                ))
+                .id();
+            if kind.uses_diesel() {
+                app.world_mut()
+                    .entity_mut(e)
+                    .insert(Fuel::new(stats.max_power));
+            } else {
+                app.world_mut()
+                    .entity_mut(e)
+                    .insert(Power::new(stats.max_power));
+            }
+            e
+        };
+
+        let bg3_center =
+            (sector_cell_center((c + 1, r), &cfg) + sector_cell_center((c + 2, r), &cfg)) * 0.5;
+        let bg3_lights: Vec<Entity> = (0..6)
+            .map(|i| {
+                spawn_unit(
+                    DroneKind::LightCombat,
+                    3,
+                    bg3_center + Vec2::new(-120.0 + i as f32 * 45.0, -50.0),
+                )
+            })
+            .collect();
+        let bg3_heavies: Vec<Entity> = (0..3)
+            .map(|i| {
+                spawn_unit(
+                    DroneKind::HeavyCombat,
+                    3,
+                    bg3_center + Vec2::new(-80.0 + i as f32 * 80.0, -90.0),
+                )
+            })
+            .collect();
+        let bg3_arty = spawn_unit(DroneKind::Artillery, 3, bg3_center + Vec2::new(0.0, -140.0));
+        let bg2_heavy = spawn_unit(
+            DroneKind::HeavyCombat,
+            2,
+            sector_cell_center((c, r), &cfg) + Vec2::new(-60.0, -60.0),
+        );
+
+        app.update();
+
+        for &le in &bg3_lights {
+            let lt = app
+                .world()
+                .entity(le)
+                .get::<CombatUnit>()
+                .unwrap()
+                .move_target
+                .unwrap();
+            assert!(
+                (lt.y - bg3_center.y).abs() < 15.0,
+                "BG 3 Light target {lt:?} should sit on the E/W line y={:.1}",
+                bg3_center.y
+            );
+        }
+        for &he in &bg3_heavies {
+            let ht = app
+                .world()
+                .entity(he)
+                .get::<CombatUnit>()
+                .unwrap()
+                .move_target
+                .unwrap();
+            assert!(
+                ht.y < bg3_center.y - 30.0,
+                "BG 3 Heavy target {ht:?} must deploy South behind E/W Lights (not stacked on y={:.1})",
+                bg3_center.y
+            );
+        }
+        let arty_cu = app.world().entity(bg3_arty).get::<CombatUnit>().unwrap();
+        let arty_pos = arty_cu.move_target.unwrap();
+        let arty_aim = arty_cu.artillery_sector_target.unwrap();
+        assert!(
+            arty_pos.y < bg3_center.y - 60.0,
+            "BG 3 Artillery must deploy South behind Heavies, got {arty_pos:?}"
+        );
+        assert!(
+            arty_aim.y > bg3_center.y + 30.0,
+            "BG 3 Artillery must aim North across the E/W line, got {arty_aim:?}"
+        );
+
+        // BG 2 corner Heavy deploys on friendly SW side (not hostile NE)
+        let bg2_h_pos = app
+            .world()
+            .entity(bg2_heavy)
+            .get::<CombatUnit>()
+            .unwrap()
+            .move_target
+            .unwrap();
+        assert!(
+            !is_beyond_resolved_hold_line(bg2_h_pos, &res2, Vec2::X),
+            "BG 2 Heavy target {bg2_h_pos:?} must stay on friendly side of L-corner"
+        );
+
+        // Hostile territory checks for multi-sector E/W BG 3:
+        // - North of BG 3 is hostile
+        // - Approaching from Blue Hub to the West (even if North of BG 3's Y) is NOT blocked
+        assert!(
+            is_beyond_resolved_hold_line(bg3_center + Vec2::new(0.0, 90.0), &res3, Vec2::X),
+            "Space directly North of North-facing multi-sector E/W line must be hostile"
+        );
+        assert!(
+            !is_beyond_resolved_hold_line(blue_hub + Vec2::new(100.0, 200.0), &res3, Vec2::X),
+            "Friendly space near Blue Hub West of BG 3 must NOT be blocked by BG 3's E/W line"
+        );
+
+        // Flipping BG 3 facing moves Heavies to the North side!
+        app.world_mut()
+            .resource_mut::<BattleGroupsState>()
+            .flip_group_hold_facing(Faction::Blue, 3);
+        app.update();
+        let flipped_heavy = app
+            .world()
+            .entity(bg3_heavies[0])
+            .get::<CombatUnit>()
+            .unwrap()
+            .move_target
+            .unwrap();
+        assert!(
+            flipped_heavy.y > bg3_center.y + 30.0,
+            "Flipping BG 3 to Face South must place Heavies North behind the E/W line, got {flipped_heavy:?}"
+        );
+
+        // 3. 2-group L-corner (vertical 2-sec ending at corner + horizontal 2-sec east) & parallel isolation
+        let mut bgs2 = BattleGroupsState::new();
+        bgs2.blue_groups
+            .push(crate::battle_groups::BattleGroup::new(1, Faction::Blue));
+        bgs2.blue_groups
+            .push(crate::battle_groups::BattleGroup::new(2, Faction::Blue));
+        bgs2.blue_groups
+            .push(crate::battle_groups::BattleGroup::new(3, Faction::Blue));
+        assert!(bgs2.set_group_hold_line(
+            Faction::Blue,
+            1,
+            vec![(c, r + 1), (c, r)],
+            Some(blue_hub),
+            &cfg
+        ));
+        assert!(bgs2.set_group_hold_line(
+            Faction::Blue,
+            2,
+            vec![(c + 1, r), (c + 2, r)],
+            Some(blue_hub),
+            &cfg
+        ));
+        // Parallel vertical line on far-off column should NOT falsely bend
+        assert!(bgs2.set_group_hold_line(
+            Faction::Blue,
+            3,
+            vec![(c + 4, r + 1), (c + 4, r)],
+            Some(blue_hub),
+            &cfg
+        ));
+        let r2_1 = bgs2
+            .resolve_group_line(Faction::Blue, 1, false, Some(red_hub), Vec2::X, &cfg)
+            .unwrap();
+        let r2_2 = bgs2
+            .resolve_group_line(Faction::Blue, 2, false, Some(red_hub), Vec2::X, &cfg)
+            .unwrap();
+        let r2_3 = bgs2
+            .resolve_group_line(Faction::Blue, 3, false, Some(red_hub), Vec2::X, &cfg)
+            .unwrap();
+        assert!(
+            r2_1.is_auto_corner,
+            "2-group vertical endpoint must bend 90° East into horizontal neighbor"
+        );
+        assert!(
+            r2_1.points.last().unwrap().distance(r2_2.points[0]) < 1.0,
+            "2-group L-corner endpoints must meet with zero gap"
+        );
+        assert!(
+            r2_2.ew_normal.y > 0.9,
+            "2-group horizontal neighbor must inherit North facing"
+        );
+        assert!(!r2_3.is_auto_corner && !r2_3.has_horizontal);
+    }
+
+    #[test]
+    fn light_combat_drones_near_disabled_obstacles_do_not_overlap_or_spin() {
+        use crate::battle_groups::{
+            BattleGroup, BattleGroupMember, BattleGroupsState, sector_cell_center,
+        };
+        use crate::combat::CombatPlugin;
+        use crate::core::{CoreSimPlugin, SimRng, SimSet};
+        use crate::fog::FogOfWar;
+        use crate::nav::{NavGrid, NavPath, NavPlugin};
+        use crate::spatial::SpatialPlugin;
+
+        let cfg = GameConfig::load_from_disk();
+        let mut app = App::new();
+        app.insert_resource(cfg.clone());
+        app.add_plugins((
+            MinimalPlugins,
+            CoreSimPlugin,
+            SpatialPlugin,
+            NavPlugin,
+            CombatPlugin,
+        ));
+        app.insert_resource(SimRng::from_seed(7));
+        app.insert_resource(FogOfWar::new(&cfg));
+        let blue_hub = Vec2::new(-1400.0, 0.0);
+        let red_hub = Vec2::new(1400.0, 0.0);
+        let mut terr = TerritoryState::new(&cfg);
+        terr.blue_front.init(blue_hub, Faction::Blue, &cfg);
+        terr.red_front.init(red_hub, Faction::Red, &cfg);
+        terr.blue_front.stance = MovementStance::Hold;
+        app.insert_resource(terr);
+
+        let cell = (8usize, 4usize);
+        let center = sector_cell_center(cell, &cfg);
+        let mut bgs = BattleGroupsState::new();
+        bgs.blue_groups.push(BattleGroup::new(1, Faction::Blue));
+        bgs.next_blue_id = 2;
+        assert!(bgs.set_group_hold_line(Faction::Blue, 1, vec![cell], Some(blue_hub), &cfg));
+        app.insert_resource(bgs);
+        app.add_systems(
+            FixedUpdate,
+            assign_combat_positions.in_set(SimSet::Environment),
+        );
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(50),
+        ));
+
+        let stats = DroneKind::LightCombat.stats(&cfg);
+        // Spawn 2 disabled Light Combat drones sitting right on the vertical cyan line (Image 1)
+        for dy in [-35.0_f32, 35.0] {
+            let mut h = Health::new(stats.max_health);
+            h.current = stats.max_health * 0.1; // disabled
+            app.world_mut().spawn((
+                Faction::Blue,
+                Drone {
+                    kind: DroneKind::LightCombat,
+                },
+                Transform::from_xyz(center.x, center.y + dy, 1.0),
+                BodyRadius(stats.body_radius),
+                h,
+                Power::new(stats.max_power),
+                MovementFlag::default(),
+                CombatUnit::new(DroneKind::LightCombat, stats.storage_capacity),
+                NavPath::default(),
+                BattleGroupMember { group_id: 1 },
+            ));
+        }
+
+        // Spawn 6 active Light Combat drones squeezed tightly around the disabled drones
+        let mut active_es = Vec::new();
+        for i in 0..6 {
+            let mut cu = CombatUnit::new(DroneKind::LightCombat, stats.storage_capacity);
+            cu.ammo = cu.max_ammo;
+            cu.ready_to_deploy = true;
+            let e = app
+                .world_mut()
+                .spawn((
+                    Faction::Blue,
+                    Drone {
+                        kind: DroneKind::LightCombat,
+                    },
+                    Transform::from_xyz(
+                        center.x - 18.0 + (i % 2) as f32 * 20.0,
+                        center.y - 50.0 + i as f32 * 20.0,
+                        1.0,
+                    ),
+                    BodyRadius(stats.body_radius),
+                    Health::new(stats.max_health),
+                    Power::new(stats.max_power),
+                    MovementFlag::default(),
+                    cu,
+                    NavPath::default(),
+                    BattleGroupMember { group_id: 1 },
+                ))
+                .id();
+            active_es.push(e);
+        }
+
+        // Prime NavGrid and run ~4 seconds (80 fixed ticks) so drones reach slots and settle
+        for _ in 0..80 {
+            app.update();
+        }
+
+        // 1. All assigned move_target slots must be strictly separated by at least 2*r + 2
+        let targets: Vec<Vec2> = active_es
+            .iter()
+            .map(|&e| {
+                app.world()
+                    .entity(e)
+                    .get::<CombatUnit>()
+                    .unwrap()
+                    .move_target
+                    .unwrap()
+            })
+            .collect();
+        let min_sep = stats.body_radius * 2.0 + 2.0;
+        for i in 0..targets.len() {
+            for j in (i + 1)..targets.len() {
+                let d = targets[i].distance(targets[j]);
+                assert!(
+                    d >= min_sep,
+                    "Assigned Light Combat slots {i} and {j} overlap/collapse too closely (d={d:.1} < {min_sep:.1})"
+                );
+            }
+        }
+
+        // 2. Over the next 20 ticks (1s), drones must remain settled instead of spinning in orbit
+        let before: Vec<Vec2> = active_es
+            .iter()
+            .map(|&e| {
+                app.world()
+                    .entity(e)
+                    .get::<Transform>()
+                    .unwrap()
+                    .translation
+                    .truncate()
+            })
+            .collect();
+        for _ in 0..20 {
+            app.update();
+        }
+        for (idx, &e) in active_es.iter().enumerate() {
+            let after = app
+                .world()
+                .entity(e)
+                .get::<Transform>()
+                .unwrap()
+                .translation
+                .truncate();
+            let drift = before[idx].distance(after);
+            assert!(
+                drift < 5.0,
+                "Active Light Combat drone {idx} kept spinning/drifting after settling (drift={drift:.1})"
+            );
+        }
+        let _ = NavGrid::new(&cfg);
+    }
+
+    #[test]
+    fn faction_hold_front_routes_bg4_behind_holding_troops_never_crossing_bg3() {
+        use crate::battle_groups::{
+            BattleGroup, BattleGroupsState, SectorLineOrientation, sector_cell_center,
+        };
+
+        let cfg = GameConfig::load_from_disk();
+        let nav = NavGrid::new(&cfg);
+        let blue_hub = Vec2::new(-1800.0, 0.0);
+        let red_hub = Vec2::new(1800.0, 0.0);
+
+        // Exact Image 2 multi-group layout:
+        // BG 1: vertical [(c, r+3), (c, r+2)]
+        // BG 2: vertical [(c, r+1)]
+        // BG 3: L-corner [(c, r)]
+        // BG 4: horizontal E/W [(c+1, r)]
+        let c = 8usize;
+        let r = 2usize;
+        let mut bgs = BattleGroupsState::new();
+        for id in 1..=4 {
+            bgs.blue_groups.push(BattleGroup::new(id, Faction::Blue));
+        }
+        bgs.next_blue_id = 5;
+        assert!(bgs.set_group_hold_line(
+            Faction::Blue,
+            1,
+            vec![(c, r + 3), (c, r + 2)],
+            Some(blue_hub),
+            &cfg
+        ));
+        assert!(bgs.set_group_hold_line(Faction::Blue, 2, vec![(c, r + 1)], Some(blue_hub), &cfg));
+        assert!(bgs.set_group_hold_line(Faction::Blue, 3, vec![(c, r)], Some(blue_hub), &cfg));
+        assert!(bgs.set_group_hold_line(Faction::Blue, 4, vec![(c + 1, r)], Some(blue_hub), &cfg));
+        bgs.set_group_hold_orientation(Faction::Blue, 4, SectorLineOrientation::EastWest);
+
+        let hold_front = bgs
+            .build_faction_hold_front(Faction::Blue, Some(red_hub), Vec2::X, &cfg)
+            .expect("FactionHoldFront must build");
+        let bg4_res = bgs
+            .resolve_group_line(Faction::Blue, 4, false, Some(red_hub), Vec2::X, &cfg)
+            .unwrap();
+        let bg3_center = sector_cell_center((c, r), &cfg);
+        let bg4_center = sector_cell_center((c + 1, r), &cfg);
+
+        // Verify hostile NE pocket above BG 4 & East of BG 2/3 is strictly hostile,
+        // while BG 4's friendly South side and Hub West side are friendly.
+        assert!(
+            hold_front.is_beyond(sector_cell_center((c + 1, r + 1), &cfg)),
+            "NE pocket East of BG 2 and North of BG 4 must be hostile"
+        );
+        assert!(
+            !hold_front.is_beyond(bg4_center - Vec2::new(0.0, 72.0)),
+            "Friendly South side of BG 4 must NOT be falsely marked hostile by BG 1/2"
+        );
+        assert!(
+            !hold_front.is_beyond(bg3_center + Vec2::new(-300.0, 200.0)),
+            "Friendly West Hub side must NOT be marked hostile"
+        );
+
+        let rear_clearance = cfg.territory.heavy_offset_behind + 38.0;
+        let start = sector_cell_center((c - 1, r + 1), &cfg); // West of BG 2, approaching BG 4
+        let goal_light = bg4_center; // On BG 4's E/W Hold line
+        let goal_heavy = bg4_center - Vec2::new(0.0, cfg.territory.heavy_offset_behind);
+        let _ = bg4_res;
+
+        for (label, goal, body_r, approach_r) in [
+            (
+                "BG4 Light",
+                goal_light,
+                cfg.drones.light_combat.body_radius,
+                rear_clearance + 18.0,
+            ),
+            (
+                "BG4 Heavy",
+                goal_heavy,
+                cfg.drones.heavy_combat.body_radius,
+                65.0,
+            ),
+        ] {
+            let approach_r_sq = approach_r * approach_r;
+            let path = nav.find_path_weighted(
+                start,
+                goal,
+                body_r,
+                &|p| hold_front.is_beyond(p),
+                &|cur, nxt| (nxt - cur).dot(hold_front.nearest_normal(cur)) <= 0.1,
+                &|p| {
+                    if p.distance_squared(goal) <= approach_r_sq {
+                        0
+                    } else if hold_front.is_in_frontline_transit_band(p, rear_clearance) {
+                        40
+                    } else {
+                        0
+                    }
+                },
+            );
+            assert!(
+                path.len() >= 2,
+                "{label} must route around BG 3 rear corner instead of cutting straight across: {path:?}"
+            );
+            let mut prev = start;
+            for &wp in &path {
+                let steps = (prev.distance(wp) / 16.0).ceil().max(4.0) as usize;
+                for s in 1..=steps {
+                    let sample = prev.lerp(wp, s as f32 / steps as f32);
+                    assert!(
+                        !hold_front.is_beyond(sample),
+                        "{label} path crossed hostile territory at {sample:?} (seg {prev:?} -> {wp:?})"
+                    );
+                    if sample.distance(goal) > approach_r + 16.0 {
+                        assert!(
+                            !hold_front.is_in_frontline_transit_band(sample, rear_clearance - 16.0),
+                            "{label} transited through holding frontline troops at {sample:?} instead of behind the line"
+                        );
+                    }
+                }
+                prev = wp;
+            }
+        }
+    }
+
+    #[test]
+    fn single_sector_ns_adjacent_to_horizontal_line_forms_outer_l_corner() {
+        use crate::battle_groups::{
+            BattleGroup, BattleGroupsState, SectorLineOrientation, sector_cell_center,
+        };
+
+        let cfg = GameConfig::load_from_disk();
+        let blue_hub = Vec2::new(-1800.0, 0.0);
+        let red_hub = Vec2::new(1800.0, 0.0);
+        let c = 8usize;
+        let r = 2usize;
+
+        // Exact screenshot layout:
+        // BG 1 vertical [(c, r+2), (c, r+1)], BG 2 2-sec [(c, r), (c+1, r)], BG 3 1-sec N/S [(c+2, r)]
+        let mut bgs = BattleGroupsState::new();
+        for id in 1..=3 {
+            bgs.blue_groups.push(BattleGroup::new(id, Faction::Blue));
+        }
+        bgs.next_blue_id = 4;
+        assert!(bgs.set_group_hold_line(
+            Faction::Blue,
+            1,
+            vec![(c, r + 2), (c, r + 1)],
+            Some(blue_hub),
+            &cfg
+        ));
+        assert!(bgs.set_group_hold_line(
+            Faction::Blue,
+            2,
+            vec![(c, r), (c + 1, r)],
+            Some(blue_hub),
+            &cfg
+        ));
+        assert!(bgs.set_group_hold_line(Faction::Blue, 3, vec![(c + 2, r)], Some(blue_hub), &cfg));
+
+        let res2 = bgs
+            .resolve_group_line(Faction::Blue, 2, false, Some(red_hub), Vec2::X, &cfg)
+            .unwrap();
+        let res3 = bgs
+            .resolve_group_line(Faction::Blue, 3, false, Some(red_hub), Vec2::X, &cfg)
+            .unwrap();
+        let c3 = sector_cell_center((c + 2, r), &cfg);
+
+        assert!(
+            res3.is_auto_corner && !res3.is_locked_corner,
+            "1-sector N/S adjacent to horizontal West neighbor must auto-form an open outer L-corner"
+        );
+        assert_eq!(res3.points.len(), 3);
+        assert!(res3.has_horizontal && res3.has_vertical);
+        assert!(
+            res3.ew_normal.y > 0.9,
+            "Outer L-corner horizontal leg must face North (+Y), got {:?}",
+            res3.ew_normal
+        );
+        assert!(
+            res3.points[2].y < c3.y - 100.0,
+            "Outer L-corner vertical leg must extend South inside (c+2, r), got {:?}",
+            res3.points[2]
+        );
+        assert!(
+            res2.points.last().unwrap().distance(res3.points[0]) < 1.0,
+            "BG 2 east end ({:?}) must connect flush to BG 3 west leg ({:?})",
+            res2.points.last().unwrap(),
+            res3.points[0]
+        );
+
+        // Flipping facing on BG 3 swings the outer vertical leg North (facing South)
+        bgs.flip_group_hold_facing(Faction::Blue, 3);
+        let res3_flip = bgs
+            .resolve_group_line(Faction::Blue, 3, false, Some(red_hub), Vec2::X, &cfg)
+            .unwrap();
+        assert!(res3_flip.ew_normal.y < -0.9);
+        assert!(res3_flip.points[2].y > c3.y + 100.0);
+
+        // Toggling BG 3 from N/S to E/W straightens it into a horizontal continuation
+        bgs.flip_group_hold_facing(Faction::Blue, 3);
+        bgs.set_group_hold_orientation(Faction::Blue, 3, SectorLineOrientation::EastWest);
+        let res3_ew = bgs
+            .resolve_group_line(Faction::Blue, 3, false, Some(red_hub), Vec2::X, &cfg)
+            .unwrap();
+        assert!(!res3_ew.is_auto_corner && res3_ew.has_horizontal && !res3_ew.has_vertical);
+    }
+
+    #[test]
+    fn obstacle_aware_bg_line_trims_partial_lake_pulls_back_submerged_shore_and_spills_ranks() {
+        use crate::battle_groups::{
+            BattleGroup, BattleGroupMember, BattleGroupsState, SectorLineOrientation,
+            sector_cell_center,
+        };
+        use crate::map::world_to_build_grid;
+
+        let cfg = GameConfig::load_from_disk();
+        let g = cfg.map.build_grid_size;
+        let blue_hub = Vec2::new(-1800.0, 0.0);
+        let red_hub = Vec2::new(1800.0, 0.0);
+
+        // 1. Partial lake covering eastern ~40% of a southern E/W Hold sector (facing North):
+        //    Lights and Heavies must distribute evenly across the dry western 60% with zero
+        //    shoreline clumping.
+        let cell_partial = (9usize, 2usize);
+        let center_p = sector_cell_center(cell_partial, &cfg);
+        let mut water_cells: Vec<(i32, i32)> = Vec::new();
+        let east_lake_start_x = center_p.x + 50.0;
+        for wx in (east_lake_start_x as i32..=(center_p.x + 260.0) as i32).step_by(g as usize) {
+            for wy in
+                ((center_p.y - 200.0) as i32..=(center_p.y + 120.0) as i32).step_by(g as usize)
+            {
+                water_cells.push(world_to_build_grid(Vec2::new(wx as f32, wy as f32), &cfg));
+            }
+        }
+        let mut nav = NavGrid::new(&cfg);
+        nav.rebuild_from_shapes_and_water(&[], &[], &water_cells);
+
+        let mut app = App::new();
+        app.insert_resource(cfg.clone());
+        app.insert_resource(nav);
+        let mut terr = TerritoryState::new(&cfg);
+        terr.blue_front.init(blue_hub, Faction::Blue, &cfg);
+        terr.red_front.init(red_hub, Faction::Red, &cfg);
+        terr.blue_front.stance = MovementStance::Hold;
+        app.insert_resource(terr);
+
+        let mut bgs = BattleGroupsState::new();
+        bgs.blue_groups.push(BattleGroup::new(1, Faction::Blue));
+        bgs.next_blue_id = 2;
+        assert!(bgs.set_group_hold_line(
+            Faction::Blue,
+            1,
+            vec![cell_partial],
+            Some(blue_hub),
+            &cfg
+        ));
+        bgs.set_group_hold_orientation(Faction::Blue, 1, SectorLineOrientation::EastWest);
+        app.insert_resource(bgs);
+        app.add_systems(Update, assign_combat_positions);
+
+        let spawn_unit = |app: &mut App, kind: DroneKind, gid: u32, pos: Vec2| -> Entity {
+            let stats = kind.stats(&cfg);
+            let mut cu = CombatUnit::new(kind, stats.storage_capacity);
+            cu.ammo = cu.max_ammo;
+            cu.ready_to_deploy = true;
+            let e = app
+                .world_mut()
+                .spawn((
+                    Faction::Blue,
+                    Drone { kind },
+                    Transform::from_xyz(pos.x, pos.y, 1.0),
+                    Health::new(stats.max_health),
+                    cu,
+                    BattleGroupMember { group_id: gid },
+                ))
+                .id();
+            if kind.uses_diesel() {
+                app.world_mut()
+                    .entity_mut(e)
+                    .insert(Fuel::new(stats.max_power));
+            } else {
+                app.world_mut()
+                    .entity_mut(e)
+                    .insert(Power::new(stats.max_power));
+            }
+            e
+        };
+
+        let lights_p: Vec<Entity> = (0..12)
+            .map(|i| {
+                spawn_unit(
+                    &mut app,
+                    DroneKind::LightCombat,
+                    1,
+                    center_p + Vec2::new(-180.0 + i as f32 * 16.0, -15.0),
+                )
+            })
+            .collect();
+        let heavies_p: Vec<Entity> = (0..4)
+            .map(|i| {
+                spawn_unit(
+                    &mut app,
+                    DroneKind::HeavyCombat,
+                    1,
+                    center_p + Vec2::new(-160.0 + i as f32 * 45.0, -80.0),
+                )
+            })
+            .collect();
+
+        app.update();
+
+        let light_pts: Vec<Vec2> = lights_p
+            .iter()
+            .map(|&e| {
+                app.world()
+                    .entity(e)
+                    .get::<CombatUnit>()
+                    .unwrap()
+                    .move_target
+                    .unwrap()
+            })
+            .collect();
+        let heavy_pts: Vec<Vec2> = heavies_p
+            .iter()
+            .map(|&e| {
+                app.world()
+                    .entity(e)
+                    .get::<CombatUnit>()
+                    .unwrap()
+                    .move_target
+                    .unwrap()
+            })
+            .collect();
+
+        // All Light & Heavy slots must stay dry (West of the lake), well-spaced across the dry span
+        let nav_ref = app.world().resource::<NavGrid>();
+        for &p in &light_pts {
+            assert!(
+                !nav_ref.is_water_at(p) && p.x < east_lake_start_x,
+                "Trimmed Light slot {p:?} must sit on dry western ground, not in lake"
+            );
+        }
+        // With 12 Lights on ~225u dry span (rank1_cap ~ 7), Lights must spill cleanly into a 2nd rank!
+        let min_ly = light_pts.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        let max_ly = light_pts
+            .iter()
+            .map(|p| p.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_ly - min_ly >= 24.0,
+            "12 Lights on shortened dry frontage must form staggered 2nd rank (y range {min_ly:.1}..{max_ly:.1})"
+        );
+        // Heavies must sit strictly South behind ALL Light ranks and spread evenly without lake clumping
+        let mut heavy_xs: Vec<f32> = heavy_pts.iter().map(|p| p.x).collect();
+        heavy_xs.sort_by(|a, b| a.total_cmp(b));
+        for &hp in &heavy_pts {
+            assert!(!nav_ref.is_water_at(hp) && hp.x < east_lake_start_x);
+            assert!(
+                hp.y < min_ly - 40.0,
+                "Heavy slot {hp:?} must stay strictly behind back Light rank (min_ly={min_ly:.1})"
+            );
+        }
+        assert!(
+            heavy_xs.last().unwrap() - heavy_xs.first().unwrap() > 120.0,
+            "4 Heavies must distribute evenly across dry span instead of clumping at shore: {heavy_xs:?}"
+        );
+
+        // 2. Mostly submerged line (lake covering entire center of northern E/W sector facing South):
+        //    Pullback must form an orderly dry shoreline contour on the friendly North side, with
+        //    Heavies layered cleanly North behind Lights.
+        let cell_sub = (9usize, 7usize);
+        let center_s = sector_cell_center(cell_sub, &cfg);
+        let mut water_sub: Vec<(i32, i32)> = Vec::new();
+        for wx in ((center_s.x - 240.0) as i32..=(center_s.x + 240.0) as i32).step_by(g as usize) {
+            for wy in ((center_s.y - 120.0) as i32..=(center_s.y + 45.0) as i32).step_by(g as usize)
+            {
+                water_sub.push(world_to_build_grid(Vec2::new(wx as f32, wy as f32), &cfg));
+            }
+        }
+        let mut nav2 = NavGrid::new(&cfg);
+        nav2.rebuild_from_shapes_and_water(&[], &[], &water_sub);
+        let mut bgs2 = BattleGroupsState::new();
+        bgs2.blue_groups.push(BattleGroup::new(1, Faction::Blue));
+        assert!(bgs2.set_group_hold_line(Faction::Blue, 1, vec![cell_sub], Some(blue_hub), &cfg));
+        bgs2.set_group_hold_orientation(Faction::Blue, 1, SectorLineOrientation::EastWest);
+        let res_sub = bgs2
+            .resolve_group_line(Faction::Blue, 1, false, Some(red_hub), Vec2::X, &cfg)
+            .unwrap();
+        assert!(
+            res_sub.ew_normal.y < -0.9,
+            "Northern E/W sector faces South (-Y)"
+        );
+
+        let (spans, used_pullback) = resolve_effective_spans(
+            &res_sub.points,
+            &res_sub,
+            &[cell_sub],
+            &nav2,
+            cfg.drones.light_combat.body_radius,
+            &|p| is_beyond_resolved_hold_line(p, &res_sub, Vec2::X),
+            24.0,
+            &cfg,
+        );
+        assert!(
+            used_pullback && !spans.is_empty(),
+            "Mostly submerged Hold line must pull back cleanly onto the dry friendly northern shore"
+        );
+        let total_shore_len: f32 = spans.iter().map(|s| s.length).sum();
+        assert!(
+            total_shore_len > 250.0,
+            "Pulled-back shoreline contour should recover wide dry frontage (len={total_shore_len:.1})"
+        );
+        for s in &spans {
+            for &p in &s.points {
+                assert!(
+                    p.y > center_s.y + 45.0 && !nav2.is_water_at(p),
+                    "Pulled-back shoreline point {p:?} must sit on dry friendly North shore"
+                );
+            }
         }
     }
 }

@@ -3,8 +3,9 @@ use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 use sim::battle_groups::{
-    BattleGroupsState, is_valid_retreat_sector, sector_cell_center, sector_cell_for_pos,
-    sector_cell_size, sector_grid_dims, sector_line_polyline,
+    BattleGroupsState, ResolvedSectorLine, SectorLineOrientation, is_valid_retreat_sector,
+    sector_cell_center, sector_cell_for_pos, sector_cell_size, sector_grid_dims,
+    sector_line_polyline,
 };
 use sim::config::GameConfig;
 use sim::flight::resolve_aerial_return_pos;
@@ -15,6 +16,7 @@ use sim::map::{
     compute_trench_line, is_trench_cell_blocked, overlaps_box_footprint, snap_building_to_grid,
     snap_to_build_grid, world_to_build_grid,
 };
+use sim::nav::NavGrid;
 use sim::territory::TerritoryState;
 use sim::types::*;
 use sim::water::{footprint_grid_cells, resolve_water_pump_placement};
@@ -194,6 +196,7 @@ fn draw_world_overlays(
     fog: Res<FogOfWar>,
     territory: Res<TerritoryState>,
     battle_groups: Res<BattleGroupsState>,
+    nav: Option<Res<NavGrid>>,
     control: Res<PlayerControl>,
     nodes: RenderWorldNodes,
     sites_q: RenderSiteQuery,
@@ -261,35 +264,92 @@ fn draw_world_overlays(
             }
         }
 
-        let draw_sector_line = |gizmos: &mut Gizmos,
-                                cells: &[(usize, usize)],
-                                box_col: Color,
-                                line_col: Color,
-                                inset: f32| {
+        let draw_sector_boxes =
+            |gizmos: &mut Gizmos, cells: &[(usize, usize)], box_col: Color, inset: f32| {
+                let box_sz = (cell_sz - Vec2::splat(inset)).max(Vec2::splat(8.0));
+                let inner_sz = (box_sz - Vec2::splat(14.0)).max(Vec2::splat(4.0));
+                for &cell in cells {
+                    let center = sector_cell_center(cell, &cfg);
+                    gizmos.rect_2d(Isometry2d::from_translation(center), box_sz, box_col);
+                    gizmos.rect_2d(
+                        Isometry2d::from_translation(center),
+                        inner_sz,
+                        box_col.with_alpha(box_col.alpha() * 0.45),
+                    );
+                }
+            };
+
+        let draw_resolved_line = |gizmos: &mut Gizmos,
+                                  cells: &[(usize, usize)],
+                                  resolved: &ResolvedSectorLine,
+                                  box_col: Color,
+                                  line_col: Color,
+                                  inset: f32| {
             if cells.is_empty() {
                 return;
             }
-            let box_sz = (cell_sz - Vec2::splat(inset)).max(Vec2::splat(8.0));
-            let inner_sz = (box_sz - Vec2::splat(14.0)).max(Vec2::splat(4.0));
-            for &cell in cells {
-                let center = sector_cell_center(cell, &cfg);
-                gizmos.rect_2d(Isometry2d::from_translation(center), box_sz, box_col);
-                gizmos.rect_2d(
-                    Isometry2d::from_translation(center),
-                    inner_sz,
-                    box_col.with_alpha(box_col.alpha() * 0.45),
-                );
+            draw_sector_boxes(gizmos, cells, box_col, inset);
+            let tick_col = line_col.with_alpha(line_col.alpha() * 0.85);
+            let submerged_col = line_col.with_alpha(line_col.alpha() * 0.24);
+            let is_water = |p: Vec2| nav.as_deref().is_some_and(|ng| ng.is_water_at(p));
+            for (seg, &n) in resolved.points.windows(2).zip(&resolved.segment_normals) {
+                let a = seg[0];
+                let b = seg[1];
+                let seg_len = a.distance(b);
+                let sub_steps = (seg_len / 24.0).ceil().clamp(1.0, 48.0) as usize;
+                for k in 0..sub_steps {
+                    let p0 = a.lerp(b, k as f32 / sub_steps as f32);
+                    let p1 = a.lerp(b, (k + 1) as f32 / sub_steps as f32);
+                    let col = if is_water((p0 + p1) * 0.5) {
+                        submerged_col
+                    } else {
+                        line_col
+                    };
+                    gizmos.line_2d(p0, p1, col);
+                }
+                // Small enemy-facing tick(s) along dry portions of each segment so N/S, E/W,
+                // and L-corner facing direction is immediately readable on the map.
+                let ticks = ((seg_len / 160.0).round() as usize).clamp(1, 3);
+                let tangent = (b - a).normalize_or_zero();
+                for t_idx in 0..ticks {
+                    let frac = (t_idx as f32 + 0.5) / ticks as f32;
+                    let base = a.lerp(b, frac);
+                    if is_water(base) {
+                        continue;
+                    }
+                    let tip = base + n * 18.0;
+                    gizmos.line_2d(base, tip, tick_col);
+                    gizmos.line_2d(tip, tip - n * 5.0 + tangent * 4.0, tick_col);
+                    gizmos.line_2d(tip, tip - n * 5.0 - tangent * 4.0, tick_col);
+                }
             }
-            let poly =
-                sector_line_polyline(cells, territory.blue_front.normalized_front_dir(), &cfg);
+        };
+
+        let draw_draft_line = |gizmos: &mut Gizmos,
+                               cells: &[(usize, usize)],
+                               single_orient: SectorLineOrientation,
+                               box_col: Color,
+                               line_col: Color,
+                               inset: f32| {
+            if cells.is_empty() {
+                return;
+            }
+            draw_sector_boxes(gizmos, cells, box_col, inset);
+            let poly = sector_line_polyline(
+                cells,
+                single_orient,
+                territory.blue_front.normalized_front_dir(),
+                &cfg,
+            );
             for seg in poly.windows(2) {
                 gizmos.line_2d(seg[0], seg[1], line_col);
             }
         };
 
-        // Draw every Blue battle group's Hold (cyan) and Retreat (amber) sector lines.
-        // Selected battle group is highlighted at full opacity; other groups render softly so
-        // their occupied sectors are clearly visible when assigning a new group.
+        // Draw every Blue battle group's Hold (cyan) and Retreat (amber) sector lines using
+        // neighbor-aware resolved geometry so adjacent corners connect in seamless L-shapes.
+        let blue_fwd = territory.blue_front.normalized_front_dir();
+        let enemy_hub = territory.red_front.hub_pos;
         let active_gid = control
             .assigning_sector
             .map(|(gid, _)| gid)
@@ -301,27 +361,48 @@ fn draw_world_overlays(
             } else {
                 0.42
             };
-            draw_sector_line(
-                &mut gizmos,
-                &g.hold_sector_line,
-                Color::srgba(0.25, 0.88, 1.0, 0.85 * alpha_mult),
-                Color::srgba(0.35, 0.95, 1.0, 0.95 * alpha_mult),
-                6.0,
-            );
-            draw_sector_line(
-                &mut gizmos,
-                &g.retreat_sector_line,
-                Color::srgba(1.0, 0.62, 0.18, 0.88 * alpha_mult),
-                Color::srgba(1.0, 0.72, 0.25, 0.95 * alpha_mult),
-                6.0,
-            );
+            if let Some(hold_res) = battle_groups.resolve_group_line(
+                Faction::Blue,
+                g.id,
+                false,
+                enemy_hub,
+                blue_fwd,
+                &cfg,
+            ) {
+                draw_resolved_line(
+                    &mut gizmos,
+                    &g.hold_sector_line,
+                    &hold_res,
+                    Color::srgba(0.25, 0.88, 1.0, 0.85 * alpha_mult),
+                    Color::srgba(0.35, 0.95, 1.0, 0.95 * alpha_mult),
+                    6.0,
+                );
+            }
+            if let Some(ret_res) = battle_groups.resolve_group_line(
+                Faction::Blue,
+                g.id,
+                true,
+                enemy_hub,
+                blue_fwd,
+                &cfg,
+            ) {
+                draw_resolved_line(
+                    &mut gizmos,
+                    &g.retreat_sector_line,
+                    &ret_res,
+                    Color::srgba(1.0, 0.62, 0.18, 0.88 * alpha_mult),
+                    Color::srgba(1.0, 0.72, 0.25, 0.95 * alpha_mult),
+                    6.0,
+                );
+            }
         }
 
         // Active click-and-drag draft line (bright green)
         if control.assigning_sector.is_some() && !control.sector_line_draft.is_empty() {
-            draw_sector_line(
+            draw_draft_line(
                 &mut gizmos,
                 &control.sector_line_draft,
+                control.single_sector_orientation,
                 Color::srgba(0.32, 1.0, 0.55, 0.92),
                 Color::srgba(0.55, 1.0, 0.68, 0.98),
                 12.0,
@@ -361,7 +442,18 @@ fn draw_world_overlays(
                 Color::srgba(1.0, 0.25, 0.22, 0.92)
             };
             gizmos.rect_2d(Isometry2d::from_translation(center), box_sz, preview_col);
-            if !valid {
+            if valid && control.sector_line_draft.is_empty() {
+                // Preview the single-sector N/S or E/W line orientation under the cursor before clicking
+                let preview_poly = sector_line_polyline(
+                    &[hovered],
+                    control.single_sector_orientation,
+                    territory.blue_front.normalized_front_dir(),
+                    &cfg,
+                );
+                for seg in preview_poly.windows(2) {
+                    gizmos.line_2d(seg[0], seg[1], preview_col);
+                }
+            } else if !valid {
                 let half = box_sz * 0.35;
                 gizmos.line_2d(
                     center + Vec2::new(-half.x, -half.y),
@@ -774,8 +866,15 @@ fn draw_world_overlays(
         };
         let r = br.0;
         if pile.is_wreckage {
-            // Jagged metallic scrap pile silhouette
+            // Jagged metallic scrap pile silhouette (double ring when consolidated from multiple wrecks)
             gizmos.circle_2d(Isometry2d::from_translation(pos), r * 0.92, col);
+            if pile.merged_count > 1 {
+                gizmos.circle_2d(
+                    Isometry2d::from_translation(pos),
+                    r * 0.72,
+                    col.with_alpha(0.75),
+                );
+            }
             let s = r * 0.65;
             gizmos.line_2d(
                 pos + Vec2::new(-s, -s * 0.4),

@@ -97,7 +97,9 @@ pub(crate) fn sync_right_menu_panel(
                 + (cfg.buildings.warehouse.metal_cost as u64).wrapping_mul(17)
         }
         RightMenu::Army => {
-            let mut bg_hash = battle_groups.blue_groups.len() as u64;
+            let mut bg_hash = (battle_groups.blue_groups.len() as u64)
+                .wrapping_mul(31)
+                .wrapping_add(battle_groups.layout_version);
             for g in &battle_groups.blue_groups {
                 bg_hash = bg_hash
                     .wrapping_mul(131)
@@ -111,7 +113,15 @@ pub(crate) fn sync_right_menu_panel(
                     .wrapping_mul(31)
                     .wrapping_add(g.hold_sector_line.len() as u64)
                     .wrapping_mul(31)
-                    .wrapping_add(g.retreat_sector_line.len() as u64);
+                    .wrapping_add(g.hold_single_orientation as u64)
+                    .wrapping_mul(31)
+                    .wrapping_add(g.hold_flip_facing as u64)
+                    .wrapping_mul(31)
+                    .wrapping_add(g.retreat_sector_line.len() as u64)
+                    .wrapping_mul(31)
+                    .wrapping_add(g.retreat_single_orientation as u64)
+                    .wrapping_mul(31)
+                    .wrapping_add(g.retreat_flip_facing as u64);
                 for &(c, r) in &g.hold_sector_line {
                     bg_hash = bg_hash
                         .wrapping_mul(131)
@@ -129,8 +139,12 @@ pub(crate) fn sync_right_menu_panel(
                 .unwrap_or(0);
             let mode_bits = match control.assigning_sector {
                 None => 0u64,
-                Some((gid, SectorAssignMode::Hold)) => (gid as u64) * 3 + 1,
-                Some((gid, SectorAssignMode::Retreat)) => (gid as u64) * 3 + 2,
+                Some((gid, SectorAssignMode::Hold)) => {
+                    (gid as u64) * 6 + 1 + (control.single_sector_orientation as u64) * 2
+                }
+                Some((gid, SectorAssignMode::Retreat)) => {
+                    (gid as u64) * 6 + 2 + (control.single_sector_orientation as u64) * 2
+                }
             };
             let blue_sp_bits = cfg.enemy_ai.spawner.blue_spawner_enabled as u64;
             let diff_bits = cfg.enemy_ai.difficulty as u64;
@@ -244,9 +258,21 @@ pub(crate) fn sync_right_menu_panel(
             let cur_form = territory.blue_front.formation;
             let cur_stance = territory.blue_front.stance;
             let bg_count = battle_groups.blue_groups.len();
+            let max_groups = cfg.battle_groups.max_groups;
+            let assigned_total: usize = battle_groups
+                .blue_groups
+                .iter()
+                .map(|g| g.total_alive())
+                .sum();
+            let reserve_total = (lights + heavies + artys).saturating_sub(assigned_total);
+            let reserve_str = if reserve_total > 0 {
+                format!(" | Reserve: {reserve_total}")
+            } else {
+                String::new()
+            };
             header.0 = "Army Controls".into();
             body.0 = format!(
-                "Combat Drones: L:{}  H:{}  A:{}  (Ready: {})\nFormation: {} | Stance: {} | Battle Groups: {}",
+                "Combat Drones: L:{}  H:{}  A:{}  (Ready: {})\nFormation: {} | Stance: {} | Battle Groups: {}/{}{}",
                 lights,
                 heavies,
                 artys,
@@ -254,6 +280,8 @@ pub(crate) fn sync_right_menu_panel(
                 cur_form.label(),
                 cur_stance.label(),
                 bg_count,
+                max_groups,
+                reserve_str,
             );
 
             if needs_rebuild {
@@ -334,15 +362,76 @@ pub(crate) fn sync_right_menu_panel(
                     }
 
                     if let Some(g) = selected_bg {
+                        let blue_fwd = territory.blue_front.normalized_front_dir();
+                        let enemy_hub = territory.red_front.hub_pos;
+                        let hold_res = battle_groups.resolve_group_line(
+                            Faction::Blue,
+                            g.id,
+                            false,
+                            enemy_hub,
+                            blue_fwd,
+                            &cfg,
+                        );
+                        let ret_res = battle_groups.resolve_group_line(
+                            Faction::Blue,
+                            g.id,
+                            true,
+                            enemy_hub,
+                            blue_fwd,
+                            &cfg,
+                        );
                         let hold_len = g.hold_sector_line.len();
                         let ret_len = g.retreat_sector_line.len();
+                        let hold_auto_corner = hold_res.as_ref().is_some_and(|r| r.is_auto_corner);
+                        let ret_auto_corner = ret_res.as_ref().is_some_and(|r| r.is_auto_corner);
+                        let hold_locked_corner =
+                            hold_res.as_ref().is_some_and(|r| r.is_locked_corner);
+                        let ret_locked_corner =
+                            ret_res.as_ref().is_some_and(|r| r.is_locked_corner);
+                        let hold_has_h = hold_res.as_ref().is_some_and(|r| r.has_horizontal);
+                        let ret_has_h = ret_res.as_ref().is_some_and(|r| r.has_horizontal);
+                        let hold_face_lbl = hold_res
+                            .as_ref()
+                            .map(|r| if r.ew_normal.y >= 0.0 { "N" } else { "S" })
+                            .unwrap_or("N");
+                        let ret_face_lbl = ret_res
+                            .as_ref()
+                            .map(|r| if r.ew_normal.y >= 0.0 { "N" } else { "S" })
+                            .unwrap_or("N");
+
                         let hold_txt = if hold_len == 0 {
                             "Unset".to_string()
+                        } else if hold_len == 1 && hold_auto_corner {
+                            format!("1s (L, {hold_face_lbl})")
+                        } else if hold_len == 1 {
+                            if hold_has_h {
+                                format!(
+                                    "1s ({}, {hold_face_lbl})",
+                                    g.hold_single_orientation.label()
+                                )
+                            } else {
+                                format!("1s ({})", g.hold_single_orientation.label())
+                            }
+                        } else if hold_has_h {
+                            format!("{hold_len}s ({hold_face_lbl})")
                         } else {
                             format!("{hold_len}s")
                         };
                         let ret_txt = if ret_len == 0 {
                             "Unset".to_string()
+                        } else if ret_len == 1 && ret_auto_corner {
+                            format!("1s (L, {ret_face_lbl})")
+                        } else if ret_len == 1 {
+                            if ret_has_h {
+                                format!(
+                                    "1s ({}, {ret_face_lbl})",
+                                    g.retreat_single_orientation.label()
+                                )
+                            } else {
+                                format!("1s ({})", g.retreat_single_orientation.label())
+                            }
+                        } else if ret_has_h {
+                            format!("{ret_len}s ({ret_face_lbl})")
                         } else {
                             format!("{ret_len}s")
                         };
@@ -382,6 +471,25 @@ pub(crate) fn sync_right_menu_panel(
                                 UiAction::StartAssignHoldSector(g.id),
                                 picking_hold,
                             );
+                            if hold_len == 1 && !hold_locked_corner {
+                                let orient_lbl =
+                                    format!("Hold: {}", g.hold_single_orientation.label());
+                                spawn_styled_button(
+                                    row,
+                                    &orient_lbl,
+                                    UiAction::ToggleHoldOrientation(g.id),
+                                    false,
+                                );
+                            }
+                            if hold_has_h {
+                                let face_btn = format!("Hold Face: {hold_face_lbl}");
+                                spawn_styled_button(
+                                    row,
+                                    &face_btn,
+                                    UiAction::FlipHoldFacing(g.id),
+                                    false,
+                                );
+                            }
                             if hold_len > 0 {
                                 spawn_styled_button(
                                     row,
@@ -402,6 +510,27 @@ pub(crate) fn sync_right_menu_panel(
                                     UiAction::StartAssignRetreatSector(g.id),
                                     picking_retreat,
                                 );
+                                if ret_len == 1 && !ret_locked_corner {
+                                    let ret_orient_lbl = format!(
+                                        "Retreat: {}",
+                                        g.retreat_single_orientation.label()
+                                    );
+                                    spawn_styled_button(
+                                        row,
+                                        &ret_orient_lbl,
+                                        UiAction::ToggleRetreatOrientation(g.id),
+                                        false,
+                                    );
+                                }
+                                if ret_has_h {
+                                    let face_btn = format!("Retreat Face: {ret_face_lbl}");
+                                    spawn_styled_button(
+                                        row,
+                                        &face_btn,
+                                        UiAction::FlipRetreatFacing(g.id),
+                                        false,
+                                    );
+                                }
                                 if ret_len > 0 {
                                     spawn_styled_button(
                                         row,

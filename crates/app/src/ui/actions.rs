@@ -318,8 +318,9 @@ pub(crate) fn process_pending_ui_actions(
                     };
             }
             UiAction::StartAssignHoldSector(group_id) => {
-                if state.battle_groups.group(Faction::Blue, group_id).is_some() {
+                if let Some(group) = state.battle_groups.group(Faction::Blue, group_id) {
                     state.control.selected_battle_group = Some(group_id);
+                    state.control.single_sector_orientation = group.hold_single_orientation;
                     state.control.placing = None;
                     state.control.trench_start = None;
                     state.control.transport_line_points.clear();
@@ -342,12 +343,11 @@ pub(crate) fn process_pending_ui_actions(
                 }
             }
             UiAction::StartAssignRetreatSector(group_id) => {
-                if state
-                    .battle_groups
-                    .group(Faction::Blue, group_id)
-                    .is_some_and(|g| g.has_hold_sector_line())
+                if let Some(group) = state.battle_groups.group(Faction::Blue, group_id)
+                    && group.has_hold_sector_line()
                 {
                     state.control.selected_battle_group = Some(group_id);
+                    state.control.single_sector_orientation = group.retreat_single_orientation;
                     state.control.placing = None;
                     state.control.trench_start = None;
                     state.control.transport_line_points.clear();
@@ -390,6 +390,36 @@ pub(crate) fn process_pending_ui_actions(
                     None,
                     &state.cfg,
                 );
+            }
+            UiAction::ToggleHoldOrientation(group_id) => {
+                state
+                    .battle_groups
+                    .toggle_group_hold_orientation(Faction::Blue, group_id);
+                if let Some(g) = state.battle_groups.group(Faction::Blue, group_id)
+                    && state.control.assigning_sector == Some((group_id, SectorAssignMode::Hold))
+                {
+                    state.control.single_sector_orientation = g.hold_single_orientation;
+                }
+            }
+            UiAction::ToggleRetreatOrientation(group_id) => {
+                state
+                    .battle_groups
+                    .toggle_group_retreat_orientation(Faction::Blue, group_id);
+                if let Some(g) = state.battle_groups.group(Faction::Blue, group_id)
+                    && state.control.assigning_sector == Some((group_id, SectorAssignMode::Retreat))
+                {
+                    state.control.single_sector_orientation = g.retreat_single_orientation;
+                }
+            }
+            UiAction::FlipHoldFacing(group_id) => {
+                state
+                    .battle_groups
+                    .flip_group_hold_facing(Faction::Blue, group_id);
+            }
+            UiAction::FlipRetreatFacing(group_id) => {
+                state
+                    .battle_groups
+                    .flip_group_retreat_facing(Faction::Blue, group_id);
             }
             UiAction::ToggleBlueSpawner => {
                 state.cfg.enemy_ai.spawner.blue_spawner_enabled =

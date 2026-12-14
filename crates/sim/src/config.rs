@@ -173,6 +173,10 @@ pub struct HealthConfig {
     pub wreckage_other_resource_chance: f32,
     #[serde(default = "default_wreckage_inv_keep")]
     pub wreckage_inventory_keep_chance: f32,
+    #[serde(default = "default_wreckage_merge_radius")]
+    pub wreckage_merge_radius: f32,
+    #[serde(default = "default_wreckage_merge_threshold")]
+    pub wreckage_merge_threshold: usize,
 }
 
 fn default_wreckage_metal_min() -> f32 {
@@ -189,6 +193,12 @@ fn default_wreckage_other_chance() -> f32 {
 }
 fn default_wreckage_inv_keep() -> f32 {
     0.50
+}
+fn default_wreckage_merge_radius() -> f32 {
+    40.0
+}
+fn default_wreckage_merge_threshold() -> usize {
+    3
 }
 
 fn default_grid_dim() -> u32 {
@@ -628,8 +638,14 @@ pub struct EnemyAiConfig {
     pub artillery_per_lights: usize,
 }
 
+fn default_max_battle_groups() -> usize {
+    8
+}
+
 #[derive(Deserialize, Clone, Debug)]
 pub struct BattleGroupsConfig {
+    #[serde(default = "default_max_battle_groups")]
+    pub max_groups: usize,
     pub max_light_combat: usize,
     pub max_heavy_combat: usize,
     pub max_artillery: usize,
@@ -641,6 +657,7 @@ pub struct BattleGroupsConfig {
 impl Default for BattleGroupsConfig {
     fn default() -> Self {
         Self {
+            max_groups: default_max_battle_groups(),
             max_light_combat: 20,
             max_heavy_combat: 5,
             max_artillery: 2,
@@ -655,6 +672,14 @@ impl BattleGroupsConfig {
     #[inline]
     pub fn total_capacity(&self) -> usize {
         self.max_light_combat + self.max_heavy_combat + self.max_artillery
+    }
+
+    /// Number of Light Combat drones an existing battle group reaches before excess Lights
+    /// create a new battle group (e.g. `20 * 0.75 = 15`).
+    #[inline]
+    pub fn light_threshold_count(&self) -> usize {
+        ((self.max_light_combat as f32 * self.spawn_new_group_threshold).ceil() as usize)
+            .clamp(1, self.max_light_combat.max(1))
     }
 }
 
@@ -740,6 +765,7 @@ mod tests {
         assert!(cfg.drones.light_combat.battery_pack_cost >= 1.0);
         assert_eq!(cfg.drones.light_combat.diesel_cost, 0.0);
         assert!(!DroneKind::HeavyCombat.uses_battery_packs());
+        assert_eq!(cfg.battle_groups.max_groups, 8);
         assert!(cfg.battle_groups.max_light_combat > 0);
         assert!(cfg.battle_groups.max_heavy_combat > 0);
         assert!(cfg.battle_groups.max_artillery > 0);
@@ -1022,6 +1048,8 @@ mod tests {
         assert!(sp.medium.light_interval_secs > sp.hard.light_interval_secs);
         assert!(sp.easy.max_combat_cap < sp.medium.max_combat_cap);
         assert!(sp.medium.max_combat_cap < sp.hard.max_combat_cap);
+        assert!(cfg.health.wreckage_merge_radius > 0.0);
+        assert!(cfg.health.wreckage_merge_threshold >= 2);
     }
 
     #[test]

@@ -1,13 +1,13 @@
 use bevy::prelude::*;
 use rand::RngExt;
 
-use crate::battle_groups::{BattleGroupMember, BattleGroupsState, is_beyond_hold_line};
+use crate::battle_groups::{BattleGroupsState, FactionHoldFront};
 use crate::buildings::production::pick_decommission_bay_target;
 use crate::config::GameConfig;
 use crate::core::{MatchState, SimRng, SimSet};
 use crate::fog::FogOfWar;
 use crate::map::{MatchEntity, clamp_to_map, roll_drone_wreckage, spawn_wreckage_pile};
-use crate::nav::{NavGrid, NavPath, steer_with_nav, steer_with_nav_filtered};
+use crate::nav::{NavGrid, NavPath, steer_with_nav, steer_with_nav_weighted};
 use crate::spatial::SpatialIndex;
 use crate::territory::TerritoryState;
 use crate::types::*;
@@ -28,7 +28,12 @@ impl Plugin for CombatPlugin {
         )
         .add_systems(
             FixedUpdate,
-            cleanup_destroyed_drones_and_check_victory.in_set(SimSet::Cleanup),
+            (
+                cleanup_destroyed_drones_and_check_victory,
+                consolidate_wreckage_piles,
+            )
+                .chain()
+                .in_set(SimSet::Cleanup),
         );
     }
 }
@@ -51,7 +56,7 @@ type CombatMoveQuery<'w, 's> = Query<
         (
             Has<MarkedForDecommission>,
             Has<OverCapDisabled>,
-            Option<&'static BattleGroupMember>,
+            Has<AntiAir>,
         ),
     ),
     Without<CarriedBy>,
@@ -109,15 +114,61 @@ type SupplyHubQuery<'w, 's> = Query<
 fn move_combat_units(
     time: Res<Time>,
     cfg: Res<GameConfig>,
+    fog: Res<FogOfWar>,
     nav: Res<NavGrid>,
     territory: Option<Res<TerritoryState>>,
     battle_groups: Option<Res<BattleGroupsState>>,
     suppliers_q: ActiveSupplierQuery,
+    other_drones_q: CombatOtherDroneQuery,
     depots_q: SupplyBuildingQuery,
     hubs_q: SupplyHubQuery,
     mut q: CombatMoveQuery,
 ) {
     let dt = time.delta_secs();
+
+    // Snapshot active (non-disabled, non-structure) drones for Light Combat engagement halts,
+    // and all non-destroyed combat drones for close-to-goal occupied-slot settling.
+    let mut light_engage_targets: Vec<(Faction, Vec2, bool)> = Vec::new();
+    let mut combat_positions: Vec<(Entity, Faction, Vec2, f32)> = Vec::new();
+    for (e, f, d, tf, h, ..) in q.iter() {
+        if !h.is_destroyed() {
+            let p = tf.translation.truncate();
+            combat_positions.push((e, *f, p, d.kind.stats(&cfg).body_radius));
+            if !h.is_disabled(&cfg.health) {
+                light_engage_targets.push((*f, p, d.kind.is_aerial()));
+            }
+        }
+    }
+    for (_, f, d, tf, h) in other_drones_q.iter() {
+        if !h.is_destroyed() && !h.is_disabled(&cfg.health) {
+            light_engage_targets.push((*f, tf.translation.truncate(), d.kind.is_aerial()));
+        }
+    }
+    for (f, tf, h, hs, _) in hubs_q.iter() {
+        if hs.mode == HubMode::Vehicle && !h.is_destroyed() && !h.is_disabled(&cfg.health) {
+            light_engage_targets.push((*f, tf.translation.truncate(), false));
+        }
+    }
+
+    // Build unified faction-wide Hold fronts once per tick so every unit in Hold/Retreat stance
+    // respects ALL friendly battle groups' Hold lines (never cutting across a neighboring group's
+    // line into enemy fire) and transits cleanly behind holding troops.
+    let build_front = |fac: Faction| -> Option<(FactionHoldFront, u64)> {
+        let terr = territory.as_deref()?;
+        let bgs = battle_groups.as_deref()?;
+        let front = terr.front(fac);
+        if !matches!(front.stance, MovementStance::Hold | MovementStance::Retreat) {
+            return None;
+        }
+        let enemy_hub_pos = terr.front(fac.enemy()).hub_pos;
+        let hold_front =
+            bgs.build_faction_hold_front(fac, enemy_hub_pos, front.normalized_front_dir(), &cfg)?;
+        let c_hash = bgs.faction_hold_constraint_hash(fac, front.stance);
+        Some((hold_front, c_hash))
+    };
+    let blue_hold_front = build_front(Faction::Blue);
+    let red_hold_front = build_front(Faction::Red);
+    let rear_clearance = cfg.territory.heavy_offset_behind + 38.0;
 
     // Collect Supply & Tanker drones currently servicing a target unit in range so that
     // combat units halt cleanly to receive ammo or Diesel fuel.
@@ -168,9 +219,10 @@ fn move_combat_units(
         mut moved,
         mut nav_path,
         unlimited,
-        (marked_decomm, over_cap, bg_member),
+        (marked_decomm, over_cap, has_anti_air),
     ) in q.iter_mut()
     {
+        moved.moved = false;
         if unlimited {
             combat.ammo = combat.max_ammo;
             combat.ready_to_deploy = true;
@@ -330,42 +382,56 @@ fn move_combat_units(
         let Some(raw_target) = combat.move_target else {
             continue;
         };
+
+        // Light Combat drones must stop to fire (cannot fire while moving). When not retreating,
+        // halt to engage any active visible target within weapon range, then resume moving once clear.
+        if drone.kind == DroneKind::LightCombat && combat.ready_to_deploy && combat.ammo >= 1.0 {
+            let is_retreating = territory
+                .as_deref()
+                .is_some_and(|t| t.front(*faction).stance == MovementStance::Retreat);
+            if !is_retreating
+                && let Some(weapon) = drone.kind.weapon_stats(&cfg)
+                && health.combat_multiplier(&cfg.health) > 0.0
+            {
+                let can_hit_air = has_anti_air || weapon.anti_air || drone.kind.is_anti_air(&cfg);
+                let has_target_in_range =
+                    light_engage_targets.iter().any(|&(tf_fac, tpos, is_air)| {
+                        tf_fac != *faction
+                            && can_target_aerial_status(can_hit_air, is_air)
+                            && pos.distance(tpos) <= weapon.range
+                            && fog.is_visible(*faction, tpos)
+                    });
+                if has_target_in_range {
+                    nav_path.stuck_timer = 0.0;
+                    nav_path.sidestep_timer = 0.0;
+                    moved.moved = false;
+                    continue;
+                }
+            }
+        }
+
         let stats = drone.kind.stats(&cfg);
 
-        // If this unit's battle group has a Hold line and the army is in Hold or Retreat stance,
-        // everything beyond that Hold line is treated as hostile territory — units must NEVER
-        // cross past the Hold line to get to another part of the line.
-        let hold_constraint = if let (Some(terr), Some(bgs), Some(member)) =
-            (territory.as_deref(), battle_groups.as_deref(), bg_member)
-        {
-            let front = terr.front(*faction);
-            if matches!(front.stance, MovementStance::Hold | MovementStance::Retreat)
-                && let Some(group) = bgs.group(*faction, member.group_id)
-                && !group.hold_sector_line.is_empty()
-            {
-                Some((
-                    front.normalized_front_dir(),
-                    group.hold_sector_line.as_slice(),
-                    group.hold_constraint_hash(front.stance),
-                ))
-            } else {
-                None
-            }
-        } else {
-            None
+        // If this faction has any active Hold lines while in Hold or Retreat stance, everything
+        // beyond the unified faction Hold front is hostile territory — units must NEVER cross
+        // their own or any neighboring friendly group's Hold line, and should transit behind
+        // holding troops until approaching their own assigned slot.
+        let hold_constraint = match faction {
+            Faction::Blue => blue_hold_front.as_ref(),
+            Faction::Red => red_hold_front.as_ref(),
         };
 
         // If target is obstructed (e.g. a building or lake is there), settle at next best clear
-        // point — strictly on the friendly side when constrained by a Hold line.
+        // point — strictly on the friendly side when constrained by a Hold front.
         let target = if combat.trench.is_some() {
             raw_target
-        } else if let Some((fwd, hold_line, _)) = hold_constraint {
-            let prefer_friendly = raw_target - fwd * 45.0;
+        } else if let Some((hold_front, _)) = hold_constraint {
+            let prefer_friendly = raw_target - hold_front.nearest_normal(raw_target) * 45.0;
             nav.nearest_clear_point_filtered(
                 raw_target,
                 stats.body_radius,
                 Some(prefer_friendly),
-                &|p| is_beyond_hold_line(p, fwd, hold_line, &cfg),
+                &|p| hold_front.is_beyond(p),
             )
         } else {
             nav.nearest_clear_point(raw_target, stats.body_radius, Some(pos))
@@ -377,9 +443,32 @@ fn move_combat_units(
             nav_path.sidestep_timer = 0.0;
             continue;
         }
+        // If we are already holding right beside our assigned slot and another friendly combat
+        // drone sits closer on top of that spot, settle calmly instead of shoving or orbiting.
+        if dist <= stats.body_radius * 2.6 {
+            let slot_occupied = combat_positions.iter().any(|&(e2, f2, p2, r2)| {
+                e2 != entity
+                    && f2 == *faction
+                    && p2.distance(target) < stats.body_radius + r2 + 2.0
+                    && p2.distance(target) + 2.0 < dist
+                    && pos.distance(p2) <= stats.body_radius + r2 + 8.0
+            });
+            if slot_occupied {
+                nav_path.waypoints.clear();
+                nav_path.stuck_timer = 0.0;
+                nav_path.sidestep_timer = 0.0;
+                continue;
+            }
+        }
         let speed = stats.speed * health.mobility_multiplier(&cfg.health);
-        let (next, dir) = if let Some((fwd, hold_line, c_hash)) = hold_constraint {
-            steer_with_nav_filtered(
+        let (next, dir) = if let Some((hold_front, c_hash)) = hold_constraint {
+            let approach_r = match drone.kind {
+                DroneKind::LightCombat => rear_clearance + 18.0,
+                DroneKind::HeavyCombat => 65.0,
+                _ => 40.0,
+            };
+            let approach_r_sq = approach_r * approach_r;
+            steer_with_nav_weighted(
                 &nav,
                 &mut nav_path,
                 pos,
@@ -388,9 +477,18 @@ fn move_combat_units(
                 dt,
                 &cfg,
                 stats.body_radius,
-                c_hash,
-                &|p| is_beyond_hold_line(p, fwd, hold_line, &cfg),
-                &|cur, nxt| (nxt - cur).dot(fwd) <= 0.1,
+                *c_hash,
+                &|p| hold_front.is_beyond(p),
+                &|cur, nxt| (nxt - cur).dot(hold_front.nearest_normal(cur)) <= 0.1,
+                &|p| {
+                    if p.distance_squared(target) <= approach_r_sq {
+                        0
+                    } else if hold_front.is_in_frontline_transit_band(p, rear_clearance) {
+                        40
+                    } else {
+                        0
+                    }
+                },
             )
         } else {
             steer_with_nav(
@@ -409,7 +507,7 @@ fn move_combat_units(
         if dir.length_squared() > 0.001 {
             tf.rotation = Quat::from_rotation_z(dir.y.atan2(dir.x));
         }
-        moved.moved = true;
+        moved.moved = next.distance_squared(pos) > 0.0001;
     }
 }
 
@@ -482,6 +580,7 @@ type CombatShooterQuery<'w, 's> = Query<
         Has<UnlimitedSupplies>,
         Has<AntiAir>,
         Has<OverCapDisabled>,
+        Option<&'static MovementFlag>,
     ),
 >;
 
@@ -539,7 +638,7 @@ fn run_combat_firing(
             });
         }
     }
-    for (_, f, d, tf, h, _, _, _, _, _, _, _) in shooters_q.iter() {
+    for (_, f, d, tf, h, _, _, _, _, _, _, _, _) in shooters_q.iter() {
         if !h.is_destroyed() {
             targets.push(TargetSnap {
                 faction: *f,
@@ -565,6 +664,7 @@ fn run_combat_firing(
         unlimited,
         has_anti_air,
         over_cap,
+        moved_opt,
     ) in shooters_q.iter_mut()
     {
         if unlimited {
@@ -581,6 +681,7 @@ fn run_combat_firing(
             || drone_is_offline(power, fuel)
             || combat.ammo < 1.0
             || combat.fire_cooldown > 0.0
+            || (drone.kind == DroneKind::LightCombat && moved_opt.is_some_and(|m| m.moved))
         {
             continue;
         }
@@ -897,5 +998,326 @@ fn cleanup_destroyed_drones_and_check_victory(
     } else if !blue_hub_alive {
         *outcome = MatchOutcome::Victory(Faction::Red);
         next_state.set(MatchState::Victory(Faction::Red));
+    }
+}
+
+/// Consolidates clustered wreckage `ResourcePile`s within `wreckage_merge_radius` into a single
+/// pile (merging inventories) once a local cluster reaches `wreckage_merge_threshold`, saving
+/// entity/render overhead and reducing visual clutter along contested battle lines.
+fn consolidate_wreckage_piles(
+    mut commands: Commands,
+    cfg: Res<GameConfig>,
+    mut piles_q: Query<(Entity, &mut Transform, &mut BodyRadius, &mut ResourcePile)>,
+    mut workers_q: Query<&mut WorkerTask>,
+) {
+    let merge_r = cfg.health.wreckage_merge_radius.max(1.0);
+    let merge_r_sq = merge_r * merge_r;
+    let threshold = cfg.health.wreckage_merge_threshold.max(2) as u32;
+
+    let mut items: Vec<(Entity, Vec2, u32)> = Vec::new();
+    let mut total_weight = 0u32;
+    for (e, tf, _, pile) in piles_q.iter() {
+        if pile.is_wreckage && pile.amount > 0.05 {
+            let w = pile.merged_count.max(1);
+            total_weight = total_weight.saturating_add(w);
+            items.push((e, tf.translation.truncate(), w));
+        }
+    }
+    if items.len() < 2 || total_weight < threshold {
+        return;
+    }
+
+    // Deterministic anchor ordering (oldest / lowest entity index survives)
+    items.sort_by_key(|(e, _, _)| e.index());
+
+    let mut grid: std::collections::HashMap<(i32, i32), Vec<usize>> =
+        std::collections::HashMap::with_capacity(items.len());
+    for (idx, &(_, pos, _)) in items.iter().enumerate() {
+        let cx = (pos.x / merge_r).floor() as i32;
+        let cy = (pos.y / merge_r).floor() as i32;
+        grid.entry((cx, cy)).or_default().push(idx);
+    }
+
+    let mut absorbed = vec![false; items.len()];
+    let mut merges: Vec<(Entity, Vec<Entity>)> = Vec::new();
+    let mut redirect: std::collections::HashMap<Entity, Entity> = std::collections::HashMap::new();
+
+    for i in 0..items.len() {
+        if absorbed[i] {
+            continue;
+        }
+        let (anchor_e, anchor_pos, anchor_w) = items[i];
+        let cx = (anchor_pos.x / merge_r).floor() as i32;
+        let cy = (anchor_pos.y / merge_r).floor() as i32;
+
+        let mut nearby: Vec<usize> = Vec::new();
+        let mut cluster_weight = anchor_w;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let Some(bucket) = grid.get(&(cx + dx, cy + dy)) else {
+                    continue;
+                };
+                for &j in bucket {
+                    if j <= i || absorbed[j] {
+                        continue;
+                    }
+                    if items[j].1.distance_squared(anchor_pos) <= merge_r_sq {
+                        nearby.push(j);
+                        cluster_weight = cluster_weight.saturating_add(items[j].2);
+                    }
+                }
+            }
+        }
+
+        if !nearby.is_empty() && cluster_weight >= threshold {
+            nearby.sort_unstable();
+            let mut victims = Vec::with_capacity(nearby.len());
+            for j in nearby {
+                absorbed[j] = true;
+                let victim_e = items[j].0;
+                redirect.insert(victim_e, anchor_e);
+                victims.push(victim_e);
+            }
+            merges.push((anchor_e, victims));
+        }
+    }
+
+    if merges.is_empty() {
+        return;
+    }
+
+    let base_r = cfg.map.build_grid_size * 0.36;
+    for (anchor_e, victims) in merges {
+        let victim_piles: Vec<ResourcePile> = victims
+            .iter()
+            .filter_map(|&ve| piles_q.get(ve).ok().map(|(_, _, _, p)| *p))
+            .collect();
+        if let Ok((_, mut tf, mut br, mut anchor_pile)) = piles_q.get_mut(anchor_e) {
+            for vp in &victim_piles {
+                anchor_pile.merge_from(vp);
+            }
+            let scale_mult = (1.0
+                + 0.14 * (anchor_pile.merged_count.saturating_sub(1) as f32).ln_1p())
+            .min(1.45);
+            let new_r = base_r * scale_mult;
+            br.0 = new_r;
+            tf.scale = Vec3::splat(new_r);
+        }
+        for victim_e in victims {
+            commands.entity(victim_e).try_despawn();
+        }
+    }
+
+    // Seamlessly redirect any in-flight workers/harvesters targeting an absorbed pile
+    for mut task in workers_q.iter_mut() {
+        match &mut task.state {
+            WorkerBehavior::TransportPickup { source, .. }
+            | WorkerBehavior::FetchingMetalForBuild { source, .. }
+            | WorkerBehavior::FetchingCopperWireForBuild { source, .. }
+            | WorkerBehavior::FetchingBatteryForWorker { source, .. } => {
+                if let Some(&survivor) = redirect.get(source) {
+                    *source = survivor;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::battle_groups::BattleGroupsState;
+    use crate::core::DEFAULT_SIM_SEED;
+
+    #[test]
+    fn light_combat_must_stop_to_fire_and_cannot_fire_while_moving() {
+        let cfg = GameConfig::load_from_disk();
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(cfg.clone());
+        let mut fog = FogOfWar::new(&cfg);
+        fog.debug_reveal_all = true;
+        app.insert_resource(fog);
+        app.insert_resource(NavGrid::new(&cfg));
+        app.insert_resource(SimRng::from_seed(DEFAULT_SIM_SEED));
+        let mut terr = TerritoryState::new(&cfg);
+        terr.blue_front.stance = MovementStance::Retreat;
+        app.insert_resource(terr);
+        app.insert_resource(BattleGroupsState::new());
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(100),
+        ));
+        app.add_systems(Update, (move_combat_units, run_combat_firing).chain());
+        app.update(); // prime Time::delta_secs() so the next tick advances by 100ms
+
+        let light_range = cfg.weapons.light_gun.range;
+        let start_pos = Vec2::new(0.0, 0.0);
+        let enemy_pos = Vec2::new(light_range * 0.5, 0.0);
+
+        let mut light_cu = CombatUnit::new(
+            DroneKind::LightCombat,
+            cfg.drones.light_combat.storage_capacity,
+        );
+        light_cu.ammo = light_cu.max_ammo;
+        light_cu.ready_to_deploy = true;
+        light_cu.move_target = Some(Vec2::new(-500.0, 0.0));
+        let light_e = app
+            .world_mut()
+            .spawn((
+                Faction::Blue,
+                Drone {
+                    kind: DroneKind::LightCombat,
+                },
+                Transform::from_translation(start_pos.extend(1.0)),
+                Health::new(cfg.drones.light_combat.max_health),
+                Power::new(cfg.drones.light_combat.max_power),
+                light_cu,
+                MovementFlag::default(),
+                NavPath::default(),
+            ))
+            .id();
+
+        let mut heavy_cu = CombatUnit::new(
+            DroneKind::HeavyCombat,
+            cfg.drones.heavy_combat.storage_capacity,
+        );
+        heavy_cu.ammo = heavy_cu.max_ammo;
+        heavy_cu.ready_to_deploy = true;
+        heavy_cu.move_target = Some(Vec2::new(-500.0, 40.0));
+        let heavy_e = app
+            .world_mut()
+            .spawn((
+                Faction::Blue,
+                Drone {
+                    kind: DroneKind::HeavyCombat,
+                },
+                Transform::from_translation(Vec2::new(0.0, 40.0).extend(1.0)),
+                Health::new(cfg.drones.heavy_combat.max_health),
+                Fuel::new(cfg.drones.heavy_combat.max_power),
+                heavy_cu,
+                MovementFlag::default(),
+                NavPath::default(),
+            ))
+            .id();
+
+        let enemy_e = app
+            .world_mut()
+            .spawn((
+                Faction::Red,
+                Drone {
+                    kind: DroneKind::Worker,
+                },
+                Transform::from_translation(enemy_pos.extend(1.0)),
+                Health::new(cfg.drones.worker.max_health),
+            ))
+            .id();
+
+        // 1. Retreating Light Combat drone keeps moving and MUST NOT fire while moving;
+        //    Heavy Combat drone moving simultaneously CAN still fire.
+        app.update();
+        let light_pos_after_retreat = app
+            .world()
+            .entity(light_e)
+            .get::<Transform>()
+            .unwrap()
+            .translation
+            .truncate();
+        let light_ammo_after_retreat = app
+            .world()
+            .entity(light_e)
+            .get::<CombatUnit>()
+            .unwrap()
+            .ammo;
+        let light_max_ammo = app
+            .world()
+            .entity(light_e)
+            .get::<CombatUnit>()
+            .unwrap()
+            .max_ammo;
+        assert!(
+            light_pos_after_retreat.x < start_pos.x - 1.0,
+            "Retreating Light Combat drone should move toward retreat target"
+        );
+        assert!(
+            (light_ammo_after_retreat - light_max_ammo).abs() < 0.001,
+            "Moving Light Combat drone must NOT fire while moving (ammo={light_ammo_after_retreat}/{light_max_ammo})"
+        );
+        let heavy_ammo_after_retreat = app
+            .world()
+            .entity(heavy_e)
+            .get::<CombatUnit>()
+            .unwrap()
+            .ammo;
+        let heavy_max_ammo = app
+            .world()
+            .entity(heavy_e)
+            .get::<CombatUnit>()
+            .unwrap()
+            .max_ammo;
+        assert!(
+            heavy_ammo_after_retreat < heavy_max_ammo - 0.5,
+            "Heavy Combat drone should still be able to fire while moving"
+        );
+
+        // 2. Switching to Hold/Advance with move_target still far away: Light Combat stops to fire!
+        app.world_mut()
+            .resource_mut::<TerritoryState>()
+            .blue_front
+            .stance = MovementStance::Hold;
+        let pos_before_halt = app
+            .world()
+            .entity(light_e)
+            .get::<Transform>()
+            .unwrap()
+            .translation
+            .truncate();
+        app.update();
+        let pos_after_halt = app
+            .world()
+            .entity(light_e)
+            .get::<Transform>()
+            .unwrap()
+            .translation
+            .truncate();
+        let light_moved = app
+            .world()
+            .entity(light_e)
+            .get::<MovementFlag>()
+            .unwrap()
+            .moved;
+        let light_ammo_after_halt = app
+            .world()
+            .entity(light_e)
+            .get::<CombatUnit>()
+            .unwrap()
+            .ammo;
+        assert!(
+            !light_moved && pos_after_halt.distance(pos_before_halt) < 0.01,
+            "Light Combat drone must halt when engaging an enemy in weapon range"
+        );
+        assert!(
+            light_ammo_after_halt < light_max_ammo - 0.5,
+            "Halted Light Combat drone must fire at enemy in range"
+        );
+
+        // 3. Once the enemy is destroyed, Light Combat drone resumes moving toward move_target
+        app.world_mut()
+            .entity_mut(enemy_e)
+            .get_mut::<Health>()
+            .unwrap()
+            .current = 0.0;
+        app.update();
+        let pos_after_clear = app
+            .world()
+            .entity(light_e)
+            .get::<Transform>()
+            .unwrap()
+            .translation
+            .truncate();
+        assert!(
+            pos_after_clear.x < pos_after_halt.x - 1.0,
+            "Light Combat drone should resume moving once enemies in range are cleared"
+        );
     }
 }

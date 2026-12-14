@@ -1844,7 +1844,11 @@ pub(crate) fn sync_selection_panel(
     // Loose Jettisoned Resource Pile or Wreckage Scrap Pile
     if let Ok(pile) = nodes.piles_q.get(entity) {
         header.0 = if pile.is_wreckage {
-            "Scrap Pile".into()
+            if pile.merged_count > 1 {
+                format!("Scrap Pile (x{})", pile.merged_count)
+            } else {
+                "Scrap Pile".into()
+            }
         } else {
             "Resource Pile".into()
         };
