@@ -2230,3 +2230,173 @@ fn launch_station_factory_aerial_section_and_surveil_targeting_ui_work() {
         "Surveillance Drone should enter Surveilling mission state"
     );
 }
+
+#[test]
+fn pipe_placement_rejects_connecting_different_fluid_networks() {
+    use sim::map::{
+        build_grid_to_world, spawn_completed_pipe, spawn_completed_pumpjack,
+        spawn_completed_water_pump, spawn_oil_field,
+    };
+    use sim::types::{
+        ConstructionSite, OilReservoirs, PipeTile, PumpjackState, WaterBodies, WaterPumpState,
+    };
+    use sim::water::spawn_water_body;
+
+    let mut app = build_app_headless();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(50),
+    ));
+    app.update();
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let g = cfg.map.build_grid_size;
+
+    // Clear terrain around our test arena (-24..=-10, 10..=18)
+    let arena = build_grid_to_world(-17, 14, &cfg);
+    let clear_entities: Vec<Entity> = app
+        .world_mut()
+        .query_filtered::<(Entity, &Transform), Or<(
+            With<sim::types::WaterTile>,
+            With<sim::types::ForestTile>,
+            With<sim::types::OreDeposit>,
+            With<sim::types::ScrapHeap>,
+            With<sim::types::OilWell>,
+        )>>()
+        .iter(app.world())
+        .filter(|(_, tf)| tf.translation.truncate().distance(arena) < 12.0 * g)
+        .map(|(e, _)| e)
+        .collect();
+    for e in clear_entities {
+        app.world_mut().entity_mut(e).despawn();
+    }
+
+    // Spawn two REAL Blue pipe networks with DIFFERENT fluids:
+    // - Water network: WaterTile(-22,14) + WaterPump(-21,14) -> Pipe(-20,14) -> Pipe(-19,14)
+    // - CrudeOil network: OilWell/Pumpjack(-15,14) -> Pipe(-16,14) -> Pipe(-17,14)
+    // Leaving (-18, 14) as a 1-tile gap between them, and (-19, 15)..(-17, 15) as a 3-tile detour above.
+    let mut wb = app.world().resource::<WaterBodies>().clone();
+    let mut oil_res = app.world().resource::<OilReservoirs>().clone();
+    {
+        let mut commands = app.world_mut().commands();
+        let body_id = spawn_water_body(&mut commands, &cfg, &mut wb, &[(-22, 14)], 10_000.0);
+        spawn_completed_water_pump(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            WaterPumpState::new((-21, 14), (-22, 14), body_id),
+        );
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (-20, 14));
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (-19, 14));
+
+        let res_id = spawn_oil_field(&mut commands, &cfg, &mut oil_res, &[(-15, 14)], 2_000.0);
+        spawn_completed_pumpjack(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            PumpjackState::new((-15, 14), res_id),
+        );
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (-16, 14));
+        spawn_completed_pipe(&mut commands, &cfg, Faction::Blue, (-17, 14));
+    }
+    *app.world_mut().resource_mut::<WaterBodies>() = wb;
+    *app.world_mut().resource_mut::<OilReservoirs>() = oil_res;
+    app.world_mut().flush();
+    for _ in 0..5 {
+        app.update();
+    }
+
+    let click_cell = |app: &mut App, cell: (i32, i32)| {
+        let wp = build_grid_to_world(cell.0, cell.1, &cfg);
+        {
+            let mut ctrl = app.world_mut().resource_mut::<PlayerControl>();
+            ctrl.pointer_over_ui = false;
+            ctrl.cursor_world = Some(wp);
+        }
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear_just_pressed(MouseButton::Left);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        app.update();
+    };
+
+    // 1. Clicking the 1-tile bridge cell (-18, 14) between Water and CrudeOil MUST be rejected
+    app.world_mut().resource_mut::<PlayerControl>().placing = Some(BuildingKind::Pipe);
+    click_cell(&mut app, (-18, 14));
+    assert!(
+        app.world()
+            .resource::<PlayerControl>()
+            .pipe_points
+            .is_empty(),
+        "Bridge pipe cell between Water and CrudeOil networks must be rejected on first click"
+    );
+
+    // 2. Starting on Water at (-19, 15) and trying to run across to CrudeOil at (-17, 15) MUST be rejected
+    click_cell(&mut app, (-19, 15));
+    assert_eq!(
+        app.world().resource::<PlayerControl>().pipe_points,
+        vec![(-19, 15)],
+        "Extending Water network into empty cell (-19, 15) should succeed"
+    );
+    click_cell(&mut app, (-17, 15));
+    assert_eq!(
+        app.world().resource::<PlayerControl>().pipe_points,
+        vec![(-19, 15)],
+        "Pipe segment connecting Water run to CrudeOil network must be rejected"
+    );
+
+    // 3. Extending Water run safely north to (-19, 16) and finalizing succeeds
+    click_cell(&mut app, (-19, 16));
+    assert_eq!(
+        app.world().resource::<PlayerControl>().pipe_points,
+        vec![(-19, 15), (-19, 16)]
+    );
+    click_cell(&mut app, (-19, 16)); // finalize
+    let queued_pipes: Vec<(i32, i32)> = app
+        .world_mut()
+        .query::<(&ConstructionSite, &PipeTile)>()
+        .iter(app.world())
+        .map(|(_, pt)| pt.cell)
+        .collect();
+    assert!(
+        queued_pipes.contains(&(-19, 15)) && queued_pipes.contains(&(-19, 16)),
+        "Safe Water pipe extension should queue normally, got {queued_pipes:?}"
+    );
+    assert!(
+        !queued_pipes.contains(&(-18, 14)) && !queued_pipes.contains(&(-17, 15)),
+        "Conflicting bridge cells must never be queued, got {queued_pipes:?}"
+    );
+
+    // 4. Attempting to place a FuelingStation (Diesel) directly adjacent to the Water pipe MUST be rejected
+    app.world_mut().resource_mut::<PlayerControl>().placing = Some(BuildingKind::FuelingStation);
+    {
+        let mut ctrl = app.world_mut().resource_mut::<PlayerControl>();
+        ctrl.pointer_over_ui = false;
+        ctrl.cursor_world = Some(Vec2::new(-20.0 * g, 13.0 * g));
+    }
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Left);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear_just_pressed(MouseButton::Left);
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .release(MouseButton::Left);
+    app.update();
+    let fs_sites = app
+        .world_mut()
+        .query::<&ConstructionSite>()
+        .iter(app.world())
+        .filter(|s| s.kind == BuildingKind::FuelingStation)
+        .count();
+    assert_eq!(
+        fs_sites, 0,
+        "FuelingStation (Diesel) must be rejected when placed adjacent to a Water pipe network"
+    );
+}

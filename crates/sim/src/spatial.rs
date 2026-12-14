@@ -13,6 +13,7 @@ pub struct SpatialDrone {
     pub radius: f32,
     pub is_hub_building: bool,
     pub is_trenched: bool,
+    pub is_aerial: bool,
 }
 
 /// Compact spatial record for a live building.
@@ -160,13 +161,13 @@ type SpatialDroneQuery<'w, 's> = Query<
     (
         Entity,
         &'static Faction,
+        &'static Drone,
         &'static Transform,
         &'static BodyRadius,
         &'static Health,
         Option<&'static HubState>,
         Option<&'static CombatUnit>,
     ),
-    With<Drone>,
 >;
 
 type SpatialBuildingQuery<'w, 's> = Query<
@@ -190,7 +191,7 @@ fn rebuild_spatial_index(
     bldgs_q: SpatialBuildingQuery,
 ) {
     index.clear();
-    for (entity, faction, tf, br, health, hub, combat) in drones_q.iter() {
+    for (entity, faction, drone, tf, br, health, hub, combat) in drones_q.iter() {
         if health.is_destroyed() {
             continue;
         }
@@ -201,6 +202,7 @@ fn rebuild_spatial_index(
             radius: br.0,
             is_hub_building: hub.is_some_and(|h| h.mode == HubMode::Building),
             is_trenched: combat.is_some_and(|c| c.trench.is_some()),
+            is_aerial: drone.kind.is_aerial(),
         });
     }
     for (entity, faction, bldg, tf, br, half_opt, health) in bldgs_q.iter() {

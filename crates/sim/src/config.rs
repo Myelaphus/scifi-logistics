@@ -293,6 +293,9 @@ pub struct BuildingStats {
     pub direct_cover_reduction: f32,
     #[serde(default)]
     pub indirect_cover_reduction: f32,
+    /// True if this structure/turret can target and hit aerial drones.
+    #[serde(default)]
+    pub anti_air: bool,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -379,6 +382,9 @@ pub struct DroneStats {
     pub carry_speed_mult: f32,
     #[serde(default)]
     pub surveil_orbit_radius: f32,
+    /// True if this drone has the anti-air capability flag (can target and hit aerial drones).
+    #[serde(default)]
+    pub anti_air: bool,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -409,6 +415,9 @@ pub struct WeaponStats {
     pub projectile_size: f32,
     pub explosion_radius: f32,
     pub combat_wear_per_shot: f32,
+    /// True if projectiles/targeting from this weapon can engage aerial drones.
+    #[serde(default)]
+    pub anti_air: bool,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -818,6 +827,9 @@ mod tests {
         assert_eq!(cfg.drones.surveillance.battery_pack_cost, 1.0);
         assert!(cfg.drones.surveillance.speed > cfg.drones.light_combat.speed);
         assert!(cfg.drones.surveillance.surveil_orbit_radius > 0.0);
+        assert!(!DroneKind::LightCombat.is_anti_air(&cfg));
+        assert!(!DroneKind::HeavyCombat.is_anti_air(&cfg));
+        assert!(!DroneKind::Artillery.is_anti_air(&cfg));
         // Spawner AI presets must scale monotonically from Easy -> Medium -> Hard
         let sp = &cfg.enemy_ai.spawner;
         assert!(sp.easy.light_interval_secs > sp.medium.light_interval_secs);

@@ -435,3 +435,154 @@ fn surveillance_drone_ignores_obstacles_orbits_target_reveals_fog_and_returns() 
         remaining_power
     );
 }
+
+#[test]
+fn aerial_drones_are_only_targetable_by_anti_air_units() {
+    use sim::combat::can_target_aerial_status;
+    use sim::map::MatchEntity;
+
+    assert!(!can_target_aerial_status(false, true));
+    assert!(can_target_aerial_status(true, true));
+    assert!(can_target_aerial_status(false, false));
+
+    let mut app = common::build_sim_app();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(50),
+    ));
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+    }
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let arena = Vec2::new(0.0, 200.0);
+    common::clear_procedural_terrain_near(&mut app, arena, 400.0);
+
+    // Put both Hubs in Vehicle mode so territory frontline reassignment leaves our test units in place
+    {
+        let world = app.world_mut();
+        let mut hq = world.query::<&mut HubState>();
+        for mut hs in hq.iter_mut(world) {
+            hs.mode = HubMode::Vehicle;
+        }
+    }
+
+    let (surv, red_light, red_heavy, red_arty) = {
+        let mut commands = app.world_mut().commands();
+        let surv = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Surveillance,
+            arena,
+        );
+        let rl = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Red,
+            DroneKind::LightCombat,
+            arena + Vec2::new(90.0, 0.0),
+        );
+        let rh = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Red,
+            DroneKind::HeavyCombat,
+            arena + Vec2::new(0.0, 90.0),
+        );
+        let ra = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Red,
+            DroneKind::Artillery,
+            arena + Vec2::new(-180.0, 0.0),
+        );
+        commands.entity(rl).insert(UnlimitedSupplies);
+        commands.entity(rh).insert(UnlimitedSupplies);
+        commands.entity(ra).insert(UnlimitedSupplies);
+        (surv, rl, rh, ra)
+    };
+    app.world_mut().flush();
+
+    // Point Red Artillery's target sector straight onto the Blue Surveillance drone
+    if let Some(mut cu) = app.world_mut().get_mut::<CombatUnit>(red_arty) {
+        cu.artillery_sector_target = Some(arena);
+    }
+
+    // 1. Run 40 ticks (2s): LightCombat, HeavyCombat, and Artillery must NOT fire at the aerial drone
+    let mut fired_without_aa = false;
+    for _ in 0..40 {
+        app.update();
+        let proj_count = app
+            .world_mut()
+            .query::<&Projectile>()
+            .iter(app.world())
+            .count();
+        if proj_count > 0 {
+            fired_without_aa = true;
+        }
+    }
+    assert!(
+        !fired_without_aa,
+        "Non-AA LightCombat, HeavyCombat, and Artillery must NOT fire at an aerial drone"
+    );
+    let surv_hp = app.world().entity(surv).get::<Health>().unwrap().clone();
+    assert!(
+        (surv_hp.current - surv_hp.max).abs() < 0.001,
+        "Aerial drone must remain undamaged by non-AA units ({:.1}/{:.1})",
+        surv_hp.current,
+        surv_hp.max
+    );
+
+    // 2. Even a stray non-AA projectile passing straight across the aerial drone's 2D position must not hit it
+    {
+        let mut commands = app.world_mut().commands();
+        commands.spawn((
+            MatchEntity,
+            Projectile {
+                faction: Faction::Red,
+                velocity: Vec2::new(-300.0, 0.0),
+                damage: 50.0,
+                explosion_radius: 0.0,
+                target_pos: arena,
+                remaining_life: 0.5,
+                can_hit_structures: true,
+                can_hit_air: false,
+                is_indirect: false,
+                size: 8.0,
+            },
+            Transform::from_xyz(arena.x + 20.0, arena.y, 8.0),
+        ));
+    }
+    app.world_mut().flush();
+    for _ in 0..15 {
+        app.update();
+    }
+    let surv_hp_after_stray = app.world().entity(surv).get::<Health>().unwrap().clone();
+    assert!(
+        (surv_hp_after_stray.current - surv_hp_after_stray.max).abs() < 0.001,
+        "Non-AA direct-fire projectile must NOT hit an aerial drone ({:.1}/{:.1})",
+        surv_hp_after_stray.current,
+        surv_hp_after_stray.max
+    );
+
+    // 3. Grant the `AntiAir` flag to Red LightCombat (leaving HeavyCombat without AntiAir):
+    //    now the AntiAir-flagged drone MUST acquire, fire at, and damage the aerial drone!
+    let _ = red_heavy;
+    app.world_mut().entity_mut(red_light).insert(AntiAir);
+    for _ in 0..60 {
+        app.update();
+    }
+    let surv_alive_or_damaged = app
+        .world()
+        .get_entity(surv)
+        .ok()
+        .and_then(|e| e.get::<Health>())
+        .map(|h| h.current < h.max - 0.1)
+        .unwrap_or(true); // despawned = destroyed by AA fire
+    assert!(
+        surv_alive_or_damaged,
+        "Unit with AntiAir flag should target and damage aerial drones"
+    );
+}

@@ -44,6 +44,7 @@ fn spatial_index_queries_nearby_drones_and_buildings() {
         radius: 12.0,
         is_hub_building: false,
         is_trenched: false,
+        is_aerial: false,
     });
     index.insert_drone(SpatialDrone {
         entity: e_far,
@@ -52,6 +53,7 @@ fn spatial_index_queries_nearby_drones_and_buildings() {
         radius: 12.0,
         is_hub_building: false,
         is_trenched: false,
+        is_aerial: false,
     });
     index.insert_building(SpatialBuilding {
         entity: b_near,

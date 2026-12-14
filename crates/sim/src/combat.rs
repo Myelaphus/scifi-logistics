@@ -293,6 +293,13 @@ fn move_combat_units(
     }
 }
 
+/// Shared targeting gate for drones and turrets: aerial drones may only be targeted
+/// by attackers with the `AntiAir` flag (`anti_air = true`).
+#[inline]
+pub fn can_target_aerial_status(attacker_anti_air: bool, target_is_aerial: bool) -> bool {
+    !target_is_aerial || attacker_anti_air
+}
+
 #[derive(Clone)]
 struct TargetSnap {
     faction: Faction,
@@ -300,6 +307,7 @@ struct TargetSnap {
     is_structure: bool,
     is_disabled: bool,
     is_trench: bool,
+    is_aerial: bool,
 }
 
 type CombatBldgTargetQuery<'w, 's> = Query<
@@ -352,6 +360,7 @@ type CombatShooterQuery<'w, 's> = Query<
         &'static mut CombatUnit,
         Option<&'static CarriedBy>,
         Has<UnlimitedSupplies>,
+        Has<AntiAir>,
     ),
 >;
 
@@ -380,6 +389,7 @@ fn run_combat_firing(
                 is_structure: true,
                 is_disabled: false,
                 is_trench: b.kind == BuildingKind::Trench,
+                is_aerial: false,
             });
         }
     }
@@ -392,10 +402,11 @@ fn run_combat_firing(
                 is_structure: hs.mode == HubMode::Building,
                 is_disabled: h.is_disabled(&cfg.health),
                 is_trench: false,
+                is_aerial: false,
             });
         }
     }
-    for (_, f, _d, tf, h) in other_drones_q.iter() {
+    for (_, f, d, tf, h) in other_drones_q.iter() {
         if !h.is_destroyed() {
             targets.push(TargetSnap {
                 faction: *f,
@@ -403,10 +414,11 @@ fn run_combat_firing(
                 is_structure: false,
                 is_disabled: h.is_disabled(&cfg.health),
                 is_trench: false,
+                is_aerial: d.kind.is_aerial(),
             });
         }
     }
-    for (_, f, _d, tf, h, _, _, _, _, _) in shooters_q.iter() {
+    for (_, f, d, tf, h, _, _, _, _, _, _) in shooters_q.iter() {
         if !h.is_destroyed() {
             targets.push(TargetSnap {
                 faction: *f,
@@ -414,6 +426,7 @@ fn run_combat_firing(
                 is_structure: false,
                 is_disabled: h.is_disabled(&cfg.health),
                 is_trench: false,
+                is_aerial: d.kind.is_aerial(),
             });
         }
     }
@@ -429,6 +442,7 @@ fn run_combat_firing(
         mut combat,
         carried,
         unlimited,
+        has_anti_air,
     ) in shooters_q.iter_mut()
     {
         if unlimited {
@@ -459,6 +473,7 @@ fn run_combat_firing(
         let my_pos = tf.translation.truncate();
         let my_faction = *faction;
         let can_hit_structures = drone.kind != DroneKind::LightCombat;
+        let can_hit_air = has_anti_air || weapon.anti_air || drone.kind.is_anti_air(&cfg);
 
         let chosen_aim: Option<Vec2> = if drone.kind == DroneKind::Artillery {
             // Artillery fires at its designated sector when enemies are detected there OR continuous_fire is toggled (L122)
@@ -467,6 +482,7 @@ fn run_combat_firing(
                 let enemy_detected = targets.iter().any(|t| {
                     t.faction != my_faction
                         && !t.is_trench
+                        && can_target_aerial_status(can_hit_air, t.is_aerial)
                         && t.pos.distance(sector_pos) <= sector_radius
                         && fog.is_visible(my_faction, t.pos)
                 });
@@ -493,6 +509,7 @@ fn run_combat_firing(
                     t.faction != my_faction
                         && !t.is_trench
                         && (can_hit_structures || !t.is_structure)
+                        && can_target_aerial_status(can_hit_air, t.is_aerial)
                         && my_pos.distance(t.pos) <= weapon.range
                         && fog.is_visible(my_faction, t.pos)
                 })
@@ -556,6 +573,7 @@ fn run_combat_firing(
                 target_pos: aim_pos,
                 remaining_life: life,
                 can_hit_structures,
+                can_hit_air,
                 is_indirect: weapon.explosion_radius > 0.0,
                 size: weapon.projectile_size,
             },
@@ -604,6 +622,9 @@ fn update_projectiles_and_explosions(
             if proj.remaining_life <= 0.0 || ppos.distance(proj.target_pos) <= 12.0 {
                 let rad = proj.explosion_radius;
                 spatial.for_each_drone_near(ppos, rad + max_drone_r + 8.0, |d| {
+                    if d.is_aerial && !proj.can_hit_air {
+                        return;
+                    }
                     let dist = d.pos.distance(ppos);
                     if dist <= rad + d.radius
                         && let Ok(mut dh) = drones_q.get_mut(d.entity)
@@ -651,6 +672,9 @@ fn update_projectiles_and_explosions(
                 return;
             }
             if d.is_hub_building && !proj.can_hit_structures {
+                return;
+            }
+            if d.is_aerial && !proj.can_hit_air {
                 return;
             }
             if d.pos.distance(ppos) <= d.radius + proj.size

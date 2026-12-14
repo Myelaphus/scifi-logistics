@@ -200,6 +200,11 @@ impl DroneKind {
         }
     }
 
+    /// True if this drone kind has the anti-air flag (either on its drone stats or its weapon).
+    pub fn is_anti_air(self, cfg: &GameConfig) -> bool {
+        self.stats(cfg).anti_air || self.weapon_stats(cfg).is_some_and(|w| w.anti_air)
+    }
+
     pub fn stats(self, cfg: &GameConfig) -> &DroneStats {
         match self {
             DroneKind::Hub => &cfg.drones.hub,
@@ -513,6 +518,10 @@ impl MovementFlag {
     }
 }
 
+/// Marker flag indicating a drone or turret is equipped to target and hit aerial drones.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct AntiAir;
+
 #[derive(Component, Clone, Debug)]
 pub struct Projectile {
     pub faction: Faction,
@@ -522,6 +531,7 @@ pub struct Projectile {
     pub target_pos: Vec2,
     pub remaining_life: f32,
     pub can_hit_structures: bool,
+    pub can_hit_air: bool,
     pub is_indirect: bool,
     pub size: f32,
 }

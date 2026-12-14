@@ -1443,3 +1443,56 @@ fn chemical_plant_recipe_switch_requires_long_retooling_period() {
         "ChemicalPlant should produce WoodPulp once long retooling completes (got {pulp:.1})"
     );
 }
+
+#[test]
+fn pipe_fluid_preview_blocks_connecting_different_fluid_networks() {
+    use sim::fluids::{NetFluid, PipeFluidPreview};
+    use std::collections::{HashMap, HashSet};
+
+    // Water network: (0,0)-(1,0) + queued extension (2,0)
+    // CrudeOil network: (4,0)-(5,0)
+    let existing: HashSet<(i32, i32)> = [(0, 0), (1, 0), (2, 0), (4, 0), (5, 0)]
+        .into_iter()
+        .collect();
+    let mut pipe_net = PipeNetworkState::default();
+    pipe_net.cell_fluids.insert((0, 0), FluidKind::Water);
+    pipe_net.cell_fluids.insert((1, 0), FluidKind::Water);
+    pipe_net.cell_fluids.insert((4, 0), FluidKind::CrudeOil);
+    pipe_net.cell_fluids.insert((5, 0), FluidKind::CrudeOil);
+
+    let preview = PipeFluidPreview::build(&existing, &pipe_net, HashMap::new());
+
+    // Queued extension (2,0) inherits Water from its connected component
+    assert_eq!(
+        preview.pipe_comp_fluid.get(&(2, 0)),
+        Some(&NetFluid::Typed(FluidKind::Water))
+    );
+    // Single bridge cell (3,0) touches Water on the left and CrudeOil on the right -> Conflict!
+    assert_eq!(preview.cell_fluid((3, 0)), NetFluid::Conflict);
+    assert!(preview.cell_conflicts_with((3, 0), None));
+
+    // Extending Water network north to (2,1) is valid
+    assert_eq!(
+        preview.cell_fluid((2, 1)),
+        NetFluid::Typed(FluidKind::Water)
+    );
+    assert!(!preview.cell_conflicts_with((2, 1), Some(FluidKind::Water)));
+
+    // Multi-cell path starting on Water (2,1) -> (3,1) -> (4,1) touches CrudeOil at (4,1) -> Conflict!
+    assert_eq!(
+        preview.path_fluid(&[(2, 1), (3, 1), (4, 1)]),
+        NetFluid::Conflict
+    );
+    assert!(preview.cell_conflicts_with((4, 1), Some(FluidKind::Water)));
+
+    // Same-fluid connection (extending Water to another Water pipe at (0,3)) is allowed
+    assert!(!preview.cell_conflicts_with((0, 1), Some(FluidKind::Water)));
+
+    // Fixed single-fluid building (FuelingStation = Diesel) adjacent to Water network -> blocked
+    assert!(preview.building_conflicts_with_pipes(&[(1, 1), (2, 1)], FluidKind::Diesel));
+    assert!(!preview.building_conflicts_with_pipes(&[(1, 1), (2, 1)], FluidKind::Water));
+
+    // Empty StorageTank bridging Water (2,0) and CrudeOil (4,0) via cells (3,0)-(3,1) -> blocked
+    assert!(preview.storage_tank_bridges_conflicting_pipes(&[(3, 0), (3, 1)]));
+    assert!(!preview.storage_tank_bridges_conflicting_pipes(&[(1, 1), (2, 1)]));
+}

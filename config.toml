@@ -841,6 +841,7 @@ projectile_size = 3.0
 explosion_radius = 0.0
 # Self-inflicted combat wear (HP lost per shot fired)
 combat_wear_per_shot = 0.45
+anti_air = false
 
 [weapons.heavy_gun]
 damage = 28.0
@@ -851,6 +852,7 @@ projectile_speed = 460.0
 projectile_size = 4.0
 explosion_radius = 0.0
 combat_wear_per_shot = 0.75
+anti_air = false
 
 [weapons.light_cannon]
 damage = 52.0
@@ -861,6 +863,7 @@ projectile_speed = 420.0
 projectile_size = 5.5
 explosion_radius = 0.0
 combat_wear_per_shot = 1.6
+anti_air = false
 
 [weapons.heavy_cannon]
 damage = 78.0
@@ -871,6 +874,7 @@ projectile_speed = 320.0
 projectile_size = 7.0
 explosion_radius = 58.0
 combat_wear_per_shot = 2.4
+anti_air = false
 
 # ==============================================================================
 # Enemy (Red) AI Parameters

@@ -45,6 +45,207 @@ pub enum NetFluid {
     Conflict,
 }
 
+/// Fixed single-fluid type for a building that can only ever connect to one fluid type.
+/// Dual-fluid buildings (`PowerPlant`, `OilRefinery`, `ChemicalPlant`) and empty unfiltered
+/// `StorageTank`s return `None`.
+pub fn fixed_building_fluid(
+    kind: BuildingKind,
+    fluid_storage: Option<&FluidStorage>,
+) -> Option<FluidKind> {
+    match kind {
+        BuildingKind::WaterPump => Some(FluidKind::Water),
+        BuildingKind::Pumpjack => Some(FluidKind::CrudeOil),
+        BuildingKind::FuelingStation => Some(FluidKind::Diesel),
+        BuildingKind::StorageTank => fluid_storage.and_then(|fs| {
+            if fs.amount > FLUID_EMPTY_EPS {
+                fs.fluid
+            } else {
+                fs.filter
+            }
+        }),
+        BuildingKind::Warehouse
+        | BuildingKind::SupplyCache
+        | BuildingKind::Smelter
+        | BuildingKind::RecyclingPlant
+        | BuildingKind::Factory
+        | BuildingKind::PowerPlant
+        | BuildingKind::Pipe
+        | BuildingKind::PowerPole
+        | BuildingKind::RepairStation
+        | BuildingKind::AmmoDepot
+        | BuildingKind::ParkingStation
+        | BuildingKind::Trench
+        | BuildingKind::TransportLine
+        | BuildingKind::OilRefinery
+        | BuildingKind::ChemicalPlant
+        | BuildingKind::LaunchStation => None,
+    }
+}
+
+#[inline]
+fn merge_net_fluid(cur: NetFluid, incoming: NetFluid) -> NetFluid {
+    match (cur, incoming) {
+        (NetFluid::Empty, other) | (other, NetFluid::Empty) => other,
+        (NetFluid::Typed(a), NetFluid::Typed(b)) if a == b => NetFluid::Typed(a),
+        _ => NetFluid::Conflict,
+    }
+}
+
+/// Precomputed per-cell fluid state for a single faction's existing pipe networks (completed pipes
+/// and queued pipe sites) and fixed single-fluid buildings. Used by placement validation and ghost
+/// previews to prevent connecting pipe networks that carry different fluid types.
+#[derive(Clone, Debug, Default)]
+pub struct PipeFluidPreview {
+    /// Resolved fluid of the 4-connected pipe component containing each existing pipe cell.
+    pub pipe_comp_fluid: HashMap<(i32, i32), NetFluid>,
+    /// Fixed single-fluid type on each footprint cell of friendly single-fluid structures
+    /// (`WaterPump`, `Pumpjack`, `FuelingStation`, and non-empty/filtered `StorageTank`).
+    pub endpoint_fluids: HashMap<(i32, i32), FluidKind>,
+}
+
+impl PipeFluidPreview {
+    /// Builds the preview lookup from a faction's existing pipe cells (completed + queued sites),
+    /// live `PipeNetworkState`, and single-fluid building footprint cells.
+    pub fn build(
+        existing_pipes: &HashSet<(i32, i32)>,
+        pipe_net: &PipeNetworkState,
+        endpoint_fluids: HashMap<(i32, i32), FluidKind>,
+    ) -> Self {
+        const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+        let mut pipe_comp_fluid: HashMap<(i32, i32), NetFluid> =
+            HashMap::with_capacity(existing_pipes.len());
+
+        for &start in existing_pipes {
+            if pipe_comp_fluid.contains_key(&start) {
+                continue;
+            }
+            let mut comp: Vec<(i32, i32)> = Vec::new();
+            let mut q = VecDeque::new();
+            q.push_back(start);
+            // Reserve with Empty as visited marker while collecting component
+            pipe_comp_fluid.insert(start, NetFluid::Empty);
+            let mut fluid = NetFluid::Empty;
+
+            while let Some(c) = q.pop_front() {
+                comp.push(c);
+                if pipe_net.conflicted_cells.contains(&c) {
+                    fluid = NetFluid::Conflict;
+                } else if let Some(&f) = pipe_net.cell_fluids.get(&c) {
+                    fluid = merge_net_fluid(fluid, NetFluid::Typed(f));
+                }
+                for (dx, dy) in DIRS {
+                    let nb = (c.0 + dx, c.1 + dy);
+                    if let Some(&ef) = endpoint_fluids.get(&nb) {
+                        fluid = merge_net_fluid(fluid, NetFluid::Typed(ef));
+                    }
+                    if existing_pipes.contains(&nb) && !pipe_comp_fluid.contains_key(&nb) {
+                        pipe_comp_fluid.insert(nb, NetFluid::Empty);
+                        q.push_back(nb);
+                    }
+                }
+            }
+            for c in comp {
+                pipe_comp_fluid.insert(c, fluid);
+            }
+        }
+
+        Self {
+            pipe_comp_fluid,
+            endpoint_fluids,
+        }
+    }
+
+    /// Fluid type (or `Conflict`) that a pipe placed at `cell` would inherit from existing
+    /// adjacent pipe networks and single-fluid buildings.
+    pub fn cell_fluid(&self, cell: (i32, i32)) -> NetFluid {
+        const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+        let mut fluid = self
+            .pipe_comp_fluid
+            .get(&cell)
+            .copied()
+            .unwrap_or(NetFluid::Empty);
+        for (dx, dy) in DIRS {
+            let nb = (cell.0 + dx, cell.1 + dy);
+            if let Some(&pf) = self.pipe_comp_fluid.get(&nb) {
+                fluid = merge_net_fluid(fluid, pf);
+            }
+            if let Some(&ef) = self.endpoint_fluids.get(&nb) {
+                fluid = merge_net_fluid(fluid, NetFluid::Typed(ef));
+            }
+        }
+        fluid
+    }
+
+    /// Combined fluid state across a contiguous candidate pipe run `cells`.
+    /// Returns `NetFluid::Conflict` if the run would connect two different fluid types.
+    pub fn path_fluid(&self, cells: &[(i32, i32)]) -> NetFluid {
+        let mut fluid = NetFluid::Empty;
+        for &c in cells {
+            fluid = merge_net_fluid(fluid, self.cell_fluid(c));
+            if fluid == NetFluid::Conflict {
+                return NetFluid::Conflict;
+            }
+        }
+        fluid
+    }
+
+    /// True if placing a pipe at `cell` would immediately mix two incompatible fluids,
+    /// either on its own or relative to an already-locked pipe fluid `locked_fluid`.
+    pub fn cell_conflicts_with(&self, cell: (i32, i32), locked_fluid: Option<FluidKind>) -> bool {
+        let mut fluid = self.cell_fluid(cell);
+        if let Some(lf) = locked_fluid {
+            fluid = merge_net_fluid(fluid, NetFluid::Typed(lf));
+        }
+        fluid == NetFluid::Conflict
+    }
+
+    /// True if placing a fixed single-fluid building (`WaterPump`, `Pumpjack`, `FuelingStation`)
+    /// covering `cells` would connect to an existing pipe network carrying a different fluid.
+    pub fn building_conflicts_with_pipes(
+        &self,
+        cells: &[(i32, i32)],
+        building_fluid: FluidKind,
+    ) -> bool {
+        const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+        for &(cx, cy) in cells {
+            for (dx, dy) in DIRS {
+                let nb = (cx + dx, cy + dy);
+                if cells.contains(&nb) {
+                    continue;
+                }
+                if let Some(&pf) = self.pipe_comp_fluid.get(&nb)
+                    && merge_net_fluid(pf, NetFluid::Typed(building_fluid)) == NetFluid::Conflict
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// True if placing an unfiltered `StorageTank` covering `cells` would bridge two
+    /// existing pipe networks carrying different fluid types.
+    pub fn storage_tank_bridges_conflicting_pipes(&self, cells: &[(i32, i32)]) -> bool {
+        const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+        let mut seen = NetFluid::Empty;
+        for &(cx, cy) in cells {
+            for (dx, dy) in DIRS {
+                let nb = (cx + dx, cy + dy);
+                if cells.contains(&nb) {
+                    continue;
+                }
+                if let Some(&pf) = self.pipe_comp_fluid.get(&nb) {
+                    seen = merge_net_fluid(seen, pf);
+                    if seen == NetFluid::Conflict {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Resolved 4-connected pipe network topology for a single simulation tick.
 pub struct PipeTopology {
     pub pipe_cells: HashMap<(Faction, (i32, i32)), usize>,

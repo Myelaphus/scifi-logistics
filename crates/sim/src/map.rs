@@ -1050,6 +1050,10 @@ pub fn spawn_drone_with_initial_power(
         entity_cmd.insert(WorkerTask::default());
     }
 
+    if kind.is_anti_air(cfg) {
+        entity_cmd.insert(AntiAir);
+    }
+
     entity_cmd.id()
 }
 
@@ -1436,6 +1440,10 @@ pub fn spawn_completed_building_with_rotation(
             .with_rotation(Quat::from_rotation_z(rotation))
             .with_scale(scale),
     ));
+
+    if kind.is_anti_air(cfg) {
+        cmd.insert(AntiAir);
+    }
 
     match kind {
         BuildingKind::Smelter => {

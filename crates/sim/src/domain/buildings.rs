@@ -159,6 +159,11 @@ impl BuildingKind {
         )
     }
 
+    /// True if this building/turret kind has the anti-air flag (can target and hit aerial drones).
+    pub fn is_anti_air(self, cfg: &GameConfig) -> bool {
+        self.stats(cfg).anti_air
+    }
+
     /// Maximum number of Worker/Harvester sorting slots inside a `RecyclingPlant` footprint.
     pub const RECYCLING_MAX_SLOTS: usize = 4;
 

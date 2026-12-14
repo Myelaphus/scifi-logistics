@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use sim::config::GameConfig;
 use sim::flight::resolve_aerial_return_pos;
-use sim::fluids::resolve_pumpjack_placement;
+use sim::fluids::{NetFluid, PipeFluidPreview, fixed_building_fluid, resolve_pumpjack_placement};
 use sim::fog::FogOfWar;
 use sim::map::{
     build_grid_to_world, build_transport_line_cells, compute_best_transport_line_segment,
@@ -128,6 +128,56 @@ struct RenderWorldNodes<'w, 's> {
     >,
     bldg_extras_q: RenderBuildingExtrasQuery<'w, 's>,
     pipe_net: Res<'w, PipeNetworkState>,
+}
+
+fn build_render_pipe_preview(
+    bldgs_q: &RenderBuildingQuery,
+    sites_q: &RenderSiteQuery,
+    nodes: &RenderWorldNodes,
+    cfg: &GameConfig,
+) -> PipeFluidPreview {
+    let mut existing_blue_pipes: HashSet<(i32, i32)> = HashSet::new();
+    let mut endpoint_fluids: HashMap<(i32, i32), FluidKind> = HashMap::new();
+    for (be, f, b, tf, ..) in bldgs_q.iter() {
+        if *f != Faction::Blue {
+            continue;
+        }
+        let extras = nodes.bldg_extras_q.get(be).ok();
+        if b.kind == BuildingKind::Pipe {
+            let c = extras
+                .and_then(|e| e.2)
+                .map(|p| p.cell)
+                .unwrap_or_else(|| world_to_build_grid(tf.translation.truncate(), cfg));
+            existing_blue_pipes.insert(c);
+        } else if let Some(fl) = fixed_building_fluid(b.kind, extras.and_then(|e| e.6.1)) {
+            let bh = extras
+                .and_then(|e| e.0)
+                .map(|h| h.0)
+                .unwrap_or_else(|| b.kind.half_extents(cfg));
+            for c in footprint_grid_cells(tf.translation.truncate(), bh, cfg) {
+                endpoint_fluids.insert(c, fl);
+            }
+        }
+    }
+    for (_, f, tf, _, s, half_opt, _, pipe_opt, _) in sites_q.iter() {
+        if *f != Faction::Blue || s.cancelled {
+            continue;
+        }
+        if s.kind == BuildingKind::Pipe {
+            let c = pipe_opt
+                .map(|p| p.cell)
+                .unwrap_or_else(|| world_to_build_grid(tf.translation.truncate(), cfg));
+            existing_blue_pipes.insert(c);
+        } else if let Some(fl) = fixed_building_fluid(s.kind, None) {
+            let sh = half_opt
+                .map(|h| h.0)
+                .unwrap_or_else(|| s.kind.half_extents(cfg));
+            for c in footprint_grid_cells(tf.translation.truncate(), sh, cfg) {
+                endpoint_fluids.insert(c, fl);
+            }
+        }
+    }
+    PipeFluidPreview::build(&existing_blue_pipes, &nodes.pipe_net, endpoint_fluids)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2070,9 +2120,11 @@ fn draw_world_overlays(
                         }),
                 )
                 .collect();
+            let pipe_preview = build_render_pipe_preview(&bldgs_q, &sites_q, &nodes, &cfg);
             let is_blocked = |cell: (i32, i32)| -> bool {
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
                 overlaps_box_footprint(p, tile_half, [], box_obstacles.iter().copied())
+                    || pipe_preview.building_conflicts_with_pipes(&[cell], FluidKind::CrudeOil)
             };
             if let Some((well_cell, _)) =
                 resolve_pumpjack_placement(raw_cpos, &oil_well_map, is_blocked, &cfg)
@@ -2180,13 +2232,16 @@ fn draw_world_overlays(
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
                 overlaps_box_footprint(p, tile_half, [], box_obstacles.iter().copied())
             };
+            let pipe_preview = build_render_pipe_preview(&bldgs_q, &sites_q, &nodes, &cfg);
             if let Some((land_cell, water_cell, _)) = resolve_water_pump_placement(
                 raw_cpos,
                 &water_map,
                 is_land_blocked,
                 is_water_blocked,
                 &cfg,
-            ) {
+            ) && !pipe_preview
+                .building_conflicts_with_pipes(&[land_cell, water_cell], FluidKind::Water)
+            {
                 let lp = build_grid_to_world(land_cell.0, land_cell.1, &cfg);
                 let wp = build_grid_to_world(water_cell.0, water_cell.1, &cfg);
                 let center = (lp + wp) * 0.5;
@@ -2307,6 +2362,12 @@ fn draw_world_overlays(
                         }),
                 )
                 .collect();
+            let pipe_preview = build_render_pipe_preview(&bldgs_q, &sites_q, &nodes, &cfg);
+            let locked_cells = build_transport_line_cells(&control.pipe_points, None);
+            let locked_fluid = match pipe_preview.path_fluid(&locked_cells) {
+                NetFluid::Typed(f) => Some(f),
+                NetFluid::Empty | NetFluid::Conflict => None,
+            };
             let is_blocked = |cell: (i32, i32)| -> bool {
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
                 overlaps_box_footprint(
@@ -2314,15 +2375,17 @@ fn draw_world_overlays(
                     half,
                     circle_obstacles.iter().copied(),
                     box_obstacles.iter().copied(),
-                )
+                ) || pipe_preview.cell_conflicts_with(cell, locked_fluid)
             };
             let cursor_cell = (cgx, cgy);
-            let locked_cells = build_transport_line_cells(&control.pipe_points, None);
             let live_cells = if let Some(&last) = control.pipe_points.last() {
                 compute_best_transport_line_segment(last, cursor_cell, is_blocked).0
             } else {
                 vec![cursor_cell]
             };
+            let mut combined_cells = locked_cells.clone();
+            combined_cells.extend(live_cells.iter().copied());
+            let live_mixes_fluids = pipe_preview.path_fluid(&combined_cells) == NetFluid::Conflict;
             for (idx, &cell) in locked_cells.iter().enumerate() {
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
                 let col = if is_blocked(cell) {
@@ -2351,7 +2414,7 @@ fn draw_world_overlays(
                 .map(|&(x, y)| build_grid_to_world(x, y, &cfg));
             for cell in live_cells {
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
-                let blocked = is_blocked(cell);
+                let blocked = is_blocked(cell) || live_mixes_fluids;
                 let col = if blocked {
                     Color::srgba(1.0, 0.25, 0.22, 0.95)
                 } else {
@@ -2599,7 +2662,22 @@ fn draw_world_overlays(
                                 .map(|_| (tf.translation.truncate(), hub_half))
                         }),
                 );
-            let blocked = overlaps_box_footprint(bpos, half, circle_obstacles, box_obstacles);
+            let mut blocked = overlaps_box_footprint(bpos, half, circle_obstacles, box_obstacles);
+            if !blocked
+                && matches!(
+                    kind,
+                    BuildingKind::FuelingStation | BuildingKind::StorageTank
+                )
+            {
+                let pipe_preview = build_render_pipe_preview(&bldgs_q, &sites_q, &nodes, &cfg);
+                let bldg_cells = footprint_grid_cells(bpos, half, &cfg);
+                if kind == BuildingKind::FuelingStation {
+                    blocked =
+                        pipe_preview.building_conflicts_with_pipes(&bldg_cells, FluidKind::Diesel);
+                } else if kind == BuildingKind::StorageTank {
+                    blocked = pipe_preview.storage_tank_bridges_conflicting_pipes(&bldg_cells);
+                }
+            }
             let ghost_col = if blocked {
                 Color::srgba(1.0, 0.25, 0.22, 0.95)
             } else {
