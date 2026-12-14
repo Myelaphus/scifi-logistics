@@ -134,6 +134,7 @@ pub(crate) enum UiAction {
     StartAssignRecycling,
     ClearRecyclingAssignment,
     StartSurveil,
+    ToggleDecommission,
     QueueDemolition,
     CancelConstruction,
 }

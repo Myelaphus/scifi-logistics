@@ -1,6 +1,7 @@
 use bevy::prelude::*;
 use std::collections::HashMap;
 
+use crate::buildings::production::pick_decommission_bay_target;
 use crate::config::GameConfig;
 use crate::core::SimSet;
 use crate::map::clamp_to_map;
@@ -114,6 +115,7 @@ type AerialAssignQuery<'w, 's> = Query<
         &'static Health,
         Option<&'static Power>,
         Has<UnlimitedSupplies>,
+        Has<MarkedForDecommission>,
         &'static mut AerialFlight,
         &'static mut AerialTask,
     ),
@@ -128,9 +130,9 @@ fn maintain_launch_stations_and_assign_aerial_drones(
 ) {
     // 1. Collect valid alive aerial drones and validate pad occupancy
     let mut alive_aerial: HashMap<Entity, (Faction, bool)> = HashMap::new();
-    for (e, f, d, _, h, _, _, _, _) in aerial_q.iter() {
+    for (e, f, d, _, h, _, _, marked_decomm, _, _) in aerial_q.iter() {
         if d.kind.is_aerial() && !h.is_destroyed() {
-            alive_aerial.insert(e, (*f, h.is_disabled(&cfg.health)));
+            alive_aerial.insert(e, (*f, h.is_disabled(&cfg.health) || marked_decomm));
         }
     }
 
@@ -159,8 +161,13 @@ fn maintain_launch_stations_and_assign_aerial_drones(
 
     // 2. Validate each aerial drone's `home_pad`, and collect unassigned idle drones needing a pad
     let mut unassigned: Vec<(Entity, Faction, Vec2)> = Vec::new();
-    for (e, f, d, tf, h, power, unlimited, mut flight, task) in aerial_q.iter_mut() {
+    for (e, f, d, tf, h, power, unlimited, marked_decomm, mut flight, task) in aerial_q.iter_mut() {
         if !d.kind.is_aerial() || h.is_destroyed() {
+            continue;
+        }
+        if marked_decomm {
+            flight.home_pad = None;
+            flight.parked_on_pad = false;
             continue;
         }
         if let Some((ls_e, pad_idx)) = flight.home_pad {
@@ -222,7 +229,7 @@ fn maintain_launch_stations_and_assign_aerial_drones(
         };
 
         let pad_pos = BuildingKind::launch_pad_slots(ls_pos, &cfg)[pad_idx];
-        if let Ok((_, _, _, _, _, _, _, mut flight, mut task)) = aerial_q.get_mut(drone_e) {
+        if let Ok((_, _, _, _, _, _, _, _, mut flight, mut task)) = aerial_q.get_mut(drone_e) {
             flight.home_pad = Some((ls_e, pad_idx));
             flight.return_fallback = pad_pos;
             if drone_pos.distance(pad_pos) <= 6.0 {
@@ -242,15 +249,33 @@ type AerialFlightQuery<'w, 's> = Query<
     'w,
     's,
     (
+        Entity,
+        &'static Faction,
         &'static Drone,
         &'static mut Transform,
         &'static Health,
         Option<&'static Power>,
         Has<UnlimitedSupplies>,
+        Has<MarkedForDecommission>,
         &'static mut MovementFlag,
         &'static mut AerialFlight,
         &'static mut AerialTask,
     ),
+>;
+
+type FlightBuildingQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Faction,
+        &'static Building,
+        &'static Transform,
+        &'static Health,
+        Option<&'static DemolitionOrder>,
+        Option<&'static RecyclingPlantState>,
+    ),
+    Without<Drone>,
 >;
 
 /// Shared flight execution for all aerial drones: takeoff/landing altitude curves, obstacle-free
@@ -258,7 +283,7 @@ type AerialFlightQuery<'w, 's> = Query<
 fn run_aerial_flight(
     time: Res<Time>,
     cfg: Res<GameConfig>,
-    stations_q: Query<(&Building, &Transform, &Health), Without<Drone>>,
+    stations_q: FlightBuildingQuery,
     mut aerial_q: AerialFlightQuery,
 ) {
     let dt = time.delta_secs();
@@ -270,16 +295,27 @@ fn run_aerial_flight(
         stations_q
             .get(ls_e)
             .ok()
-            .filter(|(b, _, h)| {
+            .filter(|(_, _, b, _, h, _, _)| {
                 b.kind == BuildingKind::LaunchStation
                     && !h.is_destroyed()
                     && !h.is_disabled(&cfg.health)
             })
-            .map(|(_, tf, _)| tf.translation.truncate())
+            .map(|(_, _, _, tf, _, _, _)| tf.translation.truncate())
     };
 
-    for (drone, mut tf, health, power, unlimited, mut moved, mut flight, mut task) in
-        aerial_q.iter_mut()
+    for (
+        entity,
+        faction,
+        drone,
+        mut tf,
+        health,
+        power,
+        unlimited,
+        marked_decomm,
+        mut moved,
+        mut flight,
+        mut task,
+    ) in aerial_q.iter_mut()
     {
         if !drone.kind.is_aerial() || health.is_destroyed() {
             continue;
@@ -300,6 +336,59 @@ fn run_aerial_flight(
         }
 
         let pos = tf.translation.truncate();
+
+        // Marked aerial drones fly directly to an open Recycling Plant decommissioning bay and land
+        // (or hover/wait at the queue position outside if busy).
+        if marked_decomm {
+            let friendly_rps: Vec<(Entity, Vec2, bool)> = stations_q
+                .iter()
+                .filter(|(_, bf, b, _, bh, demo, _)| {
+                    **bf == *faction
+                        && !bh.is_destroyed()
+                        && demo.is_none()
+                        && b.kind == BuildingKind::RecyclingPlant
+                })
+                .map(|(be, _, _, btf, _, _, rp)| {
+                    (
+                        be,
+                        btf.translation.truncate(),
+                        rp.is_some_and(|st| st.decommission_busy()),
+                    )
+                })
+                .collect();
+            if let Some((target, bay_open)) =
+                pick_decommission_bay_target(entity, pos, &friendly_rps, &cfg)
+            {
+                let stop_dist = if bay_open { 6.0 } else { 16.0 };
+                if pos.distance(target) <= stop_dist {
+                    flight.altitude = (flight.altitude - AERIAL_ALTITUDE_RATE * dt).max(0.0);
+                    flight.is_flying = flight.altitude > 0.02;
+                    flight.parked_on_pad = false;
+                    moved.moved = flight.is_flying;
+                    task.state = AerialBehavior::IdleGround;
+                } else {
+                    flight.is_flying = true;
+                    flight.parked_on_pad = false;
+                    flight.altitude = (flight.altitude + AERIAL_ALTITUDE_RATE * dt).min(1.0);
+                    flight.rotor_phase = (flight.rotor_phase + 22.0 * dt) % std::f32::consts::TAU;
+                    moved.moved = true;
+                    if flight.altitude >= 0.40 {
+                        let (next, dir) = step_aerial_direct(pos, target, speed, dt, &cfg, body_r);
+                        tf.translation.x = next.x;
+                        tf.translation.y = next.y;
+                        if dir.length_squared() > 0.001 {
+                            tf.rotation = Quat::from_rotation_z(dir.y.atan2(dir.x));
+                        }
+                    }
+                }
+            } else {
+                flight.is_flying = false;
+                flight.altitude = (flight.altitude - AERIAL_ALTITUDE_RATE * dt).max(0.0);
+                task.state = AerialBehavior::IdleGround;
+            }
+            tf.translation.z = flight.world_z();
+            continue;
+        }
         let home_target = resolve_aerial_return_pos(&flight, pos, &cfg, station_pos);
 
         match &mut task.state {

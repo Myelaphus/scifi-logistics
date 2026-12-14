@@ -893,11 +893,133 @@ pub fn spawn_resource_pile(
     commands
         .spawn((
             MatchEntity,
-            ResourcePile { kind, amount, cell },
+            ResourcePile::from_single(kind, amount, cell),
             BodyRadius(r),
             Transform::from_xyz(pos.x, pos.y, 1.2).with_scale(Vec3::splat(r)),
         ))
         .id()
+}
+
+/// Spawns a multi-resource wreckage scrap pile at `pos` left behind by a destroyed drone or building.
+pub fn spawn_wreckage_pile(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    pos: Vec2,
+    amounts: [f32; ResourceKind::COUNT],
+) -> Option<Entity> {
+    let cell = world_to_build_grid(pos, cfg);
+    let pile = ResourcePile::from_amounts(amounts, cell, true);
+    if pile.amount <= 0.05 {
+        return None;
+    }
+    let clamped = clamp_to_map(pos, cfg, 16.0);
+    let r = cfg.map.build_grid_size * 0.36;
+    Some(
+        commands
+            .spawn((
+                MatchEntity,
+                pile,
+                BodyRadius(r),
+                Transform::from_xyz(clamped.x, clamped.y, 1.2).with_scale(Vec3::splat(r)),
+            ))
+            .id(),
+    )
+}
+
+/// Rolls randomized scrap pile contents for a destroyed drone (guaranteed metal + probabilistic
+/// build parts and inventory/ammo contents).
+pub fn roll_drone_wreckage(
+    kind: DroneKind,
+    inv: Option<&Inventory>,
+    combat: Option<&CombatUnit>,
+    cfg: &GameConfig,
+    rng: &mut impl RngExt,
+) -> [f32; ResourceKind::COUNT] {
+    let mut amounts = [0.0f32; ResourceKind::COUNT];
+    let stats = kind.stats(cfg);
+    let min_f = cfg.health.wreckage_metal_min_frac.clamp(0.05, 1.0);
+    let max_f = cfg.health.wreckage_metal_max_frac.clamp(min_f, 1.0);
+    let base_metal = stats.metal_cost.max(12.0);
+    let metal = (base_metal * rng.random_range(min_f..=max_f))
+        .round()
+        .max(4.0);
+    amounts[ResourceKind::Metal.index()] += metal;
+
+    if (stats.battery_pack_cost >= 1.0 || kind.uses_battery_packs())
+        && rng.random::<f32>() < cfg.health.wreckage_battery_chance.clamp(0.0, 1.0)
+    {
+        amounts[ResourceKind::BatteryPack.index()] += 1.0;
+    }
+    if stats.armor_plate_cost >= 1.0
+        && rng.random::<f32>() < cfg.health.wreckage_other_resource_chance.clamp(0.0, 1.0)
+    {
+        let plates = (stats.armor_plate_cost * rng.random_range(0.25..=0.55))
+            .round()
+            .max(1.0);
+        amounts[ResourceKind::ArmorPlate.index()] += plates;
+    }
+    if let Some(inv) = inv {
+        for &rk in &ResourceKind::ALL {
+            let amt = inv.amount(rk);
+            if amt >= 1.0
+                && rng.random::<f32>() < cfg.health.wreckage_inventory_keep_chance.clamp(0.0, 1.0)
+            {
+                let kept = (amt * rng.random_range(0.30..=0.70)).round().max(1.0);
+                amounts[rk.index()] += kept;
+            }
+        }
+    }
+    if let Some(c) = combat
+        && c.ammo >= 1.0
+        && rng.random::<f32>() < cfg.health.wreckage_inventory_keep_chance.clamp(0.0, 1.0)
+    {
+        let kept = (c.ammo * rng.random_range(0.25..=0.60)).round().max(1.0);
+        amounts[c.ammo_kind.index()] += kept;
+    }
+    amounts
+}
+
+/// Rolls randomized scrap pile contents for a destroyed building (guaranteed metal + probabilistic
+/// build parts and stored inventory contents).
+pub fn roll_building_wreckage(
+    kind: BuildingKind,
+    inv: Option<&Inventory>,
+    cfg: &GameConfig,
+    rng: &mut impl RngExt,
+) -> [f32; ResourceKind::COUNT] {
+    let mut amounts = [0.0f32; ResourceKind::COUNT];
+    if kind == BuildingKind::Trench {
+        return amounts;
+    }
+    let stats = kind.stats(cfg);
+    let min_f = cfg.health.wreckage_metal_min_frac.clamp(0.05, 1.0);
+    let max_f = cfg.health.wreckage_metal_max_frac.clamp(min_f, 1.0);
+    let base_metal = stats.metal_cost.max(4.0);
+    let metal = (base_metal * rng.random_range(min_f..=max_f))
+        .round()
+        .max(2.0);
+    amounts[ResourceKind::Metal.index()] += metal;
+
+    if stats.copper_wire_cost >= 1.0
+        && rng.random::<f32>() < cfg.health.wreckage_other_resource_chance.clamp(0.0, 1.0)
+    {
+        let wire = (stats.copper_wire_cost * rng.random_range(0.30..=0.65))
+            .round()
+            .max(1.0);
+        amounts[ResourceKind::CopperWire.index()] += wire;
+    }
+    if let Some(inv) = inv {
+        for &rk in &ResourceKind::ALL {
+            let amt = inv.amount(rk);
+            if amt >= 1.0
+                && rng.random::<f32>() < cfg.health.wreckage_inventory_keep_chance.clamp(0.0, 1.0)
+            {
+                let kept = (amt * rng.random_range(0.25..=0.60)).round().max(1.0);
+                amounts[rk.index()] += kept;
+            }
+        }
+    }
+    amounts
 }
 
 pub fn spawn_ore_deposit(
@@ -1384,8 +1506,8 @@ pub fn spawn_completed_building_with_rotation(
     };
 
     let mut inv = match kind {
-        BuildingKind::Smelter => Inventory::new_multi_input_producer(
-            &[ResourceKind::Ore, ResourceKind::ScrapMetal],
+        BuildingKind::Smelter => Inventory::new_producer(
+            ResourceKind::Ore,
             stats.input_capacity,
             stats.output_capacity,
         ),

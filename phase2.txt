@@ -25,15 +25,10 @@ artillery train cars
 
 carrier drone, launches small flying drones, which return to recharge
 
-destroyed drones get converted into scrap on the map
-    harvesters can collect the scrap
-haulers can bring enemy disabled drones to recycle plant
-    harvesters or something else turns them into scrap
-
 be able to rotate building before queuing?
 
 acid rain
 
 hub requires power; can be powered by power line; otherwise burns it's reserves of diesel.
 
-mark units for decomission - if able, they will drive themselves to a recycle plant
+unit caps

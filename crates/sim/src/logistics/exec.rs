@@ -2,10 +2,12 @@ use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 use crate::config::{DroneStats, GameConfig};
+use crate::logistics::dispatch::is_enemy_salvage_safe;
 use crate::logistics::lines::{TransportLineSnap, move_along_line};
 use crate::logistics::snapshot::{DeferredEffect, WorldSnapshot};
 use crate::map::spawn_resource_pile;
 use crate::nav::{NavGrid, NavPath, steer_with_nav};
+use crate::territory::TerritoryState;
 use crate::types::*;
 
 pub type OreQuery<'w, 's> = Query<
@@ -81,6 +83,7 @@ pub type BuildingQuery<'w, 's> = Query<
             Option<&'static StorageTankState>,
             Option<&'static mut OilRefineryState>,
             Option<&'static mut ChemicalPlantState>,
+            Option<&'static RecyclingPlantState>,
         ),
     ),
     Without<Drone>,
@@ -117,6 +120,7 @@ pub type CombatQuery<'w, 's> = Query<
         &'static mut CombatUnit,
         &'static MovementFlag,
         Option<&'static CarriedBy>,
+        Has<MarkedForDecommission>,
     ),
     (
         Without<Building>,
@@ -146,7 +150,7 @@ pub type WorkerQuery<'w, 's> = Query<
             Option<&'static WorkerFocus>,
             Option<&'static mut FluidStorage>,
         ),
-        Has<RailSnapped>,
+        (Has<RailSnapped>, Has<MarkedForDecommission>),
     ),
     (
         Without<Building>,
@@ -161,12 +165,13 @@ pub type AerialLogisticsQuery<'w, 's> = Query<
         Entity,
         &'static Faction,
         &'static Drone,
-        &'static Transform,
+        &'static mut Transform,
         &'static mut Health,
         Option<&'static mut Power>,
         &'static AerialFlight,
         &'static MovementFlag,
         Option<&'static CarriedBy>,
+        Has<MarkedForDecommission>,
     ),
     (
         With<Drone>,
@@ -188,6 +193,7 @@ pub struct WorkerExecCtx<'a> {
     pub xfer_budget: f32,
     pub cfg: &'a GameConfig,
     pub nav: &'a NavGrid,
+    pub territory: &'a TerritoryState,
     pub snap: &'a WorldSnapshot,
     pub assigned_line: Option<&'a TransportLineSnap>,
     pub assigned_recycling: Option<Entity>,
@@ -250,12 +256,10 @@ pub(crate) fn take_from_source_or_pile(
         return taken;
     }
     if let Ok((_, _, _, mut pile)) = piles_q.get_mut(entity)
-        && pile.kind == kind
+        && pile.amount_of(kind) > 0.0
         && amount > 0.0
     {
-        let take = amount.min(pile.amount);
-        pile.amount = (pile.amount - take).max(0.0);
-        return take;
+        return pile.take(kind, amount);
     }
     0.0
 }
@@ -808,8 +812,22 @@ pub fn execute_worker_behavior(
             }
         }
         WorkerBehavior::SortingScrap { plant, slot } => {
-            if let Ok((_, _, bldg, btf, _, bhealth, _, mut binv, bdemo, _, bpaused, _, _, _)) =
-                bldgs_q.get_mut(plant)
+            if let Ok((
+                _,
+                _,
+                bldg,
+                btf,
+                _,
+                bhealth,
+                _,
+                mut binv,
+                bdemo,
+                _,
+                bpaused,
+                _,
+                _,
+                (_, _, _, _, rp_state),
+            )) = bldgs_q.get_mut(plant)
             {
                 let max_workers = ctx
                     .cfg
@@ -828,19 +846,20 @@ pub fn execute_worker_behavior(
                 let is_manual = ctx.assigned_recycling == Some(plant);
                 let is_paused = bpaused.is_some_and(|p| p.0);
                 let scrap = binv.amount(ResourceKind::Scrap);
-                let out_tot = binv.amount(ResourceKind::ScrapMetal)
-                    + binv.amount(ResourceKind::BatteryPack)
-                    + binv.amount(ResourceKind::LightAmmo)
-                    + binv.amount(ResourceKind::CopperWire)
-                    + binv.amount(ResourceKind::Lead);
-                // Auto-assigned drones step off when the plant is paused, out of Scrap, or output-full
-                // so they seamlessly return to harvesting/hauling/building. Manually assigned drones
-                // stay stationed at their assigned tile unless low-power interrupts them.
-                if !is_manual
-                    && (is_paused
-                        || (scrap < 1.0 && inv.amount(ResourceKind::Scrap) < 1.0)
-                        || out_tot >= 75.0)
-                {
+                let out_tot = (binv.total() - scrap).max(0.0);
+                let decomm_active = rp_state.is_some_and(|st| st.decommission_busy());
+                let decomm_needed = decomm_active
+                    || ctx
+                        .snap
+                        .bldgs
+                        .iter()
+                        .find(|b| b.entity == plant)
+                        .is_some_and(|b| b.recycling_decommission_needed);
+                let has_sort_work =
+                    (scrap >= 1.0 || inv.amount(ResourceKind::Scrap) >= 1.0) && out_tot < 75.0;
+                // Auto-assigned drones step off when the plant is paused or has neither Scrap to sort
+                // nor a decommissioning job waiting/running. Manually assigned drones stay stationed.
+                if !is_manual && (is_paused || (!has_sort_work && !decomm_needed)) {
                     task.state = WorkerBehavior::Idle;
                     return;
                 }
@@ -870,7 +889,10 @@ pub fn execute_worker_behavior(
                             binv.add_unfiltered(ResourceKind::Scrap, taken);
                         }
                     }
-                    if !is_paused && binv.amount(ResourceKind::Scrap) >= 1.0 && out_tot < 75.0 {
+                    if !is_paused
+                        && ((binv.amount(ResourceKind::Scrap) >= 1.0 && out_tot < 75.0)
+                            || decomm_active)
+                    {
                         let drain = ctx.cfg.buildings.recycling_plant.sort_power_drain;
                         if let Some(p) = power {
                             p.current = (p.current - drain * ctx.dt).max(0.0);
@@ -1155,7 +1177,7 @@ fn exec_transport_pickup(
     }
 
     let dest_live_space =
-        if let Ok((_, _, dbldg, _, _, _, _, dinv, demo, _, _, dfac, _, (_, _, _, dchem))) =
+        if let Ok((_, _, dbldg, _, _, _, _, dinv, demo, _, _, dfac, _, (_, _, _, dchem, _))) =
             bldgs_q.get(dest)
         {
             if demo.is_some() || dinv.is_marked_for_removal(resource) {
@@ -1291,7 +1313,7 @@ fn exec_transport_deliver(
         }
         *pos = dock_pos;
     }
-    if let Ok((_, _, bldg, dtf, _, _, _, mut dinv, demo, _, _, dfac, _, (_, _, _, dchem))) =
+    if let Ok((_, _, bldg, dtf, _, _, _, mut dinv, demo, _, _, dfac, _, (_, _, _, dchem, _))) =
         bldgs_q.get_mut(dest)
     {
         if demo.is_some() || dinv.is_marked_for_removal(resource) {
@@ -1455,7 +1477,7 @@ fn exec_tanker_load_field_diesel(
         task.state = WorkerBehavior::RefuelingUnit(target);
         return;
     }
-    let Ok((_, _, sbldg, stf, _, _, _, _, demo, .., (mut sf_opt, _, _, _))) =
+    let Ok((_, _, sbldg, stf, _, _, _, _, demo, .., (mut sf_opt, _, _, _, _))) =
         bldgs_q.get_mut(source)
     else {
         task.state = if fluid_inv.amount_of(fl) >= 1.0 {
@@ -1849,16 +1871,43 @@ fn exec_fetch_disabled(
         task.state = WorkerBehavior::Idle;
         return;
     };
-    let already_at_station = ctx.snap.bldgs.iter().any(|b| {
-        b.faction == ctx.faction
-            && b.kind == BuildingKind::RepairStation
-            && u.pos.distance(b.pos) <= b.service_radius
-    });
-    if u.health_tier != DamageTier::Heavy
-        || u.is_carried
-        || already_at_station
-        || picked_up_this_tick.contains(&u_entity)
-    {
+    let is_enemy = u.faction != ctx.faction;
+    let for_decomm = is_enemy || u.marked_for_decommission;
+    let bay_capture_r = ctx.cfg.map.build_grid_size.max(8.0) * 1.15;
+
+    let valid = if for_decomm {
+        let already_in_bay = ctx.snap.bldgs.iter().any(|b| {
+            b.faction == ctx.faction
+                && !b.has_demo
+                && b.kind == BuildingKind::RecyclingPlant
+                && u.pos
+                    .distance(BuildingKind::recycling_decommission_bay(b.pos, ctx.cfg).0)
+                    <= bay_capture_r
+        });
+        let immobile_ok = if is_enemy {
+            u.health_tier == DamageTier::Heavy
+                && is_enemy_salvage_safe(
+                    ctx.faction,
+                    u.pos,
+                    &ctx.snap.units,
+                    ctx.territory,
+                    ctx.cfg,
+                )
+        } else {
+            u.marked_for_decommission && (u.health_tier == DamageTier::Heavy || u.is_offline)
+        };
+        immobile_ok && !u.is_carried && !u.is_airborne && !already_in_bay
+    } else {
+        let already_at_station = ctx.snap.bldgs.iter().any(|b| {
+            b.faction == ctx.faction
+                && !b.has_demo
+                && b.kind == BuildingKind::RepairStation
+                && u.pos.distance(b.pos) <= b.service_radius
+        });
+        u.health_tier == DamageTier::Heavy && !u.is_carried && !u.is_airborne && !already_at_station
+    };
+
+    if !valid || picked_up_this_tick.contains(&u_entity) {
         task.state = WorkerBehavior::Idle;
     } else if pos.distance(u.pos) > ctx.stats.body_radius + 18.0 {
         *pos = move_toward(
@@ -1872,11 +1921,40 @@ fn exec_fetch_disabled(
             ctx.stats.body_radius,
         );
         moved.moved = true;
+    } else if for_decomm {
+        if let Some(st) = ctx
+            .snap
+            .bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == ctx.faction && !b.has_demo && b.kind == BuildingKind::RecyclingPlant
+            })
+            .min_by(|a, b| {
+                a.recycling_decommission_busy
+                    .cmp(&b.recycling_decommission_busy)
+                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            })
+        {
+            picked_up_this_tick.insert(u_entity);
+            task.carrying_unit = Some(u_entity);
+            task.state = WorkerBehavior::DeliveringDisabledUnit {
+                unit: u_entity,
+                station: st.entity,
+            };
+            effects.push(DeferredEffect::AttachCarry {
+                unit: u_entity,
+                hauler: ctx.entity,
+            });
+        } else {
+            task.state = WorkerBehavior::Idle;
+        }
     } else if let Some(st) = ctx
         .snap
         .bldgs
         .iter()
-        .filter(|b| b.faction == ctx.faction && b.kind == BuildingKind::RepairStation)
+        .filter(|b| {
+            b.faction == ctx.faction && !b.has_demo && b.kind == BuildingKind::RepairStation
+        })
         .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
     {
         picked_up_this_tick.insert(u_entity);
@@ -1910,12 +1988,49 @@ fn exec_deliver_disabled(
         task.state = WorkerBehavior::Idle;
         return;
     }
-    let Some(st) = ctx.snap.bldgs.iter().find(|b| b.entity == station) else {
+    let Some(st) = ctx
+        .snap
+        .bldgs
+        .iter()
+        .find(|b| b.entity == station && !b.has_demo)
+    else {
         task.carrying_unit = None;
         task.state = WorkerBehavior::Idle;
         effects.push(DeferredEffect::DropCarry { unit, pos: *pos });
         return;
     };
+
+    if st.kind == BuildingKind::RecyclingPlant {
+        let (bay_center, _) = BuildingKind::recycling_decommission_bay(st.pos, ctx.cfg);
+        if pos.distance(bay_center) > 20.0 {
+            *pos = move_toward(
+                ctx.nav,
+                nav_path,
+                *pos,
+                bay_center,
+                ctx.speed,
+                ctx.dt,
+                ctx.cfg,
+                ctx.stats.body_radius,
+            );
+            moved.moved = true;
+            return;
+        }
+        task.carrying_unit = None;
+        task.state = WorkerBehavior::Idle;
+        let drop_pos = if st.recycling_decommission_busy {
+            let slot = (unit.index_u32() % 4) as f32;
+            let angle = slot * std::f32::consts::FRAC_PI_2 + 0.4;
+            bay_center + Vec2::from_angle(angle) * (ctx.cfg.map.build_grid_size * 0.45)
+        } else {
+            bay_center
+        };
+        effects.push(DeferredEffect::DropCarry {
+            unit,
+            pos: drop_pos,
+        });
+        return;
+    }
 
     let drop_dist = (st.radius + ctx.stats.body_radius + 16.0).min(st.service_radius * 0.90);
     if pos.distance(st.pos) > drop_dist {
@@ -2228,7 +2343,7 @@ fn exec_tanker_pickup(
         _,
         dfac,
         _,
-        (df_opt, _, ref_opt, chem_opt),
+        (df_opt, _, ref_opt, chem_opt, _),
     )) = bldgs_q.get(dest)
     {
         if demo.is_some() {
@@ -2283,7 +2398,7 @@ fn exec_tanker_pickup(
     let rate = ctx.stats.service_rate.max(ctx.cfg.logistics.transfer_rate);
     let step = remaining.min(rate * ctx.dt);
     let taken =
-        if let Ok((_, _, sbldg, _, _, _, _, _, demo, _, _, _, _, (Some(mut sfluid), _, _, _))) =
+        if let Ok((_, _, sbldg, _, _, _, _, _, demo, _, _, _, _, (Some(mut sfluid), _, _, _, _))) =
             bldgs_q.get_mut(source)
         {
             if sbldg.kind == BuildingKind::StorageTank && demo.is_none() {
@@ -2348,7 +2463,7 @@ fn exec_tanker_deliver(
         _,
         dfac,
         _,
-        (mut df_opt, _, mut ref_opt, mut chem_opt),
+        (mut df_opt, _, mut ref_opt, mut chem_opt, _),
     )) = bldgs_q.get_mut(dest)
     else {
         task.state = WorkerBehavior::Idle;
@@ -2430,7 +2545,8 @@ pub fn apply_deferred_effects(
     for eff in effects {
         match eff {
             DeferredEffect::RefuelUnit { target, amount } => {
-                if let Ok((_, _, _, _, _, (_, Some(mut fl)), _, _, _)) = combat_q.get_mut(target) {
+                if let Ok((_, _, _, _, _, (_, Some(mut fl)), _, _, _, _)) = combat_q.get_mut(target)
+                {
                     fl.current = (fl.current + amount).min(fl.max);
                 } else if let Ok((_, _, _, _, _, (_, Some(mut fl)), _, _, _, _, _, _, _)) =
                     workers_q.get_mut(target)
@@ -2439,13 +2555,13 @@ pub fn apply_deferred_effects(
                 }
             }
             DeferredEffect::RepairUnit { target, amount } => {
-                if let Ok((_, _, _, _, mut h, _, _, _, _)) = combat_q.get_mut(target) {
+                if let Ok((_, _, _, _, mut h, _, _, _, _, _)) = combat_q.get_mut(target) {
                     h.current = (h.current + amount).min(h.max);
                 } else if let Ok((_, _, _, _, mut h, _, _, _, _, _, _, _, _)) =
                     workers_q.get_mut(target)
                 {
                     h.current = (h.current + amount).min(h.max);
-                } else if let Ok((_, _, _, _, mut h, _, _, _, _)) = aerial_q.get_mut(target) {
+                } else if let Ok((_, _, _, _, mut h, _, _, _, _, _)) = aerial_q.get_mut(target) {
                     h.current = (h.current + amount).min(h.max);
                 }
             }
@@ -2456,7 +2572,7 @@ pub fn apply_deferred_effects(
                 }
             }
             DeferredEffect::GiveAmmo { target, amount } => {
-                if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(target) {
+                if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(target) {
                     c.ammo = (c.ammo + amount).min(c.max_ammo);
                     if c.ammo >= c.max_ammo * 0.65 {
                         c.ready_to_deploy = true;
@@ -2464,7 +2580,8 @@ pub fn apply_deferred_effects(
                 }
             }
             DeferredEffect::GiveBatteryPack { target } => {
-                if let Ok((_, _, _, _, _, (Some(mut p), _), _, _, _)) = combat_q.get_mut(target) {
+                if let Ok((_, _, _, _, _, (Some(mut p), _), _, _, _, _)) = combat_q.get_mut(target)
+                {
                     p.current = p.max;
                 }
             }
@@ -2473,7 +2590,9 @@ pub fn apply_deferred_effects(
                     workers_q.get_mut(target)
                 {
                     p.current = p.max;
-                } else if let Ok((_, _, _, _, _, Some(mut p), _, _, _)) = aerial_q.get_mut(target) {
+                } else if let Ok((_, _, _, _, _, Some(mut p), _, _, _, _)) =
+                    aerial_q.get_mut(target)
+                {
                     p.current = p.max;
                 }
             }
@@ -2515,7 +2634,7 @@ pub fn apply_deferred_effects(
             }
             DeferredEffect::DropCarry { unit, pos } => {
                 let mut alive = false;
-                if let Ok((_, _, _, mut tf, h, _, _, _, _)) = combat_q.get_mut(unit) {
+                if let Ok((_, _, _, mut tf, h, _, _, _, _, _)) = combat_q.get_mut(unit) {
                     if !h.is_destroyed() {
                         tf.translation.x = pos.x;
                         tf.translation.y = pos.y;
@@ -2523,6 +2642,13 @@ pub fn apply_deferred_effects(
                     }
                 } else if let Ok((_, _, _, mut tf, h, _, _, _, _, _, _, _, _)) =
                     workers_q.get_mut(unit)
+                {
+                    if !h.is_destroyed() {
+                        tf.translation.x = pos.x;
+                        tf.translation.y = pos.y;
+                        alive = true;
+                    }
+                } else if let Ok((_, _, _, mut tf, h, _, _, _, _, _)) = aerial_q.get_mut(unit)
                     && !h.is_destroyed()
                 {
                     tf.translation.x = pos.x;
@@ -2544,8 +2670,8 @@ pub fn apply_deferred_effects(
                 }
                 let mut merged = false;
                 for (_, _, _, mut pile) in piles_q.iter_mut() {
-                    if pile.cell == cell && pile.kind == kind && pile.amount > 0.05 {
-                        pile.amount += amount;
+                    if pile.cell == cell && !pile.is_wreckage && pile.amount > 0.05 {
+                        pile.add(kind, amount);
                         merged = true;
                         break;
                     }

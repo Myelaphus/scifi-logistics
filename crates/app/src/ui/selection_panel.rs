@@ -192,7 +192,11 @@ type PanelDroneQuery<'w, 's> = Query<
         Option<&'static RecyclingAssignment>,
         Option<&'static WorkerFocus>,
         Option<&'static FluidStorage>,
-        (Option<&'static AerialFlight>, Option<&'static AerialTask>),
+        (
+            Option<&'static AerialFlight>,
+            Option<&'static AerialTask>,
+            Has<MarkedForDecommission>,
+        ),
     ),
     Without<HubState>,
 >;
@@ -408,10 +412,13 @@ pub(crate) fn sync_selection_panel(
                 recycling_assign,
                 wfocus,
                 fluid_opt,
-                _,
+                (_, _, marked_decomm),
             )) = drone_q.get(e)
             {
                 let mut s = 3000 + d.kind as u64;
+                if marked_decomm {
+                    s ^= 0xD3C0;
+                }
                 if d.kind == DroneKind::Tanker
                     && let Some(fs) = fluid_opt
                 {
@@ -723,7 +730,7 @@ pub(crate) fn sync_selection_panel(
                 BuildingKind::Smelter => Some(cfg.buildings.smelter.metal_per_batch),
                 BuildingKind::RecyclingPlant => Some(
                     cfg.buildings.recycling_plant.scrap_per_batch.max(1.0)
-                        * ((if cfg.buildings.recycling_plant.scrap_metal_chance > 0.0 {
+                        * ((if cfg.buildings.recycling_plant.metal_chance > 0.0 {
                             1.0
                         } else {
                             0.0
@@ -817,9 +824,20 @@ pub(crate) fn sync_selection_panel(
                     .max_workers
                     .clamp(1, BuildingKind::RECYCLING_MAX_SLOTS);
                 let assigned = rp.assigned_count();
+                let bay_lbl = if let Some(job) = rp.decommission_job {
+                    let prefix = if job.was_enemy { "Enemy " } else { "" };
+                    format!(
+                        "Dismantling {}{} ({:.0}%)",
+                        prefix,
+                        job.drone_kind.label(),
+                        job.fraction() * 100.0
+                    )
+                } else {
+                    "Ready (2x2 Bay)".to_string()
+                };
                 lines.push_str(&format!(
-                    "\nStaffing: {}/{} sorting ({} assigned) | Speed: {:.2}x\nUnpowered (assign Worker or Harvester drones)",
-                    rp.active_workers, max_w, assigned, rp.active_sort_mult
+                    "\nStaffing: {}/{} sorting ({} assigned) | Speed: {:.2}x\nDecommission Bay: {}\nUnpowered (assign Worker or Harvester drones)",
+                    rp.active_workers, max_w, assigned, rp.active_sort_mult, bay_lbl
                 ));
             }
             if let Some(ps) = plant_opt {
@@ -1681,20 +1699,42 @@ pub(crate) fn sync_selection_panel(
         return;
     }
 
-    // Loose Jettisoned Resource Pile
+    // Loose Jettisoned Resource Pile or Wreckage Scrap Pile
     if let Ok(pile) = nodes.piles_q.get(entity) {
-        header.0 = "Resource Pile".into();
-        body.0 = format!(
-            "{}: {:.0}\nLoose cargo on ground.\nWorker-type units will pick this up once storage has space.",
-            pile.kind.label(),
-            sanitize_non_neg(pile.amount),
-        );
+        header.0 = if pile.is_wreckage {
+            "Scrap Pile".into()
+        } else {
+            "Resource Pile".into()
+        };
+        let parts: Vec<String> = ResourceKind::ALL
+            .iter()
+            .filter_map(|&rk| {
+                let amt = sanitize_non_neg(pile.amount_of(rk));
+                (amt > 0.05).then(|| format!("{}: {:.0}", rk.label(), amt))
+            })
+            .collect();
+        let contents = if parts.is_empty() {
+            "Empty".to_string()
+        } else {
+            parts.join(" | ")
+        };
+        body.0 = if pile.is_wreckage {
+            format!(
+                "{}\nSalvageable wreckage from a destroyed unit or structure.\nWorkers and Harvesters can gather these resources.",
+                contents
+            )
+        } else {
+            format!(
+                "{}\nLoose cargo on ground.\nWorkers and Harvesters will pick this up once storage has space.",
+                contents
+            )
+        };
         return;
     }
 
     // Other Drone (Worker, Transport, Support, Combat)
     if let Ok((
-        _,
+        dfaction,
         drone,
         health,
         (power, fuel),
@@ -1706,7 +1746,7 @@ pub(crate) fn sync_selection_panel(
         recycling_assign,
         wfocus,
         fluid_opt,
-        (aerial_flight_opt, aerial_task_opt),
+        (aerial_flight_opt, aerial_task_opt, marked_decomm),
     )) = drone_q.get(entity)
     {
         header.0 = drone.kind.label().to_string();
@@ -1911,6 +1951,9 @@ pub(crate) fn sync_selection_panel(
                 ));
             }
         }
+        if marked_decomm {
+            lines.push_str("\n[DECOMMISSIONING] Heading to Recycling Plant bay");
+        }
         body.0 = lines;
 
         if needs_button_rebuild {
@@ -2052,6 +2095,14 @@ pub(crate) fn sync_selection_panel(
                         UiAction::ToggleArtilleryContinuous,
                         c.continuous_fire,
                     );
+                }
+                if *dfaction == Faction::Blue && drone.kind != DroneKind::Hub {
+                    let lbl = if marked_decomm {
+                        "Cancel Decommission"
+                    } else {
+                        "Decommission"
+                    };
+                    spawn_styled_button(a, lbl, UiAction::ToggleDecommission, marked_decomm);
                 }
             });
         }

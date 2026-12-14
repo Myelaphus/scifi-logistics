@@ -171,6 +171,12 @@ building_heavy_damage_prod_mult = 0.40
 demolition_refund_fraction = 0.50
 # Seconds required for a constructor drone to demolish a building
 demolition_time = 4.0
+# Randomized scrap pile yields when drones or buildings are destroyed (guaranteed metal + chance for other items)
+wreckage_metal_min_frac = 0.25
+wreckage_metal_max_frac = 0.50
+wreckage_battery_chance = 0.22
+wreckage_other_resource_chance = 0.35
+wreckage_inventory_keep_chance = 0.50
 
 # ==============================================================================
 # Buildable Structures
@@ -208,7 +214,7 @@ metal_cost = 45.0
 build_time = 5.0
 max_health = 320.0
 storage_capacity = 120.0
-# Separate input (ore / scrap metal) and output (metal) storage capacities
+# Separate input (ore) and output (metal) storage capacities
 input_capacity = 60.0
 output_capacity = 60.0
 power_draw = 25.0
@@ -217,9 +223,9 @@ grid_h = 2
 radius = 40.0
 vision_radius = 180.0
 service_radius = 85.0
-# Seconds to smelt 1 batch of ore/scrap metal -> metal
+# Seconds to smelt 1 batch of ore -> metal
 production_time = 2.5
-# Ore or scrap metal consumed and metal produced per batch
+# Ore consumed and metal produced per batch
 ore_per_batch = 10.0
 metal_per_batch = 10.0
 
@@ -228,21 +234,21 @@ metal_cost = 40.0
 build_time = 4.5
 max_health = 300.0
 storage_capacity = 140.0
-# Separate input (scrap) and output (scrap metal / battery packs / light ammo / copper wire) storage capacities
+# Separate input (scrap) and output (metal / battery packs / light ammo / copper wire / lead / dismantled parts) storage capacities
 input_capacity = 60.0
 output_capacity = 80.0
-# Unpowered: staffed by up to 4 Worker/Harvester drones physically occupying its 4 sorting-bay tiles
+# Unpowered: 6x2 footprint — left 2x2 solid structure, middle 2x2 sorting bay (4 slots), right 2x2 decommissioning bay
 power_draw = 0.0
-grid_w = 4
+grid_w = 6
 grid_h = 2
-radius = 80.0
+radius = 120.0
 vision_radius = 180.0
-service_radius = 120.0
+service_radius = 160.0
 # Base seconds to recycle 1 unit of scrap at 1.0x sorting speed
 production_time = 0.25
 scrap_per_batch = 1.0
-# Per-scrap output probabilities (0.0..1.0)
-scrap_metal_chance = 1.0
+# Per-scrap output probabilities (0.0..1.0) — metal is recovered directly without smelting
+metal_chance = 1.0
 battery_pack_chance = 0.1
 light_ammo_chance = 0.05
 copper_wire_chance = 0.20
@@ -254,6 +260,12 @@ worker_sort_mult = 0.65
 harvester_sort_mult = 1.05
 # Power/sec drained by a drone while actively sorting scrap
 sort_power_drain = 0.35
+# Base seconds to dismantle a drone in the 2x2 decommissioning bay at 1.0x sorting speed
+decommission_time = 6.0
+# Fraction of build cost recovered when decommissioning a healthy friendly, disabled friendly, or disabled enemy drone
+decommission_healthy_recovery = 0.65
+decommission_disabled_recovery = 0.45
+decommission_enemy_recovery = 0.30
 
 [buildings.factory]
 metal_cost = 60.0

@@ -1,10 +1,11 @@
 use bevy::prelude::*;
 use rand::RngExt;
 
+use crate::buildings::production::pick_decommission_bay_target;
 use crate::config::GameConfig;
 use crate::core::{MatchState, SimRng, SimSet};
 use crate::fog::FogOfWar;
-use crate::map::{MatchEntity, clamp_to_map};
+use crate::map::{MatchEntity, clamp_to_map, roll_drone_wreckage, spawn_wreckage_pile};
 use crate::nav::{NavGrid, NavPath, steer_with_nav};
 use crate::spatial::SpatialIndex;
 use crate::types::*;
@@ -45,6 +46,7 @@ type CombatMoveQuery<'w, 's> = Query<
         &'static mut MovementFlag,
         &'static mut NavPath,
         Has<UnlimitedSupplies>,
+        Has<MarkedForDecommission>,
     ),
     Without<CarriedBy>,
 >;
@@ -69,6 +71,7 @@ type SupplyBuildingQuery<'w, 's> = Query<
     'w,
     's,
     (
+        Entity,
         &'static Faction,
         &'static Building,
         &'static Transform,
@@ -76,6 +79,8 @@ type SupplyBuildingQuery<'w, 's> = Query<
         &'static PowerStatus,
         &'static Inventory,
         Option<&'static FluidStorage>,
+        Option<&'static DemolitionOrder>,
+        Option<&'static RecyclingPlantState>,
     ),
     Without<CombatUnit>,
 >;
@@ -153,6 +158,7 @@ fn move_combat_units(
         mut moved,
         mut nav_path,
         unlimited,
+        marked_decomm,
     ) in q.iter_mut()
     {
         if unlimited {
@@ -167,6 +173,58 @@ fn move_combat_units(
         }
         let energy_frac = drone_energy_fraction(power, fuel);
         let pos = tf.translation.truncate();
+
+        // Marked combat units drive directly to a friendly Recycling Plant's decommissioning bay
+        // (queuing outside if busy), skipping frontline/resupply logic.
+        if marked_decomm {
+            combat.resupplying = false;
+            combat.trench = None;
+            let friendly_rps: Vec<(Entity, Vec2, bool)> = depots_q
+                .iter()
+                .filter(|(_, df, db, _, dh, _, _, _, demo, _)| {
+                    **df == *faction
+                        && !dh.is_destroyed()
+                        && demo.is_none()
+                        && db.kind == BuildingKind::RecyclingPlant
+                })
+                .map(|(de, _, _, dtf, _, _, _, _, _, rp)| {
+                    (
+                        de,
+                        dtf.translation.truncate(),
+                        rp.is_some_and(|st| st.decommission_busy()),
+                    )
+                })
+                .collect();
+            if let Some((target, bay_open)) =
+                pick_decommission_bay_target(entity, pos, &friendly_rps, &cfg)
+            {
+                let stop_dist = if bay_open { 8.0 } else { 18.0 };
+                if pos.distance(target) > stop_dist {
+                    let stats = drone.kind.stats(&cfg);
+                    let speed = stats.speed * health.mobility_multiplier(&cfg.health);
+                    let (next, dir) = steer_with_nav(
+                        &nav,
+                        &mut nav_path,
+                        pos,
+                        target,
+                        speed,
+                        dt,
+                        &cfg,
+                        stats.body_radius,
+                    );
+                    tf.translation.x = next.x;
+                    tf.translation.y = next.y;
+                    if dir.length_squared() > 0.001 {
+                        tf.rotation = Quat::from_rotation_z(dir.y.atan2(dir.x));
+                    }
+                    moved.moved = true;
+                } else {
+                    nav_path.waypoints.clear();
+                    nav_path.stuck_timer = 0.0;
+                }
+            }
+            continue;
+        }
 
         // Check if a Supply or Tanker Drone is actively servicing this unit within range
         let serviced_by_drone = !unlimited
@@ -202,7 +260,7 @@ fn move_combat_units(
         let mut serviced_by_structure = false;
         if wants_battery_now || wants_ammo_now || wants_diesel_now {
             let bay_r = cfg.map.build_grid_size * 0.55;
-            for (df, db, dtf, dh, _dps, dinv, dfluid) in depots_q.iter() {
+            for (_, df, db, dtf, dh, _dps, dinv, dfluid, _, _) in depots_q.iter() {
                 if *df != *faction || dh.is_destroyed() {
                     continue;
                 }
@@ -712,12 +770,27 @@ fn update_projectiles_and_explosions(
     }
 }
 
+type CleanupDroneQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Faction,
+        &'static Drone,
+        &'static Transform,
+        &'static Health,
+        Option<&'static Inventory>,
+        Option<&'static CombatUnit>,
+    ),
+>;
+
 fn cleanup_destroyed_drones_and_check_victory(
     mut commands: Commands,
     cfg: Res<GameConfig>,
+    mut sim_rng: ResMut<SimRng>,
     mut outcome: ResMut<MatchOutcome>,
     mut next_state: ResMut<NextState<MatchState>>,
-    drones_q: Query<(Entity, &Faction, &Drone, &Health)>,
+    drones_q: CleanupDroneQuery,
 ) {
     if *outcome != MatchOutcome::Playing {
         return;
@@ -726,7 +799,7 @@ fn cleanup_destroyed_drones_and_check_victory(
     let mut blue_hub_alive = false;
     let mut red_hub_alive = false;
 
-    for (entity, faction, drone, health) in drones_q.iter() {
+    for (entity, faction, drone, tf, health, inv_opt, combat_opt) in drones_q.iter() {
         if drone.kind == DroneKind::Hub {
             // Victory when opponent's Hub reaches Heavy damage or greater (design.txt L126)
             let defeated = health.is_disabled(&cfg.health) || health.is_destroyed();
@@ -745,6 +818,10 @@ fn cleanup_destroyed_drones_and_check_victory(
         }
 
         if health.is_destroyed() {
+            let pos = tf.translation.truncate();
+            let contents =
+                roll_drone_wreckage(drone.kind, inv_opt, combat_opt, &cfg, &mut sim_rng.rng);
+            spawn_wreckage_pile(&mut commands, &cfg, pos, contents);
             commands.entity(entity).try_despawn();
         }
     }

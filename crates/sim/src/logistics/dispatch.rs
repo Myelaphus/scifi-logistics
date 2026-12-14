@@ -11,6 +11,7 @@ use crate::logistics::transport::{
 };
 use crate::map::{build_grid_to_world, overlaps_box_footprint, world_to_build_grid};
 use crate::nav::NavGrid;
+use crate::territory::TerritoryState;
 use crate::types::*;
 
 /// Picks the nearest friendly `FuelingStation` with Diesel and an open refueling bay (0..4)
@@ -119,7 +120,12 @@ pub fn find_unoccupied_adjacent_tile(
                 if cpos.x.abs() > half_w || cpos.y.abs() > half_h {
                     continue;
                 }
-                if piles.iter().any(|p| p.cell == cell && p.kind != kind) {
+                if piles.iter().any(|p| {
+                    p.cell == cell
+                        && ResourceKind::ALL
+                            .iter()
+                            .any(|&rk| rk != kind && p.amount(rk) > 0.05)
+                }) {
                     continue;
                 }
                 let circles = ores
@@ -205,22 +211,34 @@ pub fn pick_resource_pile_job(
     }
     let mut candidates: Vec<&PileSnap> = piles
         .iter()
-        .filter(|p| p.amount > 0.05 && allowed.contains(p.kind) && fog.is_revealed(faction, p.pos))
+        .filter(|p| {
+            p.total() > 0.05
+                && fog.is_revealed(faction, p.pos)
+                && ResourceKind::ALL
+                    .iter()
+                    .any(|&rk| allowed.contains(rk) && p.amount(rk) > 0.05)
+        })
         .collect();
     candidates.sort_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
     for pile in candidates {
-        if let Some(dest) =
-            find_best_delivery_dest(faction, pile.pos, pile.kind, bldgs, hubs, sites, None)
-        {
-            let space = dest_free_space(dest, pile.kind, bldgs, hubs, sites);
-            let amt = inv.free_space().min(pile.amount).min(space);
-            if amt > 0.05 {
-                return Some(WorkerBehavior::TransportPickup {
-                    source: pile.entity,
-                    dest,
-                    resource: pile.kind,
-                    amount: amt,
-                });
+        for &rk in &ResourceKind::ALL {
+            let avail = pile.amount(rk);
+            if avail <= 0.05 || !allowed.contains(rk) {
+                continue;
+            }
+            if let Some(dest) =
+                find_best_delivery_dest(faction, pile.pos, rk, bldgs, hubs, sites, None)
+            {
+                let space = dest_free_space(dest, rk, bldgs, hubs, sites);
+                let amt = inv.free_space().min(avail).min(space);
+                if amt > 0.05 {
+                    return Some(WorkerBehavior::TransportPickup {
+                        source: pile.entity,
+                        dest,
+                        resource: rk,
+                        amount: amt,
+                    });
+                }
             }
         }
     }
@@ -267,31 +285,32 @@ pub fn pick_recycling_sort_job(
     if cap == 0 {
         return None;
     }
-    let output_total = |b: &BuildingSnap| {
-        b.amount(ResourceKind::ScrapMetal)
-            + b.amount(ResourceKind::BatteryPack)
-            + b.amount(ResourceKind::LightAmmo)
-            + b.amount(ResourceKind::CopperWire)
-            + b.amount(ResourceKind::Lead)
-    };
+    let output_total =
+        |b: &BuildingSnap| -> f32 { (b.total_stored() - b.amount(ResourceKind::Scrap)).max(0.0) };
     let plant = bldgs
         .iter()
         .filter(|b| {
+            let needs_sort =
+                b.amount(ResourceKind::Scrap) >= min_scrap.max(1.0) && output_total(b) < 74.0;
+            let needs_decomm = b.recycling_decommission_needed;
             b.faction == faction
                 && !b.has_demo
                 && !b.is_paused
                 && b.kind == BuildingKind::RecyclingPlant
-                && b.amount(ResourceKind::Scrap) >= min_scrap.max(1.0)
-                && output_total(b) < 74.0
+                && (needs_sort || needs_decomm)
                 && claims.recycling_slot_count(b.entity) < cap
                 && claims
                     .first_free_recycling_slot(b.entity, max_workers)
                     .is_some()
         })
         .min_by(|a, b| {
-            claims
-                .recycling_slot_count(a.entity)
-                .cmp(&claims.recycling_slot_count(b.entity))
+            b.recycling_decommission_needed
+                .cmp(&a.recycling_decommission_needed)
+                .then_with(|| {
+                    claims
+                        .recycling_slot_count(a.entity)
+                        .cmp(&claims.recycling_slot_count(b.entity))
+                })
                 .then_with(|| {
                     b.amount(ResourceKind::Scrap)
                         .total_cmp(&a.amount(ResourceKind::Scrap))
@@ -360,6 +379,7 @@ pub fn pick_worker_job(
                     || (!u.kind.is_worker_class() && !u.kind.is_aerial())
                     || u.is_carried
                     || u.is_airborne
+                    || u.marked_for_decommission
                     || claims.worker_battery.contains(&u.entity)
                 {
                     return false;
@@ -467,11 +487,6 @@ pub fn pick_worker_job(
         .filter(|u| u.faction == faction && u.kind == DroneKind::Worker)
         .count()
         .max(1);
-    let has_recycler_scrap_metal = bldgs.iter().any(|b| {
-        b.faction == faction
-            && b.kind == BuildingKind::RecyclingPlant
-            && b.amount(ResourceKind::ScrapMetal) >= 10.0
-    });
     let hungry_power_plant = bldgs.iter().any(|b| {
         b.faction == faction
             && !b.has_demo
@@ -486,17 +501,11 @@ pub fn pick_worker_job(
             }
             match b.kind {
                 BuildingKind::RecyclingPlant => {
-                    let out_total = b.amount(ResourceKind::ScrapMetal)
-                        + b.amount(ResourceKind::BatteryPack)
-                        + b.amount(ResourceKind::LightAmmo)
-                        + b.amount(ResourceKind::CopperWire)
-                        + b.amount(ResourceKind::Lead);
+                    let out_total = (b.total_stored() - b.amount(ResourceKind::Scrap)).max(0.0);
                     b.amount(ResourceKind::Scrap) < 20.0 && out_total < 45.0
                 }
                 BuildingKind::Smelter => {
-                    !has_recycler_scrap_metal
-                        && b.amount(ResourceKind::Ore) + b.amount(ResourceKind::ScrapMetal) < 15.0
-                        && b.amount(ResourceKind::Metal) < 45.0
+                    b.amount(ResourceKind::Ore) < 15.0 && b.amount(ResourceKind::Metal) < 45.0
                 }
                 _ => false,
             }
@@ -930,9 +939,7 @@ pub fn pick_constructor_job(
     let find_ctor_metal = || {
         piles
             .iter()
-            .filter(|p| {
-                p.kind == ResourceKind::Metal && p.amount >= 0.5 && fog.is_revealed(faction, p.pos)
-            })
+            .filter(|p| p.amount(ResourceKind::Metal) >= 0.5 && fog.is_revealed(faction, p.pos))
             .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
             .map(|p| p.entity)
             .or_else(|| find_metal_source(faction, pos, bldgs, hubs, 1.0))
@@ -953,7 +960,7 @@ pub fn pick_constructor_job(
         let res = ResourceKind::CopperWire;
         piles
             .iter()
-            .filter(|p| p.kind == res && p.amount >= 0.5 && fog.is_revealed(faction, p.pos))
+            .filter(|p| p.amount(res) >= 0.5 && fog.is_revealed(faction, p.pos))
             .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
             .map(|p| p.entity)
             .or_else(|| {
@@ -1258,16 +1265,25 @@ pub fn pick_harvester_job(
         if carrying_wood > 0.1 {
             return wood_dropoff.map(WorkerBehavior::DepositingWood);
         }
+        // Deliver any other resources gathered from wreckage/scrap piles (e.g. Metal, BatteryPack, Ammo)
+        for &rk in &ResourceKind::ALL {
+            if inv.amount(rk) > 0.1
+                && let Some(dest) =
+                    find_best_delivery_dest(faction, pos, rk, bldgs, hubs, sites, None)
+            {
+                return Some(WorkerBehavior::TransportDeliver { dest, resource: rk });
+            }
+        }
         return None;
     }
 
-    // Reclaim any loose ground Scrap/Ore/Wood piles first when unassigned
+    // Reclaim any loose ground scrap/wreckage/resource piles when unassigned (Workers & Harvesters)
     if assigned_node.is_none()
         && let Some(job) = pick_resource_pile_job(
             faction,
             pos,
             inv,
-            ResourceMask::from_slice(&[ResourceKind::Scrap, ResourceKind::Ore, ResourceKind::Wood]),
+            ResourceMask::ALL,
             bldgs,
             hubs,
             sites,
@@ -1528,6 +1544,7 @@ pub fn pick_repair_job(
                 && u.kind != DroneKind::Hub
                 && !u.is_carried
                 && !u.is_airborne
+                && !u.marked_for_decommission
                 && matches!(u.health_tier, DamageTier::Minor | DamageTier::Moderate)
                 && !claimed.contains(&u.entity)
         })
@@ -1567,6 +1584,7 @@ pub fn pick_supply_job(
                 && u.kind.is_combat()
                 && u.health_tier != DamageTier::Heavy
                 && !u.is_carried
+                && !u.marked_for_decommission
                 && !claimed.contains(&u.entity)
                 && (needs_battery || needs_ammo)
         })
@@ -1698,47 +1716,177 @@ pub fn pick_supply_job(
     None
 }
 
+/// Returns `true` if `target_pos` is safe for a friendly Hauler to salvage a disabled enemy drone
+/// without risking combat damage (away from active enemy combat drones, enemy territory, and the
+/// enemy frontline border).
+pub fn is_enemy_salvage_safe(
+    faction: Faction,
+    target_pos: Vec2,
+    units: &[UnitSnap],
+    territory: &TerritoryState,
+    cfg: &GameConfig,
+) -> bool {
+    let enemy = faction.enemy();
+    // 1. Avoid any active (non-disabled) enemy combat unit within firing + safety margin
+    for u in units {
+        if u.faction == enemy
+            && u.kind.is_combat()
+            && u.health_tier != DamageTier::Heavy
+            && !u.is_carried
+        {
+            let weapon_range = match u.kind {
+                DroneKind::LightCombat => cfg.weapons.light_gun.range,
+                DroneKind::HeavyCombat => cfg.weapons.light_cannon.range,
+                DroneKind::Artillery => cfg.weapons.heavy_cannon.range,
+                DroneKind::Hub
+                | DroneKind::Worker
+                | DroneKind::Constructor
+                | DroneKind::Harvester
+                | DroneKind::Miner
+                | DroneKind::Transport
+                | DroneKind::Repair
+                | DroneKind::Supply
+                | DroneKind::Hauler
+                | DroneKind::Tanker
+                | DroneKind::Surveillance => 0.0,
+            };
+            let danger_r = (weapon_range + 100.0).max(320.0);
+            if target_pos.distance(u.pos) <= danger_r {
+                return false;
+            }
+        }
+    }
+    // 2. Avoid enemy-controlled territory and the enemy Hub perimeter
+    if territory.owner_at(target_pos) == Some(enemy) {
+        return false;
+    }
+    if let Some(ehub) = territory.front(enemy).hub_pos
+        && target_pos.distance(ehub) <= cfg.territory.hub_initial_radius + 140.0
+    {
+        return false;
+    }
+    // 3. Avoid positions close to the enemy's frontline border
+    let enemy_borders = match enemy {
+        Faction::Blue => &territory.blue_border_segments,
+        Faction::Red => &territory.red_border_segments,
+    };
+    let frontline_margin = 180.0;
+    for &(a, b) in enemy_borders {
+        let mid = (a + b) * 0.5;
+        if target_pos.distance(mid) <= frontline_margin {
+            return false;
+        }
+    }
+    true
+}
+
+/// Dispatches a `DroneKind::Hauler` support drone in priority order:
+/// 1. Rescue disabled friendly drones (not marked for decommission) to a `RepairStation`.
+/// 2. Haul immobile (disabled or offline) friendly drones marked for decommission to a `RecyclingPlant`.
+/// 3. Salvage disabled enemy drones in safe areas (away from active enemy combat / frontline) to a `RecyclingPlant`.
+#[allow(clippy::too_many_arguments)]
 pub fn pick_hauler_job(
     faction: Faction,
     pos: Vec2,
     bldgs: &[BuildingSnap],
     units: &[UnitSnap],
+    territory: &TerritoryState,
+    fog: &FogOfWar,
+    cfg: &GameConfig,
     claimed: &mut HashSet<Entity>,
 ) -> Option<WorkerBehavior> {
     let has_repair_station = bldgs
         .iter()
-        .any(|b| b.faction == faction && b.kind == BuildingKind::RepairStation);
-    if !has_repair_station {
-        return None;
+        .any(|b| b.faction == faction && !b.has_demo && b.kind == BuildingKind::RepairStation);
+    let has_recycling_plant = bldgs
+        .iter()
+        .any(|b| b.faction == faction && !b.has_demo && b.kind == BuildingKind::RecyclingPlant);
+    let bay_capture_r = cfg.map.build_grid_size.max(8.0) * 1.15;
+    let in_decomm_bay = |upos: Vec2| -> bool {
+        bldgs.iter().any(|b| {
+            b.faction == faction
+                && !b.has_demo
+                && b.kind == BuildingKind::RecyclingPlant
+                && upos.distance(BuildingKind::recycling_decommission_bay(b.pos, cfg).0)
+                    <= bay_capture_r
+        })
+    };
+
+    // Priority 1: Rescue disabled friendly drones (not marked for decommissioning) to RepairStation
+    if has_repair_station {
+        let target = units
+            .iter()
+            .filter(|u| {
+                let at_repair_station = bldgs.iter().any(|b| {
+                    b.faction == faction
+                        && !b.has_demo
+                        && b.kind == BuildingKind::RepairStation
+                        && u.pos.distance(b.pos) <= b.service_radius
+                });
+                u.faction == faction
+                    && !u.marked_for_decommission
+                    && u.kind.size_class() <= SizeClass::Medium
+                    && u.health_tier == DamageTier::Heavy
+                    && !u.is_carried
+                    && !u.is_airborne
+                    && !at_repair_station
+                    && !claimed.contains(&u.entity)
+            })
+            .min_by(|a, b| {
+                let a_prio = if a.kind.is_combat() { 0 } else { 1 };
+                let b_prio = if b.kind.is_combat() { 0 } else { 1 };
+                a_prio
+                    .cmp(&b_prio)
+                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            });
+
+        if let Some(u) = target {
+            claimed.insert(u.entity);
+            return Some(WorkerBehavior::FetchingDisabledUnit(u.entity));
+        }
     }
 
-    let target = units
-        .iter()
-        .filter(|u| {
-            let at_repair_station = bldgs.iter().any(|b| {
-                b.faction == faction
-                    && b.kind == BuildingKind::RepairStation
-                    && u.pos.distance(b.pos) <= b.service_radius
-            });
-            u.faction == faction
-                && u.kind.size_class() <= SizeClass::Medium
-                && u.health_tier == DamageTier::Heavy
-                && !u.is_carried
-                && !u.is_airborne
-                && !at_repair_station
-                && !claimed.contains(&u.entity)
-        })
-        .min_by(|a, b| {
-            let a_prio = if a.kind.is_combat() { 0 } else { 1 };
-            let b_prio = if b.kind.is_combat() { 0 } else { 1 };
-            a_prio
-                .cmp(&b_prio)
-                .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
-        });
+    // Priority 2: Haul immobile (disabled or out-of-power/fuel) friendly drones marked for decommission
+    if has_recycling_plant {
+        let decomm_target = units
+            .iter()
+            .filter(|u| {
+                u.faction == faction
+                    && u.marked_for_decommission
+                    && u.kind != DroneKind::Hub
+                    && (u.health_tier == DamageTier::Heavy || u.is_offline)
+                    && !u.is_carried
+                    && !u.is_airborne
+                    && !in_decomm_bay(u.pos)
+                    && !claimed.contains(&u.entity)
+            })
+            .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
 
-    if let Some(u) = target {
-        claimed.insert(u.entity);
-        return Some(WorkerBehavior::FetchingDisabledUnit(u.entity));
+        if let Some(u) = decomm_target {
+            claimed.insert(u.entity);
+            return Some(WorkerBehavior::FetchingDisabledUnit(u.entity));
+        }
+
+        // Priority 3 (lowest): Salvage disabled enemy drones in safe areas away from the frontline
+        let enemy_target = units
+            .iter()
+            .filter(|u| {
+                u.faction != faction
+                    && u.kind != DroneKind::Hub
+                    && u.health_tier == DamageTier::Heavy
+                    && !u.is_carried
+                    && !u.is_airborne
+                    && !in_decomm_bay(u.pos)
+                    && !claimed.contains(&u.entity)
+                    && fog.is_revealed(faction, u.pos)
+                    && is_enemy_salvage_safe(faction, u.pos, units, territory, cfg)
+            })
+            .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
+
+        if let Some(u) = enemy_target {
+            claimed.insert(u.entity);
+            return Some(WorkerBehavior::FetchingDisabledUnit(u.entity));
+        }
     }
     None
 }
@@ -1767,6 +1915,7 @@ pub fn pick_tanker_job(
                     && u.faction == faction
                     && u.kind.uses_diesel()
                     && !u.is_carried
+                    && !u.marked_for_decommission
                     && u.power_frac < max_frac
                     && !claimed.contains(&u.entity)
             })

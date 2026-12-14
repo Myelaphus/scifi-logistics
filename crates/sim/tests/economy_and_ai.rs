@@ -103,10 +103,9 @@ fn enemy_ai_bootstraps_economy_and_produces_light_combat_drones() {
         {
             if *f == Faction::Red {
                 bldgs_info.push(format!(
-                    "{:?}(m={:.0},sm={:.0},sc={:.0},bp={:.0},eff={:.2},rec={:?})",
+                    "{:?}(m={:.0},sc={:.0},bp={:.0},eff={:.2},rec={:?})",
                     b.kind,
                     inv.amount(sim::types::ResourceKind::Metal),
-                    inv.amount(sim::types::ResourceKind::ScrapMetal),
                     inv.amount(sim::types::ResourceKind::Scrap),
                     inv.amount(sim::types::ResourceKind::BatteryPack),
                     ps.efficiency,
@@ -833,8 +832,8 @@ fn scrap_economy_harvester_recycling_smelter_and_light_combat_battery_requiremen
     };
     app.world_mut().flush();
 
-    // 2. Test RecyclingPlant probabilistic conversion: 100% ScrapMetal, BatteryPack, LightAmmo, CopperWire per scrap
-    let mut total_scrap_metal = 0.0_f32;
+    // 2. Test RecyclingPlant probabilistic conversion: 100% Metal directly, BatteryPack, LightAmmo, CopperWire per scrap
+    let mut total_metal = 0.0_f32;
     let mut total_battery_packs = 0.0_f32;
     let mut total_light_ammo = 0.0_f32;
     for _batch in 0..8 {
@@ -843,7 +842,7 @@ fn scrap_economy_harvester_recycling_smelter_and_light_combat_battery_requiremen
             let mut inv = app.world_mut().entity_mut(rp);
             let mut inv = inv.get_mut::<Inventory>().unwrap();
             inv.take(ResourceKind::Scrap, 999.0);
-            inv.take(ResourceKind::ScrapMetal, 999.0);
+            inv.take(ResourceKind::Metal, 999.0);
             inv.take(ResourceKind::BatteryPack, 999.0);
             inv.take(ResourceKind::LightAmmo, 999.0);
             inv.take(ResourceKind::CopperWire, 999.0);
@@ -865,7 +864,7 @@ fn scrap_economy_harvester_recycling_smelter_and_light_combat_battery_requiremen
             inv.amount(ResourceKind::Scrap) < 0.01,
             "RecyclingPlant should consume all 40 scrap"
         );
-        total_scrap_metal += inv.amount(ResourceKind::ScrapMetal);
+        total_metal += inv.amount(ResourceKind::Metal);
         total_battery_packs += inv.amount(ResourceKind::BatteryPack);
         total_light_ammo += inv.amount(ResourceKind::LightAmmo);
     }
@@ -873,8 +872,8 @@ fn scrap_economy_harvester_recycling_smelter_and_light_combat_battery_requiremen
         app.world_mut().entity_mut(s).despawn();
     }
     assert!(
-        (total_scrap_metal - 320.0).abs() < 0.1,
-        "RecyclingPlant should yield 100% ScrapMetal per scrap (expected 320, got {total_scrap_metal:.1})"
+        (total_metal - 320.0).abs() < 0.1,
+        "RecyclingPlant should yield 100% Metal directly per scrap (expected 320, got {total_metal:.1})"
     );
     let expected_packs = 320.0 * cfg.buildings.recycling_plant.battery_pack_chance;
     let std_dev = (expected_packs * (1.0 - cfg.buildings.recycling_plant.battery_pack_chance))
@@ -898,14 +897,13 @@ fn scrap_economy_harvester_recycling_smelter_and_light_combat_battery_requiremen
         cfg.buildings.recycling_plant.light_ammo_chance * 100.0
     );
 
-    // 3. Test Smelter converting ScrapMetal -> Metal
+    // 3. Test Smelter converting Ore -> Metal (still used for Ore)
     {
         let mut sm_e = app.world_mut().entity_mut(smelter);
         let mut inv = sm_e.get_mut::<Inventory>().unwrap();
         inv.take(ResourceKind::Ore, 999.0);
-        inv.take(ResourceKind::ScrapMetal, 999.0);
         inv.take(ResourceKind::Metal, 999.0);
-        inv.add_unfiltered(ResourceKind::ScrapMetal, 30.0);
+        inv.add_unfiltered(ResourceKind::Ore, 30.0);
     }
     for _ in 0..80 {
         app.update();
@@ -918,7 +916,7 @@ fn scrap_economy_harvester_recycling_smelter_and_light_combat_battery_requiremen
         .amount(ResourceKind::Metal);
     assert!(
         sm_metal >= 29.9,
-        "Smelter should smelt 30 ScrapMetal into 30 Metal (got {sm_metal:.1})"
+        "Smelter should smelt 30 Ore into 30 Metal (got {sm_metal:.1})"
     );
 
     // 4. Test LightCombat requires 1 BatteryPack + Metal in Factory (and carries Power, not Fuel)
@@ -1032,10 +1030,8 @@ fn enemy_ai_specializes_buildings_and_scales_without_caps() {
             BuildingKind::Warehouse => {
                 red_warehouses += 1;
                 assert!(
-                    !inv.accepts(ResourceKind::Ore)
-                        && !inv.accepts(ResourceKind::Scrap)
-                        && !inv.accepts(ResourceKind::ScrapMetal),
-                    "Red Warehouses must exclude raw Ore/Scrap/ScrapMetal"
+                    !inv.accepts(ResourceKind::Ore) && !inv.accepts(ResourceKind::Scrap),
+                    "Red Warehouses must exclude raw Ore/Scrap"
                 );
             }
             BuildingKind::AmmoDepot => {
@@ -1105,9 +1101,9 @@ fn enemy_ai_specializes_buildings_and_scales_without_caps() {
             .iter(world)
             .filter(|(f, b, _)| **f == Faction::Red && b.kind == BuildingKind::RecyclingPlant)
             .map(|(_, _, inv)| format!(
-                "sc={:.0},sm={:.0},bat={:.0},wire={:.0},la={:.0}",
+                "sc={:.0},m={:.0},bat={:.0},wire={:.0},la={:.0}",
                 inv.amount(ResourceKind::Scrap),
-                inv.amount(ResourceKind::ScrapMetal),
+                inv.amount(ResourceKind::Metal),
                 inv.amount(ResourceKind::BatteryPack),
                 inv.amount(ResourceKind::CopperWire),
                 inv.amount(ResourceKind::LightAmmo)
@@ -1799,7 +1795,7 @@ fn copper_wire_recovered_from_scrap_and_required_for_power_lines() {
 
     // Feed 320 Scrap in 8 chunks of 40 so output buffer never fills (max ~40*1.45 < 80 output cap)
     let mut total_copper_wire = 0.0f32;
-    let mut total_scrap_metal = 0.0f32;
+    let mut total_metal = 0.0f32;
     for _ in 0..8 {
         {
             let mut e = app.world_mut().entity_mut(recycler_e);
@@ -1819,7 +1815,7 @@ fn copper_wire_recovered_from_scrap_and_required_for_power_lines() {
         let mut e = app.world_mut().entity_mut(recycler_e);
         let mut inv = e.get_mut::<Inventory>().unwrap();
         total_copper_wire += inv.take(ResourceKind::CopperWire, 999.0);
-        total_scrap_metal += inv.take(ResourceKind::ScrapMetal, 999.0);
+        total_metal += inv.take(ResourceKind::Metal, 999.0);
         inv.take(ResourceKind::BatteryPack, 999.0);
         inv.take(ResourceKind::LightAmmo, 999.0);
         inv.take(ResourceKind::Lead, 999.0);
@@ -1829,8 +1825,8 @@ fn copper_wire_recovered_from_scrap_and_required_for_power_lines() {
     }
 
     assert!(
-        total_scrap_metal >= 319.0,
-        "All 320 Scrap should be processed into ScrapMetal, got {total_scrap_metal}"
+        total_metal >= 319.0,
+        "All 320 Scrap should be processed directly into Metal, got {total_metal}"
     );
     assert!(
         (30.0..=105.0).contains(&total_copper_wire),

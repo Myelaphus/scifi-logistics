@@ -10,6 +10,7 @@ mod tests;
 use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
+use crate::buildings::production::pick_decommission_bay_target;
 use crate::config::GameConfig;
 use crate::core::SimSet;
 use crate::fog::FogOfWar;
@@ -33,6 +34,7 @@ use crate::logistics::snapshot::{
     build_building_snap,
 };
 use crate::nav::NavGrid;
+use crate::territory::TerritoryState;
 use crate::types::*;
 
 pub struct LogisticsPlugin;
@@ -93,6 +95,7 @@ fn run_worker_logistics(
     cfg: Res<GameConfig>,
     fog: Res<FogOfWar>,
     nav: Res<NavGrid>,
+    territory: Res<TerritoryState>,
     mut ore_q: OreQuery,
     mut scrap_q: ScrapQuery,
     mut forest_q: ForestQuery,
@@ -180,7 +183,7 @@ fn run_worker_logistics(
         mut nav_path,
         carried,
         (transport_assign, miner_assign, recycling_assign, worker_focus, mut fluid_inv),
-        has_rail_snapped,
+        (has_rail_snapped, marked_decomm),
     ) in workers_q.iter_mut()
     {
         if carried.is_some()
@@ -228,6 +231,61 @@ fn run_worker_logistics(
             } else {
                 1.0
             };
+
+        // Self-driving decommissioning: marked worker/support drones drop all assignments and
+        // drive directly to an open Recycling Plant decommissioning bay (or queue outside if busy).
+        if marked_decomm {
+            if has_rail_snapped {
+                commands.entity(w_entity).try_remove::<RailSnapped>();
+            }
+            if transport_assign.is_some() {
+                commands
+                    .entity(w_entity)
+                    .try_remove::<TransportAssignment>();
+            }
+            if let Some(st) = task.parked_at.take() {
+                effects.push(DeferredEffect::UnparkFrom {
+                    station: st,
+                    worker: w_entity,
+                });
+            }
+            if let Some(carried_u) = task.carrying_unit.take() {
+                effects.push(DeferredEffect::DropCarry {
+                    unit: carried_u,
+                    pos,
+                });
+            }
+            task.state = WorkerBehavior::Idle;
+            let friendly_rps: Vec<(Entity, Vec2, bool)> = snap
+                .bldgs
+                .iter()
+                .filter(|b| {
+                    b.faction == faction && !b.has_demo && b.kind == BuildingKind::RecyclingPlant
+                })
+                .map(|b| (b.entity, b.pos, b.recycling_decommission_busy))
+                .collect();
+            if let Some((target, bay_open)) =
+                pick_decommission_bay_target(w_entity, pos, &friendly_rps, &cfg)
+            {
+                let stop_dist = if bay_open { 8.0 } else { 18.0 };
+                if pos.distance(target) > stop_dist {
+                    pos = move_toward(
+                        &nav,
+                        &mut nav_path,
+                        pos,
+                        target,
+                        speed,
+                        dt,
+                        &cfg,
+                        stats.body_radius,
+                    );
+                    moved.moved = true;
+                }
+            }
+            tf.translation.x = pos.x;
+            tf.translation.y = pos.y;
+            continue;
+        }
 
         // Validate Transport Line assignment (max 1 transporter per line; clear if line is completely gone)
         let mut active_line_id: Option<u64> = None;
@@ -515,6 +573,7 @@ fn run_worker_logistics(
                     &cfg,
                     &fog,
                     &nav,
+                    &territory,
                     &mut snap,
                 )
             };
@@ -567,6 +626,7 @@ fn run_worker_logistics(
             xfer_budget,
             cfg: &cfg,
             nav: &nav,
+            territory: &territory,
             snap: &snap,
             assigned_line,
             assigned_recycling: recycling_assign.map(|r| r.plant),
@@ -641,7 +701,7 @@ fn capture_world_snapshot(
         paused,
         factory_state,
         line_tile,
-        (fluid_storage, tank_state, refinery_state, chemical_state),
+        (fluid_storage, tank_state, refinery_state, chemical_state, recycling_state),
     ) in bldgs_q.iter_mut()
     {
         if h.is_destroyed() {
@@ -681,6 +741,7 @@ fn capture_world_snapshot(
             fluid_storage.as_deref(),
             tank_state,
             refinery_state.as_deref(),
+            recycling_state,
             parking_free,
             parking_allowed,
             cfg,
@@ -821,8 +882,7 @@ fn capture_world_snapshot(
         if p.amount > 0.05 {
             piles.push(PileSnap {
                 entity: e,
-                kind: p.kind,
-                amount: p.amount,
+                amounts: p.amounts,
                 pos: tf.translation.truncate(),
                 radius: br.0,
                 cell: p.cell,
@@ -831,7 +891,7 @@ fn capture_world_snapshot(
     }
 
     let mut units: Vec<UnitSnap> = Vec::new();
-    for (e, f, d, tf, h, (p, fl), c, moved, carried) in combat_q.iter() {
+    for (e, f, d, tf, h, (p, fl), c, moved, carried, marked_decomm) in combat_q.iter() {
         if !h.is_destroyed() {
             let (cur, max) = drone_energy(p, fl);
             units.push(UnitSnap {
@@ -848,6 +908,8 @@ fn capture_world_snapshot(
                 is_moving: moved.is_moving(),
                 is_rail_snapped: false,
                 is_airborne: false,
+                marked_for_decommission: marked_decomm,
+                is_offline: drone_is_offline(p, fl),
                 marked_removal_cargo: Vec::new(),
                 ammo_kind: Some(c.ammo_kind),
                 ammo_frac: c.ammo_fraction(),
@@ -855,8 +917,21 @@ fn capture_world_snapshot(
         }
     }
     let mut assigned_line_drones: Vec<(Faction, u64, Vec2, ResourceMask)> = Vec::new();
-    for (e, f, d, tf, h, (p, fl), winv, _, moved, _, carried, (t_asgn, _, _, _, _), has_rail) in
-        workers_q.iter()
+    for (
+        e,
+        f,
+        d,
+        tf,
+        h,
+        (p, fl),
+        winv,
+        _,
+        moved,
+        _,
+        carried,
+        (t_asgn, _, _, _, _),
+        (has_rail, marked_decomm),
+    ) in workers_q.iter()
     {
         if !h.is_destroyed() {
             if d.kind == DroneKind::Transport
@@ -895,13 +970,15 @@ fn capture_world_snapshot(
                 is_moving: moved.is_moving(),
                 is_rail_snapped: has_rail,
                 is_airborne: false,
+                marked_for_decommission: marked_decomm,
+                is_offline: drone_is_offline(p, fl),
                 marked_removal_cargo,
                 ammo_kind: None,
                 ammo_frac: 1.0,
             });
         }
     }
-    for (e, f, d, tf, h, p, af, moved, carried) in aerial_q.iter() {
+    for (e, f, d, tf, h, p, af, moved, carried, marked_decomm) in aerial_q.iter() {
         if !h.is_destroyed() {
             let (cur, max) = drone_energy(p, None);
             units.push(UnitSnap {
@@ -918,6 +995,8 @@ fn capture_world_snapshot(
                 is_moving: moved.is_moving(),
                 is_rail_snapped: false,
                 is_airborne: af.is_airborne(),
+                marked_for_decommission: marked_decomm,
+                is_offline: drone_is_offline(p, None),
                 marked_removal_cargo: Vec::new(),
                 ammo_kind: None,
                 ammo_frac: 1.0,
@@ -926,6 +1005,7 @@ fn capture_world_snapshot(
     }
 
     let mut claims = ClaimSets::default();
+    let mut decomm_deliver_targets: HashSet<Entity> = HashSet::new();
     let mut in_flight_to_dest: HashMap<(Entity, ResourceKind), f32> = HashMap::new();
     let mut in_flight_from_src: HashMap<(Entity, ResourceKind), f32> = HashMap::new();
     let mut in_flight_fluid_to_dest: HashMap<(Entity, FluidKind), f32> = HashMap::new();
@@ -956,9 +1036,12 @@ fn capture_world_snapshot(
             WorkerBehavior::Demolishing(_) => {
                 *claims.build_workers.entry(*f).or_insert(0) += 1;
             }
-            WorkerBehavior::FetchingDisabledUnit(u)
-            | WorkerBehavior::DeliveringDisabledUnit { unit: u, .. } => {
+            WorkerBehavior::FetchingDisabledUnit(u) => {
                 claims.haul.insert(u);
+            }
+            WorkerBehavior::DeliveringDisabledUnit { unit: u, station } => {
+                claims.haul.insert(u);
+                decomm_deliver_targets.insert(station);
             }
             WorkerBehavior::SeekingFuel { station, bay } => {
                 if carried.is_none()
@@ -1109,6 +1192,31 @@ fn capture_world_snapshot(
         }
     }
 
+    // Mark RecyclingPlants that need at least 1 active Worker/Harvester for decommissioning:
+    // either actively dismantling, having a Hauler delivering to them, or having a marked friendly
+    // / disabled enemy drone waiting inside or right outside their 2x2 decommissioning bay.
+    let decomm_watch_r = cfg.map.build_grid_size.max(8.0) * 2.5;
+    for b in &mut bldgs {
+        if b.kind != BuildingKind::RecyclingPlant || b.has_demo {
+            continue;
+        }
+        if b.recycling_decommission_busy || decomm_deliver_targets.contains(&b.entity) {
+            b.recycling_decommission_needed = true;
+            continue;
+        }
+        let (bay_center, _) = BuildingKind::recycling_decommission_bay(b.pos, cfg);
+        let waiting = units.iter().any(|u| {
+            !u.is_carried
+                && u.kind != DroneKind::Hub
+                && ((u.faction == b.faction && u.marked_for_decommission)
+                    || (u.faction != b.faction && u.health_tier == DamageTier::Heavy))
+                && u.pos.distance(bay_center) <= decomm_watch_r
+        });
+        if waiting {
+            b.recycling_decommission_needed = true;
+        }
+    }
+
     apply_in_flight_reservations(
         &mut bldgs,
         &mut hubs,
@@ -1207,6 +1315,7 @@ fn dispatch_job_for_worker(
     cfg: &GameConfig,
     fog: &FogOfWar,
     nav: &NavGrid,
+    territory: &TerritoryState,
     snap: &mut WorldSnapshot,
 ) -> Option<WorkerBehavior> {
     // Free-roaming drones self-drop (or jettison onto an unoccupied adjacent tile) any items
@@ -1432,6 +1541,9 @@ fn dispatch_job_for_worker(
             pos,
             &snap.bldgs,
             &snap.units,
+            territory,
+            fog,
+            cfg,
             &mut snap.claims.haul,
         ),
         DroneKind::Tanker => fluid_inv.zip(fuel).and_then(|(finv, fl)| {

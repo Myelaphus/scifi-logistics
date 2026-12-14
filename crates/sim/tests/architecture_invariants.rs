@@ -78,7 +78,7 @@ fn data_driven_recipe_engine_handles_deterministic_and_probabilistic_batches() {
     let mut rng = SimRng::from_seed(12345);
     let inputs = [RecipeInput::Exact(ResourceKind::Scrap, 2.0)];
     let outputs = [
-        RecipeOutput::per_unit_chance(ResourceKind::ScrapMetal, 2, 1.0),
+        RecipeOutput::per_unit_chance(ResourceKind::Metal, 2, 1.0),
         RecipeOutput::per_unit_chance(ResourceKind::BatteryPack, 2, 0.5),
     ];
     let recipe = ProductionRecipe {
@@ -94,7 +94,7 @@ fn data_driven_recipe_engine_handles_deterministic_and_probabilistic_batches() {
 
     assert_eq!(batches, 3);
     assert!((inv.amount(ResourceKind::Scrap) - 4.0).abs() < 0.01);
-    assert!((inv.amount(ResourceKind::ScrapMetal) - 6.0).abs() < 0.01);
+    assert!((inv.amount(ResourceKind::Metal) - 6.0).abs() < 0.01);
 }
 
 #[test]

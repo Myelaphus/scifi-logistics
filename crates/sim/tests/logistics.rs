@@ -3101,17 +3101,17 @@ fn transporter_serviced_exclusion_is_per_resource_and_directional() {
 
     // Scenario A (exact stall regression):
     // RecyclingPlant -> TransportLine -> Warehouse (whitelisted for Metal/CopperWire/Lead/BatteryPack,
-    // EXCLUDING ScrapMetal), plus an unlinked Smelter and an off-line Worker.
-    let rp_pos = Vec2::new(-16.0 * grid, -10.0 * grid);
-    let wh_pos = Vec2::new(-11.0 * grid, -10.0 * grid);
-    let sm_pos = Vec2::new(-16.0 * grid, -6.0 * grid);
+    // EXCLUDING LightAmmo), plus an unlinked AmmoDepot and an off-line Worker.
+    let rp_pos = Vec2::new(-18.0 * grid, -10.0 * grid);
+    let wh_pos = Vec2::new(-10.5 * grid, -10.0 * grid);
+    let depot_pos = Vec2::new(-18.0 * grid, -6.0 * grid);
     let line_cells = [(-15, -10), (-14, -10), (-13, -10)];
     let tile_pts: Vec<Vec2> = line_cells
         .iter()
         .map(|&(gx, gy)| build_grid_to_world(gx, gy, &cfg))
         .collect();
 
-    let (rp, wh, sm, tr, worker) = {
+    let (rp, wh, depot, tr, worker) = {
         let mut commands = app.world_mut().commands();
         let rp = spawn_completed_building(
             &mut commands,
@@ -3127,12 +3127,12 @@ fn transporter_serviced_exclusion_is_per_resource_and_directional() {
             BuildingKind::Warehouse,
             wh_pos,
         );
-        let sm = spawn_completed_building(
+        let depot = spawn_completed_building(
             &mut commands,
             &cfg,
             Faction::Blue,
-            BuildingKind::Smelter,
-            sm_pos,
+            BuildingKind::AmmoDepot,
+            depot_pos,
         );
         for (order, &cell) in line_cells.iter().enumerate() {
             spawn_completed_transport_line_tile(
@@ -3165,16 +3165,11 @@ fn transporter_serviced_exclusion_is_per_resource_and_directional() {
             transport: true,
             ..Default::default()
         });
-        (rp, wh, sm, tr, worker)
+        (rp, wh, depot, tr, worker)
     };
     app.world_mut().flush();
 
-    // Pause Smelter so delivered ScrapMetal stays measurable (not immediately smelted)
-    app.world_mut()
-        .get_mut::<sim::types::ProductionPaused>(sm)
-        .unwrap()
-        .0 = true;
-    // Whitelist Warehouse to exclude ScrapMetal (same as player's base setup)
+    // Whitelist Warehouse to exclude LightAmmo
     app.world_mut()
         .get_mut::<Inventory>(wh)
         .unwrap()
@@ -3184,12 +3179,12 @@ fn transporter_serviced_exclusion_is_per_resource_and_directional() {
             ResourceKind::Lead,
             ResourceKind::BatteryPack,
         ]);
-    // Put ScrapMetal (NOT serviced by line) AND CopperWire (serviced by line) in RecyclingPlant.
+    // Put LightAmmo (NOT serviced by line) AND CopperWire (serviced by line) in RecyclingPlant.
     // Drain tr's power so CopperWire remains in RecyclingPlant if Worker leaves it alone.
     app.world_mut().get_mut::<Power>(tr).unwrap().current = 0.0;
     {
         let mut rp_inv = app.world_mut().get_mut::<Inventory>(rp).unwrap();
-        rp_inv.add_unfiltered(ResourceKind::ScrapMetal, 20.0);
+        rp_inv.add_unfiltered(ResourceKind::LightAmmo, 20.0);
         rp_inv.add_unfiltered(ResourceKind::CopperWire, 25.0);
     }
 
@@ -3197,12 +3192,12 @@ fn transporter_serviced_exclusion_is_per_resource_and_directional() {
         app.update();
     }
 
-    let sm_scrap_metal = app
+    let depot_ammo = app
         .world()
-        .entity(sm)
+        .entity(depot)
         .get::<Inventory>()
         .unwrap()
-        .amount(ResourceKind::ScrapMetal);
+        .amount(ResourceKind::LightAmmo);
     let rp_copper_wire = app
         .world()
         .entity(rp)
@@ -3210,8 +3205,8 @@ fn transporter_serviced_exclusion_is_per_resource_and_directional() {
         .unwrap()
         .amount(ResourceKind::CopperWire);
     assert!(
-        sm_scrap_metal >= 19.0,
-        "Worker should haul unserviced ScrapMetal from RecyclingPlant to Smelter (sm_scrap_metal={sm_scrap_metal:.1})"
+        depot_ammo >= 19.0,
+        "Worker should haul unserviced LightAmmo from RecyclingPlant to AmmoDepot (depot_ammo={depot_ammo:.1})"
     );
     assert!(
         rp_copper_wire >= 24.9,

@@ -41,11 +41,91 @@ pub struct ForestTile {
     pub patch_id: u32,
 }
 
-/// Loose jettisoned resource pile lying on a 1x1 build-grid tile on the ground.
-/// Can be picked up later by worker-type units when storage/consumers have space.
+/// Loose ground resource pile (jettisoned cargo or wreckage scrap pile from a destroyed drone/building).
+/// Supports multiple resource types; Workers and Harvesters can gather resources from it.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct ResourcePile {
+    /// Primary display resource kind (auto-updated as resources are taken).
     pub kind: ResourceKind,
+    /// Total remaining resource volume across all resource kinds in this pile.
     pub amount: f32,
+    /// Per-resource amounts stored in this pile.
+    pub amounts: [f32; ResourceKind::COUNT],
+    /// True if spawned as wreckage when a drone or building was destroyed.
+    pub is_wreckage: bool,
     pub cell: (i32, i32),
+}
+
+impl ResourcePile {
+    pub fn from_single(kind: ResourceKind, amount: f32, cell: (i32, i32)) -> Self {
+        let mut amounts = [0.0; ResourceKind::COUNT];
+        let a = amount.max(0.0);
+        amounts[kind.index()] = a;
+        Self {
+            kind,
+            amount: a,
+            amounts,
+            is_wreckage: false,
+            cell,
+        }
+    }
+
+    pub fn from_amounts(
+        amounts: [f32; ResourceKind::COUNT],
+        cell: (i32, i32),
+        is_wreckage: bool,
+    ) -> Self {
+        let mut pile = Self {
+            kind: ResourceKind::Metal,
+            amount: 0.0,
+            amounts,
+            is_wreckage,
+            cell,
+        };
+        pile.recompute_summary();
+        pile
+    }
+
+    #[inline]
+    pub fn amount_of(&self, kind: ResourceKind) -> f32 {
+        self.amounts[kind.index()]
+    }
+
+    pub fn add(&mut self, kind: ResourceKind, amt: f32) {
+        if amt <= 0.0 {
+            return;
+        }
+        self.amounts[kind.index()] += amt;
+        self.recompute_summary();
+    }
+
+    pub fn take(&mut self, kind: ResourceKind, max_amt: f32) -> f32 {
+        if max_amt <= 0.0 {
+            return 0.0;
+        }
+        let slot = &mut self.amounts[kind.index()];
+        let taken = max_amt.min(*slot);
+        *slot = (*slot - taken).max(0.0);
+        self.recompute_summary();
+        taken
+    }
+
+    pub fn recompute_summary(&mut self) {
+        let mut total = 0.0f32;
+        let mut best_kind = self.kind;
+        let mut best_amt = 0.0f32;
+        for &rk in &ResourceKind::ALL {
+            let a = self.amounts[rk.index()].max(0.0);
+            self.amounts[rk.index()] = a;
+            total += a;
+            if a > best_amt {
+                best_amt = a;
+                best_kind = rk;
+            }
+        }
+        self.amount = total;
+        if best_amt > 0.0 {
+            self.kind = best_kind;
+        }
+    }
 }

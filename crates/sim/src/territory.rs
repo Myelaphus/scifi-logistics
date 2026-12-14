@@ -1107,6 +1107,7 @@ type TerritoryCombatQuery<'w, 's> = Query<
         &'static mut CombatUnit,
         Option<&'static CarriedBy>,
         Has<UnlimitedSupplies>,
+        Has<MarkedForDecommission>,
     ),
 >;
 
@@ -1137,8 +1138,8 @@ fn assign_combat_positions(
 ) {
     // Prune dead/disabled occupants from trenches
     let mut active_combat_set: HashSet<Entity> = HashSet::new();
-    for (e, _, _, _, h, _, _, carried, _) in combat_q.iter() {
-        if !h.is_destroyed() && !h.is_disabled(&cfg.health) && carried.is_none() {
+    for (e, _, _, _, h, _, _, carried, _, marked_decomm) in combat_q.iter() {
+        if !h.is_destroyed() && !h.is_disabled(&cfg.health) && carried.is_none() && !marked_decomm {
             active_combat_set.insert(e);
         }
     }
@@ -1212,16 +1213,23 @@ fn assign_combat_positions(
         let mut waiting_ammo: Vec<(Entity, Vec2, ResourceKind, f32)> = Vec::new();
         let mut seeking_fuel: Vec<(Entity, Vec2)> = Vec::new();
 
-        for (e, f, d, tf, h, (p, fl), mut c, carried, unlimited) in combat_q.iter_mut() {
+        for (e, f, d, tf, h, (p, fl), mut c, carried, unlimited, marked_decomm) in
+            combat_q.iter_mut()
+        {
             if *f != faction {
                 continue;
             }
-            if h.is_disabled(&cfg.health)
+            if marked_decomm
+                || h.is_disabled(&cfg.health)
                 || h.is_destroyed()
                 || drone_is_offline(p, fl)
                 || carried.is_some()
             {
                 c.on_frontline = false;
+                if marked_decomm {
+                    c.trench = None;
+                    c.move_target = None;
+                }
                 continue;
             }
             let pos = tf.translation.truncate();
@@ -1275,7 +1283,7 @@ fn assign_combat_positions(
                     });
                 if let Some((idx, &bay_pos)) = best_bay {
                     used_bays[idx] = true;
-                    if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                    if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
                         if pos.distance(bay_pos) <= 8.0 {
                             c.move_target = None;
                         } else {
@@ -1331,7 +1339,7 @@ fn assign_combat_positions(
                     clamp_to_map(anchor + Vec2::from_angle(angle) * r, &cfg, body_r + 12.0);
                 let slot = nav.nearest_clear_point(raw_slot, body_r, Some(pos));
 
-                if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
                     // Once settled near our unique staging slot, clear move_target so we idle calmly!
                     if pos.distance(slot) <= 14.0 {
                         c.move_target = None;
@@ -1448,7 +1456,7 @@ fn assign_combat_positions(
                         24.0,
                     );
                     if raw_dist.min(pos.distance(clear_approach)) <= FRONTLINE_JOIN_DIST {
-                        if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
                             c.on_frontline = true;
                         }
                         frontline_lights.push((e, pos, cur_trench));
@@ -1555,7 +1563,7 @@ fn assign_combat_positions(
                         }
                     }
 
-                    if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                    if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
                         if let Some((te, tpos)) = chosen_trench {
                             c.trench = Some(te);
                             c.move_target = Some(tpos);
@@ -1584,7 +1592,7 @@ fn assign_combat_positions(
                     &cfg,
                     24.0,
                 );
-                if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
                     c.trench = None;
                     c.move_target = Some(clear_pt);
                 }
@@ -1649,7 +1657,7 @@ fn assign_combat_positions(
                         30.0,
                     );
                     if raw_dist.min(pos.distance(clear_approach)) <= FRONTLINE_JOIN_DIST {
-                        if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
                             c.on_frontline = true;
                         }
                         frontline_heavies.push((e, pos));
@@ -1708,7 +1716,7 @@ fn assign_combat_positions(
                         }
                     }
                     used_slots[best_slot] = true;
-                    if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                    if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
                         c.move_target = Some(slots[best_slot]);
                     }
                 }
@@ -1765,7 +1773,7 @@ fn assign_combat_positions(
                             }
                         }
                         used_slots[best_slot] = true;
-                        if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
                             c.move_target = Some(slots[best_slot]);
                         }
                     }
@@ -1777,7 +1785,7 @@ fn assign_combat_positions(
                             &cfg,
                             30.0,
                         );
-                        if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
                             c.move_target = Some(clear_pt);
                         }
                     }
@@ -1844,7 +1852,7 @@ fn assign_combat_positions(
                         34.0,
                     );
                     if raw_dist.min(pos.distance(clear_approach)) <= FRONTLINE_JOIN_DIST {
-                        if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
                             c.on_frontline = true;
                         }
                         frontline_artys.push((e, pos));
@@ -1930,7 +1938,7 @@ fn assign_combat_positions(
                     }
                     used_slots[best_slot] = true;
                     let (pos_pt, sector_aim) = slots[best_slot];
-                    if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                    if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
                         c.move_target = Some(pos_pt);
                         c.artillery_sector_target = Some(sector_aim);
                     }
@@ -1956,7 +1964,7 @@ fn assign_combat_positions(
                         }
                         used_slots[best_slot] = true;
                         let (pos_pt, sector_aim) = slots[best_slot];
-                        if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
                             c.move_target = Some(pos_pt);
                             c.artillery_sector_target = Some(sector_aim);
                         }
@@ -1980,7 +1988,7 @@ fn assign_combat_positions(
                             &cfg,
                             24.0,
                         );
-                        if let Ok((_, _, _, _, _, _, mut c, _, _)) = combat_q.get_mut(e) {
+                        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
                             c.move_target = Some(pos_pt);
                             c.artillery_sector_target = Some(sector_aim);
                         }

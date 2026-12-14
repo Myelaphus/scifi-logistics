@@ -9,7 +9,7 @@ use crate::map::{clamp_to_map, spawn_drone_with_initial_power};
 use crate::nav::NavGrid;
 use crate::types::*;
 
-const SMELTER_INPUTS: [ResourceKind; 2] = [ResourceKind::ScrapMetal, ResourceKind::Ore];
+const SMELTER_INPUTS: [ResourceKind; 1] = [ResourceKind::Ore];
 
 type SmelterQuery<'w, 's> = Query<
     'w,
@@ -145,7 +145,7 @@ pub fn update_recycling_plants(
     let units = batch.round().max(1.0) as u32;
     let inputs = [RecipeInput::Exact(ResourceKind::Scrap, batch)];
     let outputs = [
-        RecipeOutput::per_unit_chance(ResourceKind::ScrapMetal, units, stats.scrap_metal_chance),
+        RecipeOutput::per_unit_chance(ResourceKind::Metal, units, stats.metal_chance),
         RecipeOutput::per_unit_chance(ResourceKind::BatteryPack, units, stats.battery_pack_chance),
         RecipeOutput::per_unit_chance(ResourceKind::LightAmmo, units, stats.light_ammo_chance),
         RecipeOutput::per_unit_chance(ResourceKind::CopperWire, units, stats.copper_wire_chance),
@@ -214,6 +214,244 @@ pub fn update_recycling_plants(
         }
         let mult = building_prod_mult(health, power, &cfg) * state.active_sort_mult;
         recipe.tick(&mut state.progress, &mut inv, dt, mult, &mut sim_rng);
+    }
+}
+
+/// Computes the exact resources recovered into a Recycling Plant's inventory when dismantling a
+/// drone in its decommissioning bay: `recovery_frac` of its build costs plus 100% of its cargo
+/// inventory and remaining combat ammo.
+pub fn compute_decommission_yield(
+    kind: DroneKind,
+    recovery_frac: f32,
+    inv: Option<&Inventory>,
+    combat: Option<&CombatUnit>,
+    cfg: &GameConfig,
+    rng: &mut impl RngExt,
+) -> [f32; ResourceKind::COUNT] {
+    let mut amounts = [0.0f32; ResourceKind::COUNT];
+    let frac = recovery_frac.clamp(0.0, 1.0);
+    let stats = kind.stats(cfg);
+
+    let mut recover_scaled = |cost: f32| -> f32 {
+        if cost <= 0.0 || frac <= 0.0 {
+            return 0.0;
+        }
+        let exact = cost * frac;
+        let whole = exact.floor();
+        let rem = exact - whole;
+        let bonus = if rem > 0.001 && rng.random::<f32>() < rem {
+            1.0
+        } else {
+            0.0
+        };
+        whole + bonus
+    };
+
+    if stats.metal_cost > 0.0 {
+        let metal = recover_scaled(stats.metal_cost).max(1.0);
+        amounts[ResourceKind::Metal.index()] += metal;
+    }
+    if stats.armor_plate_cost > 0.0 {
+        amounts[ResourceKind::ArmorPlate.index()] += recover_scaled(stats.armor_plate_cost);
+    }
+    if stats.battery_pack_cost > 0.0 {
+        amounts[ResourceKind::BatteryPack.index()] += recover_scaled(stats.battery_pack_cost);
+    }
+
+    // 100% of anything carried in the drone's inventory
+    if let Some(inv) = inv {
+        for &rk in &ResourceKind::ALL {
+            let amt = inv.amount(rk);
+            if amt > 0.05 {
+                amounts[rk.index()] += amt;
+            }
+        }
+    }
+    // 100% of any remaining combat ammo loaded in the drone
+    if let Some(c) = combat
+        && c.ammo > 0.05
+    {
+        amounts[c.ammo_kind.index()] += c.ammo;
+    }
+    amounts
+}
+
+/// Picks the best target world position for a self-driving drone heading to a friendly
+/// Recycling Plant's 2x2 decommissioning bay. Returns `(target_pos, bay_is_open)`.
+/// Prefers an open bay; if all friendly bays are busy, returns a queue position outside the nearest bay.
+pub fn pick_decommission_bay_target(
+    entity: Entity,
+    pos: Vec2,
+    plants: &[(Entity, Vec2, bool)],
+    cfg: &GameConfig,
+) -> Option<(Vec2, bool)> {
+    let g = cfg.map.build_grid_size.max(8.0);
+    let chosen = plants
+        .iter()
+        .min_by(|(_, pos_a, busy_a), (_, pos_b, busy_b)| {
+            busy_a.cmp(busy_b).then_with(|| {
+                let (ba, _) = BuildingKind::recycling_decommission_bay(*pos_a, cfg);
+                let (bb, _) = BuildingKind::recycling_decommission_bay(*pos_b, cfg);
+                pos.distance(ba).total_cmp(&pos.distance(bb))
+            })
+        })?;
+    let (bay_center, _) = BuildingKind::recycling_decommission_bay(chosen.1, cfg);
+    if !chosen.2 {
+        Some((bay_center, true))
+    } else {
+        // Queue neatly outside the east/south edge of the busy 2x2 bay without blocking entry
+        let slot_idx = (entity.index_u32() % 5) as f32 - 2.0;
+        let wait_pos = clamp_to_map(
+            bay_center + Vec2::new(g * 1.65, slot_idx * (g * 0.55)),
+            cfg,
+            24.0,
+        );
+        Some((wait_pos, false))
+    }
+}
+
+type DecommissionPlantQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Building,
+        &'static Transform,
+        &'static Health,
+        &'static PowerStatus,
+        &'static ProductionPaused,
+        &'static mut Inventory,
+        &'static mut RecyclingPlantState,
+    ),
+    (Without<DemolitionOrder>, Without<Drone>),
+>;
+
+type DecommissionDroneQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Faction,
+        &'static Drone,
+        &'static Transform,
+        &'static Health,
+        Option<&'static Inventory>,
+        Option<&'static CombatUnit>,
+        Option<&'static AerialFlight>,
+        Option<&'static CarriedBy>,
+        Has<MarkedForDecommission>,
+    ),
+    Without<Building>,
+>;
+
+/// Processes unit decommissioning in every Recycling Plant's 2x2 decommissioning bay:
+/// - While at least 1 Worker/Harvester is actively working at the plant, converts any marked
+///   friendly drone or delivered disabled enemy drone in the bay into an active `DecommissionJob`
+///   (rendered as a visual-only scrap pile in the bay).
+/// - Advances active dismantling scaled by the plant's active worker quantity/quality
+///   (`active_sort_mult`), deposits all recovered build + inventory resources into the plant's
+///   inventory upon completion, and frees the bay for the next queued drone.
+pub fn process_recycling_decommission(
+    mut commands: Commands,
+    time: Res<Time>,
+    cfg: Res<GameConfig>,
+    mut sim_rng: ResMut<SimRng>,
+    mut plants_q: DecommissionPlantQuery,
+    drones_q: DecommissionDroneQuery,
+) {
+    let dt = time.delta_secs();
+    let stats = &cfg.buildings.recycling_plant;
+    let g = cfg.map.build_grid_size.max(8.0);
+    let bay_capture_r = g * 1.20;
+    let base_dur = stats.decommission_time.max(0.5);
+
+    let mut consumed_drones: std::collections::HashSet<Entity> = std::collections::HashSet::new();
+
+    for (pfaction, bldg, tf, health, power, paused, mut inv, mut state) in plants_q.iter_mut() {
+        if bldg.kind != BuildingKind::RecyclingPlant || health.is_destroyed() {
+            continue;
+        }
+        let active_workers = state.active_workers;
+        let mult = building_prod_mult(health, power, &cfg) * state.active_sort_mult;
+
+        // 1. Advance active decommissioning job if at least 1 Worker/Harvester is actively working
+        if let Some(ref mut job) = state.decommission_job {
+            if !paused.0 && active_workers >= 1 && mult > 0.0 {
+                job.progress += dt * mult;
+                if job.progress >= job.duration {
+                    let yields = job.yield_amounts;
+                    for &rk in &ResourceKind::ALL {
+                        let amt = yields[rk.index()];
+                        if amt > 0.05 {
+                            inv.add_unfiltered(rk, amt);
+                        }
+                    }
+                    state.decommission_job = None;
+                }
+            }
+            continue;
+        }
+
+        // 2. Bay is free: if at least 1 Worker/Harvester is present, accept an eligible drone in the bay
+        if paused.0 || state.active_workers == 0 || mult <= 0.0 {
+            continue;
+        }
+        let (bay_center, _) =
+            BuildingKind::recycling_decommission_bay(tf.translation.truncate(), &cfg);
+
+        let candidate = drones_q
+            .iter()
+            .filter(|(de, df, drone, dtf, dh, _, _, af, carried, marked)| {
+                if consumed_drones.contains(de)
+                    || carried.is_some()
+                    || dh.is_destroyed()
+                    || drone.kind == DroneKind::Hub
+                    || af.is_some_and(|a| a.is_airborne())
+                {
+                    return false;
+                }
+                let dpos = dtf.translation.truncate();
+                if dpos.distance(bay_center) > bay_capture_r {
+                    return false;
+                }
+                let is_friendly_marked = **df == *pfaction && *marked;
+                let is_disabled_enemy = **df != *pfaction && dh.is_disabled(&cfg.health);
+                is_friendly_marked || is_disabled_enemy
+            })
+            .min_by(|(_, _, _, tfa, ..), (_, _, _, tfb, ..)| {
+                tfa.translation
+                    .truncate()
+                    .distance(bay_center)
+                    .total_cmp(&tfb.translation.truncate().distance(bay_center))
+            });
+
+        if let Some((de, df, drone, _, dh, dinv, dcombat, _, _, _)) = candidate {
+            let was_enemy = *df != *pfaction;
+            let recovery_frac = if was_enemy {
+                stats.decommission_enemy_recovery
+            } else if dh.is_disabled(&cfg.health) {
+                stats.decommission_disabled_recovery
+            } else {
+                stats.decommission_healthy_recovery
+            };
+            let yield_amounts = compute_decommission_yield(
+                drone.kind,
+                recovery_frac,
+                dinv,
+                dcombat,
+                &cfg,
+                &mut sim_rng.rng,
+            );
+            state.decommission_job = Some(DecommissionJob {
+                drone_kind: drone.kind,
+                was_enemy,
+                progress: 0.0,
+                duration: base_dur,
+                yield_amounts,
+            });
+            consumed_drones.insert(de);
+            commands.entity(de).try_despawn();
+        }
     }
 }
 

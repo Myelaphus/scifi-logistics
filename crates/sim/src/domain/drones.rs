@@ -522,6 +522,27 @@ impl MovementFlag {
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct AntiAir;
 
+/// Marker flag indicating a friendly drone has been ordered to decommission itself at a
+/// friendly Recycling Plant's 2x2 decommissioning bay (self-driving if able, otherwise hauled).
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct MarkedForDecommission;
+
+/// True if a drone is healthy, powered/fueled, and uncarried so it can move itself to a
+/// Recycling Plant's decommissioning bay without needing a Hauler.
+#[inline]
+pub fn drone_can_self_decommission(
+    health: &crate::domain::health::Health,
+    power: Option<&crate::domain::health::Power>,
+    fuel: Option<&crate::domain::health::Fuel>,
+    carried: Option<&CarriedBy>,
+    cfg: &GameConfig,
+) -> bool {
+    carried.is_none()
+        && !health.is_destroyed()
+        && !health.is_disabled(&cfg.health)
+        && !crate::domain::health::drone_is_offline(power, fuel)
+}
+
 #[derive(Component, Clone, Debug)]
 pub struct Projectile {
     pub faction: Faction,

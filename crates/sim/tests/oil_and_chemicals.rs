@@ -799,14 +799,14 @@ fn recycling_plant_recovers_lead_from_scrap_at_low_probability() {
 
     let inv = app.world().entity(plant_e).get::<Inventory>().unwrap();
     let lead = inv.amount(ResourceKind::Lead);
-    let scrap_metal = inv.amount(ResourceKind::ScrapMetal);
+    let metal = inv.amount(ResourceKind::Metal);
     assert!(
         lead > 0.0,
-        "RecyclingPlant should recover Lead from Scrap over many batches (lead={lead:.1}, scrap_metal={scrap_metal:.1})"
+        "RecyclingPlant should recover Lead from Scrap over many batches (lead={lead:.1}, metal={metal:.1})"
     );
     assert!(
-        lead < scrap_metal,
-        "Lead recovery chance ({}) should yield significantly less Lead ({lead:.1}) than ScrapMetal ({scrap_metal:.1})",
+        lead < metal,
+        "Lead recovery chance ({}) should yield significantly less Lead ({lead:.1}) than Metal ({metal:.1})",
         cfg.buildings.recycling_plant.lead_chance
     );
 }

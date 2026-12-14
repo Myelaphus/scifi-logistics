@@ -9,6 +9,7 @@ use crate::logistics::dispatch::{
 };
 use crate::logistics::snapshot::{BuildingSnap, ClaimSets, HubSnap, OreSnap, SiteSnap, UnitSnap};
 use crate::logistics::transport::pick_transport_job;
+use crate::territory::TerritoryState;
 use crate::types::*;
 
 fn mk_bldg(
@@ -89,6 +90,8 @@ fn mk_bldg(
         chem_fluid_nets: [0; FluidKind::COUNT],
         parking_free: false,
         parking_allowed: None,
+        recycling_decommission_busy: false,
+        recycling_decommission_needed: false,
     }
 }
 
@@ -708,6 +711,8 @@ fn hauler_ignores_disabled_unit_already_inside_repair_station_radius() {
         is_moving: false,
         is_rail_snapped: false,
         is_airborne: false,
+        marked_for_decommission: false,
+        is_offline: false,
         marked_removal_cargo: Vec::new(),
         ammo_kind: Some(ResourceKind::LightAmmo),
         ammo_frac: 0.5,
@@ -726,10 +731,17 @@ fn hauler_ignores_disabled_unit_already_inside_repair_station_radius() {
         is_moving: false,
         is_rail_snapped: false,
         is_airborne: false,
+        marked_for_decommission: false,
+        is_offline: false,
         marked_removal_cargo: Vec::new(),
         ammo_kind: Some(ResourceKind::LightAmmo),
         ammo_frac: 0.5,
     };
+
+    let cfg = GameConfig::load_from_disk();
+    let territory = TerritoryState::new(&cfg);
+    let mut fog = FogOfWar::new(&cfg);
+    fog.debug_reveal_all = true;
 
     let mut claimed = HashSet::new();
     let job_none = pick_hauler_job(
@@ -737,6 +749,9 @@ fn hauler_ignores_disabled_unit_already_inside_repair_station_radius() {
         Vec2::new(150.0, 0.0),
         std::slice::from_ref(&repair_st),
         std::slice::from_ref(&unit_at_station),
+        &territory,
+        &fog,
+        &cfg,
         &mut claimed,
     );
     assert!(job_none.is_none());
@@ -746,6 +761,9 @@ fn hauler_ignores_disabled_unit_already_inside_repair_station_radius() {
         Vec2::new(150.0, 0.0),
         std::slice::from_ref(&repair_st),
         &[unit_at_station, unit_in_field.clone()],
+        &territory,
+        &fog,
+        &cfg,
         &mut claimed,
     );
     assert!(
@@ -1109,11 +1127,11 @@ fn transport_whitelist_filters_both_autonomous_and_line_pickups_while_delivering
     let cfg = GameConfig::load_from_disk();
     let g = cfg.map.build_grid_size;
 
-    // Recycling Plant with BOTH ScrapMetal and BatteryPacks, connected to a Warehouse accepting all
+    // Recycling Plant with BOTH Metal and BatteryPacks, connected to a Warehouse accepting all
     let mut rp = mk_bldg(401, BuildingKind::RecyclingPlant, 0.0, 60.0, false);
     rp.pos = Vec2::new(0.0, 0.0);
     rp.half_extents = Vec2::splat(g);
-    rp.amounts[ResourceKind::ScrapMetal.index()] = 20.0;
+    rp.amounts[ResourceKind::Metal.index()] = 20.0;
     rp.amounts[ResourceKind::BatteryPack.index()] = 15.0;
 
     let mut wh = mk_bldg(402, BuildingKind::Warehouse, 0.0, 300.0, false);
@@ -1142,7 +1160,7 @@ fn transport_whitelist_filters_both_autonomous_and_line_pickups_while_delivering
         claims: ClaimSets::default(),
     };
 
-    // 1. Default (whitelist off): carries ScrapMetal/BatteryPack normally
+    // 1. Default (whitelist off): carries Metal/BatteryPack normally
     let mut t_inv = Inventory::new(45.0);
     assert!(pick_transport_job(Faction::Blue, Vec2::ZERO, &t_inv, &bldgs, &[], &[]).is_some());
     assert!(
@@ -1172,7 +1190,7 @@ fn transport_whitelist_filters_both_autonomous_and_line_pickups_while_delivering
         .is_none()
     );
 
-    // 3. Whitelist ON with only BatteryPack selected: skips ScrapMetal and picks up ONLY BatteryPack
+    // 3. Whitelist ON with only BatteryPack selected: skips Metal and picks up ONLY BatteryPack
     t_inv.toggle_whitelist_item(ResourceKind::BatteryPack);
     let auto_job = pick_transport_job(Faction::Blue, Vec2::ZERO, &t_inv, &bldgs, &[], &[]);
     assert!(
@@ -1281,18 +1299,13 @@ fn per_resource_directional_service_masks_block_only_covered_flows() {
         &cfg,
     );
 
-    // smelter_on_line: Metal is outbound-serviced; inbound is empty (Workers can still feed Ore/ScrapMetal)
+    // smelter_on_line: Metal is outbound-serviced; inbound is empty (Workers can still feed Ore)
     assert!(
         bldgs[0]
             .transporter_serviced_out
             .contains(ResourceKind::Metal)
     );
     assert!(!bldgs[0].transporter_serviced_in.contains(ResourceKind::Ore));
-    assert!(
-        !bldgs[0]
-            .transporter_serviced_in
-            .contains(ResourceKind::ScrapMetal)
-    );
 
     // wh_on_line: Metal is inbound-serviced (from smelter_on_line), CopperWire is NOT inbound-serviced,
     // and outbound is completely empty (nothing downstream of wh_on_line).

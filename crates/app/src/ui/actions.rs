@@ -92,6 +92,12 @@ pub(crate) struct UiEntityQueries<'w, 's> {
     assign_q: Query<'w, 's, (Entity, &'static Faction, &'static TransportAssignment)>,
     worker_q: Query<'w, 's, &'static mut WorkerTask>,
     focus_q: Query<'w, 's, &'static mut WorkerFocus>,
+    drones_q: Query<
+        'w,
+        's,
+        (&'static Faction, &'static Drone, Has<MarkedForDecommission>),
+        Without<HubState>,
+    >,
     sites_q: ActionSiteQuery<'w, 's>,
     bldgs_q: ActionBuildingQuery<'w, 's>,
 }
@@ -668,6 +674,38 @@ pub(crate) fn process_pending_ui_actions(
                         } else {
                             Some(sel)
                         };
+                }
+            }
+            UiAction::ToggleDecommission => {
+                if let Some(sel) = state.control.selected
+                    && let Ok((faction, drone, marked)) = queries.drones_q.get(sel)
+                    && *faction == Faction::Blue
+                    && drone.kind != DroneKind::Hub
+                {
+                    if marked {
+                        commands.entity(sel).try_remove::<MarkedForDecommission>();
+                    } else {
+                        commands.entity(sel).try_insert(MarkedForDecommission);
+                        commands.entity(sel).try_remove::<TransportAssignment>();
+                        commands.entity(sel).try_remove::<RailSnapped>();
+                        commands.entity(sel).try_remove::<MinerAssignment>();
+                        commands.entity(sel).try_remove::<RecyclingAssignment>();
+                        if let Ok(mut wt) = queries.worker_q.get_mut(sel) {
+                            wt.state = WorkerBehavior::Idle;
+                        }
+                        if state.control.assigning_transport == Some(sel) {
+                            state.control.assigning_transport = None;
+                        }
+                        if state.control.assigning_miner == Some(sel) {
+                            state.control.assigning_miner = None;
+                        }
+                        if state.control.assigning_recycling == Some(sel) {
+                            state.control.assigning_recycling = None;
+                        }
+                        if state.control.targeting_surveil == Some(sel) {
+                            state.control.targeting_surveil = None;
+                        }
+                    }
                 }
             }
             UiAction::QueueDemolition => {

@@ -24,6 +24,7 @@ impl Plugin for BuildingsPlugin {
                 production::update_chemical_plants,
                 production::update_smelters,
                 production::update_recycling_plants,
+                production::process_recycling_decommission,
                 production::update_factories,
                 support::update_ammo_depots_and_hub_ammo,
                 support::update_repair_stations,

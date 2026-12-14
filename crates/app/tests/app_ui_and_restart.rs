@@ -903,7 +903,6 @@ fn warehouse_whitelist_checkbox_defaults_empty_and_toggles_resource_buttons() {
     for &rk in &[
         ResourceKind::Ore,
         ResourceKind::Scrap,
-        ResourceKind::ScrapMetal,
         ResourceKind::Metal,
         ResourceKind::ArmorPlate,
         ResourceKind::BatteryPack,
@@ -998,7 +997,7 @@ fn warehouse_whitelist_checkbox_defaults_empty_and_toggles_resource_buttons() {
     {
         let inv = app.world().entity(tr).get::<Inventory>().unwrap();
         assert!(inv.accepts(ResourceKind::BatteryPack));
-        assert!(!inv.accepts(ResourceKind::ScrapMetal));
+        assert!(!inv.accepts(ResourceKind::Metal));
     }
 
     click_button(&mut app, "[x] Whitelist");
@@ -2398,5 +2397,103 @@ fn pipe_placement_rejects_connecting_different_fluid_networks() {
     assert_eq!(
         fs_sites, 0,
         "FuelingStation (Diesel) must be rejected when placed adjacent to a Water pipe network"
+    );
+}
+
+#[test]
+fn drone_decommission_button_toggles_mark_and_recycling_bay_status_renders() {
+    use sim::types::MarkedForDecommission;
+
+    let mut app = build_app_headless();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let g = cfg.map.build_grid_size;
+
+    let (worker, enemy, rp) = {
+        let mut commands = app.world_mut().commands();
+        let worker = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            sim::types::DroneKind::Worker,
+            Vec2::new(-10.0 * g, 0.0),
+        );
+        let enemy = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Red,
+            sim::types::DroneKind::LightCombat,
+            Vec2::new(10.0 * g, 0.0),
+        );
+        let rp = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::RecyclingPlant,
+            Vec2::new(-14.0 * g, -8.0 * g),
+        );
+        (worker, enemy, rp)
+    };
+    app.world_mut().flush();
+
+    // 1. Selecting friendly Worker shows "Decommission" button and toggles MarkedForDecommission
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(worker);
+    app.update();
+    assert!(
+        button_labels(&mut app).contains(&"Decommission".to_string()),
+        "Friendly drone menu must show 'Decommission' button"
+    );
+    assert!(
+        app.world()
+            .entity(worker)
+            .get::<MarkedForDecommission>()
+            .is_none()
+    );
+
+    click_button(&mut app, "Decommission");
+    assert!(
+        app.world()
+            .entity(worker)
+            .get::<MarkedForDecommission>()
+            .is_some(),
+        "Clicking 'Decommission' must mark the drone for decommissioning"
+    );
+    assert!(
+        button_labels(&mut app).contains(&"Cancel Decommission".to_string()),
+        "Marked drone menu must flip button to 'Cancel Decommission'"
+    );
+
+    click_button(&mut app, "Cancel Decommission");
+    assert!(
+        app.world()
+            .entity(worker)
+            .get::<MarkedForDecommission>()
+            .is_none(),
+        "Clicking 'Cancel Decommission' must remove MarkedForDecommission"
+    );
+
+    // 2. Selecting enemy drone does NOT show "Decommission" button
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(enemy);
+    app.update();
+    assert!(
+        !button_labels(&mut app).contains(&"Decommission".to_string()),
+        "Enemy drone menu must not expose player's 'Decommission' button"
+    );
+
+    // 3. Selecting RecyclingPlant displays Decommission Bay status
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(rp);
+    app.update();
+    let has_bay_text = app
+        .world_mut()
+        .query::<&Text>()
+        .iter(app.world())
+        .any(|t| t.0.contains("Decommission Bay: Ready"));
+    assert!(
+        has_bay_text,
+        "RecyclingPlant selection panel must show bay readiness text"
     );
 }

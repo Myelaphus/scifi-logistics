@@ -528,7 +528,7 @@ fn evaluate_red_world(
                 power_poles.push((p, cell));
             }
             BuildingKind::Smelter => {
-                if inv.amount(ResourceKind::Ore) + inv.amount(ResourceKind::ScrapMetal) >= 45.0 {
+                if inv.amount(ResourceKind::Ore) >= 45.0 {
                     saturated_smelters += 1;
                 }
             }

@@ -3,31 +3,29 @@
 pub enum ResourceKind {
     Ore = 0,
     Scrap = 1,
-    ScrapMetal = 2,
-    Metal = 3,
-    ArmorPlate = 4,
-    BatteryPack = 5,
-    LightAmmo = 6,
-    HeavyAmmo = 7,
-    LightShell = 8,
-    HeavyShell = 9,
-    ExplodingShell = 10,
-    Wood = 11,
-    CopperWire = 12,
-    Sulfur = 13,
-    Lead = 14,
-    SodiumHydroxide = 15,
-    WoodPulp = 16,
-    SingleBaseGunpowder = 17,
+    Metal = 2,
+    ArmorPlate = 3,
+    BatteryPack = 4,
+    LightAmmo = 5,
+    HeavyAmmo = 6,
+    LightShell = 7,
+    HeavyShell = 8,
+    ExplodingShell = 9,
+    Wood = 10,
+    CopperWire = 11,
+    Sulfur = 12,
+    Lead = 13,
+    SodiumHydroxide = 14,
+    WoodPulp = 15,
+    SingleBaseGunpowder = 16,
 }
 
 impl ResourceKind {
-    pub const COUNT: usize = 18;
+    pub const COUNT: usize = 17;
 
     pub const ALL: [ResourceKind; Self::COUNT] = [
         ResourceKind::Ore,
         ResourceKind::Scrap,
-        ResourceKind::ScrapMetal,
         ResourceKind::Metal,
         ResourceKind::ArmorPlate,
         ResourceKind::BatteryPack,
@@ -60,11 +58,10 @@ impl ResourceKind {
     ];
 
     /// Active cargo resources displayed in general whitelist UIs (Warehouses & Transport Drones).
-    pub const ACTIVE_CARGO_TYPES: [ResourceKind; 16] = [
+    pub const ACTIVE_CARGO_TYPES: [ResourceKind; 15] = [
         ResourceKind::Ore,
         ResourceKind::Scrap,
         ResourceKind::Wood,
-        ResourceKind::ScrapMetal,
         ResourceKind::Metal,
         ResourceKind::CopperWire,
         ResourceKind::Lead,
@@ -122,7 +119,6 @@ impl ResourceKind {
         match self {
             ResourceKind::Ore => "Ore",
             ResourceKind::Scrap => "Scrap",
-            ResourceKind::ScrapMetal => "Scrap Metal",
             ResourceKind::Metal => "Metal",
             ResourceKind::ArmorPlate => "Armor Plate",
             ResourceKind::BatteryPack => "Battery Pack",

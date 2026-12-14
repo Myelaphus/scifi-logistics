@@ -591,14 +591,39 @@ fn draw_world_overlays(
         if !fog.is_revealed(Faction::Blue, pos) {
             continue;
         }
-        let col = crate::visuals::resource_pile_color(pile.kind);
+        let col = if pile.is_wreckage {
+            Color::srgb(0.76, 0.56, 0.38)
+        } else {
+            crate::visuals::resource_pile_color(pile.kind)
+        };
         let r = br.0;
-        gizmos.rect_2d(Isometry2d::from_translation(pos), Vec2::splat(r * 2.0), col);
-        let d = r * 0.65;
-        gizmos.line_2d(pos + Vec2::new(-d, 0.0), pos + Vec2::new(0.0, d), col);
-        gizmos.line_2d(pos + Vec2::new(0.0, d), pos + Vec2::new(d, 0.0), col);
-        gizmos.line_2d(pos + Vec2::new(d, 0.0), pos + Vec2::new(0.0, -d), col);
-        gizmos.line_2d(pos + Vec2::new(0.0, -d), pos + Vec2::new(-d, 0.0), col);
+        if pile.is_wreckage {
+            // Jagged metallic scrap pile silhouette
+            gizmos.circle_2d(Isometry2d::from_translation(pos), r * 0.92, col);
+            let s = r * 0.65;
+            gizmos.line_2d(
+                pos + Vec2::new(-s, -s * 0.4),
+                pos + Vec2::new(s, s * 0.5),
+                col,
+            );
+            gizmos.line_2d(
+                pos + Vec2::new(-s * 0.5, s),
+                pos + Vec2::new(s * 0.6, -s),
+                col,
+            );
+            gizmos.line_2d(
+                pos + Vec2::new(-s * 0.9, s * 0.3),
+                pos + Vec2::new(s * 0.8, -s * 0.2),
+                Color::srgb(0.84, 0.86, 0.90),
+            );
+        } else {
+            gizmos.rect_2d(Isometry2d::from_translation(pos), Vec2::splat(r * 2.0), col);
+            let d = r * 0.65;
+            gizmos.line_2d(pos + Vec2::new(-d, 0.0), pos + Vec2::new(0.0, d), col);
+            gizmos.line_2d(pos + Vec2::new(0.0, d), pos + Vec2::new(d, 0.0), col);
+            gizmos.line_2d(pos + Vec2::new(d, 0.0), pos + Vec2::new(0.0, -d), col);
+            gizmos.line_2d(pos + Vec2::new(0.0, -d), pos + Vec2::new(-d, 0.0), col);
+        }
         if control.selected == Some(entity) {
             gizmos.rect_2d(
                 Isometry2d::from_translation(pos),
@@ -1213,7 +1238,7 @@ fn draw_world_overlays(
                     Vec2::splat(sr * 0.48),
                     col,
                 );
-                // Passable 4-tile sorting bay on the right half
+                // Passable 4-tile sorting bay in the middle 2x2
                 let g = cfg.map.build_grid_size.max(8.0);
                 let slots = BuildingKind::recycling_work_slots(pos, &cfg);
                 let rp_state = extras.and_then(|e| e.5);
@@ -1228,6 +1253,78 @@ fn draw_world_overlays(
                         Isometry2d::from_translation(slot_pos),
                         Vec2::splat((g - 6.0).max(8.0)),
                         pad_col,
+                    );
+                }
+                // Passable 2x2 decommissioning bay on the right third
+                let (bay_center, bay_half) = BuildingKind::recycling_decommission_bay(pos, &cfg);
+                let decomm_job = rp_state.and_then(|st| st.decommission_job);
+                let bay_col = if decomm_job.is_some() {
+                    Color::srgba(0.98, 0.66, 0.25, 0.92)
+                } else {
+                    Color::srgba(0.85, 0.62, 0.28, 0.55)
+                };
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(bay_center),
+                    (bay_half * 2.0 - Vec2::splat(6.0)).max(Vec2::splat(10.0)),
+                    bay_col,
+                );
+                let br_inner = (bay_half.x.min(bay_half.y) - 8.0).max(6.0);
+                if let Some(job) = decomm_job {
+                    // Visual-only scrap pile rendered inside the decommissioning bay while dismantling
+                    let frac = job.fraction();
+                    let scale = (1.0 - frac * 0.45).clamp(0.45, 1.0);
+                    let pile_r = (g * 0.52) * scale;
+                    let scrap_col = Color::srgb(0.84, 0.54, 0.28);
+                    let metal_col = Color::srgb(0.78, 0.82, 0.88);
+                    gizmos.circle_2d(
+                        Isometry2d::from_translation(bay_center),
+                        pile_r,
+                        scrap_col.with_alpha(0.88),
+                    );
+                    gizmos.line_2d(
+                        bay_center + Vec2::new(-pile_r * 0.85, -pile_r * 0.55),
+                        bay_center + Vec2::new(pile_r * 0.85, pile_r * 0.55),
+                        metal_col,
+                    );
+                    gizmos.line_2d(
+                        bay_center + Vec2::new(-pile_r * 0.65, pile_r * 0.75),
+                        bay_center + Vec2::new(pile_r * 0.70, -pile_r * 0.70),
+                        metal_col,
+                    );
+                    gizmos.rect_2d(
+                        Isometry2d::new(
+                            bay_center + Vec2::new(pile_r * 0.28, -pile_r * 0.22),
+                            Rot2::radians(0.4),
+                        ),
+                        Vec2::splat(pile_r * 0.75),
+                        scrap_col,
+                    );
+                    // Progress bar along the bottom edge of the decommissioning bay
+                    let bar_w = (bay_half.x * 1.5).max(20.0);
+                    let bar_y = bay_center.y - bay_half.y + 6.0;
+                    let x0 = bay_center.x - bar_w * 0.5;
+                    gizmos.line_2d(
+                        Vec2::new(x0, bar_y),
+                        Vec2::new(x0 + bar_w, bar_y),
+                        Color::srgba(0.18, 0.20, 0.24, 0.90),
+                    );
+                    gizmos.line_2d(
+                        Vec2::new(x0, bar_y),
+                        Vec2::new(x0 + bar_w * frac, bar_y),
+                        Color::srgb(0.98, 0.74, 0.26),
+                    );
+                } else {
+                    // Subtle bay crosshair when unoccupied
+                    let arm = br_inner * 0.45;
+                    gizmos.line_2d(
+                        bay_center + Vec2::new(-arm, -arm),
+                        bay_center + Vec2::new(arm, arm),
+                        bay_col.with_alpha(0.35),
+                    );
+                    gizmos.line_2d(
+                        bay_center + Vec2::new(-arm, arm),
+                        bay_center + Vec2::new(arm, -arm),
+                        bay_col.with_alpha(0.35),
                     );
                 }
                 if control.assigning_recycling.is_some() && *faction == Faction::Blue {
@@ -2716,6 +2813,23 @@ fn draw_world_overlays(
                         ghost_col.with_alpha(0.75),
                     );
                 }
+                let (bay_c, bay_h) = BuildingKind::recycling_decommission_bay(bpos, &cfg);
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(bay_c),
+                    (bay_h * 2.0 - Vec2::splat(6.0)).max(Vec2::splat(10.0)),
+                    ghost_col.with_alpha(0.85),
+                );
+                let arm = (bay_h.x.min(bay_h.y) * 0.4).max(6.0);
+                gizmos.line_2d(
+                    bay_c + Vec2::new(-arm, -arm),
+                    bay_c + Vec2::new(arm, arm),
+                    ghost_col.with_alpha(0.55),
+                );
+                gizmos.line_2d(
+                    bay_c + Vec2::new(-arm, arm),
+                    bay_c + Vec2::new(arm, -arm),
+                    ghost_col.with_alpha(0.55),
+                );
             } else if kind == BuildingKind::FuelingStation {
                 let (solid_c, solid_h) = BuildingKind::fueling_solid_box(bpos, &cfg);
                 gizmos.rect_2d(

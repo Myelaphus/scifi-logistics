@@ -168,22 +168,22 @@ impl BuildingKind {
     pub const RECYCLING_MAX_SLOTS: usize = 4;
 
     /// Returns `(center, half_extents)` of the impassable solid structure section of a `RecyclingPlant`
-    /// (the left `2x2` portion of its `4x2` footprint). The right `2x2` portion consists of 4 passable
-    /// sorting-bay tiles occupied by working drones.
+    /// (the leftmost `2x2` portion of its `6x2` footprint). The middle `2x2` portion consists of
+    /// 4 passable sorting-bay tiles and the rightmost `2x2` portion is the decommissioning bay.
     pub fn recycling_solid_box(center: Vec2, cfg: &GameConfig) -> (Vec2, Vec2) {
         let g = cfg.map.build_grid_size.max(8.0);
         let full_half = BuildingKind::RecyclingPlant.half_extents(cfg);
-        let solid_half_w = (full_half.x - g).max(g * 0.5);
+        let solid_half_w = g.min(full_half.x);
         let solid_center = Vec2::new(center.x - full_half.x + solid_half_w, center.y);
         (solid_center, Vec2::new(solid_half_w, full_half.y))
     }
 
     /// Returns the world-space center of each of the 4 passable 1x1 sorting-bay tiles
-    /// inside a `RecyclingPlant` footprint (the right `2x2` section).
+    /// inside a `RecyclingPlant` footprint (the middle `2x2` section of its `6x2` footprint).
     pub fn recycling_work_slots(center: Vec2, cfg: &GameConfig) -> [Vec2; 4] {
         let g = cfg.map.build_grid_size.max(8.0);
         let full_half = BuildingKind::RecyclingPlant.half_extents(cfg);
-        let bay_left = center.x + full_half.x - 2.0 * g;
+        let bay_left = center.x - full_half.x + 2.0 * g;
         let bay_bottom = center.y - full_half.y;
         [
             Vec2::new(bay_left + 0.5 * g, bay_bottom + 1.5 * g),
@@ -191,6 +191,16 @@ impl BuildingKind {
             Vec2::new(bay_left + 1.5 * g, bay_bottom + 1.5 * g),
             Vec2::new(bay_left + 1.5 * g, bay_bottom + 0.5 * g),
         ]
+    }
+
+    /// Returns `(center, half_extents)` of the passable `2x2` decommissioning bay inside a
+    /// `RecyclingPlant` footprint (the rightmost `2x2` section of its `6x2` footprint).
+    pub fn recycling_decommission_bay(center: Vec2, cfg: &GameConfig) -> (Vec2, Vec2) {
+        let g = cfg.map.build_grid_size.max(8.0);
+        let full_half = BuildingKind::RecyclingPlant.half_extents(cfg);
+        let bay_half_w = g.min(full_half.x);
+        let bay_center = Vec2::new(center.x + full_half.x - bay_half_w, center.y);
+        (bay_center, Vec2::new(bay_half_w, full_half.y))
     }
 
     /// Number of traversable refueling bays inside a `FuelingStation` footprint.
@@ -552,6 +562,25 @@ pub struct SmelterState {
     pub progress: f32,
 }
 
+/// Active unit-dismantling job inside a Recycling Plant's 2x2 decommissioning bay.
+/// Renders as a visual-only scrap pile in the bay until `progress >= duration`, then deposits
+/// `yield_amounts` into the plant's inventory and frees the bay for the next unit.
+#[derive(Clone, Copy, Debug)]
+pub struct DecommissionJob {
+    pub drone_kind: DroneKind,
+    pub was_enemy: bool,
+    pub progress: f32,
+    pub duration: f32,
+    pub yield_amounts: [f32; ResourceKind::COUNT],
+}
+
+impl DecommissionJob {
+    #[inline]
+    pub fn fraction(&self) -> f32 {
+        (self.progress / self.duration.max(0.05)).clamp(0.0, 1.0)
+    }
+}
+
 #[derive(Component, Clone, Debug, Default)]
 pub struct RecyclingPlantState {
     pub progress: f32,
@@ -562,6 +591,8 @@ pub struct RecyclingPlantState {
     pub active_sort_mult: f32,
     /// Number of drones physically occupying their sorting tile this tick.
     pub active_workers: usize,
+    /// Active unit being dismantled into resources inside the 2x2 decommissioning bay.
+    pub decommission_job: Option<DecommissionJob>,
 }
 
 impl RecyclingPlantState {
@@ -579,6 +610,11 @@ impl RecyclingPlantState {
     pub fn first_free_slot(&self, max_workers: usize) -> Option<usize> {
         let cap = max_workers.min(BuildingKind::RECYCLING_MAX_SLOTS);
         self.slots.iter().take(cap).position(|s| s.is_none())
+    }
+
+    #[inline]
+    pub fn decommission_busy(&self) -> bool {
+        self.decommission_job.is_some()
     }
 }
 

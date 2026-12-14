@@ -548,7 +548,7 @@ pub(crate) fn find_best_delivery_dest(
         return Some(fac.entity);
     }
 
-    if matches!(res, ResourceKind::Ore | ResourceKind::ScrapMetal)
+    if res == ResourceKind::Ore
         && let Some(sm) = bldgs
             .iter()
             .filter(|b| {
@@ -706,7 +706,7 @@ fn find_metal_supply_for(
         .filter(|b| {
             b.faction == faction
                 && exclude != Some(b.entity)
-                && b.kind == BuildingKind::Smelter
+                && matches!(b.kind, BuildingKind::Smelter | BuildingKind::RecyclingPlant)
                 && b.worker_can_pull(res, skip_tr)
                 && b.amount(res) >= 1.0
         })
@@ -1208,75 +1208,48 @@ fn feed_smelter(
     only_dest: Option<Entity>,
     skip_tr: bool,
 ) -> Option<WorkerBehavior> {
-    // Prefer ScrapMetal first, then Ore
-    for res in [ResourceKind::ScrapMetal, ResourceKind::Ore] {
-        if !allowed.contains(res) {
-            continue;
-        }
-        let smelter = bldgs
-            .iter()
-            .filter(|b| {
-                b.faction == faction
-                    && only_dest.is_none_or(|e| e == b.entity)
-                    && b.kind == BuildingKind::Smelter
-                    && b.is_paused == want_paused
-                    && b.worker_can_deliver(res, skip_tr)
-                    && b.free_space_for(res) >= 8.0
-            })
-            .min_by(|a, b| {
-                (a.amount(ResourceKind::Ore) + a.amount(ResourceKind::ScrapMetal))
-                    .total_cmp(&(b.amount(ResourceKind::Ore) + b.amount(ResourceKind::ScrapMetal)))
-                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
-            });
-        let Some(sm) = smelter else {
-            continue;
-        };
-
-        let src = bldgs
-            .iter()
-            .filter(|b| {
-                let valid_kind = if res == ResourceKind::ScrapMetal {
-                    matches!(
-                        b.kind,
-                        BuildingKind::RecyclingPlant | BuildingKind::Warehouse
-                    )
-                } else {
-                    b.kind == BuildingKind::Warehouse
-                };
-                b.faction == faction
-                    && b.entity != sm.entity
-                    && valid_kind
-                    && b.worker_can_pull(res, skip_tr)
-                    && b.amount(res) >= 1.0
-            })
-            .min_by(|a, b| {
-                let a_prio = if a.kind == BuildingKind::RecyclingPlant {
-                    0
-                } else {
-                    1
-                };
-                let b_prio = if b.kind == BuildingKind::RecyclingPlant {
-                    0
-                } else {
-                    1
-                };
-                a_prio
-                    .cmp(&b_prio)
-                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
-            });
-        if let Some(s) = src {
-            let amt = cap.min(sm.free_space_for(res)).min(s.amount(res));
-            if amt >= 1.0 {
-                return Some(WorkerBehavior::TransportPickup {
-                    source: s.entity,
-                    dest: sm.entity,
-                    resource: res,
-                    amount: amt,
-                });
-            }
-        }
+    let res = ResourceKind::Ore;
+    if !allowed.contains(res) {
+        return None;
     }
-    None
+    let smelter = bldgs
+        .iter()
+        .filter(|b| {
+            b.faction == faction
+                && only_dest.is_none_or(|e| e == b.entity)
+                && b.kind == BuildingKind::Smelter
+                && b.is_paused == want_paused
+                && b.worker_can_deliver(res, skip_tr)
+                && b.free_space_for(res) >= 8.0
+        })
+        .min_by(|a, b| {
+            a.amount(res)
+                .total_cmp(&b.amount(res))
+                .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+        })?;
+
+    let src = bldgs
+        .iter()
+        .filter(|b| {
+            b.faction == faction
+                && b.entity != smelter.entity
+                && b.kind == BuildingKind::Warehouse
+                && b.worker_can_pull(res, skip_tr)
+                && b.amount(res) >= 1.0
+        })
+        .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))?;
+
+    let amt = cap.min(smelter.free_space_for(res)).min(src.amount(res));
+    if amt >= 1.0 {
+        Some(WorkerBehavior::TransportPickup {
+            source: src.entity,
+            dest: smelter.entity,
+            resource: res,
+            amount: amt,
+        })
+    } else {
+        None
+    }
 }
 
 fn feed_power_plant_wood(
@@ -1435,13 +1408,8 @@ fn unload_recycling_outputs(
     only_source: Option<Entity>,
     skip_tr: bool,
 ) -> Option<WorkerBehavior> {
-    let output_total = |b: &BuildingSnap| {
-        b.amount(ResourceKind::ScrapMetal)
-            + b.amount(ResourceKind::BatteryPack)
-            + b.amount(ResourceKind::LightAmmo)
-            + b.amount(ResourceKind::CopperWire)
-            + b.amount(ResourceKind::Lead)
-    };
+    let output_total =
+        |b: &BuildingSnap| -> f32 { (b.total_stored() - b.amount(ResourceKind::Scrap)).max(0.0) };
     let mut plants: Vec<&BuildingSnap> = bldgs
         .iter()
         .filter(|b| {
@@ -1457,20 +1425,28 @@ fn unload_recycling_outputs(
     for rp in plants {
         // Priority order inside each RecyclingPlant:
         // 1. If a full cargo load (>= 20) of CopperWire is clogging the output buffer, clear it
-        //    so CopperWire never accumulates to 50+ and strangles Scrap recycling throughput.
-        // 2. ScrapMetal -> Smelter (or Warehouse)
+        // 2. Metal -> Warehouse (direct recovery from Scrap & decommissioning)
         // 3. BatteryPack -> Factory / SupplyCache / Warehouse
-        // 4. LightAmmo -> AmmoDepot / SupplyCache / Warehouse
-        // 5. Lead -> Factory needing Lead / Warehouse
+        // 4. Ammo -> AmmoDepot / SupplyCache / Warehouse
+        // 5. Lead / ArmorPlate -> Factory needing it / Warehouse
         // 6. Routine CopperWire -> Warehouse (batched >= 12 unless urgent)
-        let order: [(ResourceKind, f32); 6] = [
+        // 7. Any other non-Scrap salvaged inventory items -> Warehouse
+        let mut order: Vec<(ResourceKind, f32)> = vec![
             (ResourceKind::CopperWire, 20.0),
-            (ResourceKind::ScrapMetal, 1.0),
+            (ResourceKind::Metal, 1.0),
             (ResourceKind::BatteryPack, 1.0),
             (ResourceKind::LightAmmo, 1.0),
+            (ResourceKind::LightShell, 1.0),
+            (ResourceKind::ExplodingShell, 1.0),
+            (ResourceKind::ArmorPlate, 1.0),
             (ResourceKind::Lead, 1.0),
             (ResourceKind::CopperWire, if urgent { 1.0 } else { 12.0 }),
         ];
+        for &rk in &ResourceKind::ALL {
+            if rk != ResourceKind::Scrap && !order.iter().any(|(k, _)| *k == rk) {
+                order.push((rk, 1.0));
+            }
+        }
         for (res, min_res) in order {
             if !allowed.contains(res) || !rp.worker_can_pull(res, skip_tr) {
                 continue;
@@ -1479,22 +1455,7 @@ fn unload_recycling_outputs(
             if avail < min_res {
                 continue;
             }
-            let dest = if res == ResourceKind::ScrapMetal {
-                bldgs
-                    .iter()
-                    .filter(|b| {
-                        b.faction == faction
-                            && !b.has_demo
-                            && b.kind == BuildingKind::Smelter
-                            && b.worker_can_deliver(res, skip_tr)
-                            && b.free_space_for(res) >= 1.0
-                    })
-                    .min_by(|a, b| {
-                        (a.is_paused as u8)
-                            .cmp(&(b.is_paused as u8))
-                            .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
-                    })
-            } else if res == ResourceKind::LightAmmo {
+            let dest = if res.is_ammo() {
                 bldgs
                     .iter()
                     .filter(|b| {
@@ -1506,7 +1467,7 @@ fn unload_recycling_outputs(
                             && b.free_space >= 1.0
                     })
                     .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
-            } else if res == ResourceKind::CopperWire {
+            } else if res == ResourceKind::CopperWire || res == ResourceKind::Metal {
                 None
             } else if res == ResourceKind::Lead {
                 bldgs
@@ -1524,7 +1485,23 @@ fn unload_recycling_outputs(
                             .cmp(&(b.is_paused as u8))
                             .then_with(|| a.amount(res).total_cmp(&b.amount(res)))
                     })
-            } else {
+            } else if res == ResourceKind::ArmorPlate {
+                bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && !b.has_demo
+                            && b.kind == BuildingKind::Factory
+                            && b.worker_can_deliver(res, skip_tr)
+                            && b.needs_armor_plates > 0.0
+                            && b.free_space_for(res) >= 1.0
+                    })
+                    .min_by(|a, b| {
+                        (a.is_paused as u8)
+                            .cmp(&(b.is_paused as u8))
+                            .then_with(|| a.amount(res).total_cmp(&b.amount(res)))
+                    })
+            } else if res == ResourceKind::BatteryPack {
                 bldgs
                     .iter()
                     .filter(|b| {
@@ -1554,6 +1531,8 @@ fn unload_recycling_outputs(
                             })
                             .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
                     })
+            } else {
+                None
             }
             .or_else(|| {
                 bldgs

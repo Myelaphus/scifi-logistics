@@ -148,6 +148,32 @@ pub struct HealthConfig {
     pub building_heavy_damage_prod_mult: f32,
     pub demolition_refund_fraction: f32,
     pub demolition_time: f32,
+    #[serde(default = "default_wreckage_metal_min")]
+    pub wreckage_metal_min_frac: f32,
+    #[serde(default = "default_wreckage_metal_max")]
+    pub wreckage_metal_max_frac: f32,
+    #[serde(default = "default_wreckage_battery_chance")]
+    pub wreckage_battery_chance: f32,
+    #[serde(default = "default_wreckage_other_chance")]
+    pub wreckage_other_resource_chance: f32,
+    #[serde(default = "default_wreckage_inv_keep")]
+    pub wreckage_inventory_keep_chance: f32,
+}
+
+fn default_wreckage_metal_min() -> f32 {
+    0.25
+}
+fn default_wreckage_metal_max() -> f32 {
+    0.50
+}
+fn default_wreckage_battery_chance() -> f32 {
+    0.22
+}
+fn default_wreckage_other_chance() -> f32 {
+    0.35
+}
+fn default_wreckage_inv_keep() -> f32 {
+    0.50
 }
 
 fn default_grid_dim() -> u32 {
@@ -180,7 +206,7 @@ pub struct BuildingStats {
     #[serde(default)]
     pub scrap_per_batch: f32,
     #[serde(default)]
-    pub scrap_metal_chance: f32,
+    pub metal_chance: f32,
     #[serde(default)]
     pub battery_pack_chance: f32,
     #[serde(default)]
@@ -197,6 +223,14 @@ pub struct BuildingStats {
     pub harvester_sort_mult: f32,
     #[serde(default)]
     pub sort_power_drain: f32,
+    #[serde(default)]
+    pub decommission_time: f32,
+    #[serde(default)]
+    pub decommission_healthy_recovery: f32,
+    #[serde(default)]
+    pub decommission_disabled_recovery: f32,
+    #[serde(default)]
+    pub decommission_enemy_recovery: f32,
     #[serde(default)]
     pub metal_per_batch: f32,
     #[serde(default)]
@@ -784,7 +818,16 @@ mod tests {
         // Copper Wire recovery, unpowered RecyclingPlant staffing & Power Line construction requirements
         assert!(!BuildingKind::RecyclingPlant.requires_power());
         assert_eq!(cfg.buildings.recycling_plant.power_draw, 0.0);
+        assert_eq!(cfg.buildings.recycling_plant.grid_w, 6);
+        assert_eq!(cfg.buildings.recycling_plant.grid_h, 2);
         assert_eq!(cfg.buildings.recycling_plant.max_workers, 4);
+        assert!(cfg.buildings.recycling_plant.metal_chance > 0.0);
+        assert!(
+            cfg.buildings.recycling_plant.decommission_time > 0.0
+                && cfg.buildings.recycling_plant.decommission_healthy_recovery
+                    > cfg.buildings.recycling_plant.decommission_enemy_recovery
+                && cfg.buildings.recycling_plant.decommission_enemy_recovery > 0.0
+        );
         assert!(
             cfg.buildings.recycling_plant.harvester_sort_mult
                 > cfg.buildings.recycling_plant.worker_sort_mult

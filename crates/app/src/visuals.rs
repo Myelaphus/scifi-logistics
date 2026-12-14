@@ -86,7 +86,6 @@ pub fn resource_pile_color(kind: ResourceKind) -> Color {
     match kind {
         ResourceKind::Ore => Color::srgb(0.84, 0.68, 0.26),
         ResourceKind::Scrap => Color::srgb(0.82, 0.46, 0.24),
-        ResourceKind::ScrapMetal => Color::srgb(0.68, 0.56, 0.44),
         ResourceKind::Metal => Color::srgb(0.76, 0.84, 0.92),
         ResourceKind::ArmorPlate => Color::srgb(0.54, 0.72, 0.86),
         ResourceKind::BatteryPack => Color::srgb(0.32, 0.92, 0.46),
@@ -352,7 +351,7 @@ fn on_building_added(
     if let Ok((faction, bldg)) = q.get(entity) {
         if bldg.kind == BuildingKind::RecyclingPlant {
             let (_, solid_mat) = building_mesh_and_mat(&assets, *faction, bldg.kind);
-            // Full 4x2 footprint uses a low-contrast open yard pad; left 2x2 child is the solid impassable structure.
+            // Full 6x2 footprint uses a low-contrast open yard pad; left 2x2 child is the solid impassable structure.
             commands.entity(entity).try_insert((
                 Mesh2d(assets.rect.clone()),
                 MeshMaterial2d(assets.transport_line_mat.clone()),
@@ -362,7 +361,11 @@ fn on_building_added(
                 parent.spawn((
                     Mesh2d(assets.rect.clone()),
                     MeshMaterial2d(solid_mat),
-                    Transform::from_xyz(-0.5, 0.0, 0.2).with_scale(Vec3::new(0.5, 1.0, 1.0)),
+                    Transform::from_xyz(-2.0 / 3.0, 0.0, 0.2).with_scale(Vec3::new(
+                        1.0 / 3.0,
+                        1.0,
+                        1.0,
+                    )),
                 ));
             });
         } else if bldg.kind == BuildingKind::LaunchStation {

@@ -62,6 +62,8 @@ pub struct BuildingSnap {
     pub chem_fluid_nets: [usize; FluidKind::COUNT],
     pub parking_free: bool,
     pub parking_allowed: Option<HashSet<DroneKind>>,
+    pub recycling_decommission_busy: bool,
+    pub recycling_decommission_needed: bool,
 }
 
 impl BuildingSnap {
@@ -172,8 +174,7 @@ impl BuildingSnap {
         }
         match self.kind {
             BuildingKind::Smelter => {
-                matches!(kind, ResourceKind::Ore | ResourceKind::ScrapMetal)
-                    && self.free_space_for(kind) >= min_space
+                kind == ResourceKind::Ore && self.free_space_for(kind) >= min_space
             }
             BuildingKind::RecyclingPlant => {
                 kind == ResourceKind::Scrap && self.free_space_for(kind) >= min_space
@@ -223,7 +224,7 @@ impl BuildingSnap {
             return false;
         }
         match self.kind {
-            BuildingKind::Smelter => matches!(kind, ResourceKind::Ore | ResourceKind::ScrapMetal),
+            BuildingKind::Smelter => kind == ResourceKind::Ore,
             BuildingKind::RecyclingPlant => kind == ResourceKind::Scrap,
             BuildingKind::Factory => self.factory_required_inputs().contains(kind),
             BuildingKind::RepairStation => kind == ResourceKind::Metal,
@@ -258,14 +259,16 @@ impl BuildingSnap {
         }
         match self.kind {
             BuildingKind::Smelter => kind == ResourceKind::Metal,
-            BuildingKind::RecyclingPlant => matches!(
-                kind,
-                ResourceKind::ScrapMetal
-                    | ResourceKind::BatteryPack
-                    | ResourceKind::LightAmmo
-                    | ResourceKind::CopperWire
-                    | ResourceKind::Lead
-            ),
+            BuildingKind::RecyclingPlant => {
+                matches!(
+                    kind,
+                    ResourceKind::Metal
+                        | ResourceKind::BatteryPack
+                        | ResourceKind::LightAmmo
+                        | ResourceKind::CopperWire
+                        | ResourceKind::Lead
+                ) || (kind != ResourceKind::Scrap && self.amount(kind) >= 1.0)
+            }
             BuildingKind::OilRefinery => kind == ResourceKind::Sulfur,
             BuildingKind::ChemicalPlant => {
                 self.chemical_recipe.and_then(|r| r.solid_output()) == Some(kind)
@@ -325,14 +328,7 @@ impl BuildingSnap {
         }
         match self.kind {
             BuildingKind::Smelter => kind == ResourceKind::Metal,
-            BuildingKind::RecyclingPlant => matches!(
-                kind,
-                ResourceKind::ScrapMetal
-                    | ResourceKind::BatteryPack
-                    | ResourceKind::LightAmmo
-                    | ResourceKind::CopperWire
-                    | ResourceKind::Lead
-            ),
+            BuildingKind::RecyclingPlant => kind != ResourceKind::Scrap,
             BuildingKind::OilRefinery => kind == ResourceKind::Sulfur,
             BuildingKind::ChemicalPlant => !self
                 .chemical_recipe
@@ -546,11 +542,22 @@ pub struct ForestSnap {
 #[derive(Clone)]
 pub struct PileSnap {
     pub entity: Entity,
-    pub kind: ResourceKind,
-    pub amount: f32,
+    pub amounts: [f32; ResourceKind::COUNT],
     pub pos: Vec2,
     pub radius: f32,
     pub cell: (i32, i32),
+}
+
+impl PileSnap {
+    #[inline]
+    pub fn amount(&self, kind: ResourceKind) -> f32 {
+        self.amounts[kind.index()]
+    }
+
+    #[inline]
+    pub fn total(&self) -> f32 {
+        self.amounts.iter().sum()
+    }
 }
 
 #[derive(Clone)]
@@ -568,6 +575,8 @@ pub struct UnitSnap {
     pub is_moving: bool,
     pub is_rail_snapped: bool,
     pub is_airborne: bool,
+    pub marked_for_decommission: bool,
+    pub is_offline: bool,
     /// Resources manually marked for removal on a drone that cannot drop them off itself.
     pub marked_removal_cargo: Vec<(ResourceKind, f32)>,
     pub ammo_kind: Option<ResourceKind>,
@@ -724,7 +733,8 @@ impl WorldSnapshot {
                     }
                 }
                 if let Some(p) = self.piles.iter_mut().find(|p| p.entity == *source) {
-                    p.amount = (p.amount - *amount).max(0.0);
+                    let slot = &mut p.amounts[resource.index()];
+                    *slot = (*slot - *amount).max(0.0);
                 }
                 if *resource == ResourceKind::Metal {
                     if let Some(s) = self.sites.iter_mut().find(|s| s.entity == *source) {
@@ -814,7 +824,8 @@ impl WorldSnapshot {
                     h.metal_outgoing += m_take;
                 }
                 if let Some(p) = self.piles.iter_mut().find(|p| p.entity == *source) {
-                    p.amount = (p.amount - m_take).max(0.0);
+                    let slot = &mut p.amounts[ResourceKind::Metal.index()];
+                    *slot = (*slot - m_take).max(0.0);
                 }
             }
             WorkerBehavior::FetchingCopperWireForBuild { source, site } => {
@@ -823,7 +834,8 @@ impl WorldSnapshot {
                         inv.amount(ResourceKind::CopperWire) + inv.free_space();
                 }
                 if let Some(p) = self.piles.iter_mut().find(|p| p.entity == *source) {
-                    p.amount = (p.amount - inv.free_space()).max(0.0);
+                    let slot = &mut p.amounts[ResourceKind::CopperWire.index()];
+                    *slot = (*slot - inv.free_space()).max(0.0);
                 }
             }
             WorkerBehavior::SortingScrap { plant, slot } => {
@@ -997,16 +1009,7 @@ pub(crate) fn apply_in_flight_reservations(
             b.free_space = (b.free_space - amt).max(0.0);
             b.free_space_by[res.index()] = (b.free_space_by[res.index()] - amt).max(0.0);
 
-            // Smelter shares one input cap between Ore & ScrapMetal
-            if b.kind == BuildingKind::Smelter {
-                if res == ResourceKind::Ore {
-                    let sm = ResourceKind::ScrapMetal.index();
-                    b.free_space_by[sm] = (b.free_space_by[sm] - amt).max(0.0);
-                } else if res == ResourceKind::ScrapMetal {
-                    let ore = ResourceKind::Ore.index();
-                    b.free_space_by[ore] = (b.free_space_by[ore] - amt).max(0.0);
-                }
-            } else if b.kind == BuildingKind::Factory {
+            if b.kind == BuildingKind::Factory {
                 if res == ResourceKind::ArmorPlate && b.needs_armor_plates > 0.0 {
                     *b.amount_mut(ResourceKind::ArmorPlate) += amt;
                 } else if res == ResourceKind::BatteryPack && b.needs_battery_packs > 0.0 {
@@ -1039,14 +1042,10 @@ pub(crate) fn apply_in_flight_reservations(
                 }
             }
             BuildingKind::RecyclingPlant => {
-                for res in [
-                    ResourceKind::ScrapMetal,
-                    ResourceKind::BatteryPack,
-                    ResourceKind::LightAmmo,
-                    ResourceKind::CopperWire,
-                    ResourceKind::Lead,
-                ] {
-                    if let Some(&amt) = in_flight_from_src.get(&(b.entity, res)) {
+                for &res in &ResourceKind::ALL {
+                    if res != ResourceKind::Scrap
+                        && let Some(&amt) = in_flight_from_src.get(&(b.entity, res))
+                    {
                         let slot = b.amount_mut(res);
                         *slot = (*slot - amt).max(0.0);
                     }
@@ -1158,8 +1157,10 @@ pub(crate) fn apply_in_flight_reservations(
     }
 
     for p in piles.iter_mut() {
-        if let Some(&amt) = in_flight_from_src.get(&(p.entity, p.kind)) {
-            p.amount = (p.amount - amt).max(0.0);
+        for &rk in &ResourceKind::ALL {
+            if let Some(&amt) = in_flight_from_src.get(&(p.entity, rk)) {
+                p.amounts[rk.index()] = (p.amounts[rk.index()] - amt).max(0.0);
+            }
         }
     }
 }
@@ -1181,6 +1182,7 @@ pub(crate) fn build_building_snap(
     fluid_storage: Option<&FluidStorage>,
     tank_state: Option<&StorageTankState>,
     refinery_state: Option<&OilRefineryState>,
+    recycling_state: Option<&RecyclingPlantState>,
     parking_free: bool,
     parking_allowed: Option<HashSet<DroneKind>>,
     cfg: &GameConfig,
@@ -1342,5 +1344,7 @@ pub(crate) fn build_building_snap(
         chem_fluid_nets,
         parking_free,
         parking_allowed,
+        recycling_decommission_busy: recycling_state.is_some_and(|rs| rs.decommission_busy()),
+        recycling_decommission_needed: recycling_state.is_some_and(|rs| rs.decommission_busy()),
     }
 }

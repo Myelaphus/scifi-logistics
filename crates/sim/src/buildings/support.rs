@@ -2,8 +2,10 @@ use bevy::prelude::*;
 
 use crate::buildings::building_prod_mult;
 use crate::config::GameConfig;
+use crate::core::SimRng;
 use crate::map::{
-    spawn_completed_building_with_rotation, spawn_completed_pumpjack, spawn_completed_water_pump,
+    roll_building_wreckage, spawn_completed_building_with_rotation, spawn_completed_pumpjack,
+    spawn_completed_water_pump, spawn_wreckage_pile,
 };
 use crate::types::*;
 
@@ -279,13 +281,30 @@ pub fn complete_finished_constructions(
     }
 }
 
+type DestroyedBuildingQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Building,
+        &'static Transform,
+        &'static Health,
+        Option<&'static Inventory>,
+    ),
+>;
+
 pub fn cleanup_destroyed_buildings(
     mut commands: Commands,
-    bldgs_q: Query<(Entity, &Health), With<Building>>,
+    cfg: Res<GameConfig>,
+    mut sim_rng: ResMut<SimRng>,
+    bldgs_q: DestroyedBuildingQuery,
     sites_q: Query<(Entity, &Health), With<ConstructionSite>>,
 ) {
-    for (entity, health) in bldgs_q.iter() {
+    for (entity, bldg, tf, health, inv_opt) in bldgs_q.iter() {
         if health.is_destroyed() {
+            let pos = tf.translation.truncate();
+            let contents = roll_building_wreckage(bldg.kind, inv_opt, &cfg, &mut sim_rng.rng);
+            spawn_wreckage_pile(&mut commands, &cfg, pos, contents);
             commands.entity(entity).try_despawn();
         }
     }
