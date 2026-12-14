@@ -9,7 +9,7 @@ use crate::ui::{
     ButtonBaseColor, RightMenuBodyText, RightMenuContentRoot, RightMenuHeaderText,
     RightMenuPanelRoot, RightMenuUiTracker, TaskbarMenuButton, UiAction,
 };
-use crate::{PlayerControl, RightMenu};
+use crate::{PlayerControl, RightMenu, SectorAssignMode};
 
 const BUILD_HOTKEYS: [&str; BuildingKind::ALL.len()] = [
     "1", "2", "3", "4", "6", "7", "8", "9", "0", "-", "=", "[", "]", "P", "J", "T", "O", "C", "U",
@@ -95,8 +95,30 @@ pub(crate) fn sync_right_menu_panel(
                 + (cfg.buildings.warehouse.metal_cost as u64).wrapping_mul(17)
         }
         RightMenu::Army => {
+            let hold_bits = territory
+                .blue_front
+                .hold_sector_col
+                .map(|c| c as u64 + 1)
+                .unwrap_or(0);
+            let ret_bits = territory
+                .blue_front
+                .retreat_sector_col
+                .map(|c| c as u64 + 1)
+                .unwrap_or(0);
+            let mode_bits = match control.assigning_sector {
+                None => 0u64,
+                Some(SectorAssignMode::Hold) => 1,
+                Some(SectorAssignMode::Retreat) => 2,
+            };
+            let blue_sp_bits = cfg.enemy_ai.spawner.blue_spawner_enabled as u64;
+            let diff_bits = cfg.enemy_ai.difficulty as u64;
             200 + (territory.blue_front.formation as u64) * 31
                 + (territory.blue_front.stance as u64) * 997
+                + hold_bits * 7919
+                + ret_bits * 104_729
+                + mode_bits * 1_000_003
+                + blue_sp_bits * 7_999_999
+                + diff_bits * 15_999_991
         }
     };
 
@@ -198,18 +220,32 @@ pub(crate) fn sync_right_menu_panel(
 
             let cur_form = territory.blue_front.formation;
             let cur_stance = territory.blue_front.stance;
+            let hold_col = territory.blue_front.hold_sector_col;
+            let retreat_col = territory.blue_front.retreat_sector_col;
+            let hold_lbl = hold_col
+                .map(|c| format!("Col {}", c + 1))
+                .unwrap_or_else(|| "Default (in place)".to_string());
+            let ret_lbl = retreat_col
+                .map(|c| format!("Col {}", c + 1))
+                .unwrap_or_else(|| "Default (Hub)".to_string());
             header.0 = "Army Controls".into();
             body.0 = format!(
-                "Combat Drones: L:{}  H:{}  A:{}  (Ready: {})\nFormation: {} | Stance: {}",
+                "Combat Drones: L:{}  H:{}  A:{}  (Ready: {})\nFormation: {} | Stance: {}\nHold Sector: {} | Retreat Sector: {}",
                 lights,
                 heavies,
                 artys,
                 ready,
                 cur_form.label(),
                 cur_stance.label(),
+                hold_lbl,
+                ret_lbl,
             );
 
             if needs_rebuild {
+                let picking_hold = control.assigning_sector == Some(SectorAssignMode::Hold);
+                let picking_retreat = control.assigning_sector == Some(SectorAssignMode::Retreat);
+                let blue_spawner_on = cfg.enemy_ai.spawner.blue_spawner_enabled;
+                let diff_lbl = cfg.enemy_ai.difficulty.label();
                 commands.entity(content_root).with_children(|root| {
                     spawn_section_label(
                         root,
@@ -250,10 +286,112 @@ pub(crate) fn sync_right_menu_panel(
                             );
                         }
                     });
+
+                    spawn_section_label(
+                        root,
+                        "Sector Assignment (Click column on map):",
+                        Color::srgb(0.45, 0.92, 0.88),
+                    );
+                    root.spawn(Node {
+                        flex_wrap: FlexWrap::Wrap,
+                        column_gap: Val::Px(4.0),
+                        row_gap: Val::Px(4.0),
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        let hold_btn_lbl = if picking_hold {
+                            "Click Hold Column..."
+                        } else {
+                            "Set Hold Location"
+                        };
+                        spawn_styled_button(
+                            row,
+                            hold_btn_lbl,
+                            UiAction::StartAssignHoldSector,
+                            picking_hold,
+                        );
+                        if hold_col.is_some() {
+                            spawn_styled_button(
+                                row,
+                                "Clear Hold",
+                                UiAction::ClearHoldSector,
+                                false,
+                            );
+                        }
+                        if hold_col.is_some() {
+                            let ret_btn_lbl = if picking_retreat {
+                                "Click Retreat Column..."
+                            } else {
+                                "Set Retreat Location"
+                            };
+                            spawn_styled_button(
+                                row,
+                                ret_btn_lbl,
+                                UiAction::StartAssignRetreatSector,
+                                picking_retreat,
+                            );
+                            if retreat_col.is_some() {
+                                spawn_styled_button(
+                                    row,
+                                    "Clear Retreat",
+                                    UiAction::ClearRetreatSector,
+                                    false,
+                                );
+                            }
+                        } else {
+                            spawn_disabled_button(row, "Set Retreat Location");
+                        }
+                    });
+
+                    spawn_section_label(
+                        root,
+                        "Testing (Shares AI Difficulty):",
+                        Color::srgb(0.75, 0.72, 0.96),
+                    );
+                    root.spawn(Node {
+                        flex_wrap: FlexWrap::Wrap,
+                        column_gap: Val::Px(4.0),
+                        row_gap: Val::Px(4.0),
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        let lbl = if blue_spawner_on {
+                            format!("Blue Spawner: ON ({diff_lbl})")
+                        } else {
+                            format!("Blue Spawner: OFF ({diff_lbl})")
+                        };
+                        spawn_styled_button(
+                            row,
+                            &lbl,
+                            UiAction::ToggleBlueSpawner,
+                            blue_spawner_on,
+                        );
+                    });
                 });
             }
         }
     }
+}
+
+fn spawn_disabled_button(parent: &mut ChildSpawnerCommands, label: &str) {
+    parent
+        .spawn((
+            Node {
+                padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.12, 0.14, 0.19)),
+        ))
+        .with_children(|b| {
+            b.spawn((
+                Text::new(label.to_string()),
+                TextFont {
+                    font_size: FontSize::Px(11.5),
+                    ..default()
+                },
+                TextColor(Color::srgb(0.45, 0.48, 0.56)),
+            ));
+        });
 }
 
 fn spawn_section_label(parent: &mut ChildSpawnerCommands, title: &str, color: Color) {

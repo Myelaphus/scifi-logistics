@@ -38,6 +38,13 @@ pub enum RightMenu {
     Army,
 }
 
+/// Which strategic sector column the player is currently assigning via left-click.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SectorAssignMode {
+    Hold,
+    Retreat,
+}
+
 /// Which endpoint of an existing Transport Line is being extended.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum TransportLineExtendEnd {
@@ -110,6 +117,8 @@ pub struct PlayerControl {
     pub assigning_recycling: Option<Entity>,
     /// If Some(aerial_drone), the player is choosing a Surveillance target location under the cursor.
     pub targeting_surveil: Option<Entity>,
+    /// If Some(mode), left-clicking on the map selects a strategic sector column for Hold or Retreat.
+    pub assigning_sector: Option<SectorAssignMode>,
     pub cursor_world: Option<Vec2>,
     pub pointer_over_ui: bool,
 }

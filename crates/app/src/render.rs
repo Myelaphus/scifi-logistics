@@ -11,12 +11,17 @@ use sim::map::{
     compute_trench_line, is_trench_cell_blocked, overlaps_box_footprint, snap_building_to_grid,
     snap_to_build_grid, world_to_build_grid,
 };
-use sim::territory::TerritoryState;
+use sim::territory::{
+    TerritoryState, is_valid_retreat_col, sector_col_bounds, sector_col_center_x, sector_col_for_x,
+    sector_grid_dims,
+};
 use sim::types::*;
 use sim::water::{footprint_grid_cells, resolve_water_pump_placement};
 
 use crate::visuals::{FactionColors, fluid_color};
-use crate::{PlayerControl, TransportLineEndpoints, TransportLineExtendEnd};
+use crate::{
+    PlayerControl, RightMenu, SectorAssignMode, TransportLineEndpoints, TransportLineExtendEnd,
+};
 
 pub struct RenderOverlayPlugin;
 
@@ -201,6 +206,104 @@ fn draw_world_overlays(
         Vec2::new(cfg.map.width, cfg.map.height),
         Color::srgb(0.32, 0.25, 0.18),
     );
+
+    // 1b. Strategic Map Sector Grid (visible while Army menu is open)
+    if control.open_menu == Some(RightMenu::Army) {
+        let (cols, rows) = sector_grid_dims(&cfg);
+        let hw = cfg.map.width * 0.5;
+        let hh = cfg.map.height * 0.5;
+        let col_w = cfg.map.width / cols as f32;
+        let row_h = cfg.map.height / rows as f32;
+        let grid_col = Color::srgba(0.62, 0.74, 0.88, 0.26);
+
+        for c in 1..cols {
+            let x = -hw + c as f32 * col_w;
+            gizmos.line_2d(Vec2::new(x, -hh), Vec2::new(x, hh), grid_col);
+        }
+        for r in 1..rows {
+            let y = -hh + r as f32 * row_h;
+            gizmos.line_2d(Vec2::new(-hw, y), Vec2::new(hw, y), grid_col);
+        }
+
+        let blue_hub_pos = territory
+            .blue_front
+            .hub_pos
+            .or_else(|| {
+                drones_q
+                    .iter()
+                    .find(|(_, f, d, ..)| **f == Faction::Blue && d.kind == DroneKind::Hub)
+                    .map(|(_, _, _, tf, ..)| tf.translation.truncate())
+            })
+            .unwrap_or_else(|| Vec2::new(-sim::map::effective_start_x_offset(&cfg), 0.0));
+
+        // Shade eligible Retreat columns when picking Retreat location
+        if control.assigning_sector == Some(SectorAssignMode::Retreat)
+            && let Some(hc) = territory.blue_front.hold_sector_col
+        {
+            let eligible_col = Color::srgba(1.0, 0.78, 0.25, 0.22);
+            for c in 0..cols {
+                if is_valid_retreat_col(blue_hub_pos, hc, c, &cfg) {
+                    let cx = sector_col_center_x(c, &cfg);
+                    gizmos.rect_2d(
+                        Isometry2d::from_translation(Vec2::new(cx, 0.0)),
+                        Vec2::new((col_w - 8.0).max(8.0), cfg.map.height - 8.0),
+                        eligible_col,
+                    );
+                }
+            }
+        }
+
+        // Assigned Hold column highlight (cyan)
+        if let Some(hc) = territory.blue_front.hold_sector_col {
+            let (x0, x1) = sector_col_bounds(hc, &cfg);
+            let cx = (x0 + x1) * 0.5;
+            let hold_col = Color::srgba(0.25, 0.88, 1.0, 0.85);
+            gizmos.rect_2d(
+                Isometry2d::from_translation(Vec2::new(cx, 0.0)),
+                Vec2::new((col_w - 4.0).max(8.0), cfg.map.height - 4.0),
+                hold_col,
+            );
+            gizmos.line_2d(Vec2::new(cx, -hh), Vec2::new(cx, hh), hold_col);
+        }
+
+        // Assigned Retreat column highlight (amber/orange)
+        if let Some(rc) = territory.blue_front.retreat_sector_col {
+            let (x0, x1) = sector_col_bounds(rc, &cfg);
+            let cx = (x0 + x1) * 0.5;
+            let ret_col = Color::srgba(1.0, 0.62, 0.18, 0.88);
+            gizmos.rect_2d(
+                Isometry2d::from_translation(Vec2::new(cx, 0.0)),
+                Vec2::new((col_w - 4.0).max(8.0), cfg.map.height - 4.0),
+                ret_col,
+            );
+            gizmos.line_2d(Vec2::new(cx, -hh), Vec2::new(cx, hh), ret_col);
+        }
+
+        // Hovered column preview while assigning Hold or Retreat
+        if let Some(mode) = control.assigning_sector
+            && let Some(wpos) = control.cursor_world
+        {
+            let hovered = sector_col_for_x(wpos.x, &cfg);
+            let valid = match mode {
+                SectorAssignMode::Hold => true,
+                SectorAssignMode::Retreat => territory
+                    .blue_front
+                    .hold_sector_col
+                    .is_some_and(|hc| is_valid_retreat_col(blue_hub_pos, hc, hovered, &cfg)),
+            };
+            let cx = sector_col_center_x(hovered, &cfg);
+            let preview_col = if valid {
+                Color::srgba(0.32, 1.0, 0.55, 0.92)
+            } else {
+                Color::srgba(1.0, 0.25, 0.22, 0.92)
+            };
+            gizmos.rect_2d(
+                Isometry2d::from_translation(Vec2::new(cx, 0.0)),
+                Vec2::new((col_w - 10.0).max(8.0), cfg.map.height - 10.0),
+                preview_col,
+            );
+        }
+    }
 
     // 2. Dynamic Territory / Frontline Borders (design.txt L143)
     for &(a, b) in &territory.blue_border_segments {

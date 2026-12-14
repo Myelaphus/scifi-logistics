@@ -2598,3 +2598,144 @@ fn drone_center_build_menu_module_buttons_and_hud_caps_work() {
         }
     ));
 }
+
+#[test]
+fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
+    use scifi_logistics::SectorAssignMode;
+    use sim::territory::{TerritoryState, sector_col_center_x, sector_col_for_x};
+
+    let mut app = build_app_headless();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
+    app.update();
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let blue_hub_x = -sim::map::effective_start_x_offset(&cfg);
+    let hub_col = sector_col_for_x(blue_hub_x, &cfg);
+    let hold_col = hub_col + 5;
+    let retreat_col = hub_col + 2;
+
+    let click_world_x = |app: &mut App, wx: f32| {
+        {
+            let mut ctrl = app.world_mut().resource_mut::<PlayerControl>();
+            ctrl.pointer_over_ui = false;
+            ctrl.cursor_world = Some(Vec2::new(wx, 0.0));
+        }
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear_just_pressed(MouseButton::Left);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        app.update();
+    };
+
+    // 1. Open Army menu: Set Hold Location is active, Set Retreat Location is disabled until Hold is set
+    click_button(&mut app, "Army [G]");
+    let labels_init = button_labels(&mut app);
+    assert!(labels_init.contains(&"Set Hold Location".to_string()));
+    assert!(
+        !labels_init.contains(&"Set Retreat Location".to_string()),
+        "Set Retreat Location must not be a clickable UiAction button until Hold is set"
+    );
+
+    // 2. Click Set Hold Location -> click column `hold_col` -> Hold set & Set Retreat Location enabled
+    click_button(&mut app, "Set Hold Location");
+    assert_eq!(
+        app.world().resource::<PlayerControl>().assigning_sector,
+        Some(SectorAssignMode::Hold)
+    );
+    click_world_x(&mut app, sector_col_center_x(hold_col, &cfg));
+    assert_eq!(
+        app.world()
+            .resource::<TerritoryState>()
+            .blue_front
+            .hold_sector_col,
+        Some(hold_col)
+    );
+    assert!(
+        app.world()
+            .resource::<PlayerControl>()
+            .assigning_sector
+            .is_none()
+    );
+    assert!(
+        button_labels(&mut app).contains(&"Set Retreat Location".to_string()),
+        "Set Retreat Location button must become clickable once Hold location is set"
+    );
+
+    // 3. Click Set Retreat Location -> clicking Hold column or beyond Hold is rejected; between Hub and Hold succeeds
+    click_button(&mut app, "Set Retreat Location");
+    assert_eq!(
+        app.world().resource::<PlayerControl>().assigning_sector,
+        Some(SectorAssignMode::Retreat)
+    );
+    click_world_x(&mut app, sector_col_center_x(hold_col, &cfg));
+    assert_eq!(
+        app.world()
+            .resource::<TerritoryState>()
+            .blue_front
+            .retreat_sector_col,
+        None,
+        "Retreat column cannot be set in the same column as Hold"
+    );
+    assert_eq!(
+        app.world().resource::<PlayerControl>().assigning_sector,
+        Some(SectorAssignMode::Retreat)
+    );
+    click_world_x(&mut app, sector_col_center_x(hold_col + 2, &cfg));
+    assert_eq!(
+        app.world()
+            .resource::<TerritoryState>()
+            .blue_front
+            .retreat_sector_col,
+        None,
+        "Retreat column cannot be set ahead of Hold"
+    );
+    click_world_x(&mut app, sector_col_center_x(retreat_col, &cfg));
+    assert_eq!(
+        app.world()
+            .resource::<TerritoryState>()
+            .blue_front
+            .retreat_sector_col,
+        Some(retreat_col)
+    );
+    assert!(
+        app.world()
+            .resource::<PlayerControl>()
+            .assigning_sector
+            .is_none()
+    );
+
+    // 4. Clearing Hold also clears Retreat
+    click_button(&mut app, "Clear Hold");
+    {
+        let terr = app.world().resource::<TerritoryState>();
+        assert!(terr.blue_front.hold_sector_col.is_none());
+        assert!(terr.blue_front.retreat_sector_col.is_none());
+    }
+
+    // 5. Blue Spawner toggle flips GameConfig flag
+    assert!(
+        !app.world()
+            .resource::<GameConfig>()
+            .enemy_ai
+            .spawner
+            .blue_spawner_enabled
+    );
+    click_button(&mut app, "Blue Spawner: OFF (Med)");
+    assert!(
+        app.world()
+            .resource::<GameConfig>()
+            .enemy_ai
+            .spawner
+            .blue_spawner_enabled
+    );
+    assert!(button_labels(&mut app).contains(&"Blue Spawner: ON (Med)".to_string()));
+}

@@ -14,7 +14,7 @@ use crate::ui::{
     SelectionHeaderText, SelectionPanelRoot, TaskbarMenuButton, TopHudText, UiAction,
     VictoryBannerRoot, VictoryBannerText,
 };
-use crate::{PlayerControl, RightMenu};
+use crate::{PlayerControl, RightMenu, SectorAssignMode};
 
 pub(crate) fn poll_ui_button_clicks(
     mouse: Res<ButtonInput<MouseButton>>,
@@ -434,6 +434,16 @@ pub(crate) fn update_top_hud_text(
     } else if control.targeting_surveil.is_some() {
         " | SURVEIL: Click a location within range to launch scout orbit (Esc/RMB cancel)"
             .to_string()
+    } else if let Some(sm) = control.assigning_sector {
+        match sm {
+            SectorAssignMode::Hold => {
+                " | SET HOLD SECTOR: Click a sector column on map (Esc/RMB cancel)".to_string()
+            }
+            SectorAssignMode::Retreat => {
+                " | SET RETREAT SECTOR: Click a column between Hub and Hold (Esc/RMB cancel)"
+                    .to_string()
+            }
+        }
     } else if control.placing == Some(BuildingKind::Trench) {
         if control.trench_start.is_some() {
             " | TRENCH: Move to extend, LMB finalize, RMB cancel".to_string()

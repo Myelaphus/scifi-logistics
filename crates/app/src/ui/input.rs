@@ -13,11 +13,13 @@ use sim::map::{
     spawn_pipe_site, spawn_power_pole_site, spawn_pumpjack_site, spawn_transport_line_site,
     spawn_water_pump_site, world_to_build_grid,
 };
+use sim::territory::{TerritoryState, sector_col_for_x};
 use sim::types::*;
 use sim::water::{footprint_grid_cells, resolve_water_pump_placement};
 
 use crate::{
-    PlayerControl, RightMenu, TransportLineEndpoints, TransportLineExtend, TransportLineExtendEnd,
+    PlayerControl, RightMenu, SectorAssignMode, TransportLineEndpoints, TransportLineExtend,
+    TransportLineExtendEnd,
 };
 
 pub(crate) fn handle_hotkeys(
@@ -37,6 +39,7 @@ pub(crate) fn handle_hotkeys(
             || control.assigning_miner.is_some()
             || control.assigning_recycling.is_some()
             || control.targeting_surveil.is_some()
+            || control.assigning_sector.is_some()
         {
             control.placing = None;
             control.trench_start = None;
@@ -49,6 +52,7 @@ pub(crate) fn handle_hotkeys(
             control.assigning_miner = None;
             control.assigning_recycling = None;
             control.targeting_surveil = None;
+            control.assigning_sector = None;
         } else {
             control.open_menu = None;
             control.selected = None;
@@ -60,9 +64,11 @@ pub(crate) fn handle_hotkeys(
         } else {
             Some(RightMenu::Buildings)
         };
+        control.assigning_sector = None;
     }
     if keys.just_pressed(KeyCode::KeyG) {
         control.open_menu = if control.open_menu == Some(RightMenu::Army) {
+            control.assigning_sector = None;
             None
         } else {
             Some(RightMenu::Army)
@@ -117,6 +123,7 @@ pub(crate) fn handle_hotkeys(
             control.assigning_miner = None;
             control.assigning_recycling = None;
             control.targeting_surveil = None;
+            control.assigning_sector = None;
         }
     }
 }
@@ -266,6 +273,7 @@ pub(crate) fn handle_world_mouse_input(
     keys: Res<ButtonInput<KeyCode>>,
     cfg: Res<GameConfig>,
     fog: Res<FogOfWar>,
+    mut territory: ResMut<TerritoryState>,
     mut control: ResMut<PlayerControl>,
     mut queue_counter: ResMut<BuildQueueCounter>,
     mut line_counter: ResMut<TransportLineCounter>,
@@ -1091,6 +1099,7 @@ pub(crate) fn handle_world_mouse_input(
             || control.assigning_miner.is_some()
             || control.assigning_recycling.is_some()
             || control.targeting_surveil.is_some()
+            || control.assigning_sector.is_some()
         {
             control.placing = None;
             control.trench_start = None;
@@ -1098,6 +1107,7 @@ pub(crate) fn handle_world_mouse_input(
             control.assigning_miner = None;
             control.assigning_recycling = None;
             control.targeting_surveil = None;
+            control.assigning_sector = None;
             return;
         }
         if let Some(sel) = control.selected
@@ -1110,8 +1120,34 @@ pub(crate) fn handle_world_mouse_input(
         return;
     }
 
-    // Left click: dispatch surveil mission, assign transport/miner/recycling, place structure, OR select Blue entity
+    // Left click: assign hold/retreat sector column, dispatch surveil mission, assign transport/miner/recycling, place structure, OR select Blue entity
     if mouse.just_pressed(MouseButton::Left) {
+        if let Some(sector_mode) = control.assigning_sector {
+            let col = sector_col_for_x(wpos.x, &cfg);
+            let hub_fallback = hubs_q
+                .iter()
+                .find(|(_, f, ..)| **f == Faction::Blue)
+                .map(|(_, _, tf, ..)| tf.translation.truncate())
+                .or_else(|| Some(Vec2::new(-sim::map::effective_start_x_offset(&cfg), 0.0)));
+            match sector_mode {
+                SectorAssignMode::Hold => {
+                    territory
+                        .blue_front
+                        .set_hold_sector_col(Some(col), hub_fallback, &cfg);
+                    control.assigning_sector = None;
+                }
+                SectorAssignMode::Retreat => {
+                    if territory
+                        .blue_front
+                        .set_retreat_sector_col(Some(col), hub_fallback, &cfg)
+                    {
+                        control.assigning_sector = None;
+                    }
+                }
+            }
+            return;
+        }
+
         if let Some(drone_e) = control.targeting_surveil {
             let station_pos = |ls_e: Entity| -> Option<Vec2> {
                 bldgs_q

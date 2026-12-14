@@ -2304,3 +2304,75 @@ fn spawner_enemy_ai_respects_grace_period_difficulty_presets_cap_and_unlimited_s
         "Spawner AI must strictly enforce max_combat_cap"
     );
 }
+
+#[test]
+fn blue_spawner_flag_spawns_blue_combat_units_sharing_difficulty_presets() {
+    use sim::config::{EnemyAiDifficulty, EnemyAiMode};
+    use sim::territory::TerritoryState;
+    use sim::types::{Health, MovementStance};
+
+    let run_blue =
+        |difficulty: EnemyAiDifficulty, ticks: usize| -> (usize, usize, usize, MovementStance) {
+            let mut app = common::build_sim_app_with_step(1000);
+            {
+                let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+                cfg.enemy_ai.mode = EnemyAiMode::Disabled; // Red AI off — verify Blue spawner runs independently
+                cfg.enemy_ai.difficulty = difficulty;
+                cfg.enemy_ai.spawner.blue_spawner_enabled = true;
+                let spawner = &mut cfg.enemy_ai.spawner;
+                for p in [&mut spawner.easy, &mut spawner.medium, &mut spawner.hard] {
+                    p.grace_period_secs = 10.0;
+                    p.heavy_unlock_secs = 25.0;
+                    p.artillery_unlock_secs = 40.0;
+                    p.light_interval_secs *= 0.25;
+                    p.heavy_interval_secs *= 0.25;
+                    p.artillery_interval_secs *= 0.25;
+                }
+            }
+            app.update();
+            app.world_mut()
+                .resource_mut::<TerritoryState>()
+                .blue_front
+                .stance = MovementStance::Hold;
+
+            for _ in 0..ticks {
+                app.update();
+            }
+            let world = app.world_mut();
+            let mut l = 0;
+            let mut h = 0;
+            let mut a = 0;
+            for (f, d, hp) in world.query::<(&Faction, &Drone, &Health)>().iter(world) {
+                if *f != Faction::Blue || hp.is_destroyed() {
+                    continue;
+                }
+                match d.kind {
+                    DroneKind::LightCombat => l += 1,
+                    DroneKind::HeavyCombat => h += 1,
+                    DroneKind::Artillery => a += 1,
+                    _ => {}
+                }
+            }
+            let stance = world.resource::<TerritoryState>().blue_front.stance;
+            (l, h, a, stance)
+        };
+
+    let (el, eh, ea, stance_e) = run_blue(EnemyAiDifficulty::Easy, 80);
+    let (hl, hh, ha, stance_h) = run_blue(EnemyAiDifficulty::Hard, 80);
+    let easy_tot = el + eh + ea;
+    let hard_tot = hl + hh + ha;
+    assert!(
+        easy_tot > 0 && hard_tot > easy_tot,
+        "Blue spawner must share Easy ({easy_tot}) < Hard ({hard_tot}) difficulty settings"
+    );
+    assert!(
+        hh >= 1 && ha >= 1,
+        "Blue spawner on Hard should unlock HeavyCombat ({hh}) and Artillery ({ha})"
+    );
+    assert_eq!(
+        stance_e,
+        MovementStance::Hold,
+        "Blue spawner must not overwrite player's Blue frontline stance"
+    );
+    assert_eq!(stance_h, MovementStance::Hold);
+}

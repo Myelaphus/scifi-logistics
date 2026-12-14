@@ -123,6 +123,17 @@ pub struct TerritoryConfig {
     pub retreat_duration: f32,
     pub trench_search_radius: f32,
     pub pocket_decay_time: f32,
+    #[serde(default = "default_sector_grid_cols")]
+    pub sector_grid_cols: usize,
+    #[serde(default = "default_sector_grid_rows")]
+    pub sector_grid_rows: usize,
+}
+
+fn default_sector_grid_cols() -> usize {
+    20
+}
+fn default_sector_grid_rows() -> usize {
+    10
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -574,6 +585,8 @@ pub struct SpawnerPresetConfig {
 pub struct SpawnerAiConfig {
     #[serde(default = "default_true")]
     pub unlimited_ammo_and_power: bool,
+    #[serde(default)]
+    pub blue_spawner_enabled: bool,
     pub easy: SpawnerPresetConfig,
     pub medium: SpawnerPresetConfig,
     pub hard: SpawnerPresetConfig,

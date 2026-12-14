@@ -12,6 +12,65 @@ pub const NUM_SECTORS: usize = 36;
 /// is considered to have arrived and is folded into the formation's slot layout.
 pub const FRONTLINE_JOIN_DIST: f32 = 165.0;
 
+/// Returns `(cols, rows)` for the strategic map sector grid.
+#[inline]
+pub fn sector_grid_dims(cfg: &GameConfig) -> (usize, usize) {
+    (
+        cfg.territory.sector_grid_cols.max(2),
+        cfg.territory.sector_grid_rows.max(1),
+    )
+}
+
+/// Maps a world X coordinate into a strategic sector column index `0..cols`.
+#[inline]
+pub fn sector_col_for_x(x: f32, cfg: &GameConfig) -> usize {
+    let (cols, _) = sector_grid_dims(cfg);
+    let hw = cfg.map.width * 0.5;
+    let col_w = (cfg.map.width / cols as f32).max(1.0);
+    (((x + hw) / col_w).floor() as isize).clamp(0, cols as isize - 1) as usize
+}
+
+/// Returns `(x_min, x_max)` world X bounds for sector column `col`.
+#[inline]
+pub fn sector_col_bounds(col: usize, cfg: &GameConfig) -> (f32, f32) {
+    let (cols, _) = sector_grid_dims(cfg);
+    let c = col.min(cols - 1);
+    let hw = cfg.map.width * 0.5;
+    let col_w = cfg.map.width / cols as f32;
+    let x0 = -hw + c as f32 * col_w;
+    (x0, x0 + col_w)
+}
+
+/// Returns the world X center of sector column `col`.
+#[inline]
+pub fn sector_col_center_x(col: usize, cfg: &GameConfig) -> f32 {
+    let (x0, x1) = sector_col_bounds(col, cfg);
+    (x0 + x1) * 0.5
+}
+
+/// Returns `true` if `candidate_col` is a valid retreat sector column for a Hub at `hub_pos`
+/// and a Hold column at `hold_col`: it must NOT be in the Hold column and must lie between
+/// the Hub and the Hold column.
+pub fn is_valid_retreat_col(
+    hub_pos: Vec2,
+    hold_col: usize,
+    candidate_col: usize,
+    cfg: &GameConfig,
+) -> bool {
+    let (cols, _) = sector_grid_dims(cfg);
+    if candidate_col >= cols || hold_col >= cols || candidate_col == hold_col {
+        return false;
+    }
+    let hub_col = sector_col_for_x(hub_pos.x, cfg);
+    if hold_col > hub_col {
+        candidate_col >= hub_col && candidate_col < hold_col
+    } else if hold_col < hub_col {
+        candidate_col > hold_col && candidate_col <= hub_col
+    } else {
+        false
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SectorState {
     pub angle: f32,
@@ -38,6 +97,10 @@ pub struct FactionFrontline {
     pub line_initialized: bool,
     /// Remaining pause duration (seconds) before the next discrete `SlowAdvance` step.
     pub slow_advance_timer: f32,
+    /// Optional strategic sector column where the army holds in `MovementStance::Hold`.
+    pub hold_sector_col: Option<usize>,
+    /// Optional strategic sector column where the army retreats to in `MovementStance::Retreat`.
+    pub retreat_sector_col: Option<usize>,
 }
 
 impl Default for FactionFrontline {
@@ -60,7 +123,71 @@ impl FactionFrontline {
             line_half_span: 0.0,
             line_initialized: false,
             slow_advance_timer: 0.0,
+            hold_sector_col: None,
+            retreat_sector_col: None,
         }
+    }
+
+    /// Sets or clears the Hold sector column. Clearing Hold also clears Retreat; moving Hold
+    /// invalidates an existing Retreat column if it is no longer between the Hub and Hold.
+    pub fn set_hold_sector_col(
+        &mut self,
+        col: Option<usize>,
+        hub_fallback: Option<Vec2>,
+        cfg: &GameConfig,
+    ) {
+        let (cols, _) = sector_grid_dims(cfg);
+        self.hold_sector_col = col.map(|c| c.min(cols - 1));
+        match self.hold_sector_col {
+            None => {
+                self.retreat_sector_col = None;
+            }
+            Some(hc) => {
+                if let Some(rc) = self.retreat_sector_col {
+                    let hub = self.hub_pos.or(hub_fallback);
+                    if hub.is_none_or(|h| !is_valid_retreat_col(h, hc, rc, cfg)) {
+                        self.retreat_sector_col = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sets or clears the Retreat sector column. Requires Hold to be set first and the candidate
+    /// column to be strictly between the Hub and Hold (never equal to Hold).
+    pub fn set_retreat_sector_col(
+        &mut self,
+        col: Option<usize>,
+        hub_fallback: Option<Vec2>,
+        cfg: &GameConfig,
+    ) -> bool {
+        let Some(rc) = col else {
+            self.retreat_sector_col = None;
+            return true;
+        };
+        let Some(hc) = self.hold_sector_col else {
+            return false;
+        };
+        let Some(hub) = self.hub_pos.or(hub_fallback) else {
+            return false;
+        };
+        if is_valid_retreat_col(hub, hc, rc, cfg) {
+            self.retreat_sector_col = Some(rc);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Computes forward depth from `hub_pos` along `front_dir` corresponding to sector column `col`.
+    pub fn target_depth_for_col(&self, col: usize, cfg: &GameConfig) -> f32 {
+        let hub = self.hub_pos.unwrap_or(Vec2::ZERO);
+        let fwd = self.normalized_front_dir();
+        let col_x = sector_col_center_x(col, cfg);
+        let raw = (col_x - hub.x) * fwd.x;
+        let min_depth = cfg.territory.hub_initial_radius * 0.65;
+        let max_depth = self.max_forward_depth();
+        raw.clamp(min_depth, max_depth)
     }
 
     pub fn init(&mut self, hub_pos: Vec2, faction: Faction, cfg: &GameConfig) {
@@ -852,21 +979,44 @@ fn update_territory_and_frontline(
             }
         }
 
-        // Hold stance: keep current perimeter shape & radii fixed in place
+        // Hold stance: if a Hold sector column is assigned, smoothly move the perimeter forward or
+        // backward to that column's depth; otherwise keep current radii fixed in place.
         if stance == MovementStance::Hold {
+            if let Some(hold_col) = front.hold_sector_col {
+                let target_r = front.target_depth_for_col(hold_col, &cfg);
+                let move_step = cfg.territory.perimeter_expand_rate * 2.4 * step_dt;
+                for i in 0..NUM_SECTORS {
+                    if !front.is_in_formation(i) {
+                        continue;
+                    }
+                    let s = &mut front.sectors[i];
+                    let clamped_target = target_r.min(s.max_map_radius);
+                    if s.radius < clamped_target {
+                        s.radius = (s.radius + move_step).min(clamped_target);
+                    } else if s.radius > clamped_target {
+                        s.radius = (s.radius - move_step).max(clamped_target);
+                    }
+                }
+            }
             continue;
         }
 
-        // Retreat stance: pull all valid sectors smoothly back toward the Hub
+        // Retreat stance: if a Retreat sector column is assigned, pull sectors back to that column
+        // (never advancing forward); otherwise pull all valid sectors smoothly back toward the Hub.
         if stance == MovementStance::Retreat {
-            let min_r = cfg.territory.hub_initial_radius * 0.65;
+            let min_r = front
+                .retreat_sector_col
+                .map(|rc| front.target_depth_for_col(rc, &cfg))
+                .unwrap_or(cfg.territory.hub_initial_radius * 0.65);
             let pull_step = cfg.territory.perimeter_expand_rate * 2.2 * step_dt;
             for i in 0..NUM_SECTORS {
                 if !front.is_in_formation(i) {
                     continue;
                 }
                 let s = &mut front.sectors[i];
-                s.radius = (s.radius - pull_step).max(min_r);
+                if s.radius > min_r {
+                    s.radius = (s.radius - pull_step).max(min_r);
+                }
             }
             continue;
         }
@@ -2105,10 +2255,26 @@ fn evolve_line_front(
     let max_depth = front.max_forward_depth();
 
     match front.stance {
-        MovementStance::Hold => {}
+        MovementStance::Hold => {
+            if let Some(hold_col) = front.hold_sector_col {
+                let target_depth = front.target_depth_for_col(hold_col, cfg);
+                let move_step = cfg.territory.perimeter_expand_rate * 2.4 * step_dt;
+                if front.line_depth < target_depth {
+                    front.line_depth = (front.line_depth + move_step).min(target_depth);
+                } else if front.line_depth > target_depth {
+                    front.line_depth = (front.line_depth - move_step).max(target_depth);
+                }
+            }
+        }
         MovementStance::Retreat => {
+            let target_min = front
+                .retreat_sector_col
+                .map(|rc| front.target_depth_for_col(rc, cfg))
+                .unwrap_or(min_depth);
             let pull_step = cfg.territory.perimeter_expand_rate * 2.2 * step_dt;
-            front.line_depth = (front.line_depth - pull_step).max(min_depth);
+            if front.line_depth > target_min {
+                front.line_depth = (front.line_depth - pull_step).max(target_min);
+            }
         }
         MovementStance::SlowAdvance => {
             if line_enemies >= 2
@@ -3896,6 +4062,176 @@ mod tests {
                 "{:?}: existing frontline lights should adjust once the newcomer arrives (max shift={:.2})",
                 formation,
                 adjusted_light_shift
+            );
+        }
+    }
+
+    #[test]
+    fn hold_and_retreat_sector_columns_govern_hold_movement_retreat_stop_and_defaults() {
+        let cfg = GameConfig::load_from_disk();
+        let blue_hub = Vec2::new(-4000.0, 0.0);
+        let hub_col = sector_col_for_x(blue_hub.x, &cfg);
+        let hold_col = hub_col + 5;
+        let retreat_col = hub_col + 2;
+
+        // 1. Validation rules for Retreat column relative to Hub and Hold
+        let mut front = FactionFrontline::new();
+        front.init(blue_hub, Faction::Blue, &cfg);
+        assert!(
+            !front.set_retreat_sector_col(Some(retreat_col), None, &cfg),
+            "Retreat column cannot be set before Hold column is set"
+        );
+        front.set_hold_sector_col(Some(hold_col), None, &cfg);
+        assert!(
+            !front.set_retreat_sector_col(Some(hold_col), None, &cfg),
+            "Retreat column cannot equal Hold column"
+        );
+        assert!(
+            !front.set_retreat_sector_col(Some(hold_col + 1), None, &cfg),
+            "Retreat column cannot be ahead of Hold column"
+        );
+        assert!(
+            !front.set_retreat_sector_col(Some(0), None, &cfg),
+            "Retreat column cannot be behind the Hub"
+        );
+        assert!(
+            front.set_retreat_sector_col(Some(retreat_col), None, &cfg),
+            "Retreat column strictly between Hub and Hold must be accepted"
+        );
+
+        // Moving Hold behind/onto Retreat invalidates Retreat
+        front.set_hold_sector_col(Some(retreat_col), None, &cfg);
+        assert!(
+            front.retreat_sector_col.is_none(),
+            "Moving Hold onto existing Retreat column must clear Retreat"
+        );
+
+        // 2. End-to-end frontline evolution for both Line and Arc formations
+        for formation in [PerimeterFormation::Line, PerimeterFormation::Arc] {
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins);
+            app.insert_resource(cfg.clone());
+            app.insert_resource(NavGrid::new(&cfg));
+            let mut terr = TerritoryState::new(&cfg);
+            terr.blue_front.init(blue_hub, Faction::Blue, &cfg);
+            terr.blue_front.set_formation(formation, &cfg);
+            terr.blue_front.stance = MovementStance::Hold;
+            app.insert_resource(terr);
+            app.add_systems(Update, update_territory_and_frontline);
+            app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(250),
+            ));
+
+            // Default Hold (unset) keeps frontline fixed at initial depth
+            let init_depth = app
+                .world()
+                .resource::<TerritoryState>()
+                .blue_front
+                .current_forward_depth(&cfg);
+            for _ in 0..20 {
+                app.update();
+            }
+            let after_default_hold = app
+                .world()
+                .resource::<TerritoryState>()
+                .blue_front
+                .current_forward_depth(&cfg);
+            assert!(
+                (after_default_hold - init_depth).abs() < 1.0,
+                "{formation:?}: unset Hold must keep frontline fixed in place"
+            );
+
+            // Set Hold column ahead of current depth -> Hold stance advances forward to Hold column
+            let target_hold_depth = app
+                .world()
+                .resource::<TerritoryState>()
+                .blue_front
+                .target_depth_for_col(hold_col, &cfg);
+            app.world_mut()
+                .resource_mut::<TerritoryState>()
+                .blue_front
+                .set_hold_sector_col(Some(hold_col), None, &cfg);
+            for _ in 0..400 {
+                app.update();
+            }
+            let reached_hold = app
+                .world()
+                .resource::<TerritoryState>()
+                .blue_front
+                .current_forward_depth(&cfg);
+            assert!(
+                (reached_hold - target_hold_depth).abs() < 25.0,
+                "{formation:?}: Hold stance should advance forward to Hold col depth ({target_hold_depth:.1}, got {reached_hold:.1})"
+            );
+
+            // Move Hold column backward -> Hold stance moves backward to new Hold column
+            let nearer_hold = hub_col + 3;
+            let nearer_depth = app
+                .world()
+                .resource::<TerritoryState>()
+                .blue_front
+                .target_depth_for_col(nearer_hold, &cfg);
+            app.world_mut()
+                .resource_mut::<TerritoryState>()
+                .blue_front
+                .set_hold_sector_col(Some(nearer_hold), None, &cfg);
+            for _ in 0..400 {
+                app.update();
+            }
+            let pulled_hold = app
+                .world()
+                .resource::<TerritoryState>()
+                .blue_front
+                .current_forward_depth(&cfg);
+            assert!(
+                (pulled_hold - nearer_depth).abs() < 25.0,
+                "{formation:?}: Hold stance should move backward when Hold col is behind frontline ({nearer_depth:.1}, got {pulled_hold:.1})"
+            );
+
+            // Set Retreat column between Hub and Hold -> Retreat stance pulls back and STOPS at Retreat column
+            let target_retreat_depth = app
+                .world()
+                .resource::<TerritoryState>()
+                .blue_front
+                .target_depth_for_col(retreat_col, &cfg);
+            {
+                let mut terr = app.world_mut().resource_mut::<TerritoryState>();
+                assert!(
+                    terr.blue_front
+                        .set_retreat_sector_col(Some(retreat_col), None, &cfg)
+                );
+                terr.blue_front.stance = MovementStance::Retreat;
+            }
+            for _ in 0..400 {
+                app.update();
+            }
+            let stopped_retreat = app
+                .world()
+                .resource::<TerritoryState>()
+                .blue_front
+                .current_forward_depth(&cfg);
+            assert!(
+                (stopped_retreat - target_retreat_depth).abs() < 25.0,
+                "{formation:?}: Retreat stance should stop at Retreat col depth ({target_retreat_depth:.1}, got {stopped_retreat:.1})"
+            );
+
+            // Clear Retreat column -> default Retreat pulls all the way back toward Hub
+            app.world_mut()
+                .resource_mut::<TerritoryState>()
+                .blue_front
+                .set_retreat_sector_col(None, None, &cfg);
+            for _ in 0..400 {
+                app.update();
+            }
+            let default_retreat = app
+                .world()
+                .resource::<TerritoryState>()
+                .blue_front
+                .current_forward_depth(&cfg);
+            let hub_min = cfg.territory.hub_initial_radius * 0.65;
+            assert!(
+                (default_retreat - hub_min).abs() < 25.0,
+                "{formation:?}: unset Retreat must default to retreating back to Hub ({hub_min:.1}, got {default_retreat:.1})"
             );
         }
     }

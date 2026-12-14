@@ -134,6 +134,9 @@ retreat_duration = 6.0
 trench_search_radius = 95.0
 # Seconds before a disconnected, undefended territory pocket decays
 pocket_decay_time = 2.0
+# Map sector grid divisions (visible while the Army menu is open)
+sector_grid_cols = 20
+sector_grid_rows = 10
 
 [logistics]
 # Rate (units/sec) at which worker drones stream resources while loading/unloading at buildings
@@ -949,6 +952,8 @@ artillery_per_lights = 7
 [enemy_ai.spawner]
 # Grants spawned enemy combat units unlimited ammo and power (temporary while economy iterates)
 unlimited_ammo_and_power = true
+# Testing flag: spawns Blue combat units using the active easy / medium / hard difficulty settings
+blue_spawner_enabled = true
 
 [enemy_ai.spawner.easy]
 grace_period_secs = 600.0

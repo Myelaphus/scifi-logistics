@@ -11,7 +11,7 @@ use sim::types::*;
 use crate::ui::{
     PendingUiActions, RightMenuUiTracker, SelectionUiTracker, UiAction, WorkerFocusKind,
 };
-use crate::{PlayerControl, TransportLineExtend, TransportLineExtendEnd};
+use crate::{PlayerControl, SectorAssignMode, TransportLineExtend, TransportLineExtendEnd};
 
 #[derive(SystemParam)]
 pub(crate) struct UiWorldState<'w> {
@@ -121,18 +121,24 @@ pub(crate) fn process_pending_ui_actions(
             UiAction::ToggleRightMenu(menu) => {
                 if state.control.open_menu == Some(menu) {
                     state.control.open_menu = None;
+                    state.control.assigning_sector = None;
                 } else {
                     state.control.open_menu = Some(menu);
+                    if menu != crate::RightMenu::Army {
+                        state.control.assigning_sector = None;
+                    }
                 }
             }
             UiAction::CloseRightMenu => {
                 state.control.open_menu = None;
+                state.control.assigning_sector = None;
             }
             UiAction::SelectBuild(kind) => {
                 state.control.assigning_transport = None;
                 state.control.assigning_miner = None;
                 state.control.assigning_recycling = None;
                 state.control.targeting_surveil = None;
+                state.control.assigning_sector = None;
                 state.control.trench_start = None;
                 state.control.transport_line_points.clear();
                 state.control.extending_transport_line = None;
@@ -153,6 +159,7 @@ pub(crate) fn process_pending_ui_actions(
                 state.control.assigning_miner = None;
                 state.control.assigning_recycling = None;
                 state.control.targeting_surveil = None;
+                state.control.assigning_sector = None;
             }
             UiAction::TogglePause => {
                 state.sim.paused = !state.sim.paused;
@@ -292,6 +299,65 @@ pub(crate) fn process_pending_ui_actions(
             }
             UiAction::SetMovementStance(stance) => {
                 state.territory.blue_front.stance = stance;
+            }
+            UiAction::StartAssignHoldSector => {
+                state.control.placing = None;
+                state.control.trench_start = None;
+                state.control.transport_line_points.clear();
+                state.control.extending_transport_line = None;
+                state.control.pipe_points.clear();
+                state.control.power_pole_points.clear();
+                state.control.power_pole_anchor_existing = None;
+                state.control.assigning_transport = None;
+                state.control.assigning_miner = None;
+                state.control.assigning_recycling = None;
+                state.control.targeting_surveil = None;
+                state.control.assigning_sector =
+                    if state.control.assigning_sector == Some(SectorAssignMode::Hold) {
+                        None
+                    } else {
+                        Some(SectorAssignMode::Hold)
+                    };
+            }
+            UiAction::StartAssignRetreatSector => {
+                if state.territory.blue_front.hold_sector_col.is_some() {
+                    state.control.placing = None;
+                    state.control.trench_start = None;
+                    state.control.transport_line_points.clear();
+                    state.control.extending_transport_line = None;
+                    state.control.pipe_points.clear();
+                    state.control.power_pole_points.clear();
+                    state.control.power_pole_anchor_existing = None;
+                    state.control.assigning_transport = None;
+                    state.control.assigning_miner = None;
+                    state.control.assigning_recycling = None;
+                    state.control.targeting_surveil = None;
+                    state.control.assigning_sector =
+                        if state.control.assigning_sector == Some(SectorAssignMode::Retreat) {
+                            None
+                        } else {
+                            Some(SectorAssignMode::Retreat)
+                        };
+                }
+            }
+            UiAction::ClearHoldSector => {
+                state
+                    .territory
+                    .blue_front
+                    .set_hold_sector_col(None, None, &state.cfg);
+                if state.control.assigning_sector == Some(SectorAssignMode::Retreat) {
+                    state.control.assigning_sector = None;
+                }
+            }
+            UiAction::ClearRetreatSector => {
+                state
+                    .territory
+                    .blue_front
+                    .set_retreat_sector_col(None, None, &state.cfg);
+            }
+            UiAction::ToggleBlueSpawner => {
+                state.cfg.enemy_ai.spawner.blue_spawner_enabled =
+                    !state.cfg.enemy_ai.spawner.blue_spawner_enabled;
             }
             UiAction::SetFactoryRecipe(opt) => {
                 if let Some(sel) = state.control.selected
