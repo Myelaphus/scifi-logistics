@@ -84,6 +84,7 @@ pub type BuildingQuery<'w, 's> = Query<
             Option<&'static mut OilRefineryState>,
             Option<&'static mut ChemicalPlantState>,
             Option<&'static RecyclingPlantState>,
+            Option<&'static DroneCenterState>,
         ),
     ),
     Without<Drone>,
@@ -120,7 +121,7 @@ pub type CombatQuery<'w, 's> = Query<
         &'static mut CombatUnit,
         &'static MovementFlag,
         Option<&'static CarriedBy>,
-        Has<MarkedForDecommission>,
+        (Has<MarkedForDecommission>, Has<OverCapDisabled>),
     ),
     (
         Without<Building>,
@@ -150,7 +151,11 @@ pub type WorkerQuery<'w, 's> = Query<
             Option<&'static WorkerFocus>,
             Option<&'static mut FluidStorage>,
         ),
-        (Has<RailSnapped>, Has<MarkedForDecommission>),
+        (
+            Has<RailSnapped>,
+            Has<MarkedForDecommission>,
+            Has<OverCapDisabled>,
+        ),
     ),
     (
         Without<Building>,
@@ -171,7 +176,7 @@ pub type AerialLogisticsQuery<'w, 's> = Query<
         &'static AerialFlight,
         &'static MovementFlag,
         Option<&'static CarriedBy>,
-        Has<MarkedForDecommission>,
+        (Has<MarkedForDecommission>, Has<OverCapDisabled>),
     ),
     (
         With<Drone>,
@@ -826,7 +831,7 @@ pub fn execute_worker_behavior(
                 bpaused,
                 _,
                 _,
-                (_, _, _, _, rp_state),
+                (_, _, _, _, rp_state, _),
             )) = bldgs_q.get_mut(plant)
             {
                 let max_workers = ctx
@@ -1177,7 +1182,7 @@ fn exec_transport_pickup(
     }
 
     let dest_live_space =
-        if let Ok((_, _, dbldg, _, _, _, _, dinv, demo, _, _, dfac, _, (_, _, _, dchem, _))) =
+        if let Ok((_, _, dbldg, _, _, _, _, dinv, demo, _, _, dfac, _, (_, _, _, dchem, _, ddc))) =
             bldgs_q.get(dest)
         {
             if demo.is_some() || dinv.is_marked_for_removal(resource) {
@@ -1196,6 +1201,17 @@ fn exec_transport_pickup(
                         != Some(resource);
                 if rejected_storage || rejected_factory || rejected_chem {
                     0.0
+                } else if dbldg.kind == BuildingKind::DroneCenter {
+                    let want = ddc
+                        .map(|dc| match resource {
+                            ResourceKind::Metal => dc.needed_metal(ctx.cfg),
+                            ResourceKind::CopperWire => dc.needed_copper_wire(ctx.cfg),
+                            _ => 0.0,
+                        })
+                        .unwrap_or(0.0);
+                    (want - dinv.amount(resource))
+                        .max(0.0)
+                        .min(dinv.free_space_for(resource))
                 } else {
                     dinv.free_space_for(resource)
                 }
@@ -1313,7 +1329,7 @@ fn exec_transport_deliver(
         }
         *pos = dock_pos;
     }
-    if let Ok((_, _, bldg, dtf, _, _, _, mut dinv, demo, _, _, dfac, _, (_, _, _, dchem, _))) =
+    if let Ok((_, _, bldg, dtf, _, _, _, mut dinv, demo, _, _, dfac, _, (_, _, _, dchem, _, ddc))) =
         bldgs_q.get_mut(dest)
     {
         if demo.is_some() || dinv.is_marked_for_removal(resource) {
@@ -1333,6 +1349,19 @@ fn exec_transport_deliver(
         {
             task.state = WorkerBehavior::Idle;
             return;
+        }
+        if bldg.kind == BuildingKind::DroneCenter {
+            let want = ddc
+                .map(|dc| match resource {
+                    ResourceKind::Metal => dc.needed_metal(ctx.cfg),
+                    ResourceKind::CopperWire => dc.needed_copper_wire(ctx.cfg),
+                    _ => 0.0,
+                })
+                .unwrap_or(0.0);
+            if want <= 0.01 {
+                task.state = WorkerBehavior::Idle;
+                return;
+            }
         }
         let dpos = dtf.translation.truncate();
         let dhalf = bldg.kind.half_extents(ctx.cfg);
@@ -1477,7 +1506,7 @@ fn exec_tanker_load_field_diesel(
         task.state = WorkerBehavior::RefuelingUnit(target);
         return;
     }
-    let Ok((_, _, sbldg, stf, _, _, _, _, demo, .., (mut sf_opt, _, _, _, _))) =
+    let Ok((_, _, sbldg, stf, _, _, _, _, demo, .., (mut sf_opt, _, _, _, _, _))) =
         bldgs_q.get_mut(source)
     else {
         task.state = if fluid_inv.amount_of(fl) >= 1.0 {
@@ -2343,7 +2372,7 @@ fn exec_tanker_pickup(
         _,
         dfac,
         _,
-        (df_opt, _, ref_opt, chem_opt, _),
+        (df_opt, _, ref_opt, chem_opt, _, _),
     )) = bldgs_q.get(dest)
     {
         if demo.is_some() {
@@ -2397,18 +2426,31 @@ fn exec_tanker_pickup(
 
     let rate = ctx.stats.service_rate.max(ctx.cfg.logistics.transfer_rate);
     let step = remaining.min(rate * ctx.dt);
-    let taken =
-        if let Ok((_, _, sbldg, _, _, _, _, _, demo, _, _, _, _, (Some(mut sfluid), _, _, _, _))) =
-            bldgs_q.get_mut(source)
-        {
-            if sbldg.kind == BuildingKind::StorageTank && demo.is_none() {
-                sfluid.take(fluid, step)
-            } else {
-                0.0
-            }
+    let taken = if let Ok((
+        _,
+        _,
+        sbldg,
+        _,
+        _,
+        _,
+        _,
+        _,
+        demo,
+        _,
+        _,
+        _,
+        _,
+        (Some(mut sfluid), _, _, _, _, _),
+    )) = bldgs_q.get_mut(source)
+    {
+        if sbldg.kind == BuildingKind::StorageTank && demo.is_none() {
+            sfluid.take(fluid, step)
         } else {
             0.0
-        };
+        }
+    } else {
+        0.0
+    };
     fluid_inv.add(fluid, taken);
 
     let new_amount = (amount - taken).max(0.0);
@@ -2463,7 +2505,7 @@ fn exec_tanker_deliver(
         _,
         dfac,
         _,
-        (mut df_opt, _, mut ref_opt, mut chem_opt, _),
+        (mut df_opt, _, mut ref_opt, mut chem_opt, _, _),
     )) = bldgs_q.get_mut(dest)
     else {
         task.state = WorkerBehavior::Idle;

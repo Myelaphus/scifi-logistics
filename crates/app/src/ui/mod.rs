@@ -135,6 +135,16 @@ pub(crate) enum UiAction {
     ClearRecyclingAssignment,
     StartSurveil,
     ToggleDecommission,
+    BuildDroneCenterModule {
+        slot: usize,
+        category: DroneCategory,
+    },
+    CancelDroneCenterModule {
+        slot: usize,
+    },
+    DemolishDroneCenterModule {
+        slot: usize,
+    },
     QueueDemolition,
     CancelConstruction,
 }

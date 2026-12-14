@@ -13,7 +13,7 @@ use crate::{PlayerControl, RightMenu};
 
 const BUILD_HOTKEYS: [&str; BuildingKind::ALL.len()] = [
     "1", "2", "3", "4", "6", "7", "8", "9", "0", "-", "=", "[", "]", "P", "J", "T", "O", "C", "U",
-    "L",
+    "L", "N",
 ];
 
 #[allow(clippy::too_many_arguments)]
@@ -144,7 +144,8 @@ pub(crate) fn sync_right_menu_panel(
                 body.0 = format!("Placing: {} ({})\n{}", kind.label(), cost_str, hint);
             } else {
                 body.0 =
-                    "Select a structure to place (1-9, 0, -, =, [, ], P, J, T, O, C, U, L).".into();
+                    "Select a structure to place (1-9, 0, -, =, [, ], P, J, T, O, C, U, L, N)."
+                        .into();
             }
 
             if needs_rebuild {

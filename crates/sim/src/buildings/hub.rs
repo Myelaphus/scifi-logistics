@@ -28,6 +28,7 @@ pub fn update_hub_vehicle_and_production(
     time: Res<Time>,
     cfg: Res<GameConfig>,
     nav: Res<NavGrid>,
+    mut caps: ResMut<DroneCapState>,
     mut sim_rng: ResMut<SimRng>,
     mut hub_q: HubQuery,
 ) {
@@ -95,7 +96,8 @@ pub fn update_hub_vehicle_and_production(
                 }
                 hub.production_progress += dt;
                 if hub.production_progress >= build_time {
-                    if inv.amount(ResourceKind::Metal) >= dstats.metal_cost
+                    if caps.has_room_for_kind(*faction, kind)
+                        && inv.amount(ResourceKind::Metal) >= dstats.metal_cost
                         && inv.amount(ResourceKind::BatteryPack) >= dstats.battery_pack_cost
                     {
                         inv.take(ResourceKind::Metal, dstats.metal_cost);
@@ -112,6 +114,7 @@ pub fn update_hub_vehicle_and_production(
                         let spawn_pos =
                             nav.nearest_clear_point(raw_spawn, dstats.body_radius, Some(hpos));
                         spawn_drone(&mut commands, &cfg, *faction, kind, spawn_pos);
+                        caps.reserve_spawn(*faction, kind);
                     } else {
                         hub.production_progress = build_time;
                     }

@@ -92,6 +92,8 @@ fn mk_bldg(
         parking_allowed: None,
         recycling_decommission_busy: false,
         recycling_decommission_needed: false,
+        dc_needs_metal: 0.0,
+        dc_needs_copper_wire: 0.0,
     }
 }
 
@@ -713,6 +715,7 @@ fn hauler_ignores_disabled_unit_already_inside_repair_station_radius() {
         is_airborne: false,
         marked_for_decommission: false,
         is_offline: false,
+        over_cap_disabled: false,
         marked_removal_cargo: Vec::new(),
         ammo_kind: Some(ResourceKind::LightAmmo),
         ammo_frac: 0.5,
@@ -733,6 +736,7 @@ fn hauler_ignores_disabled_unit_already_inside_repair_station_radius() {
         is_airborne: false,
         marked_for_decommission: false,
         is_offline: false,
+        over_cap_disabled: false,
         marked_removal_cargo: Vec::new(),
         ammo_kind: Some(ResourceKind::LightAmmo),
         ammo_frac: 0.5,

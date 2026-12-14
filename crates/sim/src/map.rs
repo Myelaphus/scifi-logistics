@@ -1594,6 +1594,9 @@ pub fn spawn_completed_building_with_rotation(
         BuildingKind::LaunchStation => {
             cmd.insert(LaunchStationState::default());
         }
+        BuildingKind::DroneCenter => {
+            cmd.insert((DroneCenterState::default(), ProductionPaused::default()));
+        }
         BuildingKind::PowerPlant => {
             cmd.insert((
                 PowerPlantState {

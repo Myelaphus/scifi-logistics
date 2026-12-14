@@ -364,12 +364,12 @@ pub(crate) fn update_top_hud_text(
     rng: Res<SimRng>,
     fog: Res<FogOfWar>,
     power: Res<PowerSummary>,
+    caps: Res<DroneCapState>,
     control: Res<PlayerControl>,
     diagnostics: Option<Res<DiagnosticsStore>>,
     mut text_q: Query<&mut Text, (With<TopHudText>, Without<AiModeButtonText>)>,
     mut ai_btn_q: Query<&mut Text, (With<AiModeButtonText>, Without<TopHudText>)>,
     inv_q: Query<(&Faction, &Inventory)>,
-    drones_q: Query<(&Faction, &Drone, &Health)>,
 ) {
     if let Ok(mut ai_txt) = ai_btn_q.single_mut() {
         let lbl = match cfg.enemy_ai.mode {
@@ -410,21 +410,14 @@ pub(crate) fn update_top_hud_text(
         }
     }
 
-    let mut workers = 0usize;
-    let mut lights = 0usize;
-    let mut heavies = 0usize;
-    let mut artys = 0usize;
-    for (f, d, h) in drones_q.iter() {
-        if *f == Faction::Blue && !h.is_destroyed() {
-            match d.kind {
-                DroneKind::LightCombat => lights += 1,
-                DroneKind::HeavyCombat => heavies += 1,
-                DroneKind::Artillery => artys += 1,
-                DroneKind::Hub => {}
-                _ => workers += 1,
-            }
-        }
-    }
+    let w_used = caps.used(Faction::Blue, DroneCategory::Worker);
+    let w_cap = caps.cap(Faction::Blue, DroneCategory::Worker);
+    let c_used = caps.used(Faction::Blue, DroneCategory::Combat);
+    let c_cap = caps.cap(Faction::Blue, DroneCategory::Combat);
+    let s_used = caps.used(Faction::Blue, DroneCategory::Support);
+    let s_cap = caps.cap(Faction::Blue, DroneCategory::Support);
+    let a_used = caps.used(Faction::Blue, DroneCategory::Aerial);
+    let a_cap = caps.cap(Faction::Blue, DroneCategory::Aerial);
 
     let mode_tag = if sim.paused {
         "PAUSED".to_string()
@@ -470,7 +463,7 @@ pub(crate) fn update_top_hud_text(
     let time_tag = clock.formatted();
 
     text.0 = format!(
-        "BLUE | Metal: {:.0}  Wire: {:.0}  Bat: {:.0}  Plates: {:.0}  Scrap: {:.0}  Ore: {:.0}  Wood: {:.0}  Ammo(L/LS/ES): {:.0}/{:.0}/{:.0} | Power: {:.0}/{:.0} | Drones W:{} L:{} H:{} A:{} | {} | FoW: {} | FPS: {:.0} | Time: {} | Seed: {}{}",
+        "BLUE | Metal: {:.0}  Wire: {:.0}  Bat: {:.0}  Plates: {:.0}  Scrap: {:.0}  Ore: {:.0}  Wood: {:.0}  Ammo(L/LS/ES): {:.0}/{:.0}/{:.0} | Power: {:.0}/{:.0} | Caps W:{}/{} C:{}/{} S:{}/{} A:{}/{} | {} | FoW: {} | FPS: {:.0} | Time: {} | Seed: {}{}",
         metal,
         copper_wire,
         batteries,
@@ -483,10 +476,14 @@ pub(crate) fn update_top_hud_text(
         e_shell,
         power.blue_supply,
         power.blue_demand,
-        workers,
-        lights,
-        heavies,
-        artys,
+        w_used,
+        w_cap,
+        c_used,
+        c_cap,
+        s_used,
+        s_cap,
+        a_used,
+        a_cap,
         mode_tag,
         fog_tag,
         fps,

@@ -60,6 +60,7 @@ type PowerBuildingQuery<'w, 's> = Query<
         Option<&'static TransportLineTile>,
         Option<&'static PowerPlantState>,
         Option<&'static mut PowerPoleNode>,
+        Option<&'static DroneCenterState>,
     ),
 >;
 
@@ -91,14 +92,31 @@ pub fn update_building_power_network(
     summary.red_supply = 0.0;
     summary.red_demand = 0.0;
 
-    for (entity, faction, building, tf, health, mut status, line_tile, plant_state, pole_node) in
-        bldgs_q.iter_mut()
+    for (
+        entity,
+        faction,
+        building,
+        tf,
+        health,
+        mut status,
+        line_tile,
+        plant_state,
+        pole_node,
+        dc_state,
+    ) in bldgs_q.iter_mut()
     {
         if health.is_destroyed() {
             status.efficiency = 0.0;
             continue;
         }
         let stats = building.kind.stats(&cfg);
+        let effective_draw = if building.kind == BuildingKind::DroneCenter {
+            dc_state
+                .map(|dc| dc.total_power_draw(&cfg))
+                .unwrap_or(stats.power_draw)
+        } else {
+            stats.power_draw
+        };
         if building.kind == BuildingKind::PowerPlant {
             let out = plant_state
                 .map(|ps| {
@@ -134,18 +152,18 @@ pub fn update_building_power_network(
                 linked_cells: linked,
             });
             status.efficiency = 1.0;
-        } else if !building.kind.requires_power() || stats.power_draw <= 0.0 {
+        } else if !building.kind.requires_power() || effective_draw <= 0.0 {
             status.efficiency = 1.0;
         } else {
             match faction {
-                Faction::Blue => summary.blue_demand += stats.power_draw,
-                Faction::Red => summary.red_demand += stats.power_draw,
+                Faction::Blue => summary.blue_demand += effective_draw,
+                Faction::Red => summary.red_demand += effective_draw,
             }
             consumers.push((
                 entity,
                 *faction,
                 tf.translation.truncate(),
-                stats.power_draw,
+                effective_draw,
                 line_tile.map(|t| t.line_id),
             ));
         }
@@ -261,7 +279,7 @@ pub fn update_building_power_network(
     // Update each PowerPoleNode's `energized` flag & publish visual wire segments
     for (ki, pole) in poles.iter().enumerate() {
         let energized = comp_of[n_plants + ki].is_some_and(|cid| grids[cid].output > 0.01);
-        if let Ok((_, _, _, _, _, _, _, _, Some(mut pn))) = bldgs_q.get_mut(pole.entity) {
+        if let Ok((_, _, _, _, _, _, _, _, Some(mut pn), _)) = bldgs_q.get_mut(pole.entity) {
             pn.energized = energized;
         }
     }
@@ -454,7 +472,7 @@ pub fn update_building_power_network(
     }
 
     // Assign efficiency to every power-requiring building
-    for (entity, _, building, _, _, mut status, _, _, _) in bldgs_q.iter_mut() {
+    for (entity, _, building, _, _, mut status, _, _, _, _) in bldgs_q.iter_mut() {
         if !building.kind.requires_power() || building.kind.stats(&cfg).power_draw <= 0.0 {
             if building.kind != BuildingKind::PowerPlant {
                 status.efficiency = 1.0;
@@ -549,7 +567,7 @@ type DrainDroneQuery<'w, 's> = Query<
         Option<&'static WorkerTask>,
         Option<&'static AerialFlight>,
         Option<&'static CarriedBy>,
-        Has<UnlimitedSupplies>,
+        (Has<UnlimitedSupplies>, Has<OverCapDisabled>),
     ),
 >;
 
@@ -565,7 +583,7 @@ fn drain_drone_power(time: Res<Time>, cfg: Res<GameConfig>, mut drones_q: DrainD
         worker_task,
         aerial_flight,
         carried,
-        unlimited,
+        (unlimited, over_cap),
     ) in drones_q.iter_mut()
     {
         let was_moving = moved_flag.moved;
@@ -582,7 +600,7 @@ fn drain_drone_power(time: Res<Time>, cfg: Res<GameConfig>, mut drones_q: DrainD
             continue;
         }
 
-        if carried.is_some() {
+        if carried.is_some() || over_cap {
             continue;
         }
 

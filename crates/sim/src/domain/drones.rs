@@ -126,6 +126,25 @@ impl DroneKind {
         )
     }
 
+    /// Drone cap category for this drone kind (`None` for the Hub, which grants base caps).
+    pub fn category(self) -> Option<DroneCategory> {
+        match self {
+            DroneKind::Hub => None,
+            DroneKind::Worker
+            | DroneKind::Constructor
+            | DroneKind::Harvester
+            | DroneKind::Miner
+            | DroneKind::Transport => Some(DroneCategory::Worker),
+            DroneKind::LightCombat | DroneKind::HeavyCombat | DroneKind::Artillery => {
+                Some(DroneCategory::Combat)
+            }
+            DroneKind::Repair | DroneKind::Supply | DroneKind::Hauler | DroneKind::Tanker => {
+                Some(DroneCategory::Support)
+            }
+            DroneKind::Surveillance => Some(DroneCategory::Aerial),
+        }
+    }
+
     /// True if this drone is one of the 4 mobile support drones (Diesel-fueled).
     pub fn is_support_drone(self) -> bool {
         matches!(
@@ -595,6 +614,144 @@ impl Default for SimSpeed {
         Self {
             paused: false,
             multiplier: 1.0,
+        }
+    }
+}
+
+/// High-level drone category for independent per-category drone caps and Drone Center modules.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum DroneCategory {
+    Worker = 0,
+    Combat = 1,
+    Support = 2,
+    Aerial = 3,
+}
+
+impl DroneCategory {
+    pub const COUNT: usize = 4;
+
+    pub const ALL: [DroneCategory; Self::COUNT] = [
+        DroneCategory::Worker,
+        DroneCategory::Combat,
+        DroneCategory::Support,
+        DroneCategory::Aerial,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DroneCategory::Worker => "Worker",
+            DroneCategory::Combat => "Combat",
+            DroneCategory::Support => "Support",
+            DroneCategory::Aerial => "Aerial",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            DroneCategory::Worker => "W",
+            DroneCategory::Combat => "C",
+            DroneCategory::Support => "S",
+            DroneCategory::Aerial => "A",
+        }
+    }
+}
+
+/// Marker component attached to drones that are currently rendered disabled because their faction
+/// exceeds the drone cap for their category. Automatically cleared once the cap is raised again.
+#[derive(Component, Clone, Copy, Default, Debug)]
+pub struct OverCapDisabled;
+
+/// Dynamic per-faction, per-category drone cap & count tracker.
+/// Caps can be expanded or reduced dynamically via Hubs, Drone Center modules, or explicit modifiers.
+#[derive(Resource, Clone, Debug, Default)]
+pub struct DroneCapState {
+    pub blue_used: [usize; DroneCategory::COUNT],
+    pub blue_active: [usize; DroneCategory::COUNT],
+    pub blue_cap: [usize; DroneCategory::COUNT],
+    pub blue_modifier: [i32; DroneCategory::COUNT],
+    pub red_used: [usize; DroneCategory::COUNT],
+    pub red_active: [usize; DroneCategory::COUNT],
+    pub red_cap: [usize; DroneCategory::COUNT],
+    pub red_modifier: [i32; DroneCategory::COUNT],
+}
+
+impl DroneCapState {
+    #[inline]
+    pub fn used(&self, faction: crate::domain::Faction, cat: DroneCategory) -> usize {
+        match faction {
+            crate::domain::Faction::Blue => self.blue_used[cat.index()],
+            crate::domain::Faction::Red => self.red_used[cat.index()],
+        }
+    }
+
+    #[inline]
+    pub fn active(&self, faction: crate::domain::Faction, cat: DroneCategory) -> usize {
+        match faction {
+            crate::domain::Faction::Blue => self.blue_active[cat.index()],
+            crate::domain::Faction::Red => self.red_active[cat.index()],
+        }
+    }
+
+    #[inline]
+    pub fn cap(&self, faction: crate::domain::Faction, cat: DroneCategory) -> usize {
+        match faction {
+            crate::domain::Faction::Blue => self.blue_cap[cat.index()],
+            crate::domain::Faction::Red => self.red_cap[cat.index()],
+        }
+    }
+
+    #[inline]
+    pub fn has_room(&self, faction: crate::domain::Faction, cat: DroneCategory) -> bool {
+        self.used(faction, cat) < self.cap(faction, cat)
+    }
+
+    #[inline]
+    pub fn has_room_for_kind(&self, faction: crate::domain::Faction, kind: DroneKind) -> bool {
+        match kind.category() {
+            Some(cat) => self.has_room(faction, cat),
+            None => true,
+        }
+    }
+
+    #[inline]
+    pub fn is_over_cap(&self, faction: crate::domain::Faction, cat: DroneCategory) -> bool {
+        self.used(faction, cat) > self.cap(faction, cat)
+    }
+
+    /// Dynamically adds or subtracts from a faction's category cap (takes effect immediately and
+    /// persists across recalculations until reversed or match reset).
+    pub fn add_modifier(
+        &mut self,
+        faction: crate::domain::Faction,
+        cat: DroneCategory,
+        delta: i32,
+    ) {
+        let slot = match faction {
+            crate::domain::Faction::Blue => &mut self.blue_modifier[cat.index()],
+            crate::domain::Faction::Red => &mut self.red_modifier[cat.index()],
+        };
+        *slot = slot.saturating_add(delta);
+        let cap_slot = match faction {
+            crate::domain::Faction::Blue => &mut self.blue_cap[cat.index()],
+            crate::domain::Faction::Red => &mut self.red_cap[cat.index()],
+        };
+        *cap_slot = (*cap_slot as i32 + delta).max(0) as usize;
+    }
+
+    /// Immediately increments `used` when a Hub or Factory spawns a drone mid-tick so multiple
+    /// producers cannot exceed the cap simultaneously on the same tick.
+    pub fn reserve_spawn(&mut self, faction: crate::domain::Faction, kind: DroneKind) {
+        if let Some(cat) = kind.category() {
+            match faction {
+                crate::domain::Faction::Blue => self.blue_used[cat.index()] += 1,
+                crate::domain::Faction::Red => self.red_used[cat.index()] += 1,
+            }
         }
     }
 }

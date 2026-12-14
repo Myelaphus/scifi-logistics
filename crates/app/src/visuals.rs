@@ -307,9 +307,8 @@ pub fn building_mesh_and_mat(
         | BuildingKind::RecyclingPlant
         | BuildingKind::OilRefinery
         | BuildingKind::ChemicalPlant
-        | BuildingKind::FuelingStation => {
-            (assets.rect.clone(), faction_material(assets, faction, 0))
-        }
+        | BuildingKind::FuelingStation
+        | BuildingKind::DroneCenter => (assets.rect.clone(), faction_material(assets, faction, 0)),
     }
 }
 

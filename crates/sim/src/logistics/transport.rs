@@ -155,6 +155,11 @@ fn pick_routine_transport_job(
     {
         return Some(job);
     }
+    if let Some(job) =
+        feed_drone_center_modules(faction, pos, cap, allowed, bldgs, hubs, None, skip_tr)
+    {
+        return Some(job);
+    }
     if allowed.contains(ResourceKind::Metal)
         && let Some(job) =
             feed_metal_consumers(faction, pos, cap, bldgs, hubs, false, true, None, skip_tr)
@@ -1823,6 +1828,82 @@ fn feed_factory_gunpowder(
     } else {
         None
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn feed_drone_center_modules(
+    faction: Faction,
+    pos: Vec2,
+    cap: f32,
+    allowed: ResourceMask,
+    bldgs: &[BuildingSnap],
+    hubs: &[HubSnap],
+    only_dest: Option<Entity>,
+    skip_tr: bool,
+) -> Option<WorkerBehavior> {
+    for res in [ResourceKind::Metal, ResourceKind::CopperWire] {
+        if !allowed.contains(res) {
+            continue;
+        }
+        let Some(dc) = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && !b.has_demo
+                    && !b.is_paused
+                    && only_dest.is_none_or(|e| e == b.entity)
+                    && b.kind == BuildingKind::DroneCenter
+                    && b.worker_can_deliver(res, skip_tr)
+                    && b.accepts_as_input(res, 0.5)
+            })
+            .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+        else {
+            continue;
+        };
+
+        let src_info = if res == ResourceKind::Metal {
+            find_metal_supply_for(faction, dc.pos, bldgs, hubs, Some(dc.entity), skip_tr)
+        } else {
+            bldgs
+                .iter()
+                .filter(|b| {
+                    b.faction == faction
+                        && b.entity != dc.entity
+                        && b.worker_can_pull(res, skip_tr)
+                        && b.offers_as_output(res, 1.0)
+                        && matches!(
+                            b.kind,
+                            BuildingKind::Warehouse | BuildingKind::RecyclingPlant
+                        )
+                })
+                .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+                .map(|b| (b.entity, b.amount(res)))
+                .or_else(|| {
+                    hubs.iter()
+                        .filter(|h| {
+                            h.faction == faction
+                                && h.worker_can_pull(res, skip_tr)
+                                && h.amount(res) >= 1.0
+                        })
+                        .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+                        .map(|h| (h.entity, h.amount(res)))
+                })
+        };
+
+        let Some((src_e, avail)) = src_info else {
+            continue;
+        };
+        let amt = cap.min(dc.free_space_for(res)).min(avail);
+        if amt >= 0.5 {
+            return Some(WorkerBehavior::TransportPickup {
+                source: src_e,
+                dest: dc.entity,
+                resource: res,
+                amount: amt,
+            });
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]

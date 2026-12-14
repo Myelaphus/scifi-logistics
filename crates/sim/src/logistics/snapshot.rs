@@ -64,6 +64,8 @@ pub struct BuildingSnap {
     pub parking_allowed: Option<HashSet<DroneKind>>,
     pub recycling_decommission_busy: bool,
     pub recycling_decommission_needed: bool,
+    pub dc_needs_metal: f32,
+    pub dc_needs_copper_wire: f32,
 }
 
 impl BuildingSnap {
@@ -203,6 +205,14 @@ impl BuildingSnap {
                     .is_some_and(|r| r.solid_input_mask().contains(kind))
                     && self.free_space_for(kind) >= min_space
             }
+            BuildingKind::DroneCenter => {
+                let want = match kind {
+                    ResourceKind::Metal => self.dc_needs_metal,
+                    ResourceKind::CopperWire => self.dc_needs_copper_wire,
+                    _ => 0.0,
+                };
+                want > 0.01 && self.free_space_for(kind) >= min_space
+            }
             BuildingKind::WaterPump
             | BuildingKind::Pipe
             | BuildingKind::PowerPole
@@ -237,6 +247,10 @@ impl BuildingSnap {
             BuildingKind::ChemicalPlant => self
                 .chemical_recipe
                 .is_some_and(|r| r.solid_input_mask().contains(kind)),
+            BuildingKind::DroneCenter => {
+                (kind == ResourceKind::Metal && self.dc_needs_metal > 0.01)
+                    || (kind == ResourceKind::CopperWire && self.dc_needs_copper_wire > 0.01)
+            }
             BuildingKind::WaterPump
             | BuildingKind::Pipe
             | BuildingKind::PowerPole
@@ -302,7 +316,8 @@ impl BuildingSnap {
             | BuildingKind::Pumpjack
             | BuildingKind::StorageTank
             | BuildingKind::FuelingStation
-            | BuildingKind::LaunchStation => false,
+            | BuildingKind::LaunchStation
+            | BuildingKind::DroneCenter => false,
         }
     }
 
@@ -346,7 +361,8 @@ impl BuildingSnap {
             | BuildingKind::Pumpjack
             | BuildingKind::StorageTank
             | BuildingKind::FuelingStation
-            | BuildingKind::LaunchStation => false,
+            | BuildingKind::LaunchStation
+            | BuildingKind::DroneCenter => false,
         }
     }
 }
@@ -577,6 +593,7 @@ pub struct UnitSnap {
     pub is_airborne: bool,
     pub marked_for_decommission: bool,
     pub is_offline: bool,
+    pub over_cap_disabled: bool,
     /// Resources manually marked for removal on a drone that cannot drop them off itself.
     pub marked_removal_cargo: Vec<(ResourceKind, f32)>,
     pub ammo_kind: Option<ResourceKind>,
@@ -1183,6 +1200,7 @@ pub(crate) fn build_building_snap(
     tank_state: Option<&StorageTankState>,
     refinery_state: Option<&OilRefineryState>,
     recycling_state: Option<&RecyclingPlantState>,
+    drone_center_state: Option<&DroneCenterState>,
     parking_free: bool,
     parking_allowed: Option<HashSet<DroneKind>>,
     cfg: &GameConfig,
@@ -1237,11 +1255,21 @@ pub(crate) fn build_building_snap(
         .map(|r| r.solid_input_mask())
         .unwrap_or(ResourceMask::EMPTY);
     let chem_output = chemical_recipe.and_then(|r| r.solid_output());
+    let (dc_needs_metal, dc_needs_copper_wire) = drone_center_state
+        .map(|dc| (dc.needed_metal(cfg), dc.needed_copper_wire(cfg)))
+        .unwrap_or((0.0, 0.0));
 
     for &rk in &ResourceKind::ALL {
         let marked = inv.is_marked_for_removal(rk);
         free_space_by[rk.index()] = if has_demo || marked {
             0.0
+        } else if kind == BuildingKind::DroneCenter {
+            let need = match rk {
+                ResourceKind::Metal => dc_needs_metal,
+                ResourceKind::CopperWire => dc_needs_copper_wire,
+                _ => 0.0,
+            };
+            (need - inv.amount(rk)).max(0.0).min(inv.free_space_for(rk))
         } else {
             inv.free_space_for(rk)
         };
@@ -1258,7 +1286,9 @@ pub(crate) fn build_building_snap(
             let rejected_chem = kind == BuildingKind::ChemicalPlant
                 && !chem_required.contains(rk)
                 && chem_output != Some(rk);
-            if rejected_storage || rejected_factory || rejected_chem {
+            let rejected_dc = kind == BuildingKind::DroneCenter
+                && !matches!(rk, ResourceKind::Metal | ResourceKind::CopperWire);
+            if rejected_storage || rejected_factory || rejected_chem || rejected_dc {
                 rejected_resources.push((rk, amt));
             }
         }
@@ -1346,5 +1376,7 @@ pub(crate) fn build_building_snap(
         parking_allowed,
         recycling_decommission_busy: recycling_state.is_some_and(|rs| rs.decommission_busy()),
         recycling_decommission_needed: recycling_state.is_some_and(|rs| rs.decommission_busy()),
+        dc_needs_metal,
+        dc_needs_copper_wire,
     }
 }

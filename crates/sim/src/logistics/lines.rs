@@ -343,7 +343,8 @@ fn receiver_demand(
             | BuildingKind::RecyclingPlant
             | BuildingKind::PowerPlant
             | BuildingKind::ChemicalPlant
-            | BuildingKind::RepairStation => {
+            | BuildingKind::RepairStation
+            | BuildingKind::DroneCenter => {
                 if b.is_paused {
                     6
                 } else {

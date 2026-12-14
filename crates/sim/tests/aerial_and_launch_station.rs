@@ -143,6 +143,10 @@ fn launch_station_is_passive_with_six_pads_and_factory_builds_surveillance_drone
         "Surveillance Drone should fly over and land on its assigned pad"
     );
 
+    // Raise aerial cap dynamically so all 7 drones are active while testing 6-pad overflow onto ground
+    app.world_mut()
+        .resource_mut::<DroneCapState>()
+        .add_modifier(Faction::Blue, DroneCategory::Aerial, 2);
     // Spawn 6 more Surveillance Drones (total 7 > 6 pads): 6 fill all pads, 7th idles on ground
     let mut extra_drones = Vec::new();
     {

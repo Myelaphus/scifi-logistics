@@ -46,7 +46,7 @@ type CombatMoveQuery<'w, 's> = Query<
         &'static mut MovementFlag,
         &'static mut NavPath,
         Has<UnlimitedSupplies>,
-        Has<MarkedForDecommission>,
+        (Has<MarkedForDecommission>, Has<OverCapDisabled>),
     ),
     Without<CarriedBy>,
 >;
@@ -63,6 +63,7 @@ type ActiveSupplierQuery<'w, 's> = Query<
         &'static Inventory,
         &'static WorkerTask,
         Option<&'static FluidStorage>,
+        Has<OverCapDisabled>,
     ),
     (Without<CombatUnit>, Without<CarriedBy>),
 >;
@@ -112,8 +113,8 @@ fn move_combat_units(
     // Collect Supply & Tanker drones currently servicing a target unit in range so that
     // combat units halt cleanly to receive ammo or Diesel fuel.
     let mut active_supply_drones: Vec<(Faction, Entity, Vec2, f32, bool, Inventory)> = Vec::new();
-    for (sf, sd, stf, sh, sp, sinv, swt, sfluid) in suppliers_q.iter() {
-        if sh.is_disabled(&cfg.health) || sh.is_destroyed() || sp.is_offline() {
+    for (sf, sd, stf, sh, sp, sinv, swt, sfluid, sover_cap) in suppliers_q.iter() {
+        if sh.is_disabled(&cfg.health) || sh.is_destroyed() || sp.is_offline() || sover_cap {
             continue;
         }
         match swt.state {
@@ -158,7 +159,7 @@ fn move_combat_units(
         mut moved,
         mut nav_path,
         unlimited,
-        marked_decomm,
+        (marked_decomm, over_cap),
     ) in q.iter_mut()
     {
         if unlimited {
@@ -166,7 +167,10 @@ fn move_combat_units(
             combat.ready_to_deploy = true;
             combat.resupplying = false;
         }
-        if health.is_disabled(&cfg.health) || health.is_destroyed() || drone_is_offline(power, fuel)
+        if health.is_disabled(&cfg.health)
+            || health.is_destroyed()
+            || drone_is_offline(power, fuel)
+            || over_cap
         {
             combat.resupplying = false;
             continue;
@@ -419,6 +423,7 @@ type CombatShooterQuery<'w, 's> = Query<
         Option<&'static CarriedBy>,
         Has<UnlimitedSupplies>,
         Has<AntiAir>,
+        Has<OverCapDisabled>,
     ),
 >;
 
@@ -476,7 +481,7 @@ fn run_combat_firing(
             });
         }
     }
-    for (_, f, d, tf, h, _, _, _, _, _, _) in shooters_q.iter() {
+    for (_, f, d, tf, h, _, _, _, _, _, _, _) in shooters_q.iter() {
         if !h.is_destroyed() {
             targets.push(TargetSnap {
                 faction: *f,
@@ -501,6 +506,7 @@ fn run_combat_firing(
         carried,
         unlimited,
         has_anti_air,
+        over_cap,
     ) in shooters_q.iter_mut()
     {
         if unlimited {
@@ -511,6 +517,7 @@ fn run_combat_firing(
             combat.fire_cooldown = (combat.fire_cooldown - dt).max(0.0);
         }
         if carried.is_some()
+            || over_cap
             || health.is_disabled(&cfg.health)
             || health.is_destroyed()
             || drone_is_offline(power, fuel)

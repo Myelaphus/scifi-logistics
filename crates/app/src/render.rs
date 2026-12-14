@@ -82,7 +82,7 @@ type RenderDroneQuery<'w, 's> = Query<
         Option<&'static TransportAssignment>,
         Option<&'static MinerAssignment>,
         Option<&'static RecyclingAssignment>,
-        Option<&'static FluidStorage>,
+        (Option<&'static FluidStorage>, Has<OverCapDisabled>),
     ),
 >;
 
@@ -103,6 +103,7 @@ type RenderBuildingExtrasQuery<'w, 's> = Query<
             Option<&'static ChemicalPlantState>,
             Option<&'static FuelingStationState>,
             Option<&'static LaunchStationState>,
+            Option<&'static DroneCenterState>,
         ),
     ),
     With<Building>,
@@ -1130,6 +1131,89 @@ fn draw_world_overlays(
                     );
                 }
             }
+            BuildingKind::DroneCenter => {
+                let dc_opt = extras.and_then(|e| e.6.6);
+                let frame_col = if pstatus.efficiency > 0.05 {
+                    Color::srgba(0.45, 0.88, 1.0, 0.90)
+                } else {
+                    Color::srgba(0.55, 0.55, 0.62, 0.55)
+                };
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(pos),
+                    (half * 2.0 - Vec2::splat(6.0)).max(Vec2::splat(10.0)),
+                    frame_col,
+                );
+                // Draw 4 inner module quadrants reflecting each customizable slot
+                let qx = half.x * 0.44;
+                let qy = half.y * 0.44;
+                let q_offsets = [
+                    Vec2::new(-qx, qy),
+                    Vec2::new(qx, qy),
+                    Vec2::new(-qx, -qy),
+                    Vec2::new(qx, -qy),
+                ];
+                let q_size = Vec2::new((half.x * 0.68).max(8.0), (half.y * 0.68).max(8.0));
+                let cat_color = |cat: DroneCategory| -> Color {
+                    match cat {
+                        DroneCategory::Worker => Color::srgb(0.35, 0.92, 0.72),
+                        DroneCategory::Support => Color::srgb(0.45, 0.85, 0.35),
+                        DroneCategory::Aerial => Color::srgb(0.42, 0.84, 1.0),
+                        DroneCategory::Combat => Color::srgb(1.0, 0.52, 0.28),
+                    }
+                };
+                for (idx, &off) in q_offsets.iter().enumerate() {
+                    let qp = pos + off;
+                    let slot = dc_opt.map(|dc| dc.slots[idx]).unwrap_or_default();
+                    match slot {
+                        DroneCenterModuleSlot::Empty => {
+                            gizmos.rect_2d(
+                                Isometry2d::from_translation(qp),
+                                q_size,
+                                Color::srgba(0.48, 0.54, 0.64, 0.35),
+                            );
+                        }
+                        DroneCenterModuleSlot::WaitingResources { category } => {
+                            let c = cat_color(category).with_alpha(0.55);
+                            gizmos.rect_2d(Isometry2d::from_translation(qp), q_size, c);
+                        }
+                        DroneCenterModuleSlot::Constructing { category, .. } => {
+                            let c = cat_color(category);
+                            gizmos.rect_2d(
+                                Isometry2d::from_translation(qp),
+                                q_size,
+                                c.with_alpha(0.75),
+                            );
+                            let frac = slot.progress_fraction();
+                            gizmos.circle_2d(
+                                Isometry2d::from_translation(qp),
+                                (q_size.x * 0.36 * frac).max(2.5),
+                                c,
+                            );
+                        }
+                        DroneCenterModuleSlot::Active { category } => {
+                            let alpha = if pstatus.efficiency > 0.05 {
+                                0.95
+                            } else {
+                                0.35
+                            };
+                            let c = cat_color(category).with_alpha(alpha);
+                            gizmos.rect_2d(Isometry2d::from_translation(qp), q_size, c);
+                            gizmos.circle_2d(
+                                Isometry2d::from_translation(qp),
+                                (q_size.x * 0.34).max(3.0),
+                                c,
+                            );
+                        }
+                        DroneCenterModuleSlot::Demolishing { .. } => {
+                            let c = Color::srgba(1.0, 0.32, 0.22, 0.85);
+                            gizmos.rect_2d(Isometry2d::from_translation(qp), q_size, c);
+                            let arm = q_size.x * 0.32;
+                            gizmos.line_2d(qp + Vec2::new(-arm, -arm), qp + Vec2::new(arm, arm), c);
+                            gizmos.line_2d(qp + Vec2::new(-arm, arm), qp + Vec2::new(arm, -arm), c);
+                        }
+                    }
+                }
+            }
             BuildingKind::PowerPole => {
                 let energized = extras.and_then(|e| e.4).is_some_and(|pn| pn.energized);
                 let col = if energized {
@@ -1600,7 +1684,7 @@ fn draw_world_overlays(
         assign,
         miner_assign,
         recycling_assign,
-        fluid_opt,
+        (fluid_opt, over_cap),
     ) in drones_q.iter()
     {
         let pos = tf.translation.truncate();
@@ -1709,6 +1793,14 @@ fn draw_world_overlays(
                 r + 3.0,
                 Color::srgb(1.0, 0.35, 0.1),
             );
+        }
+        // Over-cap disabled indicator (amber/red slashed ring)
+        if over_cap {
+            let cap_col = Color::srgb(1.0, 0.28, 0.45);
+            let cr = r + 4.5;
+            gizmos.circle_2d(Isometry2d::from_translation(pos), cr, cap_col);
+            let d = cr * 0.72;
+            gizmos.line_2d(pos + Vec2::new(-d, -d), pos + Vec2::new(d, d), cap_col);
         }
         // Offline (0% power / out of fuel) indicator
         if drone_is_offline(power, fuel) {

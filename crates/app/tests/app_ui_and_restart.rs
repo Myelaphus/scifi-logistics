@@ -2497,3 +2497,104 @@ fn drone_decommission_button_toggles_mark_and_recycling_bay_status_renders() {
         "RecyclingPlant selection panel must show bay readiness text"
     );
 }
+
+#[test]
+fn drone_center_build_menu_module_buttons_and_hud_caps_work() {
+    use sim::types::{DroneCategory, DroneCenterModuleSlot, DroneCenterState};
+
+    let mut app = build_app_headless();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(100),
+    ));
+    app.update();
+    app.update();
+
+    // 1. Top HUD displays live per-category drone caps
+    let has_caps_hud = app
+        .world_mut()
+        .query::<&Text>()
+        .iter(app.world())
+        .any(|t| t.0.contains("Caps W:") && t.0.contains("/10") && t.0.contains("C:0/20"));
+    assert!(
+        has_caps_hud,
+        "Top HUD must display per-category drone counts and caps"
+    );
+
+    // 2. Buildings menu includes Drone Center with hotkey [N] and Metal + Copper Wire cost
+    click_button(&mut app, "Buildings [B]");
+    let bldg_labels = button_labels(&mut app);
+    assert!(
+        bldg_labels
+            .iter()
+            .any(|l| l.contains("[N]") && l.contains("Drone Center") && l.contains("w)")),
+        "Buildings menu must list Drone Center with [N] hotkey and metal+wire cost, got {bldg_labels:?}"
+    );
+
+    // 3. Selecting a completed DroneCenter exposes module slot controls and transitions slot state
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let g = cfg.map.build_grid_size;
+    let dc = {
+        let mut commands = app.world_mut().commands();
+        sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::DroneCenter,
+            Vec2::new(-12.0 * g, -8.0 * g),
+        )
+    };
+    app.world_mut().flush();
+    app.world_mut().resource_mut::<PlayerControl>().selected = Some(dc);
+    app.update();
+
+    let dc_buttons = button_labels(&mut app);
+    assert!(dc_buttons.contains(&"S1: Worker (+10)".to_string()));
+    assert!(dc_buttons.contains(&"S1: Support (+10)".to_string()));
+    assert!(dc_buttons.contains(&"S1: Aerial (+10)".to_string()));
+    assert!(dc_buttons.contains(&"S1: Combat (+20)".to_string()));
+
+    click_button(&mut app, "S1: Worker (+10)");
+    assert_eq!(
+        app.world()
+            .entity(dc)
+            .get::<DroneCenterState>()
+            .unwrap()
+            .slots[0],
+        DroneCenterModuleSlot::WaitingResources {
+            category: DroneCategory::Worker
+        }
+    );
+    assert!(button_labels(&mut app).contains(&"Cancel S1 (Worker)".to_string()));
+
+    click_button(&mut app, "Cancel S1 (Worker)");
+    assert_eq!(
+        app.world()
+            .entity(dc)
+            .get::<DroneCenterState>()
+            .unwrap()
+            .slots[0],
+        DroneCenterModuleSlot::Empty
+    );
+
+    // Set slot 0 Active and verify Demolish button initiates Demolishing
+    app.world_mut()
+        .get_mut::<DroneCenterState>(dc)
+        .unwrap()
+        .slots[0] = DroneCenterModuleSlot::Active {
+        category: DroneCategory::Combat,
+    };
+    app.update();
+    assert!(button_labels(&mut app).contains(&"Demolish S1 (Combat)".to_string()));
+    click_button(&mut app, "Demolish S1 (Combat)");
+    assert!(matches!(
+        app.world()
+            .entity(dc)
+            .get::<DroneCenterState>()
+            .unwrap()
+            .slots[0],
+        DroneCenterModuleSlot::Demolishing {
+            category: DroneCategory::Combat,
+            ..
+        }
+    ));
+}

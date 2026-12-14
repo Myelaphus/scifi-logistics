@@ -579,6 +579,7 @@ type TerritoryUpdateCombatQuery<'w, 's> = Query<
         Option<&'static Power>,
         Option<&'static Fuel>,
         &'static CombatUnit,
+        Has<OverCapDisabled>,
     ),
 >;
 
@@ -640,8 +641,11 @@ fn update_territory_and_frontline(
     let mut blue_armed_combat: Vec<Vec2> = Vec::new();
     let mut red_armed_combat: Vec<Vec2> = Vec::new();
 
-    for (faction, drone, tf, health, power, fuel, combat) in combat_q.iter() {
-        if health.is_disabled(&cfg.health) || health.is_destroyed() || drone_is_offline(power, fuel)
+    for (faction, drone, tf, health, power, fuel, combat, over_cap) in combat_q.iter() {
+        if over_cap
+            || health.is_disabled(&cfg.health)
+            || health.is_destroyed()
+            || drone_is_offline(power, fuel)
         {
             continue;
         }
@@ -1107,7 +1111,7 @@ type TerritoryCombatQuery<'w, 's> = Query<
         &'static mut CombatUnit,
         Option<&'static CarriedBy>,
         Has<UnlimitedSupplies>,
-        Has<MarkedForDecommission>,
+        (Has<MarkedForDecommission>, Has<OverCapDisabled>),
     ),
 >;
 
@@ -1138,8 +1142,13 @@ fn assign_combat_positions(
 ) {
     // Prune dead/disabled occupants from trenches
     let mut active_combat_set: HashSet<Entity> = HashSet::new();
-    for (e, _, _, _, h, _, _, carried, _, marked_decomm) in combat_q.iter() {
-        if !h.is_destroyed() && !h.is_disabled(&cfg.health) && carried.is_none() && !marked_decomm {
+    for (e, _, _, _, h, _, _, carried, _, (marked_decomm, over_cap)) in combat_q.iter() {
+        if !h.is_destroyed()
+            && !h.is_disabled(&cfg.health)
+            && carried.is_none()
+            && !marked_decomm
+            && !over_cap
+        {
             active_combat_set.insert(e);
         }
     }
@@ -1213,20 +1222,21 @@ fn assign_combat_positions(
         let mut waiting_ammo: Vec<(Entity, Vec2, ResourceKind, f32)> = Vec::new();
         let mut seeking_fuel: Vec<(Entity, Vec2)> = Vec::new();
 
-        for (e, f, d, tf, h, (p, fl), mut c, carried, unlimited, marked_decomm) in
+        for (e, f, d, tf, h, (p, fl), mut c, carried, unlimited, (marked_decomm, over_cap)) in
             combat_q.iter_mut()
         {
             if *f != faction {
                 continue;
             }
             if marked_decomm
+                || over_cap
                 || h.is_disabled(&cfg.health)
                 || h.is_destroyed()
                 || drone_is_offline(p, fl)
                 || carried.is_some()
             {
                 c.on_frontline = false;
-                if marked_decomm {
+                if marked_decomm || over_cap {
                     c.trench = None;
                     c.move_target = None;
                 }

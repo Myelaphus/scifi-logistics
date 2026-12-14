@@ -102,6 +102,7 @@ pub(crate) fn handle_hotkeys(
         (KeyCode::KeyC, BuildingKind::ChemicalPlant),
         (KeyCode::KeyU, BuildingKind::FuelingStation),
         (KeyCode::KeyL, BuildingKind::LaunchStation),
+        (KeyCode::KeyN, BuildingKind::DroneCenter),
     ];
     for (kc, kind) in build_keys {
         if keys.just_pressed(kc) {

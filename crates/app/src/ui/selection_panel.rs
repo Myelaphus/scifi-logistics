@@ -196,6 +196,7 @@ type PanelDroneQuery<'w, 's> = Query<
             Option<&'static AerialFlight>,
             Option<&'static AerialTask>,
             Has<MarkedForDecommission>,
+            Has<OverCapDisabled>,
         ),
     ),
     Without<HubState>,
@@ -218,6 +219,7 @@ type PanelBuildingInfraQuery<'w, 's> = Query<
             Option<&'static ChemicalPlantState>,
             Option<&'static FuelingStationState>,
             Option<&'static LaunchStationState>,
+            Option<&'static DroneCenterState>,
         ),
     ),
     With<Building>,
@@ -233,6 +235,7 @@ pub(crate) struct PanelWorldNodes<'w, 's> {
     water_bodies: Res<'w, WaterBodies>,
     oil_reservoirs: Res<'w, OilReservoirs>,
     pipe_net: Res<'w, PipeNetworkState>,
+    drone_caps: Res<'w, DroneCapState>,
     bldg_infra_q: PanelBuildingInfraQuery<'w, 's>,
     piles_q: Query<'w, 's, &'static ResourcePile>,
 }
@@ -350,7 +353,7 @@ pub(crate) fn sync_selection_panel(
                     };
                     s = s.wrapping_mul(31) ^ recipe_code;
                 }
-                if let Ok((_, _, _, _, _, _, (_, tank_opt, _, chem_opt, _, _))) =
+                if let Ok((_, _, _, _, _, _, (_, tank_opt, _, chem_opt, _, _, dc_opt))) =
                     nodes.bldg_infra_q.get(e)
                 {
                     if let Some(chem) = chem_opt {
@@ -371,6 +374,28 @@ pub(crate) fn sync_selection_panel(
                         let fcode: u64 = tank.filter.map(|fk| fk as u64 + 1).unwrap_or(0);
                         let non_empty = (!tank.is_empty()) as u64;
                         s = s.wrapping_mul(31) ^ (fcode << 12) ^ (non_empty << 16);
+                    }
+                    if let Some(dc) = dc_opt {
+                        let mut dc_bits = 0u64;
+                        for (idx, slot) in dc.slots.iter().enumerate() {
+                            let code: u64 = match *slot {
+                                DroneCenterModuleSlot::Empty => 0,
+                                DroneCenterModuleSlot::WaitingResources { category } => {
+                                    1 + category.index() as u64
+                                }
+                                DroneCenterModuleSlot::Constructing { category, .. } => {
+                                    5 + category.index() as u64
+                                }
+                                DroneCenterModuleSlot::Active { category } => {
+                                    9 + category.index() as u64
+                                }
+                                DroneCenterModuleSlot::Demolishing { category, .. } => {
+                                    13 + category.index() as u64
+                                }
+                            };
+                            dc_bits |= code << (idx * 5);
+                        }
+                        s = s.wrapping_mul(31) ^ (dc_bits << 20);
                     }
                 }
                 if let Some(p) = park {
@@ -412,12 +437,15 @@ pub(crate) fn sync_selection_panel(
                 recycling_assign,
                 wfocus,
                 fluid_opt,
-                (_, _, marked_decomm),
+                (_, _, marked_decomm, over_cap),
             )) = drone_q.get(e)
             {
                 let mut s = 3000 + d.kind as u64;
                 if marked_decomm {
                     s ^= 0xD3C0;
+                }
+                if over_cap {
+                    s ^= 0xCA95;
                 }
                 if d.kind == DroneKind::Tanker
                     && let Some(fs) = fluid_opt
@@ -669,7 +697,7 @@ pub(crate) fn sync_selection_panel(
 
     // Completed Building
     if let Ok((
-        _,
+        bldg_faction,
         _,
         _,
         bldg,
@@ -814,7 +842,7 @@ pub(crate) fn sync_selection_panel(
             plant_opt,
             pole_opt,
             rp_opt,
-            (pumpjack_opt, tank_opt, refinery_opt, chem_opt, fuel_st_opt, launch_st_opt),
+            (pumpjack_opt, tank_opt, refinery_opt, chem_opt, fuel_st_opt, launch_st_opt, dc_opt),
         )) = nodes.bldg_infra_q.get(entity)
         {
             if let Some(rp) = rp_opt {
@@ -1039,6 +1067,69 @@ pub(crate) fn sync_selection_panel(
                     ls.occupied_count(),
                     BuildingKind::LAUNCH_PAD_COUNT
                 ));
+            }
+            if bldg.kind == BuildingKind::DroneCenter
+                && let Some(dc) = dc_opt
+            {
+                let dcs = &cfg.buildings.drone_center;
+                let total_mw = dc.total_power_draw(&cfg);
+                let active_n = dc.active_module_count();
+                lines.push_str(&format!(
+                    "\nPower Draw: {:.0} MW (base {:.0} + {}x{:.0} modules)",
+                    total_mw, dcs.power_draw, active_n, dcs.module_power_draw
+                ));
+                lines.push_str(&format!(
+                    "\nCaps: W {}/{} | C {}/{} | S {}/{} | A {}/{}",
+                    nodes.drone_caps.used(*bldg_faction, DroneCategory::Worker),
+                    nodes.drone_caps.cap(*bldg_faction, DroneCategory::Worker),
+                    nodes.drone_caps.used(*bldg_faction, DroneCategory::Combat),
+                    nodes.drone_caps.cap(*bldg_faction, DroneCategory::Combat),
+                    nodes.drone_caps.used(*bldg_faction, DroneCategory::Support),
+                    nodes.drone_caps.cap(*bldg_faction, DroneCategory::Support),
+                    nodes.drone_caps.used(*bldg_faction, DroneCategory::Aerial),
+                    nodes.drone_caps.cap(*bldg_faction, DroneCategory::Aerial),
+                ));
+                lines.push_str(&format!(
+                    "\nModule Cost: {:.0}m, {:.0}w ({:.0}% refund on demolish)",
+                    dcs.module_metal_cost,
+                    dcs.module_copper_wire_cost,
+                    dcs.module_refund_fraction * 100.0
+                ));
+                for (idx, slot) in dc.slots.iter().enumerate() {
+                    let s_lbl = match *slot {
+                        DroneCenterModuleSlot::Empty => "Empty".to_string(),
+                        DroneCenterModuleSlot::WaitingResources { category } => {
+                            format!(
+                                "{} (Waiting {:.0}m/{:.0}w)",
+                                category.label(),
+                                dcs.module_metal_cost,
+                                dcs.module_copper_wire_cost
+                            )
+                        }
+                        DroneCenterModuleSlot::Constructing { category, .. } => {
+                            format!(
+                                "{} (Building {:.0}%)",
+                                category.label(),
+                                slot.progress_fraction() * 100.0
+                            )
+                        }
+                        DroneCenterModuleSlot::Active { category } => {
+                            format!(
+                                "{} (+{} cap)",
+                                category.label(),
+                                cfg.drone_caps.module_bonus(category)
+                            )
+                        }
+                        DroneCenterModuleSlot::Demolishing { category, .. } => {
+                            format!(
+                                "{} (Demolishing {:.0}%)",
+                                category.label(),
+                                slot.progress_fraction() * 100.0
+                            )
+                        }
+                    };
+                    lines.push_str(&format!("\nSlot {}: {}", idx + 1, s_lbl));
+                }
             }
             if bldg.kind == BuildingKind::Factory
                 && let Some(tank) = tank_opt
@@ -1364,7 +1455,7 @@ pub(crate) fn sync_selection_panel(
                         f.selected.is_none(),
                     );
                 }
-                if let Ok((_, _, _, _, _, _, (_, tank_opt, _, chem_opt, _, _))) =
+                if let Ok((_, _, _, _, _, _, (_, tank_opt, _, chem_opt, _, _, dc_opt))) =
                     nodes.bldg_infra_q.get(entity)
                 {
                     if let Some(chem) = chem_opt {
@@ -1402,6 +1493,57 @@ pub(crate) fn sync_selection_panel(
                         }
                         if !tank.is_empty() {
                             spawn_styled_button(a, "Flush Tank", UiAction::FlushFluidTank, false);
+                        }
+                    }
+                    if bldg.kind == BuildingKind::DroneCenter
+                        && *bldg_faction == Faction::Blue
+                        && let Some(dc) = dc_opt
+                    {
+                        for (idx, slot) in dc.slots.iter().enumerate() {
+                            let snum = idx + 1;
+                            match *slot {
+                                DroneCenterModuleSlot::Empty => {
+                                    for cat in [
+                                        DroneCategory::Worker,
+                                        DroneCategory::Support,
+                                        DroneCategory::Aerial,
+                                        DroneCategory::Combat,
+                                    ] {
+                                        let bonus = cfg.drone_caps.module_bonus(cat);
+                                        let lbl =
+                                            format!("S{}: {} (+{})", snum, cat.label(), bonus);
+                                        spawn_styled_button(
+                                            a,
+                                            &lbl,
+                                            UiAction::BuildDroneCenterModule {
+                                                slot: idx,
+                                                category: cat,
+                                            },
+                                            false,
+                                        );
+                                    }
+                                }
+                                DroneCenterModuleSlot::WaitingResources { category } => {
+                                    let lbl = format!("Cancel S{} ({})", snum, category.label());
+                                    spawn_styled_button(
+                                        a,
+                                        &lbl,
+                                        UiAction::CancelDroneCenterModule { slot: idx },
+                                        true,
+                                    );
+                                }
+                                DroneCenterModuleSlot::Constructing { category, .. }
+                                | DroneCenterModuleSlot::Active { category } => {
+                                    let lbl = format!("Demolish S{} ({})", snum, category.label());
+                                    spawn_styled_button(
+                                        a,
+                                        &lbl,
+                                        UiAction::DemolishDroneCenterModule { slot: idx },
+                                        false,
+                                    );
+                                }
+                                DroneCenterModuleSlot::Demolishing { .. } => {}
+                            }
                         }
                     }
                 }
@@ -1746,7 +1888,7 @@ pub(crate) fn sync_selection_panel(
         recycling_assign,
         wfocus,
         fluid_opt,
-        (aerial_flight_opt, aerial_task_opt, marked_decomm),
+        (aerial_flight_opt, aerial_task_opt, marked_decomm, over_cap),
     )) = drone_q.get(entity)
     {
         header.0 = drone.kind.label().to_string();
@@ -1950,6 +2092,11 @@ pub(crate) fn sync_selection_panel(
                     max_r, reveal_r
                 ));
             }
+        }
+        if over_cap {
+            lines.push_str(
+                "\n[DISABLED: OVER DRONE CAP] Raise cap via Drone Center or decommission units",
+            );
         }
         if marked_decomm {
             lines.push_str("\n[DECOMMISSIONING] Heading to Recycling Plant bay");

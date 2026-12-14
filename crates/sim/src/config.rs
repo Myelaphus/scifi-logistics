@@ -13,6 +13,8 @@ pub struct GameConfig {
     pub power: PowerConfig,
     pub health: HealthConfig,
     pub buildings: BuildingsConfig,
+    #[serde(default)]
+    pub drone_caps: DroneCapsConfig,
     pub drones: DronesConfig,
     pub weapons: WeaponsConfig,
     pub enemy_ai: EnemyAiConfig,
@@ -330,6 +332,68 @@ pub struct BuildingStats {
     /// True if this structure/turret can target and hit aerial drones.
     #[serde(default)]
     pub anti_air: bool,
+    /// Drone Center customizable module construction/demolition parameters.
+    #[serde(default)]
+    pub module_metal_cost: f32,
+    #[serde(default)]
+    pub module_copper_wire_cost: f32,
+    #[serde(default)]
+    pub module_build_time: f32,
+    #[serde(default)]
+    pub module_demolish_time: f32,
+    #[serde(default)]
+    pub module_refund_fraction: f32,
+    #[serde(default)]
+    pub module_power_draw: f32,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct DroneCapsConfig {
+    pub hub_worker: usize,
+    pub hub_combat: usize,
+    pub hub_support: usize,
+    pub hub_aerial: usize,
+    pub module_worker_bonus: usize,
+    pub module_support_bonus: usize,
+    pub module_aerial_bonus: usize,
+    pub module_combat_bonus: usize,
+}
+
+impl Default for DroneCapsConfig {
+    fn default() -> Self {
+        Self {
+            hub_worker: 10,
+            hub_combat: 20,
+            hub_support: 5,
+            hub_aerial: 6,
+            module_worker_bonus: 10,
+            module_support_bonus: 10,
+            module_aerial_bonus: 10,
+            module_combat_bonus: 20,
+        }
+    }
+}
+
+impl DroneCapsConfig {
+    #[inline]
+    pub fn hub_base(&self, category: crate::domain::DroneCategory) -> usize {
+        match category {
+            crate::domain::DroneCategory::Worker => self.hub_worker,
+            crate::domain::DroneCategory::Combat => self.hub_combat,
+            crate::domain::DroneCategory::Support => self.hub_support,
+            crate::domain::DroneCategory::Aerial => self.hub_aerial,
+        }
+    }
+
+    #[inline]
+    pub fn module_bonus(&self, category: crate::domain::DroneCategory) -> usize {
+        match category {
+            crate::domain::DroneCategory::Worker => self.module_worker_bonus,
+            crate::domain::DroneCategory::Combat => self.module_combat_bonus,
+            crate::domain::DroneCategory::Support => self.module_support_bonus,
+            crate::domain::DroneCategory::Aerial => self.module_aerial_bonus,
+        }
+    }
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -354,6 +418,7 @@ pub struct BuildingsConfig {
     pub chemical_plant: BuildingStats,
     pub fueling_station: BuildingStats,
     pub launch_station: BuildingStats,
+    pub drone_center: BuildingStats,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -873,6 +938,27 @@ mod tests {
         assert!(!DroneKind::LightCombat.is_anti_air(&cfg));
         assert!(!DroneKind::HeavyCombat.is_anti_air(&cfg));
         assert!(!DroneKind::Artillery.is_anti_air(&cfg));
+        // Drone cap defaults & Drone Center config invariants
+        assert_eq!(cfg.drone_caps.hub_worker, 10);
+        assert_eq!(cfg.drone_caps.hub_combat, 20);
+        assert_eq!(cfg.drone_caps.hub_support, 5);
+        assert_eq!(cfg.drone_caps.hub_aerial, 6);
+        assert_eq!(cfg.drone_caps.module_worker_bonus, 10);
+        assert_eq!(cfg.drone_caps.module_support_bonus, 10);
+        assert_eq!(cfg.drone_caps.module_aerial_bonus, 10);
+        assert_eq!(cfg.drone_caps.module_combat_bonus, 20);
+        assert!(cfg.buildings.drone_center.metal_cost > 0.0);
+        assert!(cfg.buildings.drone_center.copper_wire_cost > 0.0);
+        assert!(cfg.buildings.drone_center.power_draw > 0.0);
+        assert!(cfg.buildings.drone_center.module_power_draw > 0.0);
+        assert!(cfg.buildings.drone_center.module_metal_cost > 0.0);
+        assert!(cfg.buildings.drone_center.module_copper_wire_cost > 0.0);
+        assert!(cfg.buildings.drone_center.module_build_time > 0.0);
+        assert!(cfg.buildings.drone_center.module_demolish_time > 0.0);
+        assert!(
+            cfg.buildings.drone_center.module_refund_fraction > 0.0
+                && cfg.buildings.drone_center.module_refund_fraction < 1.0
+        );
         // Spawner AI presets must scale monotonically from Easy -> Medium -> Hard
         let sp = &cfg.enemy_ai.spawner;
         assert!(sp.easy.light_interval_secs > sp.medium.light_interval_secs);

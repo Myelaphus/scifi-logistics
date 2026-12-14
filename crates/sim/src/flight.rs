@@ -115,7 +115,7 @@ type AerialAssignQuery<'w, 's> = Query<
         &'static Health,
         Option<&'static Power>,
         Has<UnlimitedSupplies>,
-        Has<MarkedForDecommission>,
+        (Has<MarkedForDecommission>, Has<OverCapDisabled>),
         &'static mut AerialFlight,
         &'static mut AerialTask,
     ),
@@ -130,9 +130,12 @@ fn maintain_launch_stations_and_assign_aerial_drones(
 ) {
     // 1. Collect valid alive aerial drones and validate pad occupancy
     let mut alive_aerial: HashMap<Entity, (Faction, bool)> = HashMap::new();
-    for (e, f, d, _, h, _, _, marked_decomm, _, _) in aerial_q.iter() {
+    for (e, f, d, _, h, _, _, (marked_decomm, over_cap), _, _) in aerial_q.iter() {
         if d.kind.is_aerial() && !h.is_destroyed() {
-            alive_aerial.insert(e, (*f, h.is_disabled(&cfg.health) || marked_decomm));
+            alive_aerial.insert(
+                e,
+                (*f, h.is_disabled(&cfg.health) || marked_decomm || over_cap),
+            );
         }
     }
 
@@ -161,13 +164,18 @@ fn maintain_launch_stations_and_assign_aerial_drones(
 
     // 2. Validate each aerial drone's `home_pad`, and collect unassigned idle drones needing a pad
     let mut unassigned: Vec<(Entity, Faction, Vec2)> = Vec::new();
-    for (e, f, d, tf, h, power, unlimited, marked_decomm, mut flight, task) in aerial_q.iter_mut() {
+    for (e, f, d, tf, h, power, unlimited, (marked_decomm, over_cap), mut flight, task) in
+        aerial_q.iter_mut()
+    {
         if !d.kind.is_aerial() || h.is_destroyed() {
             continue;
         }
         if marked_decomm {
             flight.home_pad = None;
             flight.parked_on_pad = false;
+            continue;
+        }
+        if over_cap {
             continue;
         }
         if let Some((ls_e, pad_idx)) = flight.home_pad {
@@ -256,7 +264,7 @@ type AerialFlightQuery<'w, 's> = Query<
         &'static Health,
         Option<&'static Power>,
         Has<UnlimitedSupplies>,
-        Has<MarkedForDecommission>,
+        (Has<MarkedForDecommission>, Has<OverCapDisabled>),
         &'static mut MovementFlag,
         &'static mut AerialFlight,
         &'static mut AerialTask,
@@ -311,7 +319,7 @@ fn run_aerial_flight(
         health,
         power,
         unlimited,
-        marked_decomm,
+        (marked_decomm, over_cap),
         mut moved,
         mut flight,
         mut task,
@@ -324,7 +332,7 @@ fn run_aerial_flight(
         let speed = stats.speed * health.mobility_multiplier(&cfg.health);
         let body_r = stats.body_radius;
         let out_of_power = !unlimited && power.is_some_and(|p| p.current <= 0.001);
-        let disabled = health.is_disabled(&cfg.health);
+        let disabled = health.is_disabled(&cfg.health) || over_cap;
 
         // If disabled or out of battery mid-flight, descend safely in place and go idle
         if disabled || out_of_power {

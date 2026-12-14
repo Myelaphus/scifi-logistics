@@ -2,7 +2,7 @@ use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 use crate::config::{BuildingStats, GameConfig};
-use crate::domain::drones::DroneKind;
+use crate::domain::drones::{DroneCategory, DroneKind};
 use crate::domain::faction::Faction;
 use crate::domain::fluids::FluidKind;
 use crate::domain::resources::{ResourceKind, ResourceMask};
@@ -29,10 +29,11 @@ pub enum BuildingKind {
     ChemicalPlant,
     FuelingStation,
     LaunchStation,
+    DroneCenter,
 }
 
 impl BuildingKind {
-    pub const ALL: [BuildingKind; 20] = [
+    pub const ALL: [BuildingKind; 21] = [
         BuildingKind::Warehouse,
         BuildingKind::Smelter,
         BuildingKind::Factory,
@@ -53,6 +54,7 @@ impl BuildingKind {
         BuildingKind::ChemicalPlant,
         BuildingKind::FuelingStation,
         BuildingKind::LaunchStation,
+        BuildingKind::DroneCenter,
     ];
 
     pub fn label(self) -> &'static str {
@@ -77,6 +79,7 @@ impl BuildingKind {
             BuildingKind::ChemicalPlant => "Chemical Plant",
             BuildingKind::FuelingStation => "Fueling Station",
             BuildingKind::LaunchStation => "Launch Station",
+            BuildingKind::DroneCenter => "Drone Center",
         }
     }
 
@@ -102,6 +105,7 @@ impl BuildingKind {
             BuildingKind::ChemicalPlant => "CP",
             BuildingKind::FuelingStation => "FS",
             BuildingKind::LaunchStation => "LS",
+            BuildingKind::DroneCenter => "DC",
         }
     }
 
@@ -146,6 +150,7 @@ impl BuildingKind {
             BuildingKind::ChemicalPlant => &cfg.buildings.chemical_plant,
             BuildingKind::FuelingStation => &cfg.buildings.fueling_station,
             BuildingKind::LaunchStation => &cfg.buildings.launch_station,
+            BuildingKind::DroneCenter => &cfg.buildings.drone_center,
         }
     }
 
@@ -858,6 +863,159 @@ pub struct PowerWireSegment {
     pub a: Vec2,
     pub b: Vec2,
     pub energized: bool,
+}
+
+/// Number of customizable module slots inside each `BuildingKind::DroneCenter`.
+pub const DRONE_CENTER_MODULE_COUNT: usize = 4;
+
+/// Lifecycle state of one module slot inside a `BuildingKind::DroneCenter`.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum DroneCenterModuleSlot {
+    #[default]
+    Empty,
+    /// Player selected a drone category; waiting for Metal + Copper Wire to arrive in inventory.
+    WaitingResources { category: DroneCategory },
+    /// Building is automatically constructing the module on a timer.
+    Constructing {
+        category: DroneCategory,
+        progress: f32,
+        duration: f32,
+    },
+    /// Built and actively adding its drone cap bonus (while Drone Center is powered & operational).
+    Active { category: DroneCategory },
+    /// Building is automatically demolishing the module; partially refunds Metal + Copper Wire on completion.
+    Demolishing {
+        category: DroneCategory,
+        progress: f32,
+        duration: f32,
+    },
+}
+
+impl DroneCenterModuleSlot {
+    pub fn category(self) -> Option<DroneCategory> {
+        match self {
+            DroneCenterModuleSlot::Empty => None,
+            DroneCenterModuleSlot::WaitingResources { category }
+            | DroneCenterModuleSlot::Constructing { category, .. }
+            | DroneCenterModuleSlot::Active { category }
+            | DroneCenterModuleSlot::Demolishing { category, .. } => Some(category),
+        }
+    }
+
+    pub fn progress_fraction(self) -> f32 {
+        match self {
+            DroneCenterModuleSlot::Constructing {
+                progress, duration, ..
+            }
+            | DroneCenterModuleSlot::Demolishing {
+                progress, duration, ..
+            } => (progress / duration.max(0.05)).clamp(0.0, 1.0),
+            DroneCenterModuleSlot::Active { .. } => 1.0,
+            DroneCenterModuleSlot::Empty | DroneCenterModuleSlot::WaitingResources { .. } => 0.0,
+        }
+    }
+}
+
+/// Runtime state for `BuildingKind::DroneCenter` with 4 independently customizable module slots.
+#[derive(Component, Clone, Debug, Default)]
+pub struct DroneCenterState {
+    pub slots: [DroneCenterModuleSlot; DRONE_CENTER_MODULE_COUNT],
+}
+
+impl DroneCenterState {
+    /// Number of built (`Active`) modules currently drawing additional power and granting cap bonuses.
+    pub fn active_module_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|s| matches!(s, DroneCenterModuleSlot::Active { .. }))
+            .count()
+    }
+
+    /// Number of module slots waiting for Metal & Copper Wire to start construction.
+    pub fn waiting_module_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|s| matches!(s, DroneCenterModuleSlot::WaitingResources { .. }))
+            .count()
+    }
+
+    /// Total dynamic power draw (MW) for this Drone Center (base + built modules).
+    pub fn total_power_draw(&self, cfg: &GameConfig) -> f32 {
+        let stats = &cfg.buildings.drone_center;
+        stats.power_draw + self.active_module_count() as f32 * stats.module_power_draw
+    }
+
+    /// Cap bonus contributed by built modules for `category` (assuming building is powered & operational).
+    pub fn active_cap_bonus(&self, category: DroneCategory, cfg: &GameConfig) -> usize {
+        let count = self
+            .slots
+            .iter()
+            .filter(
+                |s| matches!(s, DroneCenterModuleSlot::Active { category: c } if *c == category),
+            )
+            .count();
+        count * cfg.drone_caps.module_bonus(category)
+    }
+
+    /// Total Metal currently required in inventory to start all `WaitingResources` module slots.
+    pub fn needed_metal(&self, cfg: &GameConfig) -> f32 {
+        self.waiting_module_count() as f32 * cfg.buildings.drone_center.module_metal_cost.max(0.0)
+    }
+
+    /// Total Copper Wire currently required in inventory to start all `WaitingResources` module slots.
+    pub fn needed_copper_wire(&self, cfg: &GameConfig) -> f32 {
+        self.waiting_module_count() as f32
+            * cfg.buildings.drone_center.module_copper_wire_cost.max(0.0)
+    }
+
+    /// Selects `category` for an empty `slot`, placing it into `WaitingResources`.
+    pub fn request_module(&mut self, slot: usize, category: DroneCategory) -> bool {
+        if slot >= DRONE_CENTER_MODULE_COUNT {
+            return false;
+        }
+        if matches!(self.slots[slot], DroneCenterModuleSlot::Empty) {
+            self.slots[slot] = DroneCenterModuleSlot::WaitingResources { category };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancels a `WaitingResources` slot immediately (no resources consumed yet).
+    pub fn cancel_waiting_module(&mut self, slot: usize) -> bool {
+        if slot >= DRONE_CENTER_MODULE_COUNT {
+            return false;
+        }
+        if matches!(
+            self.slots[slot],
+            DroneCenterModuleSlot::WaitingResources { .. }
+        ) {
+            self.slots[slot] = DroneCenterModuleSlot::Empty;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Starts automatic demolition on an `Active` or `Constructing` module slot.
+    pub fn start_demolish_module(&mut self, slot: usize, cfg: &GameConfig) -> bool {
+        if slot >= DRONE_CENTER_MODULE_COUNT {
+            return false;
+        }
+        let duration = cfg.buildings.drone_center.module_demolish_time.max(0.1);
+        match self.slots[slot] {
+            DroneCenterModuleSlot::Active { category }
+            | DroneCenterModuleSlot::Constructing { category, .. } => {
+                self.slots[slot] = DroneCenterModuleSlot::Demolishing {
+                    category,
+                    progress: 0.0,
+                    duration,
+                };
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Authoritative list of active visual power wire segments (maintained in `SimSet::PowerNetwork`).

@@ -479,6 +479,7 @@ fn hauler_delivers_immobile_marked_drone_and_salvages_safe_enemy_below_friendly_
         is_airborne: false,
         marked_for_decommission: false,
         is_offline: false,
+        over_cap_disabled: false,
         marked_removal_cargo: Vec::new(),
         ammo_kind: Some(ResourceKind::LightAmmo),
         ammo_frac: 1.0,

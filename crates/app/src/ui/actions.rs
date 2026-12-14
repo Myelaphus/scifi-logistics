@@ -84,6 +84,7 @@ pub(crate) struct UiEntityQueries<'w, 's> {
     oil_wells_q: Query<'w, 's, &'static Transform, With<OilWell>>,
     factory_q: Query<'w, 's, &'static mut FactoryState>,
     chemical_q: Query<'w, 's, &'static mut ChemicalPlantState>,
+    drone_center_q: Query<'w, 's, &'static mut DroneCenterState>,
     fluid_q: Query<'w, 's, &'static mut FluidStorage>,
     inv_q: Query<'w, 's, &'static mut Inventory>,
     park_q: Query<'w, 's, &'static mut ParkingStationState>,
@@ -706,6 +707,27 @@ pub(crate) fn process_pending_ui_actions(
                             state.control.targeting_surveil = None;
                         }
                     }
+                }
+            }
+            UiAction::BuildDroneCenterModule { slot, category } => {
+                if let Some(sel) = state.control.selected
+                    && let Ok(mut dc) = queries.drone_center_q.get_mut(sel)
+                {
+                    dc.request_module(slot, category);
+                }
+            }
+            UiAction::CancelDroneCenterModule { slot } => {
+                if let Some(sel) = state.control.selected
+                    && let Ok(mut dc) = queries.drone_center_q.get_mut(sel)
+                {
+                    dc.cancel_waiting_module(slot);
+                }
+            }
+            UiAction::DemolishDroneCenterModule { slot } => {
+                if let Some(sel) = state.control.selected
+                    && let Ok(mut dc) = queries.drone_center_q.get_mut(sel)
+                {
+                    dc.start_demolish_module(slot, &state.cfg);
                 }
             }
             UiAction::QueueDemolition => {

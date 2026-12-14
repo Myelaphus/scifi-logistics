@@ -583,6 +583,41 @@ vision_radius = 200.0
 service_radius = 120.0
 production_time = 0.0
 
+[buildings.drone_center]
+metal_cost = 70.0
+copper_wire_cost = 15.0
+build_time = 7.0
+max_health = 350.0
+storage_capacity = 120.0
+# Base power draw (MW) before adding customizable module bonuses
+power_draw = 15.0
+grid_w = 2
+grid_h = 2
+radius = 40.0
+vision_radius = 220.0
+service_radius = 80.0
+production_time = 0.0
+# Per-module construction/demolition costs, timers, refund fraction, and extra power draw (MW)
+module_metal_cost = 20.0
+module_copper_wire_cost = 8.0
+module_build_time = 8.0
+module_demolish_time = 5.0
+module_refund_fraction = 0.50
+module_power_draw = 10.0
+
+# ==============================================================================
+# Drone Caps (Base Hub Caps & Drone Center Module Bonuses)
+# ==============================================================================
+[drone_caps]
+hub_worker = 10
+hub_combat = 20
+hub_support = 5
+hub_aerial = 6
+module_worker_bonus = 10
+module_support_bonus = 10
+module_aerial_bonus = 10
+module_combat_bonus = 20
+
 # ==============================================================================
 # Drones (Workers & Combat)
 # ==============================================================================

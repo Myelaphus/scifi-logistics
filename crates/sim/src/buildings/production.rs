@@ -52,6 +52,7 @@ type RecyclingWorkerQuery<'w, 's> = Query<
         &'static Power,
         &'static WorkerTask,
         Option<&'static CarriedBy>,
+        Has<OverCapDisabled>,
     ),
     Without<Building>,
 >;
@@ -163,8 +164,9 @@ pub fn update_recycling_plants(
     type PlantSlots = [SlotOccupant; BuildingKind::RECYCLING_MAX_SLOTS];
     let mut plant_assignments: std::collections::HashMap<Entity, PlantSlots> =
         std::collections::HashMap::new();
-    for (we, drone, wtf, whealth, wpower, wtask, carried) in workers_q.iter() {
+    for (we, drone, wtf, whealth, wpower, wtask, carried, over_cap) in workers_q.iter() {
         if carried.is_some()
+            || over_cap
             || whealth.is_destroyed()
             || whealth.is_disabled(&cfg.health)
             || wpower.is_offline()
@@ -717,6 +719,7 @@ pub fn update_factories(
     time: Res<Time>,
     cfg: Res<GameConfig>,
     nav: Res<NavGrid>,
+    mut caps: ResMut<DroneCapState>,
     mut sim_rng: ResMut<SimRng>,
     mut q: FactoryQuery,
 ) {
@@ -817,6 +820,10 @@ pub fn update_factories(
 
                 state.progress += dt * mult;
                 if state.progress >= dstats.build_time {
+                    if !caps.has_room_for_kind(*faction, kind) {
+                        state.progress = dstats.build_time;
+                        continue;
+                    }
                     inv.take(ResourceKind::Metal, dstats.metal_cost);
                     if dstats.armor_plate_cost > 0.0 {
                         inv.take(ResourceKind::ArmorPlate, dstats.armor_plate_cost);
@@ -850,6 +857,7 @@ pub fn update_factories(
                         spawn_pos,
                         initial_power,
                     );
+                    caps.reserve_spawn(*faction, kind);
                 }
             }
             Some(FactoryRecipe::Ammo(ammo_kind)) => {

@@ -380,6 +380,7 @@ pub fn pick_worker_job(
                     || u.is_carried
                     || u.is_airborne
                     || u.marked_for_decommission
+                    || u.over_cap_disabled
                     || claims.worker_battery.contains(&u.entity)
                 {
                     return false;
@@ -1545,6 +1546,7 @@ pub fn pick_repair_job(
                 && !u.is_carried
                 && !u.is_airborne
                 && !u.marked_for_decommission
+                && !u.over_cap_disabled
                 && matches!(u.health_tier, DamageTier::Minor | DamageTier::Moderate)
                 && !claimed.contains(&u.entity)
         })
@@ -1585,6 +1587,7 @@ pub fn pick_supply_job(
                 && u.health_tier != DamageTier::Heavy
                 && !u.is_carried
                 && !u.marked_for_decommission
+                && !u.over_cap_disabled
                 && !claimed.contains(&u.entity)
                 && (needs_battery || needs_ammo)
         })
@@ -1916,6 +1919,7 @@ pub fn pick_tanker_job(
                     && u.kind.uses_diesel()
                     && !u.is_carried
                     && !u.marked_for_decommission
+                    && !u.over_cap_disabled
                     && u.power_frac < max_frac
                     && !claimed.contains(&u.entity)
             })

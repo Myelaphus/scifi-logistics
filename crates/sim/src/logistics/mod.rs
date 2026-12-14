@@ -138,9 +138,10 @@ fn run_worker_logistics(
     let w_stats = &cfg.drones.worker;
     let bat_halt_rad = (w_stats.service_radius * 0.95).max(w_stats.body_radius + 32.0);
     let rem_halt_rad = w_stats.body_radius + 36.0;
-    for (_, _, d, tf, h, (p, fl), _, wt, _, _, carried, _, _) in workers_q.iter() {
+    for (_, _, d, tf, h, (p, fl), _, wt, _, _, carried, _, (_, _, over_cap)) in workers_q.iter() {
         if d.kind != DroneKind::Worker
             || carried.is_some()
+            || over_cap
             || h.is_disabled(&cfg.health)
             || h.is_destroyed()
             || drone_is_offline(p, fl)
@@ -183,10 +184,11 @@ fn run_worker_logistics(
         mut nav_path,
         carried,
         (transport_assign, miner_assign, recycling_assign, worker_focus, mut fluid_inv),
-        (has_rail_snapped, marked_decomm),
+        (has_rail_snapped, marked_decomm, over_cap),
     ) in workers_q.iter_mut()
     {
         if carried.is_some()
+            || over_cap
             || health.is_disabled(&cfg.health)
             || health.is_destroyed()
             || drone_is_offline(power.as_deref(), fuel.as_deref())
@@ -701,7 +703,14 @@ fn capture_world_snapshot(
         paused,
         factory_state,
         line_tile,
-        (fluid_storage, tank_state, refinery_state, chemical_state, recycling_state),
+        (
+            fluid_storage,
+            tank_state,
+            refinery_state,
+            chemical_state,
+            recycling_state,
+            drone_center_state,
+        ),
     ) in bldgs_q.iter_mut()
     {
         if h.is_destroyed() {
@@ -742,6 +751,7 @@ fn capture_world_snapshot(
             tank_state,
             refinery_state.as_deref(),
             recycling_state,
+            drone_center_state,
             parking_free,
             parking_allowed,
             cfg,
@@ -891,7 +901,7 @@ fn capture_world_snapshot(
     }
 
     let mut units: Vec<UnitSnap> = Vec::new();
-    for (e, f, d, tf, h, (p, fl), c, moved, carried, marked_decomm) in combat_q.iter() {
+    for (e, f, d, tf, h, (p, fl), c, moved, carried, (marked_decomm, over_cap)) in combat_q.iter() {
         if !h.is_destroyed() {
             let (cur, max) = drone_energy(p, fl);
             units.push(UnitSnap {
@@ -909,7 +919,8 @@ fn capture_world_snapshot(
                 is_rail_snapped: false,
                 is_airborne: false,
                 marked_for_decommission: marked_decomm,
-                is_offline: drone_is_offline(p, fl),
+                is_offline: drone_is_offline(p, fl) || over_cap,
+                over_cap_disabled: over_cap,
                 marked_removal_cargo: Vec::new(),
                 ammo_kind: Some(c.ammo_kind),
                 ammo_frac: c.ammo_fraction(),
@@ -930,7 +941,7 @@ fn capture_world_snapshot(
         _,
         carried,
         (t_asgn, _, _, _, _),
-        (has_rail, marked_decomm),
+        (has_rail, marked_decomm, over_cap),
     ) in workers_q.iter()
     {
         if !h.is_destroyed() {
@@ -971,14 +982,15 @@ fn capture_world_snapshot(
                 is_rail_snapped: has_rail,
                 is_airborne: false,
                 marked_for_decommission: marked_decomm,
-                is_offline: drone_is_offline(p, fl),
+                is_offline: drone_is_offline(p, fl) || over_cap,
+                over_cap_disabled: over_cap,
                 marked_removal_cargo,
                 ammo_kind: None,
                 ammo_frac: 1.0,
             });
         }
     }
-    for (e, f, d, tf, h, p, af, moved, carried, marked_decomm) in aerial_q.iter() {
+    for (e, f, d, tf, h, p, af, moved, carried, (marked_decomm, over_cap)) in aerial_q.iter() {
         if !h.is_destroyed() {
             let (cur, max) = drone_energy(p, None);
             units.push(UnitSnap {
@@ -996,7 +1008,8 @@ fn capture_world_snapshot(
                 is_rail_snapped: false,
                 is_airborne: af.is_airborne(),
                 marked_for_decommission: marked_decomm,
-                is_offline: drone_is_offline(p, None),
+                is_offline: drone_is_offline(p, None) || over_cap,
+                over_cap_disabled: over_cap,
                 marked_removal_cargo: Vec::new(),
                 ammo_kind: None,
                 ammo_frac: 1.0,
@@ -1010,12 +1023,26 @@ fn capture_world_snapshot(
     let mut in_flight_from_src: HashMap<(Entity, ResourceKind), f32> = HashMap::new();
     let mut in_flight_fluid_to_dest: HashMap<(Entity, FluidKind), f32> = HashMap::new();
     let mut in_flight_fluid_from_src: HashMap<(Entity, FluidKind), f32> = HashMap::new();
-    for (we, f, _, _, wh, (wp, wfl), winv, wt, _, _, carried, (_, _, _, _, wfluid), _) in
-        workers_q.iter()
+    for (
+        we,
+        f,
+        _,
+        _,
+        wh,
+        (wp, wfl),
+        winv,
+        wt,
+        _,
+        _,
+        carried,
+        (_, _, _, _, wfluid),
+        (_, _, w_over),
+    ) in workers_q.iter()
     {
         match wt.state {
             WorkerBehavior::SortingScrap { plant, slot } => {
                 if carried.is_none()
+                    && !w_over
                     && !wh.is_destroyed()
                     && !wh.is_disabled(&cfg.health)
                     && !drone_is_offline(wp, wfl)
