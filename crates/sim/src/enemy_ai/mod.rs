@@ -55,6 +55,8 @@ pub struct EnemyAiState {
     pub red_front_col: Option<usize>,
     pub red_advance_cooldown: f32,
     pub combat_ai_timer: f32,
+    /// Red battle groups currently shattered/rebuilding in a safe rear sector until >= 75% strength.
+    pub rebuilding_groups: HashSet<u32>,
 }
 
 pub struct EnemyAiPlugin;

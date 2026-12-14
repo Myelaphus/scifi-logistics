@@ -117,9 +117,6 @@ pub struct TerritoryConfig {
     pub light_perimeter_spacing: f32,
     pub heavy_offset_behind: f32,
     pub artillery_offset_behind: f32,
-    pub perimeter_expand_rate: f32,
-    pub slow_advance_step_distance: f32,
-    pub slow_advance_pause_secs: f32,
     pub retreat_pressure_ratio: f32,
     pub retreat_distance: f32,
     pub retreat_duration: f32,
@@ -590,7 +587,12 @@ pub struct SpawnerPresetConfig {
     pub ramp_per_minute: f32,
     pub max_ramp_mult: f32,
     pub max_combat_cap: usize,
-    pub stance: crate::domain::drones::MovementStance,
+    #[serde(default = "default_advance_cooldown_secs")]
+    pub advance_cooldown_secs: f32,
+}
+
+fn default_advance_cooldown_secs() -> f32 {
+    10.0
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -989,9 +991,9 @@ mod tests {
             cfg.drones.hub.starting_copper_wire, 0.0,
             "Copper Wire is recovered via unpowered Recycling Plants instead of starting stock"
         );
-        assert!(cfg.territory.perimeter_expand_rate > 0.0);
-        assert!(cfg.territory.slow_advance_step_distance > 0.0);
-        assert!(cfg.territory.slow_advance_pause_secs > 0.0);
+        assert!(cfg.enemy_ai.spawner.easy.advance_cooldown_secs > 0.0);
+        assert!(cfg.enemy_ai.spawner.medium.advance_cooldown_secs > 0.0);
+        assert!(cfg.enemy_ai.spawner.hard.advance_cooldown_secs > 0.0);
         // Launch Station & Surveillance Drone invariants
         assert!(!BuildingKind::LaunchStation.requires_power());
         assert_eq!(cfg.buildings.launch_station.power_draw, 0.0);

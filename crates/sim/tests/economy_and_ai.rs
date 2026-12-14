@@ -2380,7 +2380,7 @@ fn red_combat_ai_uses_battle_groups_holds_below_75_and_advances_in_concert() {
         cfg.enemy_ai.difficulty = EnemyAiDifficulty::Hard;
         // Disable spawner waves during this controlled BG AI test by setting a huge grace period
         cfg.enemy_ai.spawner.hard.grace_period_secs = 9999.0;
-        cfg.territory.slow_advance_pause_secs = 1.0;
+        cfg.enemy_ai.spawner.hard.advance_cooldown_secs = 1.0;
     }
     for _ in 0..4 {
         app.update();
@@ -2529,5 +2529,80 @@ fn red_combat_ai_uses_battle_groups_holds_below_75_and_advances_in_concert() {
             .iter()
             .all(|c| !bg2.hold_sector_line.contains(c)),
         "Red BG 1 and BG 2 must hold non-overlapping sectors"
+    );
+
+    // 3. Wipe out BG 1 on its forward contested sector (simulating Blue destroying all of BG 1
+    //    and claiming its forward sector): Red AI MUST immediately relocate BG 1 to a safer rear
+    //    sector closer to Red Hub to rebuild instead of trickling replacements to their deaths!
+    let bg1_destroyed_col = col1;
+    let bg1_destroyed_cells = bg1.hold_sector_line.clone();
+    {
+        let world = app.world_mut();
+        let mut to_despawn = Vec::new();
+        let mut q = world.query::<(
+            Entity,
+            &Faction,
+            Option<&sim::battle_groups::BattleGroupMember>,
+        )>();
+        for (e, f, mem) in q.iter(world) {
+            if *f == Faction::Red && mem.is_some_and(|m| m.group_id == 1) {
+                to_despawn.push(e);
+            }
+        }
+        for e in to_despawn {
+            world.despawn(e);
+        }
+    }
+    // Paint Blue territory across the sector where BG 1 was wiped out
+    {
+        let mut terr = app
+            .world_mut()
+            .resource_mut::<sim::territory::TerritoryState>();
+        let hw = terr.map_width * 0.5;
+        let hh = terr.map_height * 0.5;
+        let cell_sz = terr.cell_size;
+        let sec_sz = sim::battle_groups::sector_cell_size(&cfg);
+        let cols_t = terr.cols;
+        let rows_t = terr.rows;
+        for &c in &bg1_destroyed_cells {
+            let center = sector_cell_center(c, &cfg);
+            for cy in 0..rows_t {
+                let wy = (cy as f32 + 0.5) * cell_sz - hh;
+                if (wy - center.y).abs() > sec_sz.y * 0.5 {
+                    continue;
+                }
+                for cx in 0..cols_t {
+                    let wx = (cx as f32 + 0.5) * cell_sz - hw;
+                    if (wx - center.x).abs() <= sec_sz.x * 0.5 {
+                        terr.owners[cy * cols_t + cx] = Some(Faction::Blue);
+                    }
+                }
+            }
+        }
+    }
+
+    // Spawn 1 replacement Red Light (auto-assigned to wiped-out BG 1) and tick AI:
+    // BG 1 MUST relocate strictly behind `bg1_destroyed_col` into safe rear territory!
+    let _replacement = spawn_red_lights(&mut app, 1, red_hub + Vec2::new(-120.0, 0.0));
+    for _ in 0..10 {
+        app.update();
+    }
+    let bg1_rebuilt_col = app
+        .world()
+        .resource::<BattleGroupsState>()
+        .group(Faction::Red, 1)
+        .unwrap()
+        .hold_sector_line[0]
+        .0;
+    assert!(
+        bg1_rebuilt_col > bg1_destroyed_col,
+        "Wiped-out Red BG 1 must relocate to a safer rear sector (got col {bg1_rebuilt_col}, destroyed at col {bg1_destroyed_col})"
+    );
+    assert!(
+        app.world()
+            .resource::<EnemyAiState>()
+            .rebuilding_groups
+            .contains(&1),
+        "Wiped-out Red BG 1 should remain marked for safe rear rebuilding until >= 75% strength"
     );
 }

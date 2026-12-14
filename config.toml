@@ -118,12 +118,6 @@ light_perimeter_spacing = 52.0
 heavy_offset_behind = 72.0
 # Distance behind the light perimeter where Artillery Drones position
 artillery_offset_behind = 150.0
-# Base expansion speed (world units/sec) used by RapidAdvance / Retreat scaling
-perimeter_expand_rate = 18.0
-# Distance (world units) pushed forward per discrete SlowAdvance step
-slow_advance_step_distance = 60.0
-# Pause duration (seconds) the frontline holds between SlowAdvance steps
-slow_advance_pause_secs = 12.0
 # Minimum enemy-to-friendly pressure ratio in a sector to trigger coordinated retreat
 retreat_pressure_ratio = 2.0
 # Distance (world units) a sector retreats toward its Hub when overwhelmed
@@ -968,7 +962,7 @@ artillery_interval_secs = 300.0
 ramp_per_minute = 0.03
 max_ramp_mult = 2.0
 max_combat_cap = 35
-stance = "slow_advance"
+advance_cooldown_secs = 14.0
 
 [enemy_ai.spawner.medium]
 grace_period_secs = 120.0
@@ -980,7 +974,7 @@ artillery_interval_secs = 100.0
 ramp_per_minute = 0.05
 max_ramp_mult = 2.2
 max_combat_cap = 60
-stance = "slow_advance"
+advance_cooldown_secs = 10.0
 
 [enemy_ai.spawner.hard]
 grace_period_secs = 75.0
@@ -992,7 +986,7 @@ artillery_interval_secs = 70.0
 ramp_per_minute = 0.08
 max_ramp_mult = 2.5
 max_combat_cap = 95
-stance = "rapid_advance"
+advance_cooldown_secs = 4.0
 
 # ==============================================================================
 # Battle Groups (Per-Group Sector Hold & Retreat Assignment)

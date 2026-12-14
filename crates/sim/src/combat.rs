@@ -413,19 +413,14 @@ fn move_combat_units(
 
         let stats = drone.kind.stats(&cfg);
 
-        // If this unit's battle group is in Hold or Retreat stance and the faction has any active
-        // Hold lines, everything beyond the unified faction Hold front is hostile territory —
-        // units must NEVER cross their own or any neighboring friendly group's Hold line, and
-        // should transit behind holding troops until approaching their own assigned slot.
-        let hold_constraint =
-            if matches!(unit_stance, MovementStance::Hold | MovementStance::Retreat) {
-                match faction {
-                    Faction::Blue => blue_hold_front.as_ref(),
-                    Faction::Red => red_hold_front.as_ref(),
-                }
-            } else {
-                None
-            };
+        // If this faction has any active Hold lines, everything beyond the unified faction Hold
+        // front is hostile territory — units must NEVER cross their own or any neighboring
+        // friendly group's Hold line, and should transit behind holding troops until approaching
+        // their own assigned slot.
+        let hold_constraint = match faction {
+            Faction::Blue => blue_hold_front.as_ref(),
+            Faction::Red => red_hold_front.as_ref(),
+        };
 
         // If target is obstructed (e.g. a building or lake is there), settle at next best clear
         // point — strictly on the friendly side when constrained by a Hold front.

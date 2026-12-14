@@ -512,7 +512,7 @@ fn combat_units_must_stop_to_replenish_from_depots_caches_and_supply_drones() {
 }
 
 #[test]
-fn slow_advance_crosses_large_lake_without_stalling() {
+fn hold_sector_advance_crosses_large_lake_without_stalling() {
     use sim::battle_groups::{BattleGroupsState, sector_cell_for_pos};
     use sim::config::EnemyAiMode;
     use sim::nav::NavGrid;
@@ -525,8 +525,6 @@ fn slow_advance_crosses_large_lake_without_stalling() {
     {
         let mut cfg = app.world_mut().resource_mut::<GameConfig>();
         cfg.enemy_ai.mode = EnemyAiMode::Disabled;
-        // Speed up the SlowAdvance pause cadence so crossing a 720u lake completes quickly in test
-        cfg.territory.slow_advance_pause_secs = 1.5;
     }
     app.update();
 
@@ -546,8 +544,8 @@ fn slow_advance_crosses_large_lake_without_stalling() {
         hp
     };
 
-    // Place a massive 18x18-tile (720x720 world unit) lake directly in front of Red's advancing BG
-    // (x in [red_hub.x - 1960, red_hub.x - 1240], y in [-360, +360]).
+    // Place a massive 18x18-tile (720x720 world unit) lake directly between Red's drones
+    // and their newly assigned Hold sector on the far (west) shore.
     let lake_center_x = red_hub.x - 1600.0;
     let center_gx = (lake_center_x / grid).floor() as i32;
     {
@@ -572,7 +570,6 @@ fn slow_advance_crosses_large_lake_without_stalling() {
             }
         }
     }
-    // Force immediate nav grid refresh so water tiles are active before spawning drones
     app.world_mut().resource_mut::<NavGrid>().refresh_timer = 999.0;
     app.update();
 
@@ -603,51 +600,40 @@ fn slow_advance_crosses_large_lake_without_stalling() {
     }
     app.update();
 
-    // Anchor Red BG 1's base Hold line on the east shore of the lake and set SlowAdvance
+    // Advance Red BG 1 by assigning its Hold sector line on the far (west) shore of the lake
+    let far_shore_x = lake_center_x - 420.0;
     {
-        let (east_col, mid_row) = sector_cell_for_pos(Vec2::new(east_shore_x, 0.0), &cfg);
+        let (west_col, mid_row) = sector_cell_for_pos(Vec2::new(far_shore_x, 0.0), &cfg);
         let lo_r = mid_row.saturating_sub(1);
         let hi_r = (lo_r + 1).min(sim::battle_groups::sector_grid_dims(&cfg).1 - 1);
         let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
-        let _ = bgs.set_group_hold_line(
+        assert!(bgs.set_group_hold_line(
             Faction::Red,
             1,
-            vec![(east_col, lo_r), (east_col, hi_r)],
+            vec![(west_col, lo_r), (west_col, hi_r)],
             Some(red_hub),
             &cfg,
-        );
-        bgs.set_group_stance(Faction::Red, 1, MovementStance::SlowAdvance);
+        ));
+        bgs.set_group_stance(Faction::Red, 1, MovementStance::Hold);
     }
 
-    // Simulate 35 seconds (700 ticks @ 50ms): Red BG 1 must cross the entire 720u lake and
-    // drones must pathfind around the water onto the far (west) shore without deadlocking.
+    // Simulate 35 seconds (700 ticks @ 50ms): Red drones must pathfind around the 720u lake
+    // onto the far (west) shore without deadlocking.
     for _ in 0..700 {
         app.update();
     }
 
-    let advance_offset = app
-        .world()
-        .resource::<BattleGroupsState>()
-        .group(Faction::Red, 1)
-        .unwrap()
-        .advance_offset;
-
-    let far_shore_x = lake_center_x - 360.0;
+    let west_edge_x = lake_center_x - 360.0;
     let drones_past_lake = red_drones
         .iter()
         .filter(|&&e| {
             app.world()
                 .entity(e)
                 .get::<Transform>()
-                .is_some_and(|tf| tf.translation.x < far_shore_x + 40.0)
+                .is_some_and(|tf| tf.translation.x < west_edge_x + 40.0)
         })
         .count();
 
-    assert!(
-        advance_offset > 800.0,
-        "Red BG 1 stalled at the large lake instead of advancing past the far shore (advance_offset={:.1})",
-        advance_offset
-    );
     assert!(
         drones_past_lake >= 6,
         "Expected at least 6/10 Red drones to pathfind around the 720u lake onto the far shore, got {}",

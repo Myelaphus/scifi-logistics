@@ -756,34 +756,25 @@ impl DroneCapState {
     }
 }
 
-/// Movement stance governing whether and how a battle group moves.
+/// Per-battle-group movement stance controlling whether a battle group holds its assigned
+/// Hold sector line or retreats to its Retreat line / Hub. Advancing is performed by choosing
+/// a new Hold sector line.
 #[derive(serde::Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum MovementStance {
     /// Hold the assigned Hold sector line (or Hub defense perimeter if unset).
     #[default]
     Hold,
-    /// Steady, cautious advance in discrete steps with pauses between advances.
-    SlowAdvance,
-    /// Aggressive rapid advance pushing steadily toward the enemy.
-    RapidAdvance,
     /// Coordinated withdrawal to the Retreat sector line (or back to Hub if unset).
     Retreat,
 }
 
 impl MovementStance {
-    pub const ALL: [MovementStance; 4] = [
-        MovementStance::Hold,
-        MovementStance::SlowAdvance,
-        MovementStance::RapidAdvance,
-        MovementStance::Retreat,
-    ];
+    pub const ALL: [MovementStance; 2] = [MovementStance::Hold, MovementStance::Retreat];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Hold => "Hold",
-            Self::SlowAdvance => "Slow Advance",
-            Self::RapidAdvance => "Rapid Advance",
             Self::Retreat => "Retreat",
         }
     }

@@ -58,12 +58,8 @@ pub struct BattleGroup {
     pub light_count: usize,
     pub heavy_count: usize,
     pub artillery_count: usize,
-    /// Per-battle-group movement stance (Hold / SlowAdvance / RapidAdvance / Retreat).
+    /// Per-battle-group movement stance (`Hold` or `Retreat`).
     pub stance: MovementStance,
-    /// Remaining pause duration (seconds) before this group's next discrete `SlowAdvance` step.
-    pub slow_advance_timer: f32,
-    /// Forward distance pushed beyond this group's base/Hold line while advancing.
-    pub advance_offset: f32,
     /// Contiguous (non-diagonal) Hold sector line assigned to this battle group.
     pub hold_sector_line: Vec<(usize, usize)>,
     /// Orientation used when `hold_sector_line` consists of a single sector (N/S or E/W).
@@ -88,8 +84,6 @@ impl BattleGroup {
             heavy_count: 0,
             artillery_count: 0,
             stance: MovementStance::Hold,
-            slow_advance_timer: 0.0,
-            advance_offset: 0.0,
             hold_sector_line: Vec::new(),
             hold_single_orientation: SectorLineOrientation::NorthSouth,
             hold_flip_facing: false,
@@ -332,7 +326,6 @@ impl BattleGroupsState {
             if let Some(g) = self.group_mut(faction, group_id) {
                 g.hold_sector_line.clear();
                 g.hold_flip_facing = false;
-                g.advance_offset = 0.0;
                 g.retreat_sector_line.clear();
                 g.retreat_flip_facing = false;
             }
@@ -353,7 +346,6 @@ impl BattleGroupsState {
         if let Some(g) = self.group_mut(faction, group_id) {
             g.hold_sector_line = cells;
             g.hold_flip_facing = false;
-            g.advance_offset = 0.0;
             if !g.retreat_sector_line.is_empty()
                 && hub_pos.is_none_or(|h| {
                     !is_valid_retreat_sector_line(
@@ -526,17 +518,13 @@ impl BattleGroupsState {
         resolve_line_in_faction(&lines, group_id, enemy_hub_pos, default_front_dir, cfg)
     }
 
-    /// Sets the per-battle-group `MovementStance`. Switching to `Hold` or `Retreat` resets any
-    /// accumulated forward `advance_offset` and bumps `layout_version` to refresh cached nav paths.
+    /// Sets the per-battle-group `MovementStance` (`Hold` or `Retreat`) and bumps `layout_version`.
     pub fn set_group_stance(&mut self, faction: Faction, group_id: u32, stance: MovementStance) {
         let mut changed = false;
         if let Some(g) = self.group_mut(faction, group_id)
             && g.stance != stance
         {
             g.stance = stance;
-            if matches!(stance, MovementStance::Hold | MovementStance::Retreat) {
-                g.advance_offset = 0.0;
-            }
             changed = true;
         }
         if changed {
@@ -576,8 +564,8 @@ impl BattleGroupsState {
         }
     }
 
-    /// Builds the unified faction-wide Hold front covering every friendly battle group currently
-    /// in `Hold` or `Retreat` stance with an active Hold line. Returns `None` if none exist.
+    /// Builds the unified faction-wide Hold front covering every friendly battle group with an
+    /// active Hold line. Returns `None` if none exist.
     pub fn build_faction_hold_front(
         &self,
         faction: Faction,
@@ -589,9 +577,7 @@ impl BattleGroupsState {
             .groups(faction)
             .iter()
             .filter_map(|g| {
-                if g.hold_sector_line.is_empty()
-                    || !matches!(g.stance, MovementStance::Hold | MovementStance::Retreat)
-                {
+                if g.hold_sector_line.is_empty() {
                     None
                 } else {
                     Some(GroupLineRef {

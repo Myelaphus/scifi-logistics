@@ -583,7 +583,15 @@ fn bottom_taskbar_opens_right_side_buildings_and_army_menus() {
         army_texts.iter().any(|t| t.contains("Army Controls")),
         "Army menu should show Army Controls header"
     );
-    for removed_label in ["Circle", "Arc", "Line", "Rapid Advance", "Slow Advance"] {
+    for removed_label in [
+        "Circle",
+        "Arc",
+        "Line",
+        "Rapid Advance",
+        "Slow Advance",
+        "Hold",
+        "Retreat",
+    ] {
         assert!(
             !army_texts.iter().any(|t| t == removed_label),
             "Army menu must not show '{removed_label}' when no battle group is selected"
@@ -2725,18 +2733,20 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
         "Set Hold Location must only appear after clicking a battle group button"
     );
     assert!(
-        !labels_init.contains(&"Hold".to_string())
-            && !labels_init.contains(&"Rapid Advance".to_string()),
+        !labels_init.contains(&"Hold".to_string()) && !labels_init.contains(&"Retreat".to_string()),
         "Movement Stance buttons must only appear when a battle group is selected"
     );
 
-    // 2. Click BG 1 -> reveals per-BG Movement Stance buttons + Set Hold Location
+    // 2. Click BG 1 -> reveals per-BG Movement Stance buttons (Hold & Retreat only) + Set Hold Location
     click_button(&mut app, &bg1_btn);
     let labels_bg1 = button_labels(&mut app);
     assert!(labels_bg1.contains(&"Hold".to_string()));
-    assert!(labels_bg1.contains(&"Slow Advance".to_string()));
-    assert!(labels_bg1.contains(&"Rapid Advance".to_string()));
     assert!(labels_bg1.contains(&"Retreat".to_string()));
+    assert!(
+        !labels_bg1.contains(&"Slow Advance".to_string())
+            && !labels_bg1.contains(&"Rapid Advance".to_string()),
+        "Slow Advance and Rapid Advance stances must be removed"
+    );
     assert!(labels_bg1.contains(&"Set Hold Location".to_string()));
     assert!(
         !labels_bg1.contains(&"Set Retreat Location".to_string()),
@@ -2744,12 +2754,12 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
     );
 
     // Setting stance on BG 1 changes ONLY BG 1 (leaving BG 2 in Hold)
-    click_button(&mut app, "Rapid Advance");
+    click_button(&mut app, "Retreat");
     {
         let bgs = app.world().resource::<BattleGroupsState>();
         assert_eq!(
             bgs.group(Faction::Blue, 1).unwrap().stance,
-            sim::types::MovementStance::RapidAdvance
+            sim::types::MovementStance::Retreat
         );
         assert_eq!(
             bgs.group(Faction::Blue, 2).unwrap().stance,

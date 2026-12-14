@@ -187,6 +187,40 @@ impl TerritoryState {
         self.owners[cy * self.cols + cx]
     }
 
+    /// Returns `(blue_fraction, red_fraction)` of territory cells inside sector `cell`.
+    pub fn sector_territory_fractions(&self, cell: (usize, usize), cfg: &GameConfig) -> (f32, f32) {
+        let sz = crate::battle_groups::sector_cell_size(cfg);
+        let center = crate::battle_groups::sector_cell_center(cell, cfg);
+        let hw = self.map_width * 0.5;
+        let hh = self.map_height * 0.5;
+        let min_cx = (((center.x - sz.x * 0.5 + hw) / self.cell_size).floor() as isize)
+            .clamp(0, self.cols as isize - 1) as usize;
+        let max_cx = (((center.x + sz.x * 0.5 + hw) / self.cell_size).ceil() as isize - 1)
+            .clamp(min_cx as isize, self.cols as isize - 1) as usize;
+        let min_cy = (((center.y - sz.y * 0.5 + hh) / self.cell_size).floor() as isize)
+            .clamp(0, self.rows as isize - 1) as usize;
+        let max_cy = (((center.y + sz.y * 0.5 + hh) / self.cell_size).ceil() as isize - 1)
+            .clamp(min_cy as isize, self.rows as isize - 1) as usize;
+        let mut total = 0usize;
+        let mut blue = 0usize;
+        let mut red = 0usize;
+        for cy in min_cy..=max_cy {
+            for cx in min_cx..=max_cx {
+                total += 1;
+                match self.owners[cy * self.cols + cx] {
+                    Some(Faction::Blue) => blue += 1,
+                    Some(Faction::Red) => red += 1,
+                    None => {}
+                }
+            }
+        }
+        if total == 0 {
+            (0.0, 0.0)
+        } else {
+            (blue as f32 / total as f32, red as f32 / total as f32)
+        }
+    }
+
     pub fn front(&self, faction: Faction) -> &FactionFrontline {
         match faction {
             Faction::Blue => &self.blue_front,
@@ -470,17 +504,13 @@ type TerritoryUpdateCombatQuery<'w, 's> = Query<
         Option<&'static Fuel>,
         &'static CombatUnit,
         Has<OverCapDisabled>,
-        Option<&'static BattleGroupMember>,
     ),
 >;
 
-#[allow(clippy::too_many_arguments)]
 fn update_territory_and_frontline(
     time: Res<Time>,
     cfg: Res<GameConfig>,
-    nav: Res<NavGrid>,
     mut territory: ResMut<TerritoryState>,
-    mut battle_groups: Option<ResMut<BattleGroupsState>>,
     hubs_q: Query<(&Faction, &Transform, &HubState, &Health)>,
     combat_q: TerritoryUpdateCombatQuery,
 ) {
@@ -525,16 +555,11 @@ fn update_territory_and_frontline(
         }
     }
 
-    // Collect effective Light Combat drone positions per faction (separating armed drones
-    // that can actually fight/advance from out-of-ammo drones holding positions)
+    // Collect active Light Combat drone positions per faction
     let mut blue_lights: Vec<Vec2> = Vec::new();
     let mut red_lights: Vec<Vec2> = Vec::new();
-    let mut blue_armed_lights: Vec<(Vec2, bool, Option<Vec2>, Option<u32>)> = Vec::new();
-    let mut red_armed_lights: Vec<(Vec2, bool, Option<Vec2>, Option<u32>)> = Vec::new();
-    let mut blue_armed_combat: Vec<Vec2> = Vec::new();
-    let mut red_armed_combat: Vec<Vec2> = Vec::new();
 
-    for (faction, drone, tf, health, power, fuel, combat, over_cap, bg_mem) in combat_q.iter() {
+    for (faction, drone, tf, health, power, fuel, combat, over_cap) in combat_q.iter() {
         if over_cap
             || health.is_disabled(&cfg.health)
             || health.is_destroyed()
@@ -542,28 +567,12 @@ fn update_territory_and_frontline(
         {
             continue;
         }
-        let pos = tf.translation.truncate();
-        let has_ammo = combat.ammo >= 1.0;
-        let gid = bg_mem.map(|m| m.group_id);
-        if *faction == Faction::Blue {
-            if has_ammo {
-                blue_armed_combat.push(pos);
-            }
-            if drone.kind == DroneKind::LightCombat && combat.ready_to_deploy {
+        if drone.kind == DroneKind::LightCombat && combat.ready_to_deploy {
+            let pos = tf.translation.truncate();
+            if *faction == Faction::Blue {
                 blue_lights.push(pos);
-                if has_ammo {
-                    blue_armed_lights.push((pos, combat.on_frontline, combat.move_target, gid));
-                }
-            }
-        } else {
-            if has_ammo {
-                red_armed_combat.push(pos);
-            }
-            if drone.kind == DroneKind::LightCombat && combat.ready_to_deploy {
+            } else {
                 red_lights.push(pos);
-                if has_ammo {
-                    red_armed_lights.push((pos, combat.on_frontline, combat.move_target, gid));
-                }
             }
         }
     }
@@ -635,22 +644,8 @@ fn update_territory_and_frontline(
     // Decay disconnected, undefended pockets (e.g. tiny edge slivers left behind an enemy advance)
     territory.decay_isolated_pockets(step_dt, cfg.territory.pocket_decay_time);
 
-    // 3. Update faction forward directions and evolve per-Battle-Group advance offsets
-    let light_r = cfg.drones.light_combat.body_radius;
-    for (faction, my_armed_lights, enemy_combat, enemy_hub) in [
-        (
-            Faction::Blue,
-            &blue_armed_lights,
-            &red_armed_combat,
-            red_hub,
-        ),
-        (
-            Faction::Red,
-            &red_armed_lights,
-            &blue_armed_combat,
-            blue_hub,
-        ),
-    ] {
+    // 3. Update each faction's enemy-facing direction
+    for (faction, enemy_hub) in [(Faction::Blue, red_hub), (Faction::Red, blue_hub)] {
         let front = territory.front_mut(faction);
         let Some(hub) = front.hub_pos else {
             continue;
@@ -659,127 +654,6 @@ fn update_territory_and_frontline(
             let to_e = eh - hub;
             if to_e.length_squared() > 1.0 {
                 front.front_dir = to_e.normalize();
-            }
-        }
-        let fwd = front.normalized_front_dir();
-        let map_half_w = front.map_half_w;
-        let map_half_h = front.map_half_h;
-
-        let Some(bgs) = battle_groups.as_deref_mut() else {
-            continue;
-        };
-
-        // Snapshot each battle group's base line before mutating offsets
-        let snapshots: Vec<_> = bgs
-            .groups(faction)
-            .iter()
-            .map(|g| {
-                let base_res = if g.has_hold_sector_line() {
-                    bgs.resolve_group_line(faction, g.id, false, enemy_hub, fwd, &cfg)
-                        .unwrap_or_else(|| {
-                            BattleGroupsState::default_hub_defensive_line(hub, fwd, &cfg)
-                        })
-                } else {
-                    BattleGroupsState::default_hub_defensive_line(hub, fwd, &cfg)
-                };
-                (
-                    g.id,
-                    g.stance,
-                    base_res,
-                    g.hold_sector_line.clone(),
-                    g.advance_offset,
-                    g.slow_advance_timer,
-                )
-            })
-            .collect();
-
-        let mut updates: Vec<(u32, f32, f32)> = Vec::with_capacity(snapshots.len());
-        for (gid, stance, base_res, hold_cells, mut advance_offset, mut slow_timer) in snapshots {
-            slow_timer = (slow_timer - step_dt).max(0.0);
-            match stance {
-                MovementStance::Hold | MovementStance::Retreat => {
-                    advance_offset = 0.0;
-                }
-                MovementStance::SlowAdvance | MovementStance::RapidAdvance => {
-                    let shifted_pts = offset_resolved_line(&base_res, advance_offset, &cfg, 24.0);
-                    let max_adv = base_res
-                        .points
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, &pt)| {
-                            let n = base_res
-                                .segment_normals
-                                .get(idx)
-                                .or_else(|| base_res.segment_normals.last())
-                                .copied()
-                                .unwrap_or(fwd);
-                            ray_box_distance(pt, n, map_half_w, map_half_h)
-                        })
-                        .fold(0.0_f32, f32::max);
-
-                    let friend_radius = if stance == MovementStance::RapidAdvance {
-                        280.0
-                    } else {
-                        220.0
-                    };
-                    let occupied_on_line = my_armed_lights
-                        .iter()
-                        .filter(|&&(p, on_fl, move_target, unit_gid)| {
-                            if unit_gid != Some(gid) {
-                                return false;
-                            }
-                            let (np, d_raw) = nearest_point_on_polyline(p, &shifted_pts, false);
-                            let d_eff = if nav.is_water_at(np) {
-                                let clear = nav.nearest_clear_point(np, light_r, Some(p));
-                                d_raw.min(p.distance(clear))
-                            } else {
-                                d_raw
-                            };
-                            d_eff <= friend_radius
-                                || (on_fl && move_target.is_some_and(|t| p.distance(t) <= 200.0))
-                                || (advance_offset <= 1.0
-                                    && hold_cells.contains(&sector_cell_for_pos(p, &cfg)))
-                        })
-                        .count();
-
-                    let local_enemies = enemy_combat
-                        .iter()
-                        .filter(|&&ep| dist_to_polyline(ep, &shifted_pts, false) <= 250.0)
-                        .count();
-
-                    if stance == MovementStance::RapidAdvance {
-                        if occupied_on_line >= 1 {
-                            let step = cfg.territory.perimeter_expand_rate * 2.4 * step_dt;
-                            advance_offset = (advance_offset + step).min(max_adv);
-                        }
-                    } else if local_enemies >= 2
-                        && (local_enemies as f32)
-                            >= (occupied_on_line.max(1) as f32)
-                                * cfg.territory.retreat_pressure_ratio
-                    {
-                        let back = cfg.territory.perimeter_expand_rate * 1.35 * step_dt;
-                        advance_offset = (advance_offset - back).max(0.0);
-                    } else if slow_timer <= 0.0
-                        && occupied_on_line >= 1
-                        && (local_enemies == 0 || occupied_on_line > local_enemies)
-                    {
-                        let prev = advance_offset;
-                        advance_offset = (advance_offset
-                            + cfg.territory.slow_advance_step_distance)
-                            .min(max_adv);
-                        if advance_offset > prev + 0.1 {
-                            slow_timer = cfg.territory.slow_advance_pause_secs;
-                        }
-                    }
-                }
-            }
-            updates.push((gid, advance_offset, slow_timer));
-        }
-
-        for (gid, advance_offset, slow_timer) in updates {
-            if let Some(g) = bgs.group_mut(faction, gid) {
-                g.advance_offset = advance_offset;
-                g.slow_advance_timer = slow_timer;
             }
         }
     }
@@ -1267,53 +1141,16 @@ fn assign_combat_positions(
                             };
                             (res, g.hold_sector_line.as_slice())
                         }
-                        (
-                            MovementStance::SlowAdvance | MovementStance::RapidAdvance,
-                            Some(g),
-                            Some(bgs),
-                        ) => {
-                            let base_res = if g.has_hold_sector_line() {
-                                bgs.resolve_group_line(
-                                    faction,
-                                    gid,
-                                    false,
-                                    enemy_hub_pos,
-                                    fwd,
-                                    &cfg,
-                                )
-                                .unwrap_or_else(|| {
-                                    BattleGroupsState::default_hub_defensive_line(
-                                        hub_pos, fwd, &cfg,
-                                    )
-                                })
-                            } else {
-                                BattleGroupsState::default_hub_defensive_line(hub_pos, fwd, &cfg)
-                            };
-                            let shifted_pts =
-                                offset_resolved_line(&base_res, g.advance_offset, &cfg, 24.0);
-                            (
-                                ResolvedSectorLine {
-                                    points: shifted_pts,
-                                    ..base_res
-                                },
-                                &[],
-                            )
-                        }
                         _ => (
                             BattleGroupsState::default_hub_defensive_line(hub_pos, fwd, &cfg),
                             &[],
                         ),
                     };
 
-                // Only enforce friendly Hold-line boundaries for holding/retreating battle groups;
-                // advancing battle groups are free to push beyond Hold lines.
-                let enforce_hold_boundary =
-                    matches!(stance, MovementStance::Hold | MovementStance::Retreat);
                 let is_hostile = |p: Vec2| {
-                    enforce_hold_boundary
-                        && faction_hold_front
-                            .as_ref()
-                            .is_some_and(|hf| hf.is_beyond(p))
+                    faction_hold_front
+                        .as_ref()
+                        .is_some_and(|hf| hf.is_beyond(p))
                 };
                 let join_thresh = if active_cells.is_empty() {
                     FRONTLINE_JOIN_DIST
@@ -1835,6 +1672,7 @@ fn concentric_ring_slot(
 }
 
 /// Minimum distance from `p` to any segment of a polyline (open or closed).
+#[cfg(test)]
 fn dist_to_polyline(p: Vec2, pts: &[Vec2], is_closed: bool) -> f32 {
     nearest_point_on_polyline(p, pts, is_closed).1
 }
@@ -2258,43 +2096,39 @@ mod tests {
             x_after_hold
         );
 
-        // 2. SlowAdvance -> advances steadily
-        app.world_mut()
-            .resource_mut::<BattleGroupsState>()
-            .set_group_stance(Faction::Blue, 1, MovementStance::SlowAdvance);
-        step_and_follow(&mut app, &drones, 15);
-        let x_after_slow = mean_x(&app, &drones);
-        let slow_gain = x_after_slow - x_after_hold;
+        // 2. Advancing happens by assigning a new forward Hold sector line
+        let (hub_col, hub_row) = sector_cell_for_pos(blue_hub, &cfg);
+        let fwd_col = (hub_col + 3).min(crate::battle_groups::sector_grid_dims(&cfg).0 - 2);
         assert!(
-            slow_gain > 20.0,
-            "SlowAdvance should advance BG 1 (gain={:.1})",
-            slow_gain
+            app.world_mut()
+                .resource_mut::<BattleGroupsState>()
+                .set_group_hold_line(
+                    Faction::Blue,
+                    1,
+                    vec![(fwd_col, hub_row)],
+                    Some(blue_hub),
+                    &cfg,
+                )
+        );
+        step_and_follow(&mut app, &drones, 10);
+        let x_after_advance = mean_x(&app, &drones);
+        assert!(
+            x_after_advance > x_after_hold + 200.0,
+            "Assigning a forward Hold sector should advance BG 1 ({:.1} -> {:.1})",
+            x_after_hold,
+            x_after_advance
         );
 
-        // 3. RapidAdvance -> advances significantly faster than SlowAdvance
-        app.world_mut()
-            .resource_mut::<BattleGroupsState>()
-            .set_group_stance(Faction::Blue, 1, MovementStance::RapidAdvance);
-        step_and_follow(&mut app, &drones, 15);
-        let x_after_rapid = mean_x(&app, &drones);
-        let rapid_gain = x_after_rapid - x_after_slow;
-        assert!(
-            rapid_gain > slow_gain * 1.15,
-            "RapidAdvance (gain={:.1}) should advance faster than SlowAdvance (gain={:.1})",
-            rapid_gain,
-            slow_gain
-        );
-
-        // 4. Retreat (no Retreat sector line set) -> pulls BG 1 back around the Hub
+        // 3. Retreat (no Retreat sector line set) -> pulls BG 1 back around the Hub
         app.world_mut()
             .resource_mut::<BattleGroupsState>()
             .set_group_stance(Faction::Blue, 1, MovementStance::Retreat);
-        step_and_follow(&mut app, &drones, 15);
+        step_and_follow(&mut app, &drones, 10);
         let x_after_retreat = mean_x(&app, &drones);
         assert!(
-            x_after_retreat < x_after_rapid - 40.0,
+            x_after_retreat < x_after_advance - 200.0,
             "Retreat stance should pull BG 1 back toward Hub ({:.1} -> {:.1})",
-            x_after_rapid,
+            x_after_advance,
             x_after_retreat
         );
     }
