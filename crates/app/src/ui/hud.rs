@@ -434,16 +434,15 @@ pub(crate) fn update_top_hud_text(
     } else if control.targeting_surveil.is_some() {
         " | SURVEIL: Click a location within range to launch scout orbit (Esc/RMB cancel)"
             .to_string()
-    } else if let Some(sm) = control.assigning_sector {
+    } else if let Some((group_id, sm)) = control.assigning_sector {
+        let max_s = cfg.battle_groups.max_sectors_per_group;
         match sm {
-            SectorAssignMode::Hold => {
-                " | SET HOLD LINE: Click & drag contiguous sectors on map (Esc/RMB cancel)"
-                    .to_string()
-            }
-            SectorAssignMode::Retreat => {
-                " | SET RETREAT LINE: Click & drag contiguous sectors between Hub and Hold (Esc/RMB cancel)"
-                    .to_string()
-            }
+            SectorAssignMode::Hold => format!(
+                " | BG {group_id} HOLD LINE: Click & drag 1-{max_s} contiguous sectors (Esc/RMB cancel)"
+            ),
+            SectorAssignMode::Retreat => format!(
+                " | BG {group_id} RETREAT LINE: Click & drag 1-{max_s} sectors between Hub & Hold (Esc/RMB cancel)"
+            ),
         }
     } else if control.placing == Some(BuildingKind::Trench) {
         if control.trench_start.is_some() {

@@ -73,6 +73,8 @@ pub struct NavPath {
     pub goal: Option<Vec2>,
     pub waypoints: VecDeque<Vec2>,
     pub nav_version: u64,
+    /// Hash of active movement constraints (e.g. battle group hold-line boundary) to force repath on change.
+    pub constraint_hash: u64,
     pub repath_timer: f32,
     pub last_check_pos: Vec2,
     pub stuck_timer: f32,
@@ -86,6 +88,7 @@ impl Default for NavPath {
             goal: None,
             waypoints: VecDeque::new(),
             nav_version: 0,
+            constraint_hash: 0,
             repath_timer: 0.0,
             last_check_pos: Vec2::ZERO,
             stuck_timer: 0.0,
@@ -371,10 +374,36 @@ impl NavGrid {
     /// for `body_radius`. Matches `resolve_collisions` (`+ 1.5`) so drones never try to force
     /// their way through gaps that are too narrow to fit.
     pub fn line_of_sight_clear(&self, from: Vec2, to: Vec2, body_radius: f32) -> bool {
+        self.line_of_sight_clear_filtered(from, to, body_radius, &|_| false)
+    }
+
+    /// Like `line_of_sight_clear`, additionally forbidding any intermediate/end sample where
+    /// `is_forbidden(pos)` returns `true` (e.g. hostile territory beyond a battle group's Hold line).
+    pub fn line_of_sight_clear_filtered(
+        &self,
+        from: Vec2,
+        to: Vec2,
+        body_radius: f32,
+        is_forbidden: &impl Fn(Vec2) -> bool,
+    ) -> bool {
         let ab = to - from;
         let ab_len_sq = ab.length_squared();
         if ab_len_sq < 1.0 {
-            return true;
+            return !is_forbidden(to);
+        }
+        // Check forbidden-zone boundary along the segment when starting outside it
+        if is_forbidden(from) {
+            return false;
+        }
+        {
+            let ab_len = ab_len_sq.sqrt();
+            let steps = (ab_len / 16.0).ceil().clamp(2.0, 256.0) as usize;
+            for i in 1..=steps {
+                let t = i as f32 / steps as f32;
+                if is_forbidden(from + ab * t) {
+                    return false;
+                }
+            }
         }
         let pad = body_radius + 1.5;
         for &(center, radius) in &self.obstacles {
@@ -514,11 +543,22 @@ impl NavGrid {
         body_radius: f32,
         prefer_toward: Option<Vec2>,
     ) -> Vec2 {
-        if self.exact_clearance(target) >= body_radius + 1.5 {
+        self.nearest_clear_point_filtered(target, body_radius, prefer_toward, &|_| false)
+    }
+
+    /// Like `nearest_clear_point`, skipping any candidate cell where `is_forbidden(wp)` is true.
+    pub fn nearest_clear_point_filtered(
+        &self,
+        target: Vec2,
+        body_radius: f32,
+        prefer_toward: Option<Vec2>,
+        is_forbidden: &impl Fn(Vec2) -> bool,
+    ) -> Vec2 {
+        if self.exact_clearance(target) >= body_radius + 1.5 && !is_forbidden(target) {
             return target;
         }
         let (cx, cy) = self.world_to_cell(target);
-        // Search outward rings for the nearest passable cell to `target`
+        // Search outward rings for the nearest passable non-forbidden cell to `target`
         // (up to 64 cells = 1024u so even centers of large 520-tile lakes resolve to dry shore).
         for ring in 0..=64isize {
             let mut best: Option<(Vec2, f32)> = None;
@@ -535,6 +575,9 @@ impl NavGrid {
                     let (ux, uy) = (nx as usize, ny as usize);
                     if self.is_passable(ux, uy, body_radius) {
                         let wp = self.cell_to_world(ux, uy);
+                        if is_forbidden(wp) {
+                            continue;
+                        }
                         let mut score = wp.distance(target);
                         if let Some(bias) = prefer_toward {
                             score += wp.distance(bias) * 0.25;
@@ -552,14 +595,15 @@ impl NavGrid {
         target
     }
 
-    fn nearest_free_cell(
+    fn nearest_free_cell_filtered(
         &self,
         cx: usize,
         cy: usize,
         body_radius: f32,
         prefer_toward: Option<Vec2>,
+        is_forbidden: &impl Fn(Vec2) -> bool,
     ) -> Option<(usize, usize)> {
-        if self.is_passable(cx, cy, body_radius) {
+        if self.is_passable(cx, cy, body_radius) && !is_forbidden(self.cell_to_world(cx, cy)) {
             return Some((cx, cy));
         }
         for ring in 1..=64isize {
@@ -576,9 +620,11 @@ impl NavGrid {
                     }
                     let (ux, uy) = (nx as usize, ny as usize);
                     if self.is_passable(ux, uy, body_radius) {
-                        let score = prefer_toward
-                            .map(|p| self.cell_to_world(ux, uy).distance(p))
-                            .unwrap_or(0.0);
+                        let wp = self.cell_to_world(ux, uy);
+                        if is_forbidden(wp) {
+                            continue;
+                        }
+                        let score = prefer_toward.map(|p| wp.distance(p)).unwrap_or(0.0);
                         if best.is_none_or(|b| score < b.1) {
                             best = Some(((ux, uy), score));
                         }
@@ -599,8 +645,24 @@ impl NavGrid {
         goal_world: Vec2,
         body_radius: f32,
     ) -> VecDeque<Vec2> {
+        self.find_path_filtered(start_world, goal_world, body_radius, &|_| false, &|_, _| {
+            false
+        })
+    }
+
+    /// Like `find_path`, additionally treating cells where `is_forbidden(wp)` is true as
+    /// impassable hostile territory. When `start_world` itself lies inside forbidden territory,
+    /// `allow_retreat_step(cur, next)` permits stepping back out toward friendly territory.
+    pub fn find_path_filtered(
+        &self,
+        start_world: Vec2,
+        goal_world: Vec2,
+        body_radius: f32,
+        is_forbidden: &impl Fn(Vec2) -> bool,
+        allow_retreat_step: &impl Fn(Vec2, Vec2) -> bool,
+    ) -> VecDeque<Vec2> {
         let mut result = VecDeque::new();
-        if self.line_of_sight_clear(start_world, goal_world, body_radius) {
+        if self.line_of_sight_clear_filtered(start_world, goal_world, body_radius, is_forbidden) {
             result.push_back(goal_world);
             return result;
         }
@@ -612,7 +674,9 @@ impl NavGrid {
             result.push_back(goal_world);
             return result;
         };
-        let Some(goal) = self.nearest_free_cell(gcx, gcy, body_radius, Some(start_world)) else {
+        let Some(goal) =
+            self.nearest_free_cell_filtered(gcx, gcy, body_radius, Some(start_world), is_forbidden)
+        else {
             result.push_back(goal_world);
             return result;
         };
@@ -682,8 +746,10 @@ impl NavGrid {
             }
             let cx = cur.idx % cols;
             let cy = cur.idx / cols;
+            let cur_w = self.cell_to_world(cx, cy);
+            let cur_forbidden = is_forbidden(cur_w);
             let ch = heuristic(cx, cy);
-            if ch < best_h || (ch == best_h && cur.g_cost < best_g) {
+            if !cur_forbidden && (ch < best_h || (ch == best_h && cur.g_cost < best_g)) {
                 best_h = ch;
                 best_g = cur.g_cost;
                 best_idx = cur.idx;
@@ -703,22 +769,31 @@ impl NavGrid {
                 if !self.is_passable(ux, uy, body_radius) {
                     continue;
                 }
-                // Prevent cutting corners diagonally across tight gaps
-                if dx != 0
-                    && dy != 0
-                    && (!self.is_passable(ux, cy, body_radius)
-                        || !self.is_passable(cx, uy, body_radius))
-                {
+                let next_w = self.cell_to_world(ux, uy);
+                let next_forbidden = is_forbidden(next_w);
+                if next_forbidden && !(cur_forbidden && allow_retreat_step(cur_w, next_w)) {
                     continue;
                 }
+                // Prevent cutting corners diagonally across tight gaps or forbidden boundaries
+                if dx != 0 && dy != 0 {
+                    let s1_ok = self.is_passable(ux, cy, body_radius)
+                        && (cur_forbidden || !is_forbidden(self.cell_to_world(ux, cy)));
+                    let s2_ok = self.is_passable(cx, uy, body_radius)
+                        && (cur_forbidden || !is_forbidden(self.cell_to_world(cx, uy)));
+                    if !s1_ok || !s2_ok {
+                        continue;
+                    }
+                }
                 let n_idx = uy * cols + ux;
-                // Gentle preference for wider corridors over hugging obstacle walls
+                // Gentle preference for wider corridors over hugging obstacle walls;
+                // strongly prefer exiting forbidden territory immediately when starting inside it.
                 let wall_penalty = if self.clearance[n_idx] < body_radius + 10.0 {
                     4
                 } else {
                     0
                 };
-                let ng = cur.g_cost + step_cost + wall_penalty;
+                let hostile_penalty = if next_forbidden { 25 } else { 0 };
+                let ng = cur.g_cost + step_cost + wall_penalty + hostile_penalty;
                 let prev_g = if visited_gen[n_idx] == gen_id {
                     g_scores[n_idx]
                 } else {
@@ -761,7 +836,7 @@ impl NavGrid {
         }
         raw.reverse();
 
-        // String-pull smoothing while preserving body_radius clearance
+        // String-pull smoothing while preserving body_radius clearance and forbidden-zone boundary
         if raw.len() <= 2 {
             for p in raw {
                 result.push_back(p);
@@ -780,7 +855,7 @@ impl NavGrid {
         while i < raw.len() {
             let mut farthest = i;
             for (j, &cand) in raw.iter().enumerate().skip(i + 1) {
-                if self.line_of_sight_clear(anchor, cand, body_radius) {
+                if self.line_of_sight_clear_filtered(anchor, cand, body_radius, is_forbidden) {
                     farthest = j;
                 } else {
                     break;
@@ -809,6 +884,37 @@ pub fn steer_with_nav(
     cfg: &GameConfig,
     body_radius: f32,
 ) -> (Vec2, Vec2) {
+    steer_with_nav_filtered(
+        nav,
+        path,
+        pos,
+        goal,
+        speed,
+        dt,
+        cfg,
+        body_radius,
+        0,
+        &|_| false,
+        &|_, _| false,
+    )
+}
+
+/// Like `steer_with_nav`, enforcing a hostile-territory predicate (`is_forbidden`) so combat
+/// units never cross past their battle group's Hold line to reach another part of the line.
+#[allow(clippy::too_many_arguments)]
+pub fn steer_with_nav_filtered(
+    nav: &NavGrid,
+    path: &mut NavPath,
+    pos: Vec2,
+    goal: Vec2,
+    speed: f32,
+    dt: f32,
+    cfg: &GameConfig,
+    body_radius: f32,
+    constraint_hash: u64,
+    is_forbidden: &impl Fn(Vec2) -> bool,
+    allow_retreat_step: &impl Fn(Vec2, Vec2) -> bool,
+) -> (Vec2, Vec2) {
     if pos.distance(goal) <= 0.5 {
         path.waypoints.clear();
         path.goal = None;
@@ -832,10 +938,13 @@ pub fn steer_with_nav(
         path.stuck_timer = 0.0;
     }
 
-    // Fast path: straight line is clear of buildings & immobile drones (and not sidestepping)
-    if path.sidestep_timer <= 0.0 && nav.line_of_sight_clear(pos, goal, body_radius) {
+    // Fast path: straight line is clear of buildings, immobile drones, and forbidden territory
+    if path.sidestep_timer <= 0.0
+        && nav.line_of_sight_clear_filtered(pos, goal, body_radius, is_forbidden)
+    {
         path.waypoints.clear();
         path.goal = Some(goal);
+        path.constraint_hash = constraint_hash;
         let delta = goal - pos;
         let dist = delta.length();
         let dir = delta / dist;
@@ -843,20 +952,24 @@ pub fn steer_with_nav(
         return (clamp_to_map(pos + dir * step, cfg, body_radius + 4.0), dir);
     }
 
-    // Recompute A* path if goal shifted, map changed, stuck, or path is empty
+    // Recompute A* path if goal shifted, map changed, hold-line constraint changed, stuck, or empty
     let goal_changed = path.goal.is_none_or(|g| g.distance(goal) > 26.0);
+    let constraint_changed = path.constraint_hash != constraint_hash;
     if force_repath
         || goal_changed
+        || constraint_changed
         || path.nav_version != nav.version
         || (path.waypoints.is_empty() && path.repath_timer <= 0.0)
     {
-        path.waypoints = nav.find_path(pos, goal, body_radius);
+        path.waypoints =
+            nav.find_path_filtered(pos, goal, body_radius, is_forbidden, allow_retreat_step);
         path.goal = Some(goal);
         path.nav_version = nav.version;
+        path.constraint_hash = constraint_hash;
         path.repath_timer = 0.50;
     }
 
-    // Pop reached waypoints without cutting corners back into narrow gaps between buildings
+    // Pop reached waypoints without cutting corners back into narrow gaps or hostile territory
     while let Some(&wp) = path.waypoints.front() {
         let d_wp = pos.distance(wp);
         if path.waypoints.len() == 1 {
@@ -870,7 +983,8 @@ pub fn steer_with_nav(
             let next_wp = path.waypoints[1];
             let reach_r = (body_radius * 0.9).max(14.0);
             let can_pop = d_wp <= 6.0
-                || (d_wp <= reach_r && nav.line_of_sight_clear(pos, next_wp, body_radius));
+                || (d_wp <= reach_r
+                    && nav.line_of_sight_clear_filtered(pos, next_wp, body_radius, is_forbidden));
             if can_pop {
                 path.waypoints.pop_front();
             } else {
@@ -888,15 +1002,24 @@ pub fn steer_with_nav(
     let mut dir = delta / dist;
 
     // When stuck in open space (blocked by live traffic), pick a clearance-verified sidestep
-    // perpendicular to the actual waypoint direction `dir`. Never sidestep into a building wall
-    // or while pinched between two buildings (let the fresh A* escape waypoint pull us out cleanly).
+    // perpendicular to the actual waypoint direction `dir`, never stepping into hostile territory.
     if force_repath {
         let here_clear = nav.exact_clearance(pos);
         if here_clear >= body_radius + 3.0 {
             let right = Vec2::new(dir.y, -dir.x);
             let probe = body_radius + 14.0;
-            let right_clear = nav.exact_clearance(pos + right * probe);
-            let left_clear = nav.exact_clearance(pos - right * probe);
+            let r_pos = pos + right * probe;
+            let l_pos = pos - right * probe;
+            let right_clear = if is_forbidden(r_pos) {
+                -999.0
+            } else {
+                nav.exact_clearance(r_pos)
+            };
+            let left_clear = if is_forbidden(l_pos) {
+                -999.0
+            } else {
+                nav.exact_clearance(l_pos)
+            };
             let min_side = body_radius + 3.0;
             if right_clear >= min_side || left_clear >= min_side {
                 path.sidestep_timer = 0.55;
@@ -917,10 +1040,11 @@ pub fn steer_with_nav(
         }
     }
 
-    // Blend tangential sidestep only while the sidestep side remains clear of buildings
+    // Blend tangential sidestep only while the sidestep side remains clear of buildings & hostile zone
     if path.sidestep_timer > 0.0 {
         let right = Vec2::new(dir.y, -dir.x) * path.sidestep_sign;
-        if nav.exact_clearance(pos + right * (body_radius + 10.0)) >= body_radius + 1.5 {
+        let probe = pos + right * (body_radius + 10.0);
+        if !is_forbidden(probe) && nav.exact_clearance(probe) >= body_radius + 1.5 {
             dir = (dir * 0.50 + right * 0.86).normalize_or_zero();
         } else {
             path.sidestep_timer = 0.0;
@@ -928,7 +1052,15 @@ pub fn steer_with_nav(
     }
 
     let step = (speed * dt).min(dist.max(speed * dt * 0.5));
-    (clamp_to_map(pos + dir * step, cfg, body_radius + 4.0), dir)
+    let mut next_pos = clamp_to_map(pos + dir * step, cfg, body_radius + 4.0);
+    if !is_forbidden(pos) && is_forbidden(next_pos) {
+        // Hard guard: never cross from friendly side into hostile territory in a single step
+        path.sidestep_timer = 0.0;
+        path.waypoints.clear();
+        next_pos = pos;
+        dir = Vec2::ZERO;
+    }
+    (next_pos, dir)
 }
 
 pub struct NavPlugin;

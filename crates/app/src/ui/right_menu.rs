@@ -1,5 +1,6 @@
 use bevy::prelude::*;
 
+use sim::battle_groups::BattleGroupsState;
 use sim::config::GameConfig;
 use sim::territory::TerritoryState;
 use sim::types::*;
@@ -23,6 +24,7 @@ pub(crate) fn sync_right_menu_panel(
     cfg: Res<GameConfig>,
     control: Res<PlayerControl>,
     territory: Res<TerritoryState>,
+    battle_groups: Res<BattleGroupsState>,
     mut tracker: ResMut<RightMenuUiTracker>,
     mut panel_q: Query<&mut Node, With<RightMenuPanelRoot>>,
     mut header_q: Query<&mut Text, (With<RightMenuHeaderText>, Without<RightMenuBodyText>)>,
@@ -95,30 +97,48 @@ pub(crate) fn sync_right_menu_panel(
                 + (cfg.buildings.warehouse.metal_cost as u64).wrapping_mul(17)
         }
         RightMenu::Army => {
-            let mut hold_hash = territory.blue_front.hold_sector_line.len() as u64;
-            for &(c, r) in &territory.blue_front.hold_sector_line {
-                hold_hash = hold_hash
+            let mut bg_hash = battle_groups.blue_groups.len() as u64;
+            for g in &battle_groups.blue_groups {
+                bg_hash = bg_hash
                     .wrapping_mul(131)
-                    .wrapping_add(((c as u64) << 8) ^ (r as u64));
+                    .wrapping_add(g.id as u64)
+                    .wrapping_mul(31)
+                    .wrapping_add(g.light_count as u64)
+                    .wrapping_mul(31)
+                    .wrapping_add(g.heavy_count as u64)
+                    .wrapping_mul(31)
+                    .wrapping_add(g.artillery_count as u64)
+                    .wrapping_mul(31)
+                    .wrapping_add(g.hold_sector_line.len() as u64)
+                    .wrapping_mul(31)
+                    .wrapping_add(g.retreat_sector_line.len() as u64);
+                for &(c, r) in &g.hold_sector_line {
+                    bg_hash = bg_hash
+                        .wrapping_mul(131)
+                        .wrapping_add(((c as u64) << 8) ^ (r as u64));
+                }
+                for &(c, r) in &g.retreat_sector_line {
+                    bg_hash = bg_hash
+                        .wrapping_mul(131)
+                        .wrapping_add(((c as u64) << 8) ^ (r as u64));
+                }
             }
-            let mut ret_hash = territory.blue_front.retreat_sector_line.len() as u64;
-            for &(c, r) in &territory.blue_front.retreat_sector_line {
-                ret_hash = ret_hash
-                    .wrapping_mul(131)
-                    .wrapping_add(((c as u64) << 8) ^ (r as u64));
-            }
+            let sel_bg_bits = control
+                .selected_battle_group
+                .map(|id| id as u64 + 1)
+                .unwrap_or(0);
             let mode_bits = match control.assigning_sector {
                 None => 0u64,
-                Some(SectorAssignMode::Hold) => 1,
-                Some(SectorAssignMode::Retreat) => 2,
+                Some((gid, SectorAssignMode::Hold)) => (gid as u64) * 3 + 1,
+                Some((gid, SectorAssignMode::Retreat)) => (gid as u64) * 3 + 2,
             };
             let blue_sp_bits = cfg.enemy_ai.spawner.blue_spawner_enabled as u64;
             let diff_bits = cfg.enemy_ai.difficulty as u64;
             200u64
                 .wrapping_add((territory.blue_front.formation as u64).wrapping_mul(31))
                 .wrapping_add((territory.blue_front.stance as u64).wrapping_mul(997))
-                .wrapping_add(hold_hash.wrapping_mul(7919))
-                .wrapping_add(ret_hash.wrapping_mul(104_729))
+                .wrapping_add(bg_hash.wrapping_mul(7919))
+                .wrapping_add(sel_bg_bits.wrapping_mul(104_729))
                 .wrapping_add(mode_bits.wrapping_mul(1_000_003))
                 .wrapping_add(blue_sp_bits.wrapping_mul(7_999_999))
                 .wrapping_add(diff_bits.wrapping_mul(15_999_991))
@@ -223,40 +243,27 @@ pub(crate) fn sync_right_menu_panel(
 
             let cur_form = territory.blue_front.formation;
             let cur_stance = territory.blue_front.stance;
-            let hold_len = territory.blue_front.hold_sector_line.len();
-            let retreat_len = territory.blue_front.retreat_sector_line.len();
-            let hold_lbl = if hold_len == 0 {
-                "Default (in place)".to_string()
-            } else if hold_len == 1 {
-                "1 sector".to_string()
-            } else {
-                format!("{hold_len} sectors")
-            };
-            let ret_lbl = if retreat_len == 0 {
-                "Default (Hub)".to_string()
-            } else if retreat_len == 1 {
-                "1 sector".to_string()
-            } else {
-                format!("{retreat_len} sectors")
-            };
+            let bg_count = battle_groups.blue_groups.len();
             header.0 = "Army Controls".into();
             body.0 = format!(
-                "Combat Drones: L:{}  H:{}  A:{}  (Ready: {})\nFormation: {} | Stance: {}\nHold Line: {} | Retreat Line: {}",
+                "Combat Drones: L:{}  H:{}  A:{}  (Ready: {})\nFormation: {} | Stance: {} | Battle Groups: {}",
                 lights,
                 heavies,
                 artys,
                 ready,
                 cur_form.label(),
                 cur_stance.label(),
-                hold_lbl,
-                ret_lbl,
+                bg_count,
             );
 
             if needs_rebuild {
-                let picking_hold = control.assigning_sector == Some(SectorAssignMode::Hold);
-                let picking_retreat = control.assigning_sector == Some(SectorAssignMode::Retreat);
                 let blue_spawner_on = cfg.enemy_ai.spawner.blue_spawner_enabled;
                 let diff_lbl = cfg.enemy_ai.difficulty.label();
+                let bg_cap = cfg.battle_groups.total_capacity();
+                let max_sec = cfg.battle_groups.max_sectors_per_group;
+                let selected_bg = control
+                    .selected_battle_group
+                    .and_then(|gid| battle_groups.group(Faction::Blue, gid));
                 commands.entity(content_root).with_children(|root| {
                     spawn_section_label(
                         root,
@@ -300,59 +307,114 @@ pub(crate) fn sync_right_menu_panel(
 
                     spawn_section_label(
                         root,
-                        "Sector Assignment (Click & drag on map):",
+                        "Battle Groups (Select to assign 1-3 sectors):",
                         Color::srgb(0.45, 0.92, 0.88),
                     );
-                    root.spawn(Node {
-                        flex_wrap: FlexWrap::Wrap,
-                        column_gap: Val::Px(4.0),
-                        row_gap: Val::Px(4.0),
-                        ..default()
-                    })
-                    .with_children(|row| {
-                        let hold_btn_lbl = if picking_hold {
-                            "Draw Hold Line..."
+                    if battle_groups.blue_groups.is_empty() {
+                        spawn_disabled_button(root, "No Battle Groups yet");
+                    } else {
+                        root.spawn(Node {
+                            flex_wrap: FlexWrap::Wrap,
+                            column_gap: Val::Px(4.0),
+                            row_gap: Val::Px(4.0),
+                            ..default()
+                        })
+                        .with_children(|row| {
+                            for g in &battle_groups.blue_groups {
+                                let is_sel = control.selected_battle_group == Some(g.id);
+                                let lbl = format!("BG {} ({}/{})", g.id, g.total_alive(), bg_cap);
+                                spawn_styled_button(
+                                    row,
+                                    &lbl,
+                                    UiAction::SelectBattleGroup(g.id),
+                                    is_sel,
+                                );
+                            }
+                        });
+                    }
+
+                    if let Some(g) = selected_bg {
+                        let hold_len = g.hold_sector_line.len();
+                        let ret_len = g.retreat_sector_line.len();
+                        let hold_txt = if hold_len == 0 {
+                            "Unset".to_string()
                         } else {
-                            "Set Hold Location"
+                            format!("{hold_len}s")
                         };
-                        spawn_styled_button(
-                            row,
-                            hold_btn_lbl,
-                            UiAction::StartAssignHoldSector,
-                            picking_hold,
+                        let ret_txt = if ret_len == 0 {
+                            "Unset".to_string()
+                        } else {
+                            format!("{ret_len}s")
+                        };
+                        let detail = format!(
+                            "BG {} (L:{}/{} H:{}/{} A:{}/{}) | Hold: {} | Retreat: {}",
+                            g.id,
+                            g.light_count,
+                            cfg.battle_groups.max_light_combat,
+                            g.heavy_count,
+                            cfg.battle_groups.max_heavy_combat,
+                            g.artillery_count,
+                            cfg.battle_groups.max_artillery,
+                            hold_txt,
+                            ret_txt,
                         );
-                        if hold_len > 0 {
-                            spawn_styled_button(
-                                row,
-                                "Clear Hold",
-                                UiAction::ClearHoldSector,
-                                false,
-                            );
-                        }
-                        if hold_len > 0 {
-                            let ret_btn_lbl = if picking_retreat {
-                                "Draw Retreat Line..."
+                        spawn_section_label(root, &detail, Color::srgb(0.76, 0.94, 0.92));
+
+                        let picking_hold =
+                            control.assigning_sector == Some((g.id, SectorAssignMode::Hold));
+                        let picking_retreat =
+                            control.assigning_sector == Some((g.id, SectorAssignMode::Retreat));
+                        root.spawn(Node {
+                            flex_wrap: FlexWrap::Wrap,
+                            column_gap: Val::Px(4.0),
+                            row_gap: Val::Px(4.0),
+                            ..default()
+                        })
+                        .with_children(|row| {
+                            let hold_btn_lbl = if picking_hold {
+                                format!("Draw Hold (1-{max_sec})...")
                             } else {
-                                "Set Retreat Location"
+                                "Set Hold Location".to_string()
                             };
                             spawn_styled_button(
                                 row,
-                                ret_btn_lbl,
-                                UiAction::StartAssignRetreatSector,
-                                picking_retreat,
+                                &hold_btn_lbl,
+                                UiAction::StartAssignHoldSector(g.id),
+                                picking_hold,
                             );
-                            if retreat_len > 0 {
+                            if hold_len > 0 {
                                 spawn_styled_button(
                                     row,
-                                    "Clear Retreat",
-                                    UiAction::ClearRetreatSector,
+                                    "Clear Hold",
+                                    UiAction::ClearHoldSector(g.id),
                                     false,
                                 );
                             }
-                        } else {
-                            spawn_disabled_button(row, "Set Retreat Location");
-                        }
-                    });
+                            if hold_len > 0 {
+                                let ret_btn_lbl = if picking_retreat {
+                                    format!("Draw Retreat (1-{max_sec})...")
+                                } else {
+                                    "Set Retreat Location".to_string()
+                                };
+                                spawn_styled_button(
+                                    row,
+                                    &ret_btn_lbl,
+                                    UiAction::StartAssignRetreatSector(g.id),
+                                    picking_retreat,
+                                );
+                                if ret_len > 0 {
+                                    spawn_styled_button(
+                                        row,
+                                        "Clear Retreat",
+                                        UiAction::ClearRetreatSector(g.id),
+                                        false,
+                                    );
+                                }
+                            } else {
+                                spawn_disabled_button(row, "Set Retreat Location");
+                            }
+                        });
+                    }
 
                     spawn_section_label(
                         root,

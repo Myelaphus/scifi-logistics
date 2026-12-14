@@ -990,3 +990,17 @@ ramp_per_minute = 0.08
 max_ramp_mult = 2.5
 max_combat_cap = 95
 stance = "rapid_advance"
+
+# ==============================================================================
+# Battle Groups (Per-Group Sector Hold & Retreat Assignment)
+# ==============================================================================
+[battle_groups]
+# Maximum combat units per class inside a single battle group
+max_light_combat = 20
+max_heavy_combat = 5
+max_artillery = 2
+# Fraction of total group capacity occupied before new units create a new battle group (0.75 = 75%)
+spawn_new_group_threshold = 0.75
+# Minimum and maximum contiguous (non-diagonal) sectors assignable per battle group
+min_sectors_per_group = 1
+max_sectors_per_group = 3

@@ -117,8 +117,10 @@ pub struct PlayerControl {
     pub assigning_recycling: Option<Entity>,
     /// If Some(aerial_drone), the player is choosing a Surveillance target location under the cursor.
     pub targeting_surveil: Option<Entity>,
-    /// If Some(mode), click-and-dragging on the map draws a contiguous sector line for Hold or Retreat.
-    pub assigning_sector: Option<SectorAssignMode>,
+    /// Currently expanded/selected Blue battle group in the Army menu, if any.
+    pub selected_battle_group: Option<u32>,
+    /// If Some((group_id, mode)), click-and-dragging draws a 1..=3 sector Hold/Retreat line for that battle group.
+    pub assigning_sector: Option<(u32, SectorAssignMode)>,
     /// Live contiguous (non-diagonal) sector cells currently being drawn while LMB is held.
     pub sector_line_draft: Vec<(usize, usize)>,
     pub cursor_world: Option<Vec2>,

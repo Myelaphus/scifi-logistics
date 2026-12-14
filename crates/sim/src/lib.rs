@@ -1,3 +1,4 @@
+pub mod battle_groups;
 pub mod buildings;
 pub mod combat;
 pub mod config;

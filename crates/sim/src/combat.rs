@@ -1,13 +1,15 @@
 use bevy::prelude::*;
 use rand::RngExt;
 
+use crate::battle_groups::{BattleGroupMember, BattleGroupsState, is_beyond_hold_line};
 use crate::buildings::production::pick_decommission_bay_target;
 use crate::config::GameConfig;
 use crate::core::{MatchState, SimRng, SimSet};
 use crate::fog::FogOfWar;
 use crate::map::{MatchEntity, clamp_to_map, roll_drone_wreckage, spawn_wreckage_pile};
-use crate::nav::{NavGrid, NavPath, steer_with_nav};
+use crate::nav::{NavGrid, NavPath, steer_with_nav, steer_with_nav_filtered};
 use crate::spatial::SpatialIndex;
+use crate::territory::TerritoryState;
 use crate::types::*;
 
 pub struct CombatPlugin;
@@ -46,7 +48,11 @@ type CombatMoveQuery<'w, 's> = Query<
         &'static mut MovementFlag,
         &'static mut NavPath,
         Has<UnlimitedSupplies>,
-        (Has<MarkedForDecommission>, Has<OverCapDisabled>),
+        (
+            Has<MarkedForDecommission>,
+            Has<OverCapDisabled>,
+            Option<&'static BattleGroupMember>,
+        ),
     ),
     Without<CarriedBy>,
 >;
@@ -99,10 +105,13 @@ type SupplyHubQuery<'w, 's> = Query<
     (With<Drone>, Without<CombatUnit>, Without<Building>),
 >;
 
+#[allow(clippy::too_many_arguments)]
 fn move_combat_units(
     time: Res<Time>,
     cfg: Res<GameConfig>,
     nav: Res<NavGrid>,
+    territory: Option<Res<TerritoryState>>,
+    battle_groups: Option<Res<BattleGroupsState>>,
     suppliers_q: ActiveSupplierQuery,
     depots_q: SupplyBuildingQuery,
     hubs_q: SupplyHubQuery,
@@ -159,7 +168,7 @@ fn move_combat_units(
         mut moved,
         mut nav_path,
         unlimited,
-        (marked_decomm, over_cap),
+        (marked_decomm, over_cap, bg_member),
     ) in q.iter_mut()
     {
         if unlimited {
@@ -322,9 +331,42 @@ fn move_combat_units(
             continue;
         };
         let stats = drone.kind.stats(&cfg);
-        // If target is obstructed (e.g. a building was just placed there), settle at next best clear point
+
+        // If this unit's battle group has a Hold line and the army is in Hold or Retreat stance,
+        // everything beyond that Hold line is treated as hostile territory — units must NEVER
+        // cross past the Hold line to get to another part of the line.
+        let hold_constraint = if let (Some(terr), Some(bgs), Some(member)) =
+            (territory.as_deref(), battle_groups.as_deref(), bg_member)
+        {
+            let front = terr.front(*faction);
+            if matches!(front.stance, MovementStance::Hold | MovementStance::Retreat)
+                && let Some(group) = bgs.group(*faction, member.group_id)
+                && !group.hold_sector_line.is_empty()
+            {
+                Some((
+                    front.normalized_front_dir(),
+                    group.hold_sector_line.as_slice(),
+                    group.hold_constraint_hash(front.stance),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // If target is obstructed (e.g. a building or lake is there), settle at next best clear
+        // point — strictly on the friendly side when constrained by a Hold line.
         let target = if combat.trench.is_some() {
             raw_target
+        } else if let Some((fwd, hold_line, _)) = hold_constraint {
+            let prefer_friendly = raw_target - fwd * 45.0;
+            nav.nearest_clear_point_filtered(
+                raw_target,
+                stats.body_radius,
+                Some(prefer_friendly),
+                &|p| is_beyond_hold_line(p, fwd, hold_line, &cfg),
+            )
         } else {
             nav.nearest_clear_point(raw_target, stats.body_radius, Some(pos))
         };
@@ -336,16 +378,32 @@ fn move_combat_units(
             continue;
         }
         let speed = stats.speed * health.mobility_multiplier(&cfg.health);
-        let (next, dir) = steer_with_nav(
-            &nav,
-            &mut nav_path,
-            pos,
-            target,
-            speed,
-            dt,
-            &cfg,
-            stats.body_radius,
-        );
+        let (next, dir) = if let Some((fwd, hold_line, c_hash)) = hold_constraint {
+            steer_with_nav_filtered(
+                &nav,
+                &mut nav_path,
+                pos,
+                target,
+                speed,
+                dt,
+                &cfg,
+                stats.body_radius,
+                c_hash,
+                &|p| is_beyond_hold_line(p, fwd, hold_line, &cfg),
+                &|cur, nxt| (nxt - cur).dot(fwd) <= 0.1,
+            )
+        } else {
+            steer_with_nav(
+                &nav,
+                &mut nav_path,
+                pos,
+                target,
+                speed,
+                dt,
+                &cfg,
+                stats.body_radius,
+            )
+        };
         tf.translation.x = next.x;
         tf.translation.y = next.y;
         if dir.length_squared() > 0.001 {

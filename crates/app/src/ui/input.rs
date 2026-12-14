@@ -2,6 +2,10 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
+use sim::battle_groups::{
+    BattleGroupsState, extend_sector_draft_orthogonally, is_valid_retreat_sector,
+    sector_cell_for_pos,
+};
 use sim::config::GameConfig;
 use sim::flight::{dispatch_surveillance_mission, resolve_aerial_return_pos};
 use sim::fluids::{NetFluid, PipeFluidPreview, fixed_building_fluid, resolve_pumpjack_placement};
@@ -13,9 +17,7 @@ use sim::map::{
     spawn_pipe_site, spawn_power_pole_site, spawn_pumpjack_site, spawn_transport_line_site,
     spawn_water_pump_site, world_to_build_grid,
 };
-use sim::territory::{
-    TerritoryState, extend_sector_draft_orthogonally, is_valid_retreat_sector, sector_cell_for_pos,
-};
+use sim::territory::TerritoryState;
 use sim::types::*;
 use sim::water::{footprint_grid_cells, resolve_water_pump_placement};
 
@@ -279,7 +281,8 @@ pub(crate) fn handle_world_mouse_input(
     keys: Res<ButtonInput<KeyCode>>,
     cfg: Res<GameConfig>,
     fog: Res<FogOfWar>,
-    mut territory: ResMut<TerritoryState>,
+    territory: Res<TerritoryState>,
+    mut battle_groups: ResMut<BattleGroupsState>,
     mut control: ResMut<PlayerControl>,
     mut queue_counter: ResMut<BuildQueueCounter>,
     mut line_counter: ResMut<TransportLineCounter>,
@@ -289,17 +292,28 @@ pub(crate) fn handle_world_mouse_input(
     mut drones_q: InputDroneQuery,
     nodes: InputWorldNodes,
 ) {
-    // Interactive click-and-drag contiguous (no-diagonal) Hold / Retreat sector line drawing:
-    // - Hold LMB and drag across map sectors to paint a 4-connected line
+    // Interactive click-and-drag contiguous (no-diagonal) 1..=3 sector Hold / Retreat drawing
+    // for a specific Blue Battle Group:
+    // - Hold LMB and drag across up to `max_sectors_per_group` (default 3) 4-connected sectors
+    // - Sectors already assigned to any OTHER Blue battle group are rejected
     // - Drag back onto an earlier sector in the draft to undo/shorten the tail
     // - Release LMB to commit the drawn line (works even if cursor drifted over UI)
     // - Right-click or Esc cancels without modifying the previously committed line
-    if let Some(sector_mode) = control.assigning_sector {
+    if let Some((group_id, sector_mode)) = control.assigning_sector {
         if mouse.just_pressed(MouseButton::Right) {
             control.sector_line_draft.clear();
             control.assigning_sector = None;
             return;
         }
+
+        let Some(hold_snapshot) = battle_groups
+            .group(Faction::Blue, group_id)
+            .map(|g| g.hold_sector_line.clone())
+        else {
+            control.sector_line_draft.clear();
+            control.assigning_sector = None;
+            return;
+        };
 
         let blue_hub_pos = territory
             .blue_front
@@ -311,33 +325,45 @@ pub(crate) fn handle_world_mouse_input(
                     .map(|(_, _, tf, ..)| tf.translation.truncate())
             })
             .unwrap_or_else(|| Vec2::new(-sim::map::effective_start_x_offset(&cfg), 0.0));
+        let max_len = cfg.battle_groups.max_sectors_per_group.max(1);
+
+        let is_cell_allowed = |bgs: &BattleGroupsState, cell: (usize, usize)| -> bool {
+            if bgs.is_sector_taken_by_other_group(Faction::Blue, group_id, cell) {
+                return false;
+            }
+            match sector_mode {
+                SectorAssignMode::Hold => true,
+                SectorAssignMode::Retreat => {
+                    is_valid_retreat_sector(blue_hub_pos, &hold_snapshot, cell, &cfg)
+                }
+            }
+        };
 
         if !control.sector_line_draft.is_empty() {
             if mouse.pressed(MouseButton::Left) {
                 if let Some(wpos) = control.cursor_world {
                     let cell = sector_cell_for_pos(wpos, &cfg);
-                    let hold_snapshot = &territory.blue_front.hold_sector_line;
                     extend_sector_draft_orthogonally(
                         &mut control.sector_line_draft,
                         cell,
+                        max_len,
                         &cfg,
-                        |c| match sector_mode {
-                            SectorAssignMode::Hold => true,
-                            SectorAssignMode::Retreat => {
-                                is_valid_retreat_sector(blue_hub_pos, hold_snapshot, c, &cfg)
-                            }
-                        },
+                        |c| is_cell_allowed(&battle_groups, c),
                     );
                 }
             } else {
                 let draft = std::mem::take(&mut control.sector_line_draft);
                 let committed = match sector_mode {
-                    SectorAssignMode::Hold => {
-                        territory
-                            .blue_front
-                            .set_hold_sector_line(draft, Some(blue_hub_pos), &cfg)
-                    }
-                    SectorAssignMode::Retreat => territory.blue_front.set_retreat_sector_line(
+                    SectorAssignMode::Hold => battle_groups.set_group_hold_line(
+                        Faction::Blue,
+                        group_id,
+                        draft,
+                        Some(blue_hub_pos),
+                        &cfg,
+                    ),
+                    SectorAssignMode::Retreat => battle_groups.set_group_retreat_line(
+                        Faction::Blue,
+                        group_id,
                         draft,
                         Some(blue_hub_pos),
                         &cfg,
@@ -357,16 +383,7 @@ pub(crate) fn handle_world_mouse_input(
             && let Some(wpos) = control.cursor_world
         {
             let cell = sector_cell_for_pos(wpos, &cfg);
-            let valid = match sector_mode {
-                SectorAssignMode::Hold => true,
-                SectorAssignMode::Retreat => is_valid_retreat_sector(
-                    blue_hub_pos,
-                    &territory.blue_front.hold_sector_line,
-                    cell,
-                    &cfg,
-                ),
-            };
-            if valid {
+            if is_cell_allowed(&battle_groups, cell) {
                 control.sector_line_draft.push(cell);
             }
         }

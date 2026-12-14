@@ -1,6 +1,7 @@
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
+use sim::battle_groups::BattleGroupsState;
 use sim::config::{EnemyAiDifficulty, EnemyAiMode, GameConfig};
 use sim::core::MatchRestartRequest;
 use sim::fog::FogOfWar;
@@ -20,6 +21,7 @@ pub(crate) struct UiWorldState<'w> {
     sim: ResMut<'w, SimSpeed>,
     fog: ResMut<'w, FogOfWar>,
     territory: ResMut<'w, TerritoryState>,
+    battle_groups: ResMut<'w, BattleGroupsState>,
     restart: ResMut<'w, MatchRestartRequest>,
     tracker: ResMut<'w, SelectionUiTracker>,
     menu_tracker: ResMut<'w, RightMenuUiTracker>,
@@ -305,28 +307,19 @@ pub(crate) fn process_pending_ui_actions(
             UiAction::SetMovementStance(stance) => {
                 state.territory.blue_front.stance = stance;
             }
-            UiAction::StartAssignHoldSector => {
-                state.control.placing = None;
-                state.control.trench_start = None;
-                state.control.transport_line_points.clear();
-                state.control.extending_transport_line = None;
-                state.control.pipe_points.clear();
-                state.control.power_pole_points.clear();
-                state.control.power_pole_anchor_existing = None;
-                state.control.assigning_transport = None;
-                state.control.assigning_miner = None;
-                state.control.assigning_recycling = None;
-                state.control.targeting_surveil = None;
+            UiAction::SelectBattleGroup(group_id) => {
+                state.control.assigning_sector = None;
                 state.control.sector_line_draft.clear();
-                state.control.assigning_sector =
-                    if state.control.assigning_sector == Some(SectorAssignMode::Hold) {
+                state.control.selected_battle_group =
+                    if state.control.selected_battle_group == Some(group_id) {
                         None
                     } else {
-                        Some(SectorAssignMode::Hold)
+                        Some(group_id)
                     };
             }
-            UiAction::StartAssignRetreatSector => {
-                if state.territory.blue_front.has_hold_sector_line() {
+            UiAction::StartAssignHoldSector(group_id) => {
+                if state.battle_groups.group(Faction::Blue, group_id).is_some() {
+                    state.control.selected_battle_group = Some(group_id);
                     state.control.placing = None;
                     state.control.trench_start = None;
                     state.control.transport_line_points.clear();
@@ -339,29 +332,64 @@ pub(crate) fn process_pending_ui_actions(
                     state.control.assigning_recycling = None;
                     state.control.targeting_surveil = None;
                     state.control.sector_line_draft.clear();
-                    state.control.assigning_sector =
-                        if state.control.assigning_sector == Some(SectorAssignMode::Retreat) {
-                            None
-                        } else {
-                            Some(SectorAssignMode::Retreat)
-                        };
+                    state.control.assigning_sector = if state.control.assigning_sector
+                        == Some((group_id, SectorAssignMode::Hold))
+                    {
+                        None
+                    } else {
+                        Some((group_id, SectorAssignMode::Hold))
+                    };
                 }
             }
-            UiAction::ClearHoldSector => {
-                state
-                    .territory
-                    .blue_front
-                    .set_hold_sector_line(Vec::new(), None, &state.cfg);
-                if state.control.assigning_sector == Some(SectorAssignMode::Retreat) {
+            UiAction::StartAssignRetreatSector(group_id) => {
+                if state
+                    .battle_groups
+                    .group(Faction::Blue, group_id)
+                    .is_some_and(|g| g.has_hold_sector_line())
+                {
+                    state.control.selected_battle_group = Some(group_id);
+                    state.control.placing = None;
+                    state.control.trench_start = None;
+                    state.control.transport_line_points.clear();
+                    state.control.extending_transport_line = None;
+                    state.control.pipe_points.clear();
+                    state.control.power_pole_points.clear();
+                    state.control.power_pole_anchor_existing = None;
+                    state.control.assigning_transport = None;
+                    state.control.assigning_miner = None;
+                    state.control.assigning_recycling = None;
+                    state.control.targeting_surveil = None;
+                    state.control.sector_line_draft.clear();
+                    state.control.assigning_sector = if state.control.assigning_sector
+                        == Some((group_id, SectorAssignMode::Retreat))
+                    {
+                        None
+                    } else {
+                        Some((group_id, SectorAssignMode::Retreat))
+                    };
+                }
+            }
+            UiAction::ClearHoldSector(group_id) => {
+                state.battle_groups.set_group_hold_line(
+                    Faction::Blue,
+                    group_id,
+                    Vec::new(),
+                    None,
+                    &state.cfg,
+                );
+                if state.control.assigning_sector == Some((group_id, SectorAssignMode::Retreat)) {
                     state.control.assigning_sector = None;
                     state.control.sector_line_draft.clear();
                 }
             }
-            UiAction::ClearRetreatSector => {
-                state
-                    .territory
-                    .blue_front
-                    .set_retreat_sector_line(Vec::new(), None, &state.cfg);
+            UiAction::ClearRetreatSector(group_id) => {
+                state.battle_groups.set_group_retreat_line(
+                    Faction::Blue,
+                    group_id,
+                    Vec::new(),
+                    None,
+                    &state.cfg,
+                );
             }
             UiAction::ToggleBlueSpawner => {
                 state.cfg.enemy_ai.spawner.blue_spawner_enabled =

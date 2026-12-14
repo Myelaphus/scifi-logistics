@@ -9,6 +9,8 @@ pub struct GameConfig {
     pub camera: CameraConfig,
     pub fog_of_war: FogConfig,
     pub territory: TerritoryConfig,
+    #[serde(default)]
+    pub battle_groups: BattleGroupsConfig,
     pub logistics: LogisticsConfig,
     pub power: PowerConfig,
     pub health: HealthConfig,
@@ -626,6 +628,36 @@ pub struct EnemyAiConfig {
     pub artillery_per_lights: usize,
 }
 
+#[derive(Deserialize, Clone, Debug)]
+pub struct BattleGroupsConfig {
+    pub max_light_combat: usize,
+    pub max_heavy_combat: usize,
+    pub max_artillery: usize,
+    pub spawn_new_group_threshold: f32,
+    pub min_sectors_per_group: usize,
+    pub max_sectors_per_group: usize,
+}
+
+impl Default for BattleGroupsConfig {
+    fn default() -> Self {
+        Self {
+            max_light_combat: 20,
+            max_heavy_combat: 5,
+            max_artillery: 2,
+            spawn_new_group_threshold: 0.75,
+            min_sectors_per_group: 1,
+            max_sectors_per_group: 3,
+        }
+    }
+}
+
+impl BattleGroupsConfig {
+    #[inline]
+    pub fn total_capacity(&self) -> usize {
+        self.max_light_combat + self.max_heavy_combat + self.max_artillery
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -708,6 +740,18 @@ mod tests {
         assert!(cfg.drones.light_combat.battery_pack_cost >= 1.0);
         assert_eq!(cfg.drones.light_combat.diesel_cost, 0.0);
         assert!(!DroneKind::HeavyCombat.uses_battery_packs());
+        assert!(cfg.battle_groups.max_light_combat > 0);
+        assert!(cfg.battle_groups.max_heavy_combat > 0);
+        assert!(cfg.battle_groups.max_artillery > 0);
+        assert!(
+            cfg.battle_groups.spawn_new_group_threshold > 0.0
+                && cfg.battle_groups.spawn_new_group_threshold <= 1.0
+        );
+        assert!(
+            cfg.battle_groups.min_sectors_per_group >= 1
+                && cfg.battle_groups.min_sectors_per_group
+                    <= cfg.battle_groups.max_sectors_per_group
+        );
         assert!(!DroneKind::Artillery.uses_battery_packs());
         for &wk in &DroneKind::FACTORY_WORKER_DRONES {
             assert!(

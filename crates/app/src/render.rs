@@ -2,6 +2,10 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
+use sim::battle_groups::{
+    BattleGroupsState, is_valid_retreat_sector, sector_cell_center, sector_cell_for_pos,
+    sector_cell_size, sector_grid_dims, sector_line_polyline,
+};
 use sim::config::GameConfig;
 use sim::flight::resolve_aerial_return_pos;
 use sim::fluids::{NetFluid, PipeFluidPreview, fixed_building_fluid, resolve_pumpjack_placement};
@@ -11,10 +15,7 @@ use sim::map::{
     compute_trench_line, is_trench_cell_blocked, overlaps_box_footprint, snap_building_to_grid,
     snap_to_build_grid, world_to_build_grid,
 };
-use sim::territory::{
-    TerritoryState, is_valid_retreat_sector, sector_cell_center, sector_cell_for_pos,
-    sector_cell_size, sector_grid_dims, sector_line_polyline,
-};
+use sim::territory::TerritoryState;
 use sim::types::*;
 use sim::water::{footprint_grid_cells, resolve_water_pump_placement};
 
@@ -192,6 +193,7 @@ fn draw_world_overlays(
     cfg: Res<GameConfig>,
     fog: Res<FogOfWar>,
     territory: Res<TerritoryState>,
+    battle_groups: Res<BattleGroupsState>,
     control: Res<PlayerControl>,
     nodes: RenderWorldNodes,
     sites_q: RenderSiteQuery,
@@ -235,20 +237,23 @@ fn draw_world_overlays(
             })
             .unwrap_or_else(|| Vec2::new(-sim::map::effective_start_x_offset(&cfg), 0.0));
 
-        // Shade eligible Retreat sectors when drawing Retreat line
-        if control.assigning_sector == Some(SectorAssignMode::Retreat)
-            && !territory.blue_front.hold_sector_line.is_empty()
+        // Shade eligible Retreat sectors for the active battle group when drawing Retreat line
+        if let Some((gid, SectorAssignMode::Retreat)) = control.assigning_sector
+            && let Some(group) = battle_groups.group(Faction::Blue, gid)
+            && !group.hold_sector_line.is_empty()
         {
             let eligible_col = Color::srgba(1.0, 0.78, 0.25, 0.22);
             let box_sz = (cell_sz - Vec2::splat(16.0)).max(Vec2::splat(8.0));
             for r in 0..rows {
                 for c in 0..cols {
-                    if is_valid_retreat_sector(
-                        blue_hub_pos,
-                        &territory.blue_front.hold_sector_line,
-                        (c, r),
-                        &cfg,
-                    ) {
+                    if !battle_groups.is_sector_taken_by_other_group(Faction::Blue, gid, (c, r))
+                        && is_valid_retreat_sector(
+                            blue_hub_pos,
+                            &group.hold_sector_line,
+                            (c, r),
+                            &cfg,
+                        )
+                    {
                         let center = sector_cell_center((c, r), &cfg);
                         gizmos.rect_2d(Isometry2d::from_translation(center), box_sz, eligible_col);
                     }
@@ -282,23 +287,35 @@ fn draw_world_overlays(
             }
         };
 
-        // Assigned Hold sector line (cyan)
-        draw_sector_line(
-            &mut gizmos,
-            &territory.blue_front.hold_sector_line,
-            Color::srgba(0.25, 0.88, 1.0, 0.85),
-            Color::srgba(0.35, 0.95, 1.0, 0.95),
-            6.0,
-        );
-
-        // Assigned Retreat sector line (amber/orange)
-        draw_sector_line(
-            &mut gizmos,
-            &territory.blue_front.retreat_sector_line,
-            Color::srgba(1.0, 0.62, 0.18, 0.88),
-            Color::srgba(1.0, 0.72, 0.25, 0.95),
-            6.0,
-        );
+        // Draw every Blue battle group's Hold (cyan) and Retreat (amber) sector lines.
+        // Selected battle group is highlighted at full opacity; other groups render softly so
+        // their occupied sectors are clearly visible when assigning a new group.
+        let active_gid = control
+            .assigning_sector
+            .map(|(gid, _)| gid)
+            .or(control.selected_battle_group);
+        for g in &battle_groups.blue_groups {
+            let is_active = active_gid == Some(g.id);
+            let alpha_mult = if is_active || active_gid.is_none() {
+                1.0
+            } else {
+                0.42
+            };
+            draw_sector_line(
+                &mut gizmos,
+                &g.hold_sector_line,
+                Color::srgba(0.25, 0.88, 1.0, 0.85 * alpha_mult),
+                Color::srgba(0.35, 0.95, 1.0, 0.95 * alpha_mult),
+                6.0,
+            );
+            draw_sector_line(
+                &mut gizmos,
+                &g.retreat_sector_line,
+                Color::srgba(1.0, 0.62, 0.18, 0.88 * alpha_mult),
+                Color::srgba(1.0, 0.72, 0.25, 0.95 * alpha_mult),
+                6.0,
+            );
+        }
 
         // Active click-and-drag draft line (bright green)
         if control.assigning_sector.is_some() && !control.sector_line_draft.is_empty() {
@@ -311,20 +328,31 @@ fn draw_world_overlays(
             );
         }
 
-        // Hovered sector preview while assigning Hold or Retreat
-        if let Some(mode) = control.assigning_sector
+        // Hovered sector preview while assigning Hold or Retreat for a battle group
+        if let Some((gid, mode)) = control.assigning_sector
             && let Some(wpos) = control.cursor_world
         {
             let hovered = sector_cell_for_pos(wpos, &cfg);
-            let valid = match mode {
-                SectorAssignMode::Hold => true,
-                SectorAssignMode::Retreat => is_valid_retreat_sector(
-                    blue_hub_pos,
-                    &territory.blue_front.hold_sector_line,
-                    hovered,
-                    &cfg,
-                ),
-            };
+            let max_len = cfg.battle_groups.max_sectors_per_group.max(1);
+            let taken_by_other =
+                battle_groups.is_sector_taken_by_other_group(Faction::Blue, gid, hovered);
+            let in_draft = control.sector_line_draft.contains(&hovered);
+            let at_cap = control.sector_line_draft.len() >= max_len && !in_draft;
+            let valid = !taken_by_other
+                && !at_cap
+                && match mode {
+                    SectorAssignMode::Hold => true,
+                    SectorAssignMode::Retreat => {
+                        battle_groups.group(Faction::Blue, gid).is_some_and(|g| {
+                            is_valid_retreat_sector(
+                                blue_hub_pos,
+                                &g.hold_sector_line,
+                                hovered,
+                                &cfg,
+                            )
+                        })
+                    }
+                };
             let center = sector_cell_center(hovered, &cfg);
             let box_sz = (cell_sz - Vec2::splat(10.0)).max(Vec2::splat(8.0));
             let preview_col = if valid {

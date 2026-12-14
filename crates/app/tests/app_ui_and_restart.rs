@@ -2602,8 +2602,8 @@ fn drone_center_build_menu_module_buttons_and_hud_caps_work() {
 #[test]
 fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
     use scifi_logistics::SectorAssignMode;
-    use sim::territory::{
-        TerritoryState, is_contiguous_sector_line, sector_cell_center, sector_cell_for_pos,
+    use sim::battle_groups::{
+        BattleGroupsState, is_contiguous_sector_line, sector_cell_center, sector_cell_for_pos,
     };
 
     let mut app = build_app_headless();
@@ -2618,6 +2618,48 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
     let (hub_col, hub_row) = sector_cell_for_pos(blue_hub_pos, &cfg);
     let hold_col = hub_col + 5;
     let retreat_col = hub_col + 2;
+
+    // Spawn enough Blue combat units to fill BG 1 past 75% (21/27) and spawn BG 2 (1/27)
+    {
+        let mut commands = app.world_mut().commands();
+        for i in 0..17 {
+            sim::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Blue,
+                DroneKind::LightCombat,
+                blue_hub_pos + Vec2::new(120.0 + (i % 5) as f32 * 20.0, (i / 5) as f32 * 20.0),
+            );
+        }
+        for i in 0..4 {
+            sim::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Blue,
+                DroneKind::HeavyCombat,
+                blue_hub_pos + Vec2::new(80.0, 120.0 + i as f32 * 25.0),
+            );
+        }
+        sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Artillery,
+            blue_hub_pos + Vec2::new(60.0, -100.0),
+        );
+    }
+    app.world_mut().flush();
+    for _ in 0..4 {
+        app.update();
+    }
+    assert_eq!(
+        app.world()
+            .resource::<BattleGroupsState>()
+            .blue_groups
+            .len(),
+        2,
+        "22 combat units (> 75% of 27) should automatically create BG 1 and BG 2"
+    );
 
     // Simulates pressing LMB on the first sector, dragging across `cells`, and releasing LMB.
     let drag_sectors = |app: &mut App, cells: &[(usize, usize)]| {
@@ -2654,41 +2696,69 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
         app.update();
     };
 
-    // 1. Open Army menu: Set Hold Location is active, Set Retreat Location is disabled until Hold is set
+    // 1. Open Army menu: BG 1 and BG 2 buttons appear; Hold/Retreat buttons stay hidden until a BG is clicked
     click_button(&mut app, "Army [G]");
+    let bg1_btn = {
+        let g1 = &app.world().resource::<BattleGroupsState>().blue_groups[0];
+        format!(
+            "BG {} ({}/{})",
+            g1.id,
+            g1.total_alive(),
+            cfg.battle_groups.total_capacity()
+        )
+    };
+    let bg2_btn = {
+        let g2 = &app.world().resource::<BattleGroupsState>().blue_groups[1];
+        format!(
+            "BG {} ({}/{})",
+            g2.id,
+            g2.total_alive(),
+            cfg.battle_groups.total_capacity()
+        )
+    };
     let labels_init = button_labels(&mut app);
-    assert!(labels_init.contains(&"Set Hold Location".to_string()));
+    assert!(labels_init.contains(&bg1_btn));
+    assert!(labels_init.contains(&bg2_btn));
     assert!(
-        !labels_init.contains(&"Set Retreat Location".to_string()),
-        "Set Retreat Location must not be a clickable UiAction button until Hold is set"
+        !labels_init.contains(&"Set Hold Location".to_string()),
+        "Set Hold Location must only appear after clicking a battle group button"
     );
 
-    // 2. Click Set Hold Location -> click & drag across sectors including a diagonal cursor sweep
-    //    (must automatically bridge orthogonally with NO diagonals!)
+    // 2. Click BG 1 -> reveals Set Hold Location (clickable) and Set Retreat Location (disabled until Hold set)
+    click_button(&mut app, &bg1_btn);
+    let labels_bg1 = button_labels(&mut app);
+    assert!(labels_bg1.contains(&"Set Hold Location".to_string()));
+    assert!(
+        !labels_bg1.contains(&"Set Retreat Location".to_string()),
+        "Set Retreat Location must not be clickable until BG 1 Hold line is set"
+    );
+
+    // 3. Click Set Hold Location for BG 1 -> drag diagonally + attempt 4th sector ->
+    //    strictly 4-connected, capped at 3 sectors!
     click_button(&mut app, "Set Hold Location");
     assert_eq!(
         app.world().resource::<PlayerControl>().assigning_sector,
-        Some(SectorAssignMode::Hold)
+        Some((1, SectorAssignMode::Hold))
     );
     let hold_drag = [
         (hold_col, hub_row.saturating_sub(1)),
-        (hold_col, hub_row),
-        (hold_col + 1, hub_row + 1), // diagonal cursor jump -> bridged orthogonally
+        (hold_col + 1, hub_row), // diagonal -> bridged orthogonally (3 sectors total)
+        (hold_col + 2, hub_row), // 4th sector -> rejected by 3-sector cap
     ];
     drag_sectors(&mut app, &hold_drag);
-    let committed_hold = app
+    let bg1_hold = app
         .world()
-        .resource::<TerritoryState>()
-        .blue_front
+        .resource::<BattleGroupsState>()
+        .group(Faction::Blue, 1)
+        .unwrap()
         .hold_sector_line
         .clone();
-    assert!(
-        committed_hold.len() >= 4
-            && is_contiguous_sector_line(&committed_hold, &cfg)
-            && committed_hold.first() == Some(&hold_drag[0])
-            && committed_hold.last() == Some(&hold_drag[2]),
-        "Drawn Hold line must be strictly 4-connected with no diagonals, got {committed_hold:?}"
+    assert_eq!(
+        bg1_hold.len(),
+        3,
+        "Battle group Hold line must cap at 3 sectors, got {bg1_hold:?}"
     );
+    assert!(is_contiguous_sector_line(&bg1_hold, &cfg));
     assert!(
         app.world()
             .resource::<PlayerControl>()
@@ -2697,70 +2767,79 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
     );
     assert!(
         button_labels(&mut app).contains(&"Set Retreat Location".to_string()),
-        "Set Retreat Location button must become clickable once Hold line is set"
+        "Set Retreat Location must unlock once BG 1 Hold line is set"
     );
 
-    // 3. Click Set Retreat Location -> starting on Hold sector or beyond Hold is rejected;
-    //    drawing contiguous sectors between Hub and Hold succeeds
+    // 4. Click Set Retreat Location for BG 1 -> Hold/beyond Hold rejected; 2-sector Retreat line accepted
     click_button(&mut app, "Set Retreat Location");
     assert_eq!(
         app.world().resource::<PlayerControl>().assigning_sector,
-        Some(SectorAssignMode::Retreat)
+        Some((1, SectorAssignMode::Retreat))
     );
-    drag_sectors(&mut app, &[(hold_col, hub_row)]);
+    drag_sectors(&mut app, &[bg1_hold[0]]);
     assert!(
         !app.world()
-            .resource::<TerritoryState>()
-            .blue_front
+            .resource::<BattleGroupsState>()
+            .group(Faction::Blue, 1)
+            .unwrap()
             .has_retreat_sector_line(),
-        "Retreat line cannot overlap Hold sectors"
+        "Retreat line cannot overlap BG 1 Hold sectors"
     );
-    assert_eq!(
-        app.world().resource::<PlayerControl>().assigning_sector,
-        Some(SectorAssignMode::Retreat)
-    );
-    drag_sectors(&mut app, &[(hold_col + 2, hub_row)]);
-    assert!(
-        !app.world()
-            .resource::<TerritoryState>()
-            .blue_front
-            .has_retreat_sector_line(),
-        "Retreat line cannot be drawn ahead of Hold line"
-    );
-    let retreat_drag = [
+    let bg1_retreat_drag = [
         (retreat_col, hub_row.saturating_sub(1)),
         (retreat_col, hub_row),
-        (retreat_col + 1, hub_row),
-        (retreat_col + 1, hub_row + 1),
     ];
-    drag_sectors(&mut app, &retreat_drag);
-    let committed_retreat = app
-        .world()
-        .resource::<TerritoryState>()
-        .blue_front
-        .retreat_sector_line
-        .clone();
+    drag_sectors(&mut app, &bg1_retreat_drag);
     assert_eq!(
-        committed_retreat,
-        retreat_drag.to_vec(),
-        "Valid contiguous Retreat line between Hub and Hold should commit"
-    );
-    assert!(
         app.world()
-            .resource::<PlayerControl>()
-            .assigning_sector
-            .is_none()
+            .resource::<BattleGroupsState>()
+            .group(Faction::Blue, 1)
+            .unwrap()
+            .retreat_sector_line,
+        bg1_retreat_drag.to_vec()
     );
 
-    // 4. Clearing Hold also clears Retreat
+    // 5. Select BG 2 -> cannot claim sectors already assigned to BG 1; free sectors commit cleanly!
+    click_button(&mut app, &bg2_btn);
+    click_button(&mut app, "Set Hold Location");
+    assert_eq!(
+        app.world().resource::<PlayerControl>().assigning_sector,
+        Some((2, SectorAssignMode::Hold))
+    );
+    drag_sectors(&mut app, &[bg1_hold[0]]);
+    assert!(
+        !app.world()
+            .resource::<BattleGroupsState>()
+            .group(Faction::Blue, 2)
+            .unwrap()
+            .has_hold_sector_line(),
+        "BG 2 must not be assignable to sectors already assigned to BG 1"
+    );
+    let bg2_hold_drag = [(hold_col, hub_row + 1), (hold_col, hub_row + 2)];
+    drag_sectors(&mut app, &bg2_hold_drag);
+    assert_eq!(
+        app.world()
+            .resource::<BattleGroupsState>()
+            .group(Faction::Blue, 2)
+            .unwrap()
+            .hold_sector_line,
+        bg2_hold_drag.to_vec()
+    );
+
+    // 6. Switching back to BG 1 and clicking Clear Hold also clears BG 1 Retreat
+    click_button(&mut app, &bg1_btn);
     click_button(&mut app, "Clear Hold");
     {
-        let terr = app.world().resource::<TerritoryState>();
-        assert!(!terr.blue_front.has_hold_sector_line());
-        assert!(!terr.blue_front.has_retreat_sector_line());
+        let g1 = app
+            .world()
+            .resource::<BattleGroupsState>()
+            .group(Faction::Blue, 1)
+            .unwrap();
+        assert!(!g1.has_hold_sector_line());
+        assert!(!g1.has_retreat_sector_line());
     }
 
-    // 5. Blue Spawner toggle flips GameConfig flag regardless of initial config.toml value
+    // 7. Blue Spawner toggle flips GameConfig flag regardless of initial config.toml value
     let initial_blue_spawner = app
         .world()
         .resource::<GameConfig>()

@@ -1,6 +1,10 @@
 use bevy::prelude::*;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
+use crate::battle_groups::{
+    BattleGroupMember, BattleGroupsState, init_battle_groups_resource, is_beyond_hold_line,
+    on_match_reset_battle_groups, sector_line_polyline, sync_battle_groups,
+};
 use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimSet};
 use crate::map::clamp_to_map;
@@ -12,279 +16,10 @@ pub const NUM_SECTORS: usize = 36;
 /// is considered to have arrived and is folded into the formation's slot layout.
 pub const FRONTLINE_JOIN_DIST: f32 = 165.0;
 
-/// Returns `(cols, rows)` for the strategic map sector grid.
-#[inline]
-pub fn sector_grid_dims(cfg: &GameConfig) -> (usize, usize) {
-    (
-        cfg.territory.sector_grid_cols.max(2),
-        cfg.territory.sector_grid_rows.max(1),
-    )
-}
-
-/// Returns the world `(width, height)` of a single strategic map sector.
-#[inline]
-pub fn sector_cell_size(cfg: &GameConfig) -> Vec2 {
-    let (cols, rows) = sector_grid_dims(cfg);
-    Vec2::new(
-        (cfg.map.width / cols as f32).max(1.0),
-        (cfg.map.height / rows as f32).max(1.0),
-    )
-}
-
-/// Maps a world `(x, y)` position into a strategic sector cell `(col, row)` in `0..cols, 0..rows`.
-#[inline]
-pub fn sector_cell_for_pos(pos: Vec2, cfg: &GameConfig) -> (usize, usize) {
-    let (cols, rows) = sector_grid_dims(cfg);
-    let sz = sector_cell_size(cfg);
-    let hw = cfg.map.width * 0.5;
-    let hh = cfg.map.height * 0.5;
-    let col = (((pos.x + hw) / sz.x).floor() as isize).clamp(0, cols as isize - 1) as usize;
-    let row = (((pos.y + hh) / sz.y).floor() as isize).clamp(0, rows as isize - 1) as usize;
-    (col, row)
-}
-
-/// Returns the world-space center of strategic sector `(col, row)`.
-#[inline]
-pub fn sector_cell_center(cell: (usize, usize), cfg: &GameConfig) -> Vec2 {
-    let (cols, rows) = sector_grid_dims(cfg);
-    let sz = sector_cell_size(cfg);
-    let hw = cfg.map.width * 0.5;
-    let hh = cfg.map.height * 0.5;
-    let c = cell.0.min(cols - 1);
-    let r = cell.1.min(rows - 1);
-    Vec2::new(-hw + (c as f32 + 0.5) * sz.x, -hh + (r as f32 + 0.5) * sz.y)
-}
-
-/// Returns `true` iff two strategic sectors share an orthogonal edge (strictly 4-neighbor, no diagonals).
-#[inline]
-pub fn are_sectors_orthogonal_adjacent(a: (usize, usize), b: (usize, usize)) -> bool {
-    a.0.abs_diff(b.0) + a.1.abs_diff(b.1) == 1
-}
-
-/// Validates that `cells` is a non-empty, in-bounds, duplicate-free, 4-connected (no-diagonal)
-/// contiguous sequence of strategic sectors.
-pub fn is_contiguous_sector_line(cells: &[(usize, usize)], cfg: &GameConfig) -> bool {
-    if cells.is_empty() {
-        return false;
-    }
-    let (cols, rows) = sector_grid_dims(cfg);
-    let mut seen = HashSet::with_capacity(cells.len());
-    for (idx, &cell) in cells.iter().enumerate() {
-        if cell.0 >= cols || cell.1 >= rows || !seen.insert(cell) {
-            return false;
-        }
-        if idx > 0 && !are_sectors_orthogonal_adjacent(cells[idx - 1], cell) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Extends an in-progress sector line draft orthogonally (4-neighbor only, never diagonal) toward
-/// `target`. Dragging back onto an already-drafted sector truncates the tail back to that sector.
-/// If the cursor jumped across multiple sectors or diagonally in one frame, routes the shortest
-/// valid 4-connected path that avoids duplicates and invalid cells.
-pub fn extend_sector_draft_orthogonally(
-    draft: &mut Vec<(usize, usize)>,
-    target: (usize, usize),
-    cfg: &GameConfig,
-    can_visit: impl Fn((usize, usize)) -> bool,
-) {
-    let (cols, rows) = sector_grid_dims(cfg);
-    if target.0 >= cols || target.1 >= rows {
-        return;
-    }
-    if draft.is_empty() {
-        if can_visit(target) {
-            draft.push(target);
-        }
-        return;
-    }
-    if *draft.last().unwrap() == target {
-        return;
-    }
-    if let Some(pos) = draft.iter().position(|&c| c == target) {
-        draft.truncate(pos + 1);
-        return;
-    }
-    if !can_visit(target) {
-        return;
-    }
-
-    let start = *draft.last().unwrap();
-    if are_sectors_orthogonal_adjacent(start, target) {
-        draft.push(target);
-        return;
-    }
-
-    // Order cardinal steps toward `target` (dominant axis first) so orthogonal bridges feel crisp.
-    let dx = target.0 as isize - start.0 as isize;
-    let dy = target.1 as isize - start.1 as isize;
-    let sx = if dx >= 0 { 1isize } else { -1 };
-    let sy = if dy >= 0 { 1isize } else { -1 };
-    let dirs: [(isize, isize); 4] = if dx.abs() >= dy.abs() {
-        [(sx, 0), (0, sy), (-sx, 0), (0, -sy)]
-    } else {
-        [(0, sy), (sx, 0), (0, -sy), (-sx, 0)]
-    };
-
-    let blocked: HashSet<(usize, usize)> = draft.iter().copied().collect();
-    let total = cols * rows;
-    let idx_of = |c: (usize, usize)| c.1 * cols + c.0;
-    let mut visited = vec![false; total];
-    let mut parent: Vec<Option<(usize, usize)>> = vec![None; total];
-    let mut queue = VecDeque::new();
-    visited[idx_of(start)] = true;
-    queue.push_back(start);
-
-    let mut found = false;
-    while let Some(cur) = queue.pop_front() {
-        if cur == target {
-            found = true;
-            break;
-        }
-        for (ox, oy) in dirs {
-            let nx = cur.0 as isize + ox;
-            let ny = cur.1 as isize + oy;
-            if nx < 0 || ny < 0 || nx >= cols as isize || ny >= rows as isize {
-                continue;
-            }
-            let next = (nx as usize, ny as usize);
-            let nidx = idx_of(next);
-            if visited[nidx] || blocked.contains(&next) || !can_visit(next) {
-                continue;
-            }
-            visited[nidx] = true;
-            parent[nidx] = Some(cur);
-            queue.push_back(next);
-        }
-    }
-
-    if !found {
-        return;
-    }
-    let mut path = Vec::new();
-    let mut cur = target;
-    while cur != start {
-        path.push(cur);
-        cur = parent[idx_of(cur)].unwrap();
-    }
-    path.reverse();
-    draft.extend(path);
-}
-
-/// Returns `true` if `candidate` is a valid retreat sector given a Hub at `hub_pos` and a drawn
-/// `hold_line`: it must NOT overlap any Hold sector and must lie between the Hub and the Hold line.
-pub fn is_valid_retreat_sector(
-    hub_pos: Vec2,
-    hold_line: &[(usize, usize)],
-    candidate: (usize, usize),
-    cfg: &GameConfig,
-) -> bool {
-    let (cols, rows) = sector_grid_dims(cfg);
-    if hold_line.is_empty()
-        || candidate.0 >= cols
-        || candidate.1 >= rows
-        || hold_line.contains(&candidate)
-    {
-        return false;
-    }
-    let hub_col = sector_cell_for_pos(hub_pos, cfg).0;
-
-    // Use Hold sectors in the same row; if none, fall back to Hold sectors on the nearest row(s).
-    let min_row_dist = hold_line
-        .iter()
-        .map(|&(_, r)| r.abs_diff(candidate.1))
-        .min()
-        .unwrap_or(usize::MAX);
-    let mut min_hc = usize::MAX;
-    let mut max_hc = 0usize;
-    for &(hc, hr) in hold_line {
-        if hr.abs_diff(candidate.1) == min_row_dist {
-            min_hc = min_hc.min(hc);
-            max_hc = max_hc.max(hc);
-        }
-    }
-    if min_hc == usize::MAX {
-        return false;
-    }
-    if min_hc > hub_col {
-        candidate.0 >= hub_col && candidate.0 < min_hc
-    } else if max_hc < hub_col {
-        candidate.0 > max_hc && candidate.0 <= hub_col
-    } else {
-        false
-    }
-}
-
-/// Validates that an entire drawn retreat sector line is contiguous (no diagonals) and every
-/// sector in it satisfies `is_valid_retreat_sector`.
-pub fn is_valid_retreat_sector_line(
-    hub_pos: Vec2,
-    hold_line: &[(usize, usize)],
-    retreat_line: &[(usize, usize)],
-    cfg: &GameConfig,
-) -> bool {
-    is_contiguous_sector_line(retreat_line, cfg)
-        && retreat_line
-            .iter()
-            .all(|&cell| is_valid_retreat_sector(hub_pos, hold_line, cell, cfg))
-}
-
-/// Converts a contiguous drawn sector line into a world-space polyline used to position combat
-/// units. Single-sector lines expand into a segment perpendicular to `front_dir` across the sector
-/// so units spread cleanly; multi-sector lines pass through sector centers with slight end
-/// extensions that remain inside the outer drawn sectors.
-pub fn sector_line_polyline(
-    cells: &[(usize, usize)],
-    front_dir: Vec2,
-    cfg: &GameConfig,
-) -> Vec<Vec2> {
-    if cells.is_empty() {
-        return Vec::new();
-    }
-    let sz = sector_cell_size(cfg);
-    if cells.len() == 1 {
-        let center = sector_cell_center(cells[0], cfg);
-        let fwd = if front_dir.length_squared() > 0.001 {
-            front_dir.normalize()
-        } else {
-            Vec2::X
-        };
-        let lat = Vec2::new(-fwd.y, fwd.x);
-        let span = if lat.y.abs() >= lat.x.abs() {
-            sz.y * 0.40
-        } else {
-            sz.x * 0.40
-        };
-        return vec![
-            clamp_to_map(center - lat * span, cfg, 30.0),
-            clamp_to_map(center + lat * span, cfg, 30.0),
-        ];
-    }
-    let mut pts: Vec<Vec2> = cells.iter().map(|&c| sector_cell_center(c, cfg)).collect();
-    let first_dir = (pts[1] - pts[0]).normalize_or_zero();
-    let last_idx = pts.len() - 1;
-    let last_dir = (pts[last_idx] - pts[last_idx - 1]).normalize_or_zero();
-    let start_ext = if first_dir.x.abs() >= first_dir.y.abs() {
-        sz.x * 0.35
-    } else {
-        sz.y * 0.35
-    };
-    let end_ext = if last_dir.x.abs() >= last_dir.y.abs() {
-        sz.x * 0.35
-    } else {
-        sz.y * 0.35
-    };
-    let start_pt = clamp_to_map(pts[0] - first_dir * start_ext, cfg, 30.0);
-    let end_pt = clamp_to_map(pts[last_idx] + last_dir * end_ext, cfg, 30.0);
-    pts.insert(0, start_pt);
-    pts.push(end_pt);
-    pts
-}
-
-/// Samples `count` evenly spaced points along an open world-space polyline.
-fn sample_polyline_even_slots(pts: &[Vec2], count: usize) -> Vec<Vec2> {
+/// Samples `count` centered, evenly spaced points along an open world-space polyline (`(i + 0.5) / count`).
+/// Centered midpoint spacing ensures units spread naturally according to the line length without
+/// jumping abruptly between endpoints as units join or leave.
+fn sample_polyline_centered_slots(pts: &[Vec2], count: usize) -> Vec<Vec2> {
     if count == 0 || pts.is_empty() {
         return Vec::new();
     }
@@ -301,15 +36,43 @@ fn sample_polyline_even_slots(pts: &[Vec2], count: usize) -> Vec<Vec2> {
     if total_len <= 0.001 {
         return vec![pts[0]; count];
     }
-    if count == 1 {
-        return vec![sample_polyline_at(pts, &seg_lens, false, total_len * 0.5)];
-    }
     (0..count)
         .map(|i| {
-            let t = i as f32 / (count - 1) as f32;
+            let t = (i as f32 + 0.5) / count as f32;
             sample_polyline_at(pts, &seg_lens, false, t * total_len)
         })
         .collect()
+}
+
+/// Projects `p` onto an open polyline `pts` and returns the arc-length parameter `s` of its
+/// closest point along the polyline. Used for order-preserving 1D slot matching (zero crossings).
+fn polyline_arc_param(p: Vec2, pts: &[Vec2]) -> f32 {
+    if pts.len() < 2 {
+        return 0.0;
+    }
+    let mut best_sq = f32::MAX;
+    let mut best_s = 0.0_f32;
+    let mut accum = 0.0_f32;
+    for seg in pts.windows(2) {
+        let a = seg[0];
+        let b = seg[1];
+        let ab = b - a;
+        let len_sq = ab.length_squared();
+        let len = len_sq.sqrt();
+        let t = if len_sq > 0.0001 {
+            ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let closest = a + ab * t;
+        let d_sq = p.distance_squared(closest);
+        if d_sq < best_sq {
+            best_sq = d_sq;
+            best_s = accum + t * len;
+        }
+        accum += len;
+    }
+    best_s
 }
 
 /// Translates every vertex of `pts` by `shift` and clamps inside map bounds.
@@ -345,10 +108,6 @@ pub struct FactionFrontline {
     pub line_initialized: bool,
     /// Remaining pause duration (seconds) before the next discrete `SlowAdvance` step.
     pub slow_advance_timer: f32,
-    /// Contiguous (non-diagonal) strategic sector line where the army holds in `MovementStance::Hold`.
-    pub hold_sector_line: Vec<(usize, usize)>,
-    /// Contiguous (non-diagonal) strategic sector line where the army retreats in `MovementStance::Retreat`.
-    pub retreat_sector_line: Vec<(usize, usize)>,
 }
 
 impl Default for FactionFrontline {
@@ -371,109 +130,7 @@ impl FactionFrontline {
             line_half_span: 0.0,
             line_initialized: false,
             slow_advance_timer: 0.0,
-            hold_sector_line: Vec::new(),
-            retreat_sector_line: Vec::new(),
         }
-    }
-
-    #[inline]
-    pub fn has_hold_sector_line(&self) -> bool {
-        !self.hold_sector_line.is_empty()
-    }
-
-    #[inline]
-    pub fn has_retreat_sector_line(&self) -> bool {
-        !self.retreat_sector_line.is_empty()
-    }
-
-    /// Returns the drawn sector line active for the current stance, if one is assigned.
-    #[inline]
-    pub fn active_stance_sector_line(&self) -> Option<&[(usize, usize)]> {
-        match self.stance {
-            MovementStance::Hold if !self.hold_sector_line.is_empty() => {
-                Some(&self.hold_sector_line)
-            }
-            MovementStance::Retreat if !self.retreat_sector_line.is_empty() => {
-                Some(&self.retreat_sector_line)
-            }
-            _ => None,
-        }
-    }
-
-    /// Sets or clears the drawn Hold sector line. Must be orthogonally contiguous (no diagonals).
-    /// Clearing Hold also clears Retreat; moving Hold invalidates an existing Retreat line if any
-    /// Retreat sector is no longer between the Hub and Hold.
-    pub fn set_hold_sector_line(
-        &mut self,
-        cells: Vec<(usize, usize)>,
-        hub_fallback: Option<Vec2>,
-        cfg: &GameConfig,
-    ) -> bool {
-        if cells.is_empty() {
-            self.hold_sector_line.clear();
-            self.retreat_sector_line.clear();
-            return true;
-        }
-        if !is_contiguous_sector_line(&cells, cfg) {
-            return false;
-        }
-        self.hold_sector_line = cells;
-        if !self.retreat_sector_line.is_empty() {
-            let hub = self.hub_pos.or(hub_fallback);
-            if hub.is_none_or(|h| {
-                !is_valid_retreat_sector_line(
-                    h,
-                    &self.hold_sector_line,
-                    &self.retreat_sector_line,
-                    cfg,
-                )
-            }) {
-                self.retreat_sector_line.clear();
-            }
-        }
-        true
-    }
-
-    /// Sets or clears the drawn Retreat sector line. Requires Hold to be set first, and every
-    /// sector in the contiguous (no-diagonal) line to lie strictly between the Hub and Hold.
-    pub fn set_retreat_sector_line(
-        &mut self,
-        cells: Vec<(usize, usize)>,
-        hub_fallback: Option<Vec2>,
-        cfg: &GameConfig,
-    ) -> bool {
-        if cells.is_empty() {
-            self.retreat_sector_line.clear();
-            return true;
-        }
-        if self.hold_sector_line.is_empty() {
-            return false;
-        }
-        let Some(hub) = self.hub_pos.or(hub_fallback) else {
-            return false;
-        };
-        if is_valid_retreat_sector_line(hub, &self.hold_sector_line, &cells, cfg) {
-            self.retreat_sector_line = cells;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Computes mean forward depth from `hub_pos` along `front_dir` for a drawn sector line.
-    pub fn target_depth_for_sector_line(&self, cells: &[(usize, usize)], cfg: &GameConfig) -> f32 {
-        let min_depth = cfg.territory.hub_initial_radius * 0.65;
-        if cells.is_empty() {
-            return min_depth;
-        }
-        let hub = self.hub_pos.unwrap_or(Vec2::ZERO);
-        let fwd = self.normalized_front_dir();
-        let sum: f32 = cells
-            .iter()
-            .map(|&c| (sector_cell_center(c, cfg) - hub).dot(fwd))
-            .sum();
-        let mean = sum / cells.len() as f32;
-        mean.clamp(min_depth, self.max_forward_depth())
     }
 
     pub fn init(&mut self, hub_pos: Vec2, faction: Faction, cfg: &GameConfig) {
@@ -933,14 +590,22 @@ pub struct TerritoryPlugin;
 
 impl Plugin for TerritoryPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, init_territory_resource)
-            .add_observer(on_match_reset_territory)
-            .add_systems(
-                FixedUpdate,
-                (update_territory_and_frontline, assign_combat_positions)
-                    .chain()
-                    .in_set(SimSet::Environment),
-            );
+        app.add_systems(
+            Startup,
+            (init_territory_resource, init_battle_groups_resource),
+        )
+        .add_observer(on_match_reset_territory)
+        .add_observer(on_match_reset_battle_groups)
+        .add_systems(
+            FixedUpdate,
+            (
+                sync_battle_groups,
+                update_territory_and_frontline,
+                assign_combat_positions,
+            )
+                .chain()
+                .in_set(SimSet::Environment),
+        );
     }
 }
 
@@ -1265,36 +930,16 @@ fn update_territory_and_frontline(
             }
         }
 
-        // Hold stance: if a Hold sector line is drawn, smoothly move the perimeter forward or
-        // backward to that line's depth; otherwise keep current radii fixed in place.
+        // Hold stance: keep default/unassigned formation radii fixed in place (battle groups with
+        // their own drawn Hold lines position themselves directly along those lines).
         if stance == MovementStance::Hold {
-            if !front.hold_sector_line.is_empty() {
-                let target_r = front.target_depth_for_sector_line(&front.hold_sector_line, &cfg);
-                let move_step = cfg.territory.perimeter_expand_rate * 2.4 * step_dt;
-                for i in 0..NUM_SECTORS {
-                    if !front.is_in_formation(i) {
-                        continue;
-                    }
-                    let s = &mut front.sectors[i];
-                    let clamped_target = target_r.min(s.max_map_radius);
-                    if s.radius < clamped_target {
-                        s.radius = (s.radius + move_step).min(clamped_target);
-                    } else if s.radius > clamped_target {
-                        s.radius = (s.radius - move_step).max(clamped_target);
-                    }
-                }
-            }
             continue;
         }
 
-        // Retreat stance: if a Retreat sector line is drawn, pull sectors back to that line
-        // (never advancing forward); otherwise pull all valid sectors smoothly back toward the Hub.
+        // Retreat stance: pull unassigned formation sectors smoothly back toward the Hub (battle
+        // groups with their own drawn Retreat lines pull back directly to those lines).
         if stance == MovementStance::Retreat {
-            let min_r = if !front.retreat_sector_line.is_empty() {
-                front.target_depth_for_sector_line(&front.retreat_sector_line, &cfg)
-            } else {
-                cfg.territory.hub_initial_radius * 0.65
-            };
+            let min_r = cfg.territory.hub_initial_radius * 0.65;
             let pull_step = cfg.territory.perimeter_expand_rate * 2.2 * step_dt;
             for i in 0..NUM_SECTORS {
                 if !front.is_in_formation(i) {
@@ -1548,7 +1193,11 @@ type TerritoryCombatQuery<'w, 's> = Query<
         &'static mut CombatUnit,
         Option<&'static CarriedBy>,
         Has<UnlimitedSupplies>,
-        (Has<MarkedForDecommission>, Has<OverCapDisabled>),
+        (
+            Has<MarkedForDecommission>,
+            Has<OverCapDisabled>,
+            Option<&'static BattleGroupMember>,
+        ),
     ),
 >;
 
@@ -1565,9 +1214,11 @@ type DepotSupplyQuery<'w, 's> = Query<
     Without<CombatUnit>,
 >;
 
+#[allow(clippy::too_many_arguments)]
 fn assign_combat_positions(
     cfg: Res<GameConfig>,
     territory: Res<TerritoryState>,
+    battle_groups: Option<Res<BattleGroupsState>>,
     nav: Res<NavGrid>,
     hubs_q: Query<(&Faction, &Transform, &HubState, &Inventory), Without<CombatUnit>>,
     mut trenches_q: Query<
@@ -1579,7 +1230,7 @@ fn assign_combat_positions(
 ) {
     // Prune dead/disabled occupants from trenches
     let mut active_combat_set: HashSet<Entity> = HashSet::new();
-    for (e, _, _, _, h, _, _, carried, _, (marked_decomm, over_cap)) in combat_q.iter() {
+    for (e, _, _, _, h, _, _, carried, _, (marked_decomm, over_cap, _)) in combat_q.iter() {
         if !h.is_destroyed()
             && !h.is_disabled(&cfg.health)
             && carried.is_none()
@@ -1652,15 +1303,34 @@ fn assign_combat_positions(
             }
         }
 
-        // Collect deployed units by class, un-armed waiting units, and low-fuel units seeking a FuelingStation bay
+        // Collect deployed units by class:
+        // - Battle groups with an active Hold/Retreat sector line for the current stance deploy
+        //   directly along their own drawn line (stable 1D order-preserving spread).
+        // - Remaining units deploy along the faction's default Arc/Circle/Line formation.
+        type GroupBucket = (
+            Vec<(Entity, Vec2, Option<Entity>)>,
+            Vec<(Entity, Vec2)>,
+            Vec<(Entity, Vec2)>,
+        );
+        let mut group_buckets: BTreeMap<u32, GroupBucket> = BTreeMap::new();
         let mut lights: Vec<(Entity, Vec2, Option<Entity>, bool)> = Vec::new();
         let mut heavies: Vec<(Entity, Vec2, bool)> = Vec::new();
         let mut artys: Vec<(Entity, Vec2, bool)> = Vec::new();
         let mut waiting_ammo: Vec<(Entity, Vec2, ResourceKind, f32)> = Vec::new();
         let mut seeking_fuel: Vec<(Entity, Vec2)> = Vec::new();
 
-        for (e, f, d, tf, h, (p, fl), mut c, carried, unlimited, (marked_decomm, over_cap)) in
-            combat_q.iter_mut()
+        for (
+            e,
+            f,
+            d,
+            tf,
+            h,
+            (p, fl),
+            mut c,
+            carried,
+            unlimited,
+            (marked_decomm, over_cap, bg_mem),
+        ) in combat_q.iter_mut()
         {
             if *f != faction {
                 continue;
@@ -1702,11 +1372,29 @@ fn assign_combat_positions(
                 }
             }
 
-            match d.kind {
-                DroneKind::LightCombat => lights.push((e, pos, c.trench, c.on_frontline)),
-                DroneKind::HeavyCombat => heavies.push((e, pos, c.on_frontline)),
-                DroneKind::Artillery => artys.push((e, pos, c.on_frontline)),
-                _ => {}
+            let active_group_id = bg_mem.and_then(|m| {
+                battle_groups
+                    .as_deref()
+                    .and_then(|bgs| bgs.group(faction, m.group_id))
+                    .filter(|g| g.active_stance_sector_line(front.stance).is_some())
+                    .map(|g| g.id)
+            });
+
+            if let Some(gid) = active_group_id {
+                let bucket = group_buckets.entry(gid).or_default();
+                match d.kind {
+                    DroneKind::LightCombat => bucket.0.push((e, pos, c.trench)),
+                    DroneKind::HeavyCombat => bucket.1.push((e, pos)),
+                    DroneKind::Artillery => bucket.2.push((e, pos)),
+                    _ => {}
+                }
+            } else {
+                match d.kind {
+                    DroneKind::LightCombat => lights.push((e, pos, c.trench, c.on_frontline)),
+                    DroneKind::HeavyCombat => heavies.push((e, pos, c.on_frontline)),
+                    DroneKind::Artillery => artys.push((e, pos, c.on_frontline)),
+                    _ => {}
+                }
             }
         }
 
@@ -1797,21 +1485,211 @@ fn assign_combat_positions(
             }
         }
 
-        // Extract active perimeter geometry:
-        // - If the current stance has a drawn Hold/Retreat sector line, deploy along that polyline
-        // - Otherwise for `Line`: straight segment perpendicular to `front_dir`
-        // - Otherwise for `Circle` / `Arc`: primary contiguous non-map-edge sector arc
+        // 0. Per-Battle-Group drawn Hold / Retreat sector line deployment:
+        //    Each group spreads its Light, Heavy, and Artillery units evenly across its own 1-3
+        //    sector line using centered midpoint spacing and 1D order-preserving matching (no
+        //    crossings, no far-away shuffling), keeping every slot strictly on the friendly side.
+        if !group_buckets.is_empty()
+            && let Some(bgs) = battle_groups.as_deref()
+        {
+            let fwd = front.normalized_front_dir();
+            let light_r = cfg.drones.light_combat.body_radius;
+            let heavy_r = cfg.drones.heavy_combat.body_radius;
+            let heavy_offset = -cfg.territory.heavy_offset_behind;
+            let arty_r = cfg.drones.artillery.body_radius;
+            let arty_range = cfg.weapons.heavy_cannon.range;
+            let desired_behind = cfg.territory.artillery_offset_behind.min(arty_range * 0.58);
+            let target_beyond = (arty_range - desired_behind) * 0.55;
+
+            let trench_list: Vec<(Entity, Vec2, usize)> = trenches_q
+                .iter()
+                .filter(|(_, f, b, _, _)| **f == faction && b.kind == BuildingKind::Trench)
+                .map(|(e, _, _, tf, ts)| (e, tf.translation.truncate(), ts.occupants.len()))
+                .collect();
+            let mut trench_counts: std::collections::HashMap<Entity, usize> =
+                trench_list.iter().map(|&(e, _, c)| (e, c)).collect();
+            let max_occ = cfg.buildings.trench.max_occupancy.max(1);
+
+            for (gid, (mut grp_lights, mut grp_heavies, mut grp_artys)) in group_buckets {
+                let Some(group) = bgs.group(faction, gid) else {
+                    continue;
+                };
+                let Some(active_cells) = group.active_stance_sector_line(front.stance) else {
+                    continue;
+                };
+                let hold_boundary = group.hold_sector_line.as_slice();
+                let line_poly = sector_line_polyline(active_cells, fwd, &cfg);
+
+                // Light Combat: spread along the battle group's drawn sector line
+                if !grp_lights.is_empty() {
+                    let raw_slots = sample_polyline_centered_slots(&line_poly, grp_lights.len());
+                    let slots: Vec<Vec2> = raw_slots
+                        .into_iter()
+                        .map(|raw_pt| {
+                            let clamped = clamp_to_map(raw_pt, &cfg, 24.0);
+                            let friendly_bias = clamped - fwd * 45.0;
+                            let clear = nav.nearest_clear_point_filtered(
+                                clamped,
+                                light_r,
+                                Some(friendly_bias),
+                                &|p| is_beyond_hold_line(p, fwd, hold_boundary, &cfg),
+                            );
+                            clamp_to_map(clear, &cfg, 24.0)
+                        })
+                        .collect();
+
+                    grp_lights.sort_by(|a, b| {
+                        polyline_arc_param(a.1, &line_poly)
+                            .total_cmp(&polyline_arc_param(b.1, &line_poly))
+                            .then_with(|| a.0.index().cmp(&b.0.index()))
+                    });
+
+                    for ((e, _pos, cur_trench), slot_pos) in grp_lights.into_iter().zip(slots) {
+                        let mut chosen_trench: Option<(Entity, Vec2)> = None;
+                        if let Some(te) = cur_trench
+                            && let Some(&(_, tpos, _)) =
+                                trench_list.iter().find(|&&(e2, _, _)| e2 == te)
+                            && tpos.distance(slot_pos) <= cfg.territory.trench_search_radius
+                            && !is_beyond_hold_line(tpos, fwd, hold_boundary, &cfg)
+                        {
+                            chosen_trench = Some((te, tpos));
+                        }
+                        if chosen_trench.is_none()
+                            && let Some(&(te, tpos, _)) = trench_list
+                                .iter()
+                                .filter(|&&(te, tpos, _)| {
+                                    tpos.distance(slot_pos) <= cfg.territory.trench_search_radius
+                                        && trench_counts.get(&te).copied().unwrap_or(0) < max_occ
+                                        && !is_beyond_hold_line(tpos, fwd, hold_boundary, &cfg)
+                                })
+                                .min_by(|a, b| {
+                                    a.1.distance(slot_pos).total_cmp(&b.1.distance(slot_pos))
+                                })
+                        {
+                            *trench_counts.entry(te).or_insert(0) += 1;
+                            chosen_trench = Some((te, tpos));
+                        }
+
+                        if cur_trench != chosen_trench.map(|x| x.0) {
+                            if let Some(old_te) = cur_trench
+                                && let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(old_te)
+                            {
+                                ts.occupants.retain(|&u| u != e);
+                            }
+                            if let Some((new_te, _)) = chosen_trench
+                                && let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(new_te)
+                                && !ts.occupants.contains(&e)
+                            {
+                                ts.occupants.push(e);
+                            }
+                        }
+
+                        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
+                            c.on_frontline = true;
+                            if let Some((te, tpos)) = chosen_trench {
+                                c.trench = Some(te);
+                                c.move_target = Some(tpos);
+                            } else {
+                                c.trench = None;
+                                c.move_target = Some(slot_pos);
+                            }
+                        }
+                    }
+                }
+
+                // Heavy Combat: spread behind the battle group's drawn sector line
+                if !grp_heavies.is_empty() {
+                    let heavy_poly =
+                        offset_polyline_points(&line_poly, fwd * heavy_offset, &cfg, 30.0);
+                    let raw_slots = sample_polyline_centered_slots(&heavy_poly, grp_heavies.len());
+                    let slots: Vec<Vec2> = raw_slots
+                        .into_iter()
+                        .map(|raw_pt| {
+                            let clamped = clamp_to_map(raw_pt, &cfg, 30.0);
+                            let friendly_bias = clamped - fwd * 45.0;
+                            clamp_to_map(
+                                nav.nearest_clear_point_filtered(
+                                    clamped,
+                                    heavy_r,
+                                    Some(friendly_bias),
+                                    &|p| is_beyond_hold_line(p, fwd, hold_boundary, &cfg),
+                                ),
+                                &cfg,
+                                30.0,
+                            )
+                        })
+                        .collect();
+
+                    grp_heavies.sort_by(|a, b| {
+                        polyline_arc_param(a.1, &heavy_poly)
+                            .total_cmp(&polyline_arc_param(b.1, &heavy_poly))
+                            .then_with(|| a.0.index().cmp(&b.0.index()))
+                    });
+
+                    for ((e, _), slot_pos) in grp_heavies.into_iter().zip(slots) {
+                        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
+                            c.on_frontline = true;
+                            c.move_target = Some(slot_pos);
+                        }
+                    }
+                }
+
+                // Artillery: spread behind Heavies, aiming forward across the battle group's line
+                if !grp_artys.is_empty() {
+                    let arty_poly =
+                        offset_polyline_points(&line_poly, fwd * (-desired_behind), &cfg, 34.0);
+                    let aim_poly =
+                        offset_polyline_points(&line_poly, fwd * target_beyond, &cfg, 24.0);
+                    let raw_pos = sample_polyline_centered_slots(&arty_poly, grp_artys.len());
+                    let raw_aim = sample_polyline_centered_slots(&aim_poly, grp_artys.len());
+                    let slots: Vec<(Vec2, Vec2)> = raw_pos
+                        .into_iter()
+                        .zip(raw_aim)
+                        .map(|(rp, ra)| {
+                            let clamped = clamp_to_map(rp, &cfg, 34.0);
+                            let friendly_bias = clamped - fwd * 45.0;
+                            let pos_pt = clamp_to_map(
+                                nav.nearest_clear_point_filtered(
+                                    clamped,
+                                    arty_r,
+                                    Some(friendly_bias),
+                                    &|p| is_beyond_hold_line(p, fwd, hold_boundary, &cfg),
+                                ),
+                                &cfg,
+                                34.0,
+                            );
+                            (pos_pt, clamp_to_map(ra, &cfg, 24.0))
+                        })
+                        .collect();
+
+                    grp_artys.sort_by(|a, b| {
+                        polyline_arc_param(a.1, &arty_poly)
+                            .total_cmp(&polyline_arc_param(b.1, &arty_poly))
+                            .then_with(|| a.0.index().cmp(&b.0.index()))
+                    });
+
+                    for ((e, _), (pos_pt, aim_pt)) in grp_artys.into_iter().zip(slots) {
+                        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
+                            c.on_frontline = true;
+                            c.move_target = Some(pos_pt);
+                            c.artillery_sector_target = Some(aim_pt);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Extract active default perimeter geometry for units not on a battle group sector line:
+        // - For `Line`: straight segment perpendicular to `front_dir`
+        // - For `Circle` / `Arc`: primary contiguous non-map-edge sector arc
         let formation = front.formation;
         let use_line = formation == PerimeterFormation::Line;
-        let custom_poly = front
-            .active_stance_sector_line()
-            .map(|cells| sector_line_polyline(cells, front.normalized_front_dir(), &cfg));
-        let (valid_sectors, is_closed_ring) = if custom_poly.is_some() || use_line {
+        let (valid_sectors, is_closed_ring) = if use_line {
             (Vec::new(), false)
         } else {
             primary_valid_arc(front)
         };
-        if custom_poly.is_none() && !use_line && valid_sectors.is_empty() {
+        if !use_line && valid_sectors.is_empty() {
             continue;
         }
 
@@ -1864,32 +1742,28 @@ fn assign_combat_positions(
             let light_spacing = cfg.territory.light_perimeter_spacing;
             let existing_fl_lights = lights.iter().filter(|l| l.3).count();
 
-            let (active_light_poly, active_light_closed) = if let Some(ref poly) = custom_poly {
-                (poly.clone(), false)
-            } else {
-                match formation {
-                    PerimeterFormation::Line => {
-                        let (sp, ep, _) = front.line_endpoints(&cfg, existing_fl_lights);
-                        (vec![sp, ep], false)
-                    }
-                    PerimeterFormation::Arc => (
-                        centered_arc_sub_polyline(
-                            front,
-                            &valid_sectors,
-                            existing_fl_lights,
-                            0.0,
-                            light_spacing,
-                        ),
-                        false,
-                    ),
-                    PerimeterFormation::Circle => (
-                        valid_sectors
-                            .iter()
-                            .map(|&s| front.sector_point(s, 0.0))
-                            .collect(),
-                        is_closed_ring,
-                    ),
+            let (active_light_poly, active_light_closed) = match formation {
+                PerimeterFormation::Line => {
+                    let (sp, ep, _) = front.line_endpoints(&cfg, existing_fl_lights);
+                    (vec![sp, ep], false)
                 }
+                PerimeterFormation::Arc => (
+                    centered_arc_sub_polyline(
+                        front,
+                        &valid_sectors,
+                        existing_fl_lights,
+                        0.0,
+                        light_spacing,
+                    ),
+                    false,
+                ),
+                PerimeterFormation::Circle => (
+                    valid_sectors
+                        .iter()
+                        .map(|&s| front.sector_point(s, 0.0))
+                        .collect(),
+                    is_closed_ring,
+                ),
             };
 
             let mut frontline_lights: Vec<(Entity, Vec2, Option<Entity>)> = Vec::new();
@@ -1925,21 +1799,17 @@ fn assign_combat_positions(
 
             if !frontline_lights.is_empty() {
                 let fl_n = frontline_lights.len();
-                let raw_slots = if let Some(ref poly) = custom_poly {
-                    sample_polyline_even_slots(poly, fl_n)
-                } else {
-                    match formation {
-                        PerimeterFormation::Line => front.sample_line_slots(&cfg, fl_n, fl_n, 0.0),
-                        PerimeterFormation::Arc => sample_centered_arc_slots_with_offset(
-                            front,
-                            &valid_sectors,
-                            fl_n,
-                            0.0,
-                            light_spacing,
-                        ),
-                        PerimeterFormation::Circle => {
-                            sample_arc_length_slots(front, &valid_sectors, is_closed_ring, fl_n)
-                        }
+                let raw_slots = match formation {
+                    PerimeterFormation::Line => front.sample_line_slots(&cfg, fl_n, fl_n, 0.0),
+                    PerimeterFormation::Arc => sample_centered_arc_slots_with_offset(
+                        front,
+                        &valid_sectors,
+                        fl_n,
+                        0.0,
+                        light_spacing,
+                    ),
+                    PerimeterFormation::Circle => {
+                        sample_arc_length_slots(front, &valid_sectors, is_closed_ring, fl_n)
                     }
                 };
                 let mut slots: Vec<Vec2> = Vec::with_capacity(fl_n);
@@ -2067,48 +1937,35 @@ fn assign_combat_positions(
             let heavy_base_spacing = cfg.territory.light_perimeter_spacing.max(heavy_r * 3.0);
             let existing_fl_heavies = heavies.iter().filter(|h| h.2).count();
 
-            let custom_heavy_poly = custom_poly.as_ref().map(|poly| {
-                offset_polyline_points(
-                    poly,
-                    front.normalized_front_dir() * heavy_offset,
-                    &cfg,
-                    30.0,
-                )
-            });
-            let (active_heavy_poly, active_heavy_closed) = if let Some(ref poly) = custom_heavy_poly
-            {
-                (poly.clone(), false)
-            } else {
-                match formation {
-                    PerimeterFormation::Line => {
-                        let (sp, ep, fwd) = front.line_endpoints(&cfg, frontline_light_count);
-                        let shift = fwd * heavy_offset;
-                        (
-                            vec![
-                                clamp_to_map(sp + shift, &cfg, 30.0),
-                                clamp_to_map(ep + shift, &cfg, 30.0),
-                            ],
-                            false,
-                        )
-                    }
-                    PerimeterFormation::Arc => (
-                        centered_arc_sub_polyline(
-                            front,
-                            &front_sectors,
-                            existing_fl_heavies,
-                            heavy_offset,
-                            heavy_base_spacing,
-                        ),
+            let (active_heavy_poly, active_heavy_closed) = match formation {
+                PerimeterFormation::Line => {
+                    let (sp, ep, fwd) = front.line_endpoints(&cfg, frontline_light_count);
+                    let shift = fwd * heavy_offset;
+                    (
+                        vec![
+                            clamp_to_map(sp + shift, &cfg, 30.0),
+                            clamp_to_map(ep + shift, &cfg, 30.0),
+                        ],
                         false,
-                    ),
-                    PerimeterFormation::Circle => (
-                        front_sectors
-                            .iter()
-                            .map(|&s| front.sector_point(s, heavy_offset))
-                            .collect(),
-                        front_is_closed,
-                    ),
+                    )
                 }
+                PerimeterFormation::Arc => (
+                    centered_arc_sub_polyline(
+                        front,
+                        &front_sectors,
+                        existing_fl_heavies,
+                        heavy_offset,
+                        heavy_base_spacing,
+                    ),
+                    false,
+                ),
+                PerimeterFormation::Circle => (
+                    front_sectors
+                        .iter()
+                        .map(|&s| front.sector_point(s, heavy_offset))
+                        .collect(),
+                    front_is_closed,
+                ),
             };
 
             let mut frontline_heavies: Vec<(Entity, Vec2)> = Vec::new();
@@ -2142,28 +1999,24 @@ fn assign_combat_positions(
             if !frontline_heavies.is_empty() {
                 frontline_heavies.sort_by_key(|(e, _)| e.index());
                 let fl_n = frontline_heavies.len();
-                let raw_slots = if let Some(ref poly) = custom_heavy_poly {
-                    sample_polyline_even_slots(poly, fl_n)
-                } else {
-                    match formation {
-                        PerimeterFormation::Line => {
-                            front.sample_line_slots(&cfg, fl_n, frontline_light_count, heavy_offset)
-                        }
-                        PerimeterFormation::Arc => sample_centered_arc_slots_with_offset(
-                            front,
-                            &front_sectors,
-                            fl_n,
-                            heavy_offset,
-                            heavy_base_spacing,
-                        ),
-                        PerimeterFormation::Circle => sample_arc_length_slots_with_offset(
-                            front,
-                            &front_sectors,
-                            front_is_closed,
-                            fl_n,
-                            heavy_offset,
-                        ),
+                let raw_slots = match formation {
+                    PerimeterFormation::Line => {
+                        front.sample_line_slots(&cfg, fl_n, frontline_light_count, heavy_offset)
                     }
+                    PerimeterFormation::Arc => sample_centered_arc_slots_with_offset(
+                        front,
+                        &front_sectors,
+                        fl_n,
+                        heavy_offset,
+                        heavy_base_spacing,
+                    ),
+                    PerimeterFormation::Circle => sample_arc_length_slots_with_offset(
+                        front,
+                        &front_sectors,
+                        front_is_closed,
+                        fl_n,
+                        heavy_offset,
+                    ),
                 };
                 let slots: Vec<Vec2> = raw_slots
                     .into_iter()
@@ -2204,31 +2057,24 @@ fn assign_combat_positions(
                     // support band so large waves never clump on a single point.
                     enroute_heavies.sort_by_key(|(e, _, _)| e.index());
                     let en_n = enroute_heavies.len();
-                    let raw_slots = if let Some(ref poly) = custom_heavy_poly {
-                        sample_polyline_even_slots(poly, en_n)
-                    } else {
-                        match formation {
-                            PerimeterFormation::Line => front.sample_line_slots(
-                                &cfg,
-                                en_n,
-                                frontline_light_count,
-                                heavy_offset,
-                            ),
-                            PerimeterFormation::Arc => sample_centered_arc_slots_with_offset(
-                                front,
-                                &front_sectors,
-                                en_n,
-                                heavy_offset,
-                                heavy_base_spacing,
-                            ),
-                            PerimeterFormation::Circle => sample_arc_length_slots_with_offset(
-                                front,
-                                &front_sectors,
-                                front_is_closed,
-                                en_n,
-                                heavy_offset,
-                            ),
+                    let raw_slots = match formation {
+                        PerimeterFormation::Line => {
+                            front.sample_line_slots(&cfg, en_n, frontline_light_count, heavy_offset)
                         }
+                        PerimeterFormation::Arc => sample_centered_arc_slots_with_offset(
+                            front,
+                            &front_sectors,
+                            en_n,
+                            heavy_offset,
+                            heavy_base_spacing,
+                        ),
+                        PerimeterFormation::Circle => sample_arc_length_slots_with_offset(
+                            front,
+                            &front_sectors,
+                            front_is_closed,
+                            en_n,
+                            heavy_offset,
+                        ),
                     };
                     let slots: Vec<Vec2> = raw_slots
                         .into_iter()
@@ -2286,55 +2132,35 @@ fn assign_combat_positions(
             let arty_base_spacing = cfg.territory.light_perimeter_spacing.max(arty_r * 3.0);
             let existing_fl_artys = artys.iter().filter(|a| a.2).count();
 
-            let custom_arty_poly = custom_poly.as_ref().map(|poly| {
-                offset_polyline_points(
-                    poly,
-                    front.normalized_front_dir() * (-desired_behind),
-                    &cfg,
-                    34.0,
-                )
-            });
-            let custom_arty_aim_poly = custom_poly.as_ref().map(|poly| {
-                offset_polyline_points(
-                    poly,
-                    front.normalized_front_dir() * target_beyond,
-                    &cfg,
-                    24.0,
-                )
-            });
-            let (active_arty_poly, active_arty_closed) = if let Some(ref poly) = custom_arty_poly {
-                (poly.clone(), false)
-            } else {
-                match formation {
-                    PerimeterFormation::Line => {
-                        let (sp, ep, fwd) = front.line_endpoints(&cfg, frontline_light_count);
-                        let shift = fwd * (-desired_behind);
-                        (
-                            vec![
-                                clamp_to_map(sp + shift, &cfg, 34.0),
-                                clamp_to_map(ep + shift, &cfg, 34.0),
-                            ],
-                            false,
-                        )
-                    }
-                    PerimeterFormation::Arc => (
-                        centered_arc_sub_polyline(
-                            front,
-                            &front_sectors,
-                            existing_fl_artys,
-                            -desired_behind,
-                            arty_base_spacing,
-                        ),
+            let (active_arty_poly, active_arty_closed) = match formation {
+                PerimeterFormation::Line => {
+                    let (sp, ep, fwd) = front.line_endpoints(&cfg, frontline_light_count);
+                    let shift = fwd * (-desired_behind);
+                    (
+                        vec![
+                            clamp_to_map(sp + shift, &cfg, 34.0),
+                            clamp_to_map(ep + shift, &cfg, 34.0),
+                        ],
                         false,
-                    ),
-                    PerimeterFormation::Circle => (
-                        front_sectors
-                            .iter()
-                            .map(|&s| front.sector_point(s, -desired_behind))
-                            .collect(),
-                        front_is_closed,
-                    ),
+                    )
                 }
+                PerimeterFormation::Arc => (
+                    centered_arc_sub_polyline(
+                        front,
+                        &front_sectors,
+                        existing_fl_artys,
+                        -desired_behind,
+                        arty_base_spacing,
+                    ),
+                    false,
+                ),
+                PerimeterFormation::Circle => (
+                    front_sectors
+                        .iter()
+                        .map(|&s| front.sector_point(s, -desired_behind))
+                        .collect(),
+                    front_is_closed,
+                ),
             };
 
             let mut frontline_artys: Vec<(Entity, Vec2)> = Vec::new();
@@ -2366,69 +2192,45 @@ fn assign_combat_positions(
             }
 
             let sample_arty_pos_and_aim = |count: usize| -> Vec<(Vec2, Vec2)> {
-                let (raw_positions, raw_aims) = if let (Some(pos_poly), Some(aim_poly)) =
-                    (custom_arty_poly.as_ref(), custom_arty_aim_poly.as_ref())
-                {
-                    (
-                        sample_polyline_even_slots(pos_poly, count),
-                        sample_polyline_even_slots(aim_poly, count),
-                    )
-                } else {
-                    match formation {
-                        PerimeterFormation::Line => (
-                            front.sample_line_slots(
-                                &cfg,
-                                count,
-                                frontline_light_count,
-                                -desired_behind,
-                            ),
-                            front.sample_line_slots(
-                                &cfg,
-                                count,
-                                frontline_light_count,
-                                target_beyond,
-                            ),
+                let (raw_positions, raw_aims) = match formation {
+                    PerimeterFormation::Line => (
+                        front.sample_line_slots(
+                            &cfg,
+                            count,
+                            frontline_light_count,
+                            -desired_behind,
                         ),
-                        PerimeterFormation::Arc => {
-                            let fracs = sample_centered_arc_fractions(
-                                front,
-                                &front_sectors,
-                                count,
-                                -desired_behind,
-                                arty_base_spacing,
-                            );
-                            (
-                                sample_arc_at_fractions(
-                                    front,
-                                    &front_sectors,
-                                    -desired_behind,
-                                    &fracs,
-                                ),
-                                sample_arc_at_fractions(
-                                    front,
-                                    &front_sectors,
-                                    target_beyond,
-                                    &fracs,
-                                ),
-                            )
-                        }
-                        PerimeterFormation::Circle => (
-                            sample_arc_length_slots_with_offset(
-                                front,
-                                &front_sectors,
-                                front_is_closed,
-                                count,
-                                -desired_behind,
-                            ),
-                            sample_arc_length_slots_with_offset(
-                                front,
-                                &front_sectors,
-                                front_is_closed,
-                                count,
-                                target_beyond,
-                            ),
-                        ),
+                        front.sample_line_slots(&cfg, count, frontline_light_count, target_beyond),
+                    ),
+                    PerimeterFormation::Arc => {
+                        let fracs = sample_centered_arc_fractions(
+                            front,
+                            &front_sectors,
+                            count,
+                            -desired_behind,
+                            arty_base_spacing,
+                        );
+                        (
+                            sample_arc_at_fractions(front, &front_sectors, -desired_behind, &fracs),
+                            sample_arc_at_fractions(front, &front_sectors, target_beyond, &fracs),
+                        )
                     }
+                    PerimeterFormation::Circle => (
+                        sample_arc_length_slots_with_offset(
+                            front,
+                            &front_sectors,
+                            front_is_closed,
+                            count,
+                            -desired_behind,
+                        ),
+                        sample_arc_length_slots_with_offset(
+                            front,
+                            &front_sectors,
+                            front_is_closed,
+                            count,
+                            target_beyond,
+                        ),
+                    ),
                 };
                 raw_positions
                     .into_iter()
@@ -2504,14 +2306,10 @@ fn assign_combat_positions(
                             &cfg,
                             34.0,
                         );
-                        let aim_dir = if custom_poly.is_some() {
-                            front.normalized_front_dir()
-                        } else {
-                            match formation {
-                                PerimeterFormation::Line => front.normalized_front_dir(),
-                                PerimeterFormation::Arc | PerimeterFormation::Circle => {
-                                    (pos_pt - hub_pos).normalize_or_zero()
-                                }
+                        let aim_dir = match formation {
+                            PerimeterFormation::Line => front.normalized_front_dir(),
+                            PerimeterFormation::Arc | PerimeterFormation::Circle => {
+                                (pos_pt - hub_pos).normalize_or_zero()
                             }
                         };
                         let sector_aim = clamp_to_map(
@@ -2626,26 +2424,11 @@ fn evolve_line_front(
     let max_depth = front.max_forward_depth();
 
     match front.stance {
-        MovementStance::Hold => {
-            if !front.hold_sector_line.is_empty() {
-                let target_depth = front.target_depth_for_sector_line(&front.hold_sector_line, cfg);
-                let move_step = cfg.territory.perimeter_expand_rate * 2.4 * step_dt;
-                if front.line_depth < target_depth {
-                    front.line_depth = (front.line_depth + move_step).min(target_depth);
-                } else if front.line_depth > target_depth {
-                    front.line_depth = (front.line_depth - move_step).max(target_depth);
-                }
-            }
-        }
+        MovementStance::Hold => {}
         MovementStance::Retreat => {
-            let target_min = if !front.retreat_sector_line.is_empty() {
-                front.target_depth_for_sector_line(&front.retreat_sector_line, cfg)
-            } else {
-                min_depth
-            };
             let pull_step = cfg.territory.perimeter_expand_rate * 2.2 * step_dt;
-            if front.line_depth > target_min {
-                front.line_depth = (front.line_depth - pull_step).max(target_min);
+            if front.line_depth > min_depth {
+                front.line_depth = (front.line_depth - pull_step).max(min_depth);
             }
         }
         MovementStance::SlowAdvance => {
@@ -4439,280 +4222,457 @@ mod tests {
     }
 
     #[test]
-    fn drawn_hold_and_retreat_sector_lines_enforce_contiguity_no_diagonals_and_govern_movement() {
+    fn battle_groups_enforce_caps_75_percent_threshold_heaviest_losses_first_and_sector_exclusivity()
+     {
+        use crate::battle_groups::{
+            extend_sector_draft_orthogonally, is_contiguous_sector_line, sector_cell_for_pos,
+        };
+
         let cfg = GameConfig::load_from_disk();
         let blue_hub = Vec2::new(-4000.0, 0.0);
         let (hub_col, hub_row) = sector_cell_for_pos(blue_hub, &cfg);
         let hold_col = hub_col + 5;
         let retreat_col = hub_col + 2;
 
-        // 1. Contiguity & no-diagonal checks
-        let valid_hold = vec![
+        // 1. Capacity (20L/5H/2A = 27) & 75% fill threshold (21/27 >= 75%) spawns BG 2
+        let mut bgs = BattleGroupsState::new();
+        for _ in 0..16 {
+            assert_eq!(
+                bgs.assign_unit_to_group(Faction::Blue, DroneKind::LightCombat, &cfg),
+                1
+            );
+        }
+        for _ in 0..4 {
+            assert_eq!(
+                bgs.assign_unit_to_group(Faction::Blue, DroneKind::HeavyCombat, &cfg),
+                1
+            );
+        }
+        // At 20/27 = 74.1% (< 75%), next unit still goes to BG 1 (reaching 21/27 = 77.8% >= 75%)
+        assert_eq!(
+            bgs.assign_unit_to_group(Faction::Blue, DroneKind::Artillery, &cfg),
+            1
+        );
+        assert_eq!(bgs.blue_groups.len(), 1);
+        assert!(!bgs.blue_groups[0].is_below_threshold(&cfg));
+
+        // Now BG 1 is >= 75% occupied -> next unit creates BG 2!
+        assert_eq!(
+            bgs.assign_unit_to_group(Faction::Blue, DroneKind::LightCombat, &cfg),
+            2
+        );
+        assert_eq!(bgs.blue_groups.len(), 2);
+
+        // Fill BG 2 up to 75% too (21/27), then create BG 3
+        for _ in 0..15 {
+            assert_eq!(
+                bgs.assign_unit_to_group(Faction::Blue, DroneKind::LightCombat, &cfg),
+                2
+            );
+        }
+        for _ in 0..4 {
+            assert_eq!(
+                bgs.assign_unit_to_group(Faction::Blue, DroneKind::HeavyCombat, &cfg),
+                2
+            );
+        }
+        assert_eq!(
+            bgs.assign_unit_to_group(Faction::Blue, DroneKind::Artillery, &cfg),
+            2
+        );
+        assert_eq!(
+            bgs.assign_unit_to_group(Faction::Blue, DroneKind::LightCombat, &cfg),
+            3
+        );
+        assert_eq!(bgs.blue_groups.len(), 3);
+
+        // 2. Heaviest losses get replacements FIRST up to 75% before filling BG 3 or creating BG 4
+        // Simulate BG 1 losing 3 Lights (18/27, losses=3) and BG 2 losing 7 Lights (14/27, losses=7)
+        bgs.blue_groups[0].light_count -= 3;
+        bgs.blue_groups[1].light_count -= 7;
+        assert_eq!(bgs.blue_groups[0].losses(), 3);
+        assert_eq!(bgs.blue_groups[1].losses(), 7);
+        // First 4 replacements must go to BG 2 (heaviest losses: 7 -> 3)
+        for _ in 0..4 {
+            assert_eq!(
+                bgs.assign_unit_to_group(Faction::Blue, DroneKind::LightCombat, &cfg),
+                2,
+                "BG 2 has heavier losses and must receive replacements first"
+            );
+        }
+        // Remaining 6 replacements bring both BG 1 and BG 2 back up to 21/27 (75%) before BG 3
+        for _ in 0..6 {
+            let gid = bgs.assign_unit_to_group(Faction::Blue, DroneKind::LightCombat, &cfg);
+            assert!(
+                gid == 1 || gid == 2,
+                "Losses in BG 1/BG 2 must be replaced up to 75% before assigning to BG 3 (got BG {gid})"
+            );
+        }
+        assert!(!bgs.blue_groups[0].is_below_threshold(&cfg));
+        assert!(!bgs.blue_groups[1].is_below_threshold(&cfg));
+        // Now both BG 1 and BG 2 are >= 75%, so next unit goes to BG 3!
+        assert_eq!(
+            bgs.assign_unit_to_group(Faction::Blue, DroneKind::LightCombat, &cfg),
+            3
+        );
+
+        // 3. Sector line rules: 1-3 sectors, 4-connected no diagonals, backtracking, Retreat rules, exclusivity
+        let mut draft = vec![(hold_col, hub_row)];
+        extend_sector_draft_orthogonally(&mut draft, (hold_col + 1, hub_row + 1), 3, &cfg, |_| {
+            true
+        });
+        assert_eq!(draft.len(), 3);
+        assert!(is_contiguous_sector_line(&draft, &cfg));
+        // Exceeding 3-sector cap is blocked, while backtracking still works
+        extend_sector_draft_orthogonally(&mut draft, (hold_col + 2, hub_row + 1), 3, &cfg, |_| {
+            true
+        });
+        assert_eq!(draft.len(), 3, "Draft must cap at max_sectors_per_group=3");
+        extend_sector_draft_orthogonally(&mut draft, (hold_col, hub_row), 3, &cfg, |_| true);
+        assert_eq!(draft, vec![(hold_col, hub_row)]);
+
+        // 4 sectors rejected, diagonals rejected
+        assert!(
+            !bgs.set_group_hold_line(
+                Faction::Blue,
+                1,
+                vec![
+                    (hold_col, hub_row.saturating_sub(1)),
+                    (hold_col, hub_row),
+                    (hold_col, hub_row + 1),
+                    (hold_col, hub_row + 2),
+                ],
+                Some(blue_hub),
+                &cfg,
+            ),
+            "Hold line > 3 sectors must be rejected"
+        );
+        assert!(
+            !bgs.set_group_hold_line(
+                Faction::Blue,
+                1,
+                vec![(hold_col, hub_row), (hold_col + 1, hub_row + 1)],
+                Some(blue_hub),
+                &cfg,
+            ),
+            "Diagonal Hold line must be rejected"
+        );
+
+        let bg1_hold = vec![
             (hold_col, hub_row.saturating_sub(1)),
             (hold_col, hub_row),
             (hold_col + 1, hub_row),
-            (hold_col + 1, hub_row + 1),
         ];
-        assert!(is_contiguous_sector_line(&valid_hold, &cfg));
-        assert!(
-            !is_contiguous_sector_line(&[(hold_col, hub_row), (hold_col + 1, hub_row + 1)], &cfg),
-            "Diagonal sector jump must be rejected"
-        );
-        assert!(
-            !is_contiguous_sector_line(&[(hold_col, hub_row), (hold_col + 2, hub_row)], &cfg),
-            "Gapped sector line must be rejected"
-        );
-        assert!(
-            !is_contiguous_sector_line(
-                &[
-                    (hold_col, hub_row),
-                    (hold_col + 1, hub_row),
-                    (hold_col, hub_row)
-                ],
-                &cfg
-            ),
-            "Duplicate sectors must be rejected"
-        );
-
-        // Orthogonal draft extension bridges diagonal jumps with strictly 4-connected steps and supports backtracking
-        let mut draft = vec![(hold_col, hub_row)];
-        extend_sector_draft_orthogonally(&mut draft, (hold_col + 2, hub_row + 2), &cfg, |_| true);
-        assert!(
-            is_contiguous_sector_line(&draft, &cfg),
-            "Extended draft must be strictly 4-connected with no diagonals: {draft:?}"
-        );
-        assert_eq!(*draft.last().unwrap(), (hold_col + 2, hub_row + 2));
-        extend_sector_draft_orthogonally(&mut draft, (hold_col, hub_row), &cfg, |_| true);
-        assert_eq!(
-            draft,
-            vec![(hold_col, hub_row)],
-            "Dragging back onto earlier sector must backtrack draft"
-        );
-
-        // 2. Validation rules for Retreat line relative to Hub and Hold
-        let valid_retreat = vec![
+        let bg1_retreat = vec![
             (retreat_col, hub_row.saturating_sub(1)),
             (retreat_col, hub_row),
-            (retreat_col, hub_row + 1),
         ];
-        let mut front = FactionFrontline::new();
-        front.init(blue_hub, Faction::Blue, &cfg);
         assert!(
-            !front.set_retreat_sector_line(valid_retreat.clone(), None, &cfg),
-            "Retreat line cannot be set before Hold line is set"
-        );
-        assert!(front.set_hold_sector_line(valid_hold.clone(), None, &cfg));
-        assert!(
-            !front.set_retreat_sector_line(vec![(hold_col, hub_row)], None, &cfg),
-            "Retreat line cannot overlap Hold line"
-        );
-        assert!(
-            !front.set_retreat_sector_line(vec![(hold_col + 2, hub_row)], None, &cfg),
-            "Retreat line cannot be ahead of Hold line"
-        );
-        assert!(
-            !front.set_retreat_sector_line(vec![(0, hub_row)], None, &cfg),
-            "Retreat line cannot be behind the Hub"
-        );
-        assert!(
-            !front.set_retreat_sector_line(
-                vec![(retreat_col, hub_row), (retreat_col + 1, hub_row + 1)],
-                None,
-                &cfg
+            !bgs.set_group_retreat_line(
+                Faction::Blue,
+                1,
+                bg1_retreat.clone(),
+                Some(blue_hub),
+                &cfg,
             ),
-            "Diagonal Retreat line must be rejected"
+            "Retreat cannot be set before Hold"
+        );
+        assert!(bgs.set_group_hold_line(Faction::Blue, 1, bg1_hold.clone(), Some(blue_hub), &cfg));
+        assert!(bgs.set_group_retreat_line(
+            Faction::Blue,
+            1,
+            bg1_retreat.clone(),
+            Some(blue_hub),
+            &cfg
+        ));
+
+        // Same-faction exclusivity: BG 2 cannot claim any sector assigned to BG 1's Hold or Retreat
+        assert!(
+            !bgs.set_group_hold_line(
+                Faction::Blue,
+                2,
+                vec![(hold_col, hub_row), (hold_col, hub_row + 1)],
+                Some(blue_hub),
+                &cfg,
+            ),
+            "BG 2 must not overlap BG 1's Hold sectors"
         );
         assert!(
-            front.set_retreat_sector_line(valid_retreat.clone(), None, &cfg),
-            "Contiguous Retreat line strictly between Hub and Hold must be accepted"
+            !bgs.set_group_hold_line(
+                Faction::Blue,
+                2,
+                vec![(retreat_col, hub_row)],
+                Some(blue_hub),
+                &cfg,
+            ),
+            "BG 2 must not overlap BG 1's Retreat sectors"
         );
+        // Non-overlapping sectors for BG 2 succeed!
+        assert!(bgs.set_group_hold_line(
+            Faction::Blue,
+            2,
+            vec![(hold_col, hub_row + 1), (hold_col, hub_row + 2)],
+            Some(blue_hub),
+            &cfg,
+        ));
+    }
 
-        // Moving Hold onto existing Retreat line invalidates Retreat
-        assert!(front.set_hold_sector_line(valid_retreat.clone(), None, &cfg));
-        assert!(
-            !front.has_retreat_sector_line(),
-            "Moving Hold onto existing Retreat line must clear Retreat"
+    #[test]
+    fn battle_group_hold_retreat_spread_and_hostile_territory_non_crossing() {
+        use crate::battle_groups::{sector_cell_center, sector_cell_for_pos};
+
+        let cfg = GameConfig::load_from_disk();
+        let blue_hub = Vec2::new(-4000.0, 0.0);
+        let (hub_col, hub_row) = sector_cell_for_pos(blue_hub, &cfg);
+        let hold_col = hub_col + 5;
+        let retreat_col = hub_col + 2;
+
+        // L-shaped bent Hold line: [(hold_col, hub_row - 1), (hold_col, hub_row), (hold_col + 1, hub_row)]
+        // Sector (hold_col + 1, hub_row - 1) is strictly BEYOND the hold line (hostile territory!).
+        let hold_line = vec![
+            (hold_col, hub_row - 1),
+            (hold_col, hub_row),
+            (hold_col + 1, hub_row),
+        ];
+        let retreat_line = vec![(retreat_col, hub_row - 1), (retreat_col, hub_row)];
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(cfg.clone());
+        app.insert_resource(NavGrid::new(&cfg));
+        let mut terr = TerritoryState::new(&cfg);
+        terr.blue_front.init(blue_hub, Faction::Blue, &cfg);
+        terr.blue_front.stance = MovementStance::Hold;
+        app.insert_resource(terr);
+        app.insert_resource(BattleGroupsState::new());
+        app.add_systems(
+            Update,
+            (
+                sync_battle_groups,
+                update_territory_and_frontline,
+                assign_combat_positions,
+            )
+                .chain(),
         );
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(250),
+        ));
 
-        // 3. End-to-end frontline evolution & unit slot placement along drawn lines
-        for formation in [PerimeterFormation::Line, PerimeterFormation::Arc] {
-            let mut app = App::new();
-            app.add_plugins(MinimalPlugins);
-            app.insert_resource(cfg.clone());
-            app.insert_resource(NavGrid::new(&cfg));
-            let mut terr = TerritoryState::new(&cfg);
-            terr.blue_front.init(blue_hub, Faction::Blue, &cfg);
-            terr.blue_front.set_formation(formation, &cfg);
-            terr.blue_front.stance = MovementStance::Hold;
-            app.insert_resource(terr);
-            app.add_systems(
-                Update,
-                (update_territory_and_frontline, assign_combat_positions).chain(),
-            );
-            app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
-                std::time::Duration::from_millis(250),
-            ));
-
-            // Spawn a ready frontline LightCombat drone to verify it deploys onto the drawn line
+        // Spawn 4 Lights, 2 Heavies, 1 Artillery in Blue -> all auto-assigned to BG 1
+        let mut light_es = Vec::new();
+        for i in 0..4 {
             let mut cu = CombatUnit::new(
                 DroneKind::LightCombat,
                 cfg.drones.light_combat.storage_capacity,
             );
             cu.ammo = cu.max_ammo;
             cu.ready_to_deploy = true;
-            cu.on_frontline = true;
-            let light_e = app
+            let e = app
                 .world_mut()
                 .spawn((
                     Faction::Blue,
                     Drone {
                         kind: DroneKind::LightCombat,
                     },
-                    Transform::from_translation(blue_hub.extend(1.0)),
+                    Transform::from_translation(
+                        Vec2::new(blue_hub.x + 100.0, -300.0 + i as f32 * 200.0).extend(1.0),
+                    ),
                     Health::new(cfg.drones.light_combat.max_health),
                     Power::new(cfg.drones.light_combat.max_power),
                     cu,
                 ))
                 .id();
+            light_es.push(e);
+        }
+        let mut heavy_es = Vec::new();
+        for i in 0..2 {
+            let mut cu = CombatUnit::new(
+                DroneKind::HeavyCombat,
+                cfg.drones.heavy_combat.storage_capacity,
+            );
+            cu.ammo = cu.max_ammo;
+            cu.ready_to_deploy = true;
+            let e = app
+                .world_mut()
+                .spawn((
+                    Faction::Blue,
+                    Drone {
+                        kind: DroneKind::HeavyCombat,
+                    },
+                    Transform::from_translation(
+                        Vec2::new(blue_hub.x + 80.0, -100.0 + i as f32 * 200.0).extend(1.0),
+                    ),
+                    Health::new(cfg.drones.heavy_combat.max_health),
+                    Fuel::new(cfg.drones.heavy_combat.max_power),
+                    cu,
+                ))
+                .id();
+            heavy_es.push(e);
+        }
+        let mut arty_cu =
+            CombatUnit::new(DroneKind::Artillery, cfg.drones.artillery.storage_capacity);
+        arty_cu.ammo = arty_cu.max_ammo;
+        arty_cu.ready_to_deploy = true;
+        let arty_e = app
+            .world_mut()
+            .spawn((
+                Faction::Blue,
+                Drone {
+                    kind: DroneKind::Artillery,
+                },
+                Transform::from_translation(Vec2::new(blue_hub.x + 60.0, 0.0).extend(1.0)),
+                Health::new(cfg.drones.artillery.max_health),
+                Fuel::new(cfg.drones.artillery.max_power),
+                arty_cu,
+            ))
+            .id();
 
-            // Default Hold (unset) keeps frontline fixed at initial depth
-            let init_depth = app
-                .world()
-                .resource::<TerritoryState>()
-                .blue_front
-                .current_forward_depth(&cfg);
-            for _ in 0..20 {
-                app.update();
-            }
-            let after_default_hold = app
-                .world()
-                .resource::<TerritoryState>()
-                .blue_front
-                .current_forward_depth(&cfg);
-            assert!(
-                (after_default_hold - init_depth).abs() < 1.0,
-                "{formation:?}: unset Hold must keep frontline fixed in place"
-            );
+        app.update();
+        app.update();
 
-            // Set Hold line ahead of current depth -> Hold stance moves forward and assigns unit onto Hold polyline
-            let target_hold_depth = app
-                .world()
-                .resource::<TerritoryState>()
-                .blue_front
-                .target_depth_for_sector_line(&valid_hold, &cfg);
+        assert_eq!(
+            app.world()
+                .resource::<BattleGroupsState>()
+                .blue_groups
+                .len(),
+            1,
+            "All 7 initial units must belong to BG 1"
+        );
+
+        // Assign BG 1's Hold and Retreat lines
+        {
+            let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+            assert!(bgs.set_group_hold_line(
+                Faction::Blue,
+                1,
+                hold_line.clone(),
+                Some(blue_hub),
+                &cfg
+            ));
+            assert!(bgs.set_group_retreat_line(
+                Faction::Blue,
+                1,
+                retreat_line.clone(),
+                Some(blue_hub),
+                &cfg
+            ));
+        }
+        app.update();
+
+        // 1. In Hold stance: all 4 Lights spread along BG 1's Hold polyline, never beyond Hold line
+        let hold_poly = sector_line_polyline(&hold_line, Vec2::X, &cfg);
+        let light_targets: Vec<Vec2> = light_es
+            .iter()
+            .map(|&e| {
+                app.world()
+                    .entity(e)
+                    .get::<CombatUnit>()
+                    .unwrap()
+                    .move_target
+                    .expect("Light in BG 1 must get Hold target")
+            })
+            .collect();
+        for &lt in &light_targets {
             assert!(
-                app.world_mut()
-                    .resource_mut::<TerritoryState>()
-                    .blue_front
-                    .set_hold_sector_line(valid_hold.clone(), None, &cfg)
+                dist_to_polyline(lt, &hold_poly, false) < 25.0,
+                "Light target {lt:?} must lie on BG 1 Hold polyline"
             );
-            for _ in 0..400 {
-                app.update();
-            }
-            let reached_hold = app
-                .world()
-                .resource::<TerritoryState>()
-                .blue_front
-                .current_forward_depth(&cfg);
             assert!(
-                (reached_hold - target_hold_depth).abs() < 25.0,
-                "{formation:?}: Hold stance should advance forward to Hold line depth ({target_hold_depth:.1}, got {reached_hold:.1})"
+                !is_beyond_hold_line(lt, Vec2::X, &hold_line, &cfg),
+                "Light target {lt:?} must never be beyond Hold line"
             );
-            let hold_poly = sector_line_polyline(&valid_hold, Vec2::X, &cfg);
-            let light_target = app
+        }
+        // Units spread across the line length (distance between outer targets spans > half the line)
+        let spread = light_targets
+            .first()
+            .unwrap()
+            .distance(*light_targets.last().unwrap());
+        assert!(
+            spread > 500.0,
+            "Units should spread proportionally across the 3-sector line (spread={spread:.1})"
+        );
+        // Heavies & Artillery deploy behind Lights on the friendly side
+        for &he in &heavy_es {
+            let ht = app
                 .world()
-                .entity(light_e)
+                .entity(he)
                 .get::<CombatUnit>()
                 .unwrap()
                 .move_target
-                .expect("Light unit should have a move target on drawn Hold line");
-            assert!(
-                dist_to_polyline(light_target, &hold_poly, false) < 30.0,
-                "{formation:?}: combat unit target ({light_target:?}) must lie on drawn Hold line"
-            );
+                .unwrap();
+            assert!(!is_beyond_hold_line(ht, Vec2::X, &hold_line, &cfg));
+        }
+        let at = app
+            .world()
+            .entity(arty_e)
+            .get::<CombatUnit>()
+            .unwrap()
+            .move_target
+            .unwrap();
+        assert!(!is_beyond_hold_line(at, Vec2::X, &hold_line, &cfg));
 
-            // Move Hold line backward -> Hold stance moves backward to new Hold line
-            let nearer_hold = vec![(hub_col + 3, hub_row), (hub_col + 3, hub_row + 1)];
-            let nearer_depth = app
-                .world()
-                .resource::<TerritoryState>()
-                .blue_front
-                .target_depth_for_sector_line(&nearer_hold, &cfg);
-            assert!(
-                app.world_mut()
-                    .resource_mut::<TerritoryState>()
-                    .blue_front
-                    .set_hold_sector_line(nearer_hold, None, &cfg)
-            );
-            for _ in 0..400 {
-                app.update();
-            }
-            let pulled_hold = app
-                .world()
-                .resource::<TerritoryState>()
-                .blue_front
-                .current_forward_depth(&cfg);
-            assert!(
-                (pulled_hold - nearer_depth).abs() < 25.0,
-                "{formation:?}: Hold stance should move backward when Hold line is behind frontline ({nearer_depth:.1}, got {pulled_hold:.1})"
-            );
-
-            // Set Retreat line between Hub and Hold -> Retreat stance pulls back and stops at Retreat line
-            let target_retreat_depth = app
-                .world()
-                .resource::<TerritoryState>()
-                .blue_front
-                .target_depth_for_sector_line(&valid_retreat, &cfg);
-            {
-                let mut terr = app.world_mut().resource_mut::<TerritoryState>();
+        // 2. Hostile-territory pathing: moving from top end (hold_col, hub_row-1) to far bend
+        //    (hold_col+1, hub_row) must NEVER cross through hostile sector (hold_col+1, hub_row-1)!
+        let nav = NavGrid::new(&cfg);
+        let start_pt = sector_cell_center((hold_col, hub_row - 1), &cfg);
+        let end_pt = sector_cell_center((hold_col + 1, hub_row), &cfg);
+        let hostile_mid = (start_pt + end_pt) * 0.5;
+        assert!(
+            is_beyond_hold_line(
+                sector_cell_center((hold_col + 1, hub_row - 1), &cfg),
+                Vec2::X,
+                &hold_line,
+                &cfg
+            ),
+            "Sector beyond concave bend must be treated as hostile territory"
+        );
+        assert!(
+            !nav.line_of_sight_clear_filtered(start_pt, end_pt, 12.0, &|p| {
+                is_beyond_hold_line(p, Vec2::X, &hold_line, &cfg)
+            }),
+            "Direct diagonal shortcut across hostile bend ({hostile_mid:?}) must be blocked"
+        );
+        let path = nav.find_path_filtered(
+            start_pt,
+            end_pt,
+            12.0,
+            &|p| is_beyond_hold_line(p, Vec2::X, &hold_line, &cfg),
+            &|cur, nxt| (nxt - cur).dot(Vec2::X) <= 0.1,
+        );
+        assert!(
+            path.len() >= 2,
+            "Path must detour around the bend on the friendly side: {path:?}"
+        );
+        let mut prev = start_pt;
+        for &wp in &path {
+            for step in 1..=20 {
+                let sample = prev.lerp(wp, step as f32 / 20.0);
                 assert!(
-                    terr.blue_front
-                        .set_retreat_sector_line(valid_retreat.clone(), None, &cfg)
+                    !is_beyond_hold_line(sample, Vec2::X, &hold_line, &cfg),
+                    "Path segment {prev:?} -> {wp:?} crossed hostile territory at {sample:?}"
                 );
-                terr.blue_front.stance = MovementStance::Retreat;
             }
-            for _ in 0..400 {
-                app.update();
-            }
-            let stopped_retreat = app
+            prev = wp;
+        }
+
+        // 3. In Retreat stance: BG 1 units move to BG 1's Retreat polyline
+        app.world_mut()
+            .resource_mut::<TerritoryState>()
+            .blue_front
+            .stance = MovementStance::Retreat;
+        app.update();
+        let retreat_poly = sector_line_polyline(&retreat_line, Vec2::X, &cfg);
+        for &e in &light_es {
+            let rt = app
                 .world()
-                .resource::<TerritoryState>()
-                .blue_front
-                .current_forward_depth(&cfg);
-            assert!(
-                (stopped_retreat - target_retreat_depth).abs() < 25.0,
-                "{formation:?}: Retreat stance should stop at Retreat line depth ({target_retreat_depth:.1}, got {stopped_retreat:.1})"
-            );
-            let retreat_poly = sector_line_polyline(&valid_retreat, Vec2::X, &cfg);
-            let retreat_target = app
-                .world()
-                .entity(light_e)
+                .entity(e)
                 .get::<CombatUnit>()
                 .unwrap()
                 .move_target
-                .expect("Light unit should have a move target on drawn Retreat line");
+                .unwrap();
             assert!(
-                dist_to_polyline(retreat_target, &retreat_poly, false) < 30.0,
-                "{formation:?}: combat unit target ({retreat_target:?}) must lie on drawn Retreat line"
-            );
-
-            // Clear Retreat line -> default Retreat pulls all the way back toward Hub
-            app.world_mut()
-                .resource_mut::<TerritoryState>()
-                .blue_front
-                .set_retreat_sector_line(Vec::new(), None, &cfg);
-            for _ in 0..400 {
-                app.update();
-            }
-            let default_retreat = app
-                .world()
-                .resource::<TerritoryState>()
-                .blue_front
-                .current_forward_depth(&cfg);
-            let hub_min = cfg.territory.hub_initial_radius * 0.65;
-            assert!(
-                (default_retreat - hub_min).abs() < 25.0,
-                "{formation:?}: unset Retreat must default to retreating back to Hub ({hub_min:.1}, got {default_retreat:.1})"
+                dist_to_polyline(rt, &retreat_poly, false) < 25.0,
+                "Retreating BG 1 unit target {rt:?} must lie on BG 1 Retreat polyline"
             );
         }
     }
