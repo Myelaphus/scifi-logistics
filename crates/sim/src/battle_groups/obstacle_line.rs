@@ -149,8 +149,9 @@ pub fn extract_passable_spans(
 }
 
 /// Fallback when most of a drawn line (`dry_ratio < 0.40`) is submerged in a lake or blocked:
-/// marches obstructed samples backward along `-normal` (friendly side, staying within
-/// `active_cells`) onto the nearest dry shoreline contour, smoothing micro-staircases.
+/// marches obstructed samples backward along `-normal` (friendly side, preferring `active_cells`
+/// and relaxing past the sector edge if the lake spans the entire friendly half of the sector)
+/// onto the nearest dry shoreline contour, smoothing micro-staircases.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_shoreline_pullback_spans(
     polyline: &[Vec2],
@@ -168,76 +169,126 @@ pub fn extract_shoreline_pullback_spans(
     }
 
     let req_clear = unit_r + 2.0;
-    let max_pullback = 176.0_f32;
     let step_back = 16.0_f32;
 
-    let mut spans: Vec<PassableSpan> = Vec::new();
-    let mut cur_pts: Vec<Vec2> = Vec::new();
-    let mut cur_norms: Vec<Vec2> = Vec::new();
+    let run_pass = |restrict_to_cells: bool, max_pullback: f32| -> Vec<PassableSpan> {
+        let mut spans: Vec<PassableSpan> = Vec::new();
+        let mut cur_pts: Vec<Vec2> = Vec::new();
+        let mut cur_norms: Vec<Vec2> = Vec::new();
 
-    for p in samples {
-        let n = active_res.nearest_normal(p);
-        let found = if nav.exact_clearance(p) >= req_clear && !is_hostile(p) {
-            Some(p)
-        } else {
-            let mut d = step_back;
-            let mut hit = None;
-            while d <= max_pullback {
-                let q = clamp_to_map(p - n * d, cfg, margin);
-                if active_cells.contains(&sector_cell_for_pos(q, cfg))
-                    && nav.exact_clearance(q) >= req_clear
-                    && !is_hostile(q)
-                {
-                    hit = Some(q);
-                    break;
+        for &p in &samples {
+            let n = active_res.nearest_normal(p);
+            let found = if nav.exact_clearance(p) >= req_clear && !is_hostile(p) {
+                Some(p)
+            } else {
+                let mut d = step_back;
+                let mut hit = None;
+                while d <= max_pullback {
+                    let q = clamp_to_map(p - n * d, cfg, margin);
+                    let cell_ok = !restrict_to_cells
+                        || active_cells.is_empty()
+                        || active_cells.contains(&sector_cell_for_pos(q, cfg));
+                    if cell_ok && nav.exact_clearance(q) >= req_clear && !is_hostile(q) {
+                        hit = Some(q);
+                        break;
+                    }
+                    d += step_back;
                 }
-                d += step_back;
-            }
-            hit
-        };
+                hit
+            };
 
-        if let Some(pt) = found {
-            // Break into a new span if shoreline jumps discontinuously across a deep cove
-            if let Some(&prev) = cur_pts.last()
-                && prev.distance_squared(pt) > 72.0 * 72.0
-            {
+            if let Some(pt) = found {
+                // Break into a new span if shoreline jumps discontinuously across a deep cove
+                if let Some(&prev) = cur_pts.last()
+                    && prev.distance_squared(pt) > 72.0 * 72.0
+                {
+                    spans.push(PassableSpan::from_samples(
+                        std::mem::take(&mut cur_pts),
+                        std::mem::take(&mut cur_norms),
+                    ));
+                }
+                cur_pts.push(pt);
+                cur_norms.push(n);
+            } else if !cur_pts.is_empty() {
                 spans.push(PassableSpan::from_samples(
                     std::mem::take(&mut cur_pts),
                     std::mem::take(&mut cur_norms),
                 ));
             }
-            cur_pts.push(pt);
-            cur_norms.push(n);
-        } else if !cur_pts.is_empty() {
-            spans.push(PassableSpan::from_samples(
-                std::mem::take(&mut cur_pts),
-                std::mem::take(&mut cur_norms),
-            ));
         }
-    }
-    if !cur_pts.is_empty() {
-        spans.push(PassableSpan::from_samples(cur_pts, cur_norms));
-    }
+        if !cur_pts.is_empty() {
+            spans.push(PassableSpan::from_samples(cur_pts, cur_norms));
+        }
 
-    // Gentle 1-pass Laplacian smooth on interior shoreline vertices (only when smoothed point stays dry)
-    for span in &mut spans {
-        if span.points.len() >= 3 {
-            let orig = span.points.clone();
-            for i in 1..(orig.len() - 1) {
-                let cand = (orig[i - 1] + orig[i] * 2.0 + orig[i + 1]) * 0.25;
-                if nav.exact_clearance(cand) >= req_clear && !is_hostile(cand) {
-                    span.points[i] = cand;
+        // Gentle 1-pass Laplacian smooth on interior shoreline vertices (only when smoothed point stays dry)
+        for span in &mut spans {
+            if span.points.len() >= 3 {
+                let orig = span.points.clone();
+                for i in 1..(orig.len() - 1) {
+                    let cand = (orig[i - 1] + orig[i] * 2.0 + orig[i + 1]) * 0.25;
+                    if nav.exact_clearance(cand) >= req_clear && !is_hostile(cand) {
+                        span.points[i] = cand;
+                    }
                 }
+                let mut len = 0.0_f32;
+                for seg in span.points.windows(2) {
+                    len += seg[0].distance(seg[1]);
+                }
+                span.length = len;
             }
-            let mut len = 0.0_f32;
-            for seg in span.points.windows(2) {
-                len += seg[0].distance(seg[1]);
-            }
-            span.length = len;
         }
+        spans
+    };
+
+    let in_sector_spans = run_pass(true, 176.0);
+    let in_sector_len: f32 = in_sector_spans.iter().map(|s| s.length).sum();
+    if in_sector_len >= 48.0 {
+        return in_sector_spans;
     }
 
-    spans
+    // Lake floods the entire friendly half of the sector -> allow pulling back onto the dry
+    // friendly shore just behind the sector edge so units spread cleanly instead of jamming
+    // into a single cove pixel.
+    let relaxed = run_pass(false, 280.0);
+    let relaxed_len: f32 = relaxed.iter().map(|s| s.length).sum();
+    if relaxed_len > in_sector_len + 16.0 {
+        relaxed
+    } else {
+        in_sector_spans
+    }
+}
+
+/// Returns `(closest_point, distance)` from `p` to the nearest segment across `spans`.
+pub fn nearest_point_on_spans(p: Vec2, spans: &[PassableSpan]) -> Option<(Vec2, f32)> {
+    let mut best_sq = f32::MAX;
+    let mut best_pt = None;
+    for span in spans {
+        if span.points.len() == 1 {
+            let d_sq = p.distance_squared(span.points[0]);
+            if d_sq < best_sq {
+                best_sq = d_sq;
+                best_pt = Some(span.points[0]);
+            }
+            continue;
+        }
+        for seg in span.points.windows(2) {
+            let a = seg[0];
+            let b = seg[1];
+            let ab = b - a;
+            let len_sq = ab.length_squared();
+            let closest = if len_sq > 0.0001 {
+                a + ab * ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0)
+            } else {
+                a
+            };
+            let d_sq = p.distance_squared(closest);
+            if d_sq < best_sq {
+                best_sq = d_sq;
+                best_pt = Some(closest);
+            }
+        }
+    }
+    best_pt.map(|pt| (pt, best_sq.sqrt()))
 }
 
 /// Resolves the effective passable spans for a battle group's polyline:

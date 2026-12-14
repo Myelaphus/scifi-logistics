@@ -6,15 +6,14 @@ use crate::core::SimRng;
 use crate::enemy_ai::EnemyAiState;
 use crate::map::{clamp_to_map, spawn_drone};
 use crate::nav::NavGrid;
-use crate::territory::TerritoryState;
 use crate::types::*;
 
 /// Temporary fake-economy combat wave spawner for Red (when `cfg.enemy_ai.mode == Spawner`)
 /// and optionally for Blue (when `cfg.enemy_ai.spawner.blue_spawner_enabled == true`, for testing).
 ///
 /// Both factions share the active difficulty preset (`Easy` / `Medium` / `Hard`) and
-/// `unlimited_ammo_and_power` setting. Red automatically uses `Arc` + `preset.stance`; Blue keeps
-/// whatever formation and stance the player selects.
+/// `unlimited_ammo_and_power` setting. Red battle groups are directed by `run_red_battle_group_ai`;
+/// Blue battle groups keep whatever Hold/Retreat lines and stances the player selects.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_spawner_enemy_ai(
     mut commands: Commands,
@@ -22,7 +21,6 @@ pub(crate) fn run_spawner_enemy_ai(
     cfg: Res<GameConfig>,
     nav: Res<NavGrid>,
     mut sim_rng: ResMut<SimRng>,
-    mut territory: ResMut<TerritoryState>,
     mut ai: ResMut<EnemyAiState>,
     drones_q: Query<(&Faction, &Drone, &Transform, &Health), With<Drone>>,
 ) {
@@ -69,29 +67,22 @@ pub(crate) fn run_spawner_enemy_ai(
         }
     }
 
-    if run_red {
-        // Sync Red frontline stance with the active difficulty preset
-        let red_front = territory.front_mut(Faction::Red);
-        red_front.formation = PerimeterFormation::Arc;
-        red_front.stance = preset.stance;
-
-        if let Some(hub_pos) = red_hub_pos {
-            step_faction_spawner(
-                &mut commands,
-                Faction::Red,
-                hub_pos,
-                &mut live_red_combat,
-                dt,
-                preset,
-                &cfg,
-                &nav,
-                &mut sim_rng,
-                &mut ai.elapsed,
-                &mut ai.light_spawn_timer,
-                &mut ai.heavy_spawn_timer,
-                &mut ai.artillery_spawn_timer,
-            );
-        }
+    if run_red && let Some(hub_pos) = red_hub_pos {
+        step_faction_spawner(
+            &mut commands,
+            Faction::Red,
+            hub_pos,
+            &mut live_red_combat,
+            dt,
+            preset,
+            &cfg,
+            &nav,
+            &mut sim_rng,
+            &mut ai.elapsed,
+            &mut ai.light_spawn_timer,
+            &mut ai.heavy_spawn_timer,
+            &mut ai.artillery_spawn_timer,
+        );
     }
 
     if run_blue && let Some(hub_pos) = blue_hub_pos {

@@ -364,15 +364,32 @@ pub fn pick_build_anchor(
     kind: BuildingKind,
     eval: &AiWorldEval,
     territory: &TerritoryState,
+    battle_groups: Option<&crate::battle_groups::BattleGroupsState>,
+    cfg: &GameConfig,
 ) -> Vec2 {
     let hub_pos = eval.hub_pos;
+    let red_hold_centers: Vec<Vec2> = battle_groups
+        .map(|bgs| {
+            bgs.groups(Faction::Red)
+                .iter()
+                .filter(|g| g.has_hold_sector_line())
+                .map(|g| {
+                    let sum: Vec2 = g
+                        .hold_sector_line
+                        .iter()
+                        .map(|&c| crate::battle_groups::sector_cell_center(c, cfg))
+                        .sum();
+                    sum / g.hold_sector_line.len().max(1) as f32
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     match kind {
         BuildingKind::Trench => {
-            let front = territory.front(Faction::Red);
-            if !front.sectors.is_empty() {
+            if !red_hold_centers.is_empty() {
                 let trench_idx = eval.count_b(BuildingKind::Trench);
-                let sector = (15 + (trench_idx % 7)) % front.sectors.len();
-                let pt = front.sector_point(sector, -18.0);
+                let pt = red_hold_centers[trench_idx % red_hold_centers.len()];
                 let delta = pt - hub_pos;
                 let max_trench_dist = 360.0;
                 if delta.length() > max_trench_dist {
@@ -381,7 +398,8 @@ pub fn pick_build_anchor(
                     pt
                 }
             } else {
-                hub_pos + Vec2::new(-240.0, 0.0)
+                let fwd = territory.front(Faction::Red).normalized_front_dir();
+                hub_pos + fwd * 240.0
             }
         }
         BuildingKind::PowerPlant => {
@@ -437,11 +455,10 @@ pub fn pick_build_anchor(
                 1 => -145.0,
                 _ => 0.0,
             };
-            let front = territory.front(Faction::Red);
-            let x_push = if !front.sectors.is_empty() {
-                let mid = front.sectors.len() / 2;
-                let front_x = front.sector_point(mid, -160.0).x;
-                (front_x - hub_pos.x).clamp(-450.0, -245.0)
+            let x_push = if !red_hold_centers.is_empty() {
+                let avg_x = red_hold_centers.iter().map(|p| p.x).sum::<f32>()
+                    / red_hold_centers.len() as f32;
+                (avg_x + 160.0 - hub_pos.x).clamp(-450.0, -245.0)
             } else {
                 -245.0
             };

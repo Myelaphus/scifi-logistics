@@ -68,7 +68,8 @@ impl FactionHoldFront {
     }
 
     /// Returns `true` if `pos` lies strictly beyond ANY friendly Hold line segment on the hostile
-    /// enemy side. Safely allows friendly approaches from the Hub side (`min_x` / `max_x`).
+    /// enemy side. Safely allows friendly approaches from the Hub side (`min_x` / `max_x`) and
+    /// never lets a recessed echelon segment block friendly transit behind a forward segment.
     pub fn is_beyond(&self, pos: Vec2) -> bool {
         let east_front = self.default_front_dir.x >= 0.0;
         let past_far_x = if east_front {
@@ -86,6 +87,36 @@ impl FactionHoldFront {
             pos.x > self.max_x + 36.0
         };
 
+        // 1. Check segments whose span directly covers `pos` (orthogonal projection falls on the
+        //    segment within a 2u corner tolerance). If ANY covering segment places `pos` on its
+        //    friendly side (`sd <= HOLD_HOSTILE_MARGIN`), `pos` is behind a friendly Hold line
+        //    and is friendly (handles L-corners, salients, and staggered echelons cleanly without
+        //    Voronoi shadows).
+        let mut min_covering_sd = f32::INFINITY;
+        for &(a, b, n) in &self.segments {
+            if n.y.abs() > 0.5 && behind_hub_x {
+                continue;
+            }
+            let ab = b - a;
+            let len_sq = ab.length_squared();
+            if len_sq <= 0.0001 {
+                continue;
+            }
+            let len = len_sq.sqrt();
+            let proj = (pos - a).dot(ab) / len;
+            if proj >= -2.0 && proj <= len + 2.0 {
+                let closest = a + ab * (proj / len).clamp(0.0, 1.0);
+                let sd = (pos - closest).dot(n);
+                if sd < min_covering_sd {
+                    min_covering_sd = sd;
+                }
+            }
+        }
+        if min_covering_sd.is_finite() {
+            return min_covering_sd > HOLD_HOSTILE_MARGIN;
+        }
+
+        // 2. Off-endpoint / exterior corner fallback: evaluate nearest segment(s).
         let mut best_sq = f32::MAX;
         for &(a, b, _) in &self.segments {
             let closest = closest_point_on_segment(pos, a, b);

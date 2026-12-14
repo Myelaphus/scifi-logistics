@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 use rand::RngExt;
 
-use crate::battle_groups::{BattleGroupsState, FactionHoldFront};
+use crate::battle_groups::{BattleGroupMember, BattleGroupsState, FactionHoldFront};
 use crate::buildings::production::pick_decommission_bay_target;
 use crate::config::GameConfig;
 use crate::core::{MatchState, SimRng, SimSet};
@@ -57,6 +57,7 @@ type CombatMoveQuery<'w, 's> = Query<
             Has<MarkedForDecommission>,
             Has<OverCapDisabled>,
             Has<AntiAir>,
+            Option<&'static BattleGroupMember>,
         ),
     ),
     Without<CarriedBy>,
@@ -150,20 +151,17 @@ fn move_combat_units(
         }
     }
 
-    // Build unified faction-wide Hold fronts once per tick so every unit in Hold/Retreat stance
-    // respects ALL friendly battle groups' Hold lines (never cutting across a neighboring group's
-    // line into enemy fire) and transits cleanly behind holding troops.
+    // Build unified faction-wide Hold fronts once per tick so every unit whose battle group is
+    // in Hold/Retreat stance respects ALL holding friendly battle groups' Hold lines (never
+    // cutting across a neighboring group's line into enemy fire) and transits cleanly behind them.
     let build_front = |fac: Faction| -> Option<(FactionHoldFront, u64)> {
         let terr = territory.as_deref()?;
         let bgs = battle_groups.as_deref()?;
         let front = terr.front(fac);
-        if !matches!(front.stance, MovementStance::Hold | MovementStance::Retreat) {
-            return None;
-        }
         let enemy_hub_pos = terr.front(fac.enemy()).hub_pos;
         let hold_front =
             bgs.build_faction_hold_front(fac, enemy_hub_pos, front.normalized_front_dir(), &cfg)?;
-        let c_hash = bgs.faction_hold_constraint_hash(fac, front.stance);
+        let c_hash = bgs.faction_hold_constraint_hash(fac);
         Some((hold_front, c_hash))
     };
     let blue_hold_front = build_front(Faction::Blue);
@@ -219,7 +217,7 @@ fn move_combat_units(
         mut moved,
         mut nav_path,
         unlimited,
-        (marked_decomm, over_cap, has_anti_air),
+        (marked_decomm, over_cap, has_anti_air, bg_member),
     ) in q.iter_mut()
     {
         moved.moved = false;
@@ -383,12 +381,15 @@ fn move_combat_units(
             continue;
         };
 
+        let unit_stance = bg_member
+            .and_then(|m| battle_groups.as_deref()?.group(*faction, m.group_id))
+            .map(|g| g.stance)
+            .unwrap_or(MovementStance::Hold);
+
         // Light Combat drones must stop to fire (cannot fire while moving). When not retreating,
         // halt to engage any active visible target within weapon range, then resume moving once clear.
         if drone.kind == DroneKind::LightCombat && combat.ready_to_deploy && combat.ammo >= 1.0 {
-            let is_retreating = territory
-                .as_deref()
-                .is_some_and(|t| t.front(*faction).stance == MovementStance::Retreat);
+            let is_retreating = unit_stance == MovementStance::Retreat;
             if !is_retreating
                 && let Some(weapon) = drone.kind.weapon_stats(&cfg)
                 && health.combat_multiplier(&cfg.health) > 0.0
@@ -412,14 +413,19 @@ fn move_combat_units(
 
         let stats = drone.kind.stats(&cfg);
 
-        // If this faction has any active Hold lines while in Hold or Retreat stance, everything
-        // beyond the unified faction Hold front is hostile territory — units must NEVER cross
-        // their own or any neighboring friendly group's Hold line, and should transit behind
-        // holding troops until approaching their own assigned slot.
-        let hold_constraint = match faction {
-            Faction::Blue => blue_hold_front.as_ref(),
-            Faction::Red => red_hold_front.as_ref(),
-        };
+        // If this unit's battle group is in Hold or Retreat stance and the faction has any active
+        // Hold lines, everything beyond the unified faction Hold front is hostile territory —
+        // units must NEVER cross their own or any neighboring friendly group's Hold line, and
+        // should transit behind holding troops until approaching their own assigned slot.
+        let hold_constraint =
+            if matches!(unit_stance, MovementStance::Hold | MovementStance::Retreat) {
+                match faction {
+                    Faction::Blue => blue_hold_front.as_ref(),
+                    Faction::Red => red_hold_front.as_ref(),
+                }
+            } else {
+                None
+            };
 
         // If target is obstructed (e.g. a building or lake is there), settle at next best clear
         // point — strictly on the friendly side when constrained by a Hold front.
@@ -1127,7 +1133,7 @@ fn consolidate_wreckage_piles(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle_groups::BattleGroupsState;
+    use crate::battle_groups::{BattleGroup, BattleGroupsState};
     use crate::core::DEFAULT_SIM_SEED;
 
     #[test]
@@ -1141,10 +1147,13 @@ mod tests {
         app.insert_resource(fog);
         app.insert_resource(NavGrid::new(&cfg));
         app.insert_resource(SimRng::from_seed(DEFAULT_SIM_SEED));
-        let mut terr = TerritoryState::new(&cfg);
-        terr.blue_front.stance = MovementStance::Retreat;
+        let terr = TerritoryState::new(&cfg);
         app.insert_resource(terr);
-        app.insert_resource(BattleGroupsState::new());
+        let mut bgs = BattleGroupsState::new();
+        let mut bg1 = BattleGroup::new(1, Faction::Blue);
+        bg1.stance = MovementStance::Retreat;
+        bgs.blue_groups.push(bg1);
+        app.insert_resource(bgs);
         app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
             std::time::Duration::from_millis(100),
         ));
@@ -1175,6 +1184,7 @@ mod tests {
                 light_cu,
                 MovementFlag::default(),
                 NavPath::default(),
+                BattleGroupMember { group_id: 1 },
             ))
             .id();
 
@@ -1198,6 +1208,7 @@ mod tests {
                 heavy_cu,
                 MovementFlag::default(),
                 NavPath::default(),
+                BattleGroupMember { group_id: 1 },
             ))
             .id();
 
@@ -1260,11 +1271,10 @@ mod tests {
             "Heavy Combat drone should still be able to fire while moving"
         );
 
-        // 2. Switching to Hold/Advance with move_target still far away: Light Combat stops to fire!
+        // 2. Switching BG 1 to Hold with move_target still far away: Light Combat stops to fire!
         app.world_mut()
-            .resource_mut::<TerritoryState>()
-            .blue_front
-            .stance = MovementStance::Hold;
+            .resource_mut::<BattleGroupsState>()
+            .set_group_stance(Faction::Blue, 1, MovementStance::Hold);
         let pos_before_halt = app
             .world()
             .entity(light_e)

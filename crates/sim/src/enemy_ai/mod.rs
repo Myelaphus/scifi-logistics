@@ -1,3 +1,4 @@
+mod combat_ai;
 mod economy;
 mod infra;
 pub mod roles;
@@ -7,6 +8,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
+use crate::battle_groups::BattleGroupsState;
 use crate::config::{EnemyAiMode, GameConfig};
 use crate::core::{MatchResetWorld, SimSet};
 use crate::enemy_ai::economy::{
@@ -50,6 +52,9 @@ pub struct EnemyAiState {
     pub factory_roles: HashMap<Entity, AiFactoryRole>,
     pub ammo_depot_roles: HashMap<Entity, ResourceKind>,
     pub warehouse_roles: HashMap<Entity, AiWarehouseRole>,
+    pub red_front_col: Option<usize>,
+    pub red_advance_cooldown: f32,
+    pub combat_ai_timer: f32,
 }
 
 pub struct EnemyAiPlugin;
@@ -60,7 +65,12 @@ impl Plugin for EnemyAiPlugin {
             .add_observer(on_match_reset_ai)
             .add_systems(
                 FixedUpdate,
-                (run_enemy_ai, spawner::run_spawner_enemy_ai).in_set(SimSet::Ai),
+                (
+                    run_enemy_ai,
+                    spawner::run_spawner_enemy_ai,
+                    combat_ai::run_red_battle_group_ai,
+                )
+                    .in_set(SimSet::Ai),
             );
     }
 }
@@ -111,7 +121,8 @@ fn run_enemy_ai(
     cfg: Res<GameConfig>,
     fog: Res<FogOfWar>,
     power_sum: Res<PowerSummary>,
-    mut territory: ResMut<TerritoryState>,
+    territory: Res<TerritoryState>,
+    battle_groups: Option<Res<BattleGroupsState>>,
     mut ai: ResMut<EnemyAiState>,
     mut queue_counter: ResMut<BuildQueueCounter>,
     nodes: EnemyAiNodes,
@@ -305,7 +316,7 @@ fn run_enemy_ai(
             );
         } else {
             let pole_service = cfg.buildings.power_pole.service_radius;
-            let anchor = pick_build_anchor(kind, &eval, &territory);
+            let anchor = pick_build_anchor(kind, &eval, &territory, battle_groups.as_deref(), &cfg);
             let (min_r, max_r) = match kind {
                 BuildingKind::Trench => (15.0, 90.0),
                 BuildingKind::PowerPlant => (45.0, 220.0),
@@ -345,18 +356,6 @@ fn run_enemy_ai(
     // 5. Assign & enforce permanent specialized roles on Warehouses, Depots, Factories
     // -------------------------------------------------------------------------
     assign_and_configure_specialized_buildings(&mut ai, &eval, &cfg, &mut bldgs_q);
-
-    // -------------------------------------------------------------------------
-    // 6. Manage Red's army movement stance dynamically based on combat readiness
-    // -------------------------------------------------------------------------
-    let armed_lights = eval.lights.saturating_sub(eval.waiting_light_ammo);
-    territory.red_front.stance = if armed_lights >= 35 {
-        MovementStance::RapidAdvance
-    } else if armed_lights >= 4 {
-        MovementStance::SlowAdvance
-    } else {
-        MovementStance::Hold
-    };
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -309,23 +309,13 @@ fn enemy_ai_bootstraps_economy_and_produces_light_combat_drones() {
 
 #[test]
 fn unified_factory_retool_penalties_armor_plates_and_red_arc_default() {
-    use sim::types::{
-        FactoryRecipe, FactoryState, Inventory, MovementStance, PerimeterFormation, ResourceKind,
-    };
+    use sim::types::{FactoryRecipe, FactoryState, Inventory, ResourceKind};
 
     let mut app = common::build_sim_app();
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(200),
     ));
     app.update();
-
-    // 1. Both factions default to Arc formation and Hold stance
-    {
-        let terr = app.world().resource::<sim::territory::TerritoryState>();
-        assert_eq!(terr.red_front.formation, PerimeterFormation::Arc);
-        assert_eq!(terr.blue_front.formation, PerimeterFormation::Arc);
-        assert_eq!(terr.blue_front.stance, MovementStance::Hold);
-    }
 
     let cfg = app.world().resource::<GameConfig>().clone();
     let fstats = &cfg.buildings.factory;
@@ -2308,7 +2298,6 @@ fn spawner_enemy_ai_respects_grace_period_difficulty_presets_cap_and_unlimited_s
 #[test]
 fn blue_spawner_flag_spawns_blue_combat_units_sharing_difficulty_presets() {
     use sim::config::{EnemyAiDifficulty, EnemyAiMode};
-    use sim::territory::TerritoryState;
     use sim::types::{Health, MovementStance};
 
     let run_blue =
@@ -2330,10 +2319,6 @@ fn blue_spawner_flag_spawns_blue_combat_units_sharing_difficulty_presets() {
                 }
             }
             app.update();
-            app.world_mut()
-                .resource_mut::<TerritoryState>()
-                .blue_front
-                .stance = MovementStance::Hold;
 
             for _ in 0..ticks {
                 app.update();
@@ -2353,7 +2338,11 @@ fn blue_spawner_flag_spawns_blue_combat_units_sharing_difficulty_presets() {
                     _ => {}
                 }
             }
-            let stance = world.resource::<TerritoryState>().blue_front.stance;
+            let stance = world
+                .resource::<sim::battle_groups::BattleGroupsState>()
+                .group(Faction::Blue, 1)
+                .map(|g| g.stance)
+                .unwrap_or(MovementStance::Hold);
             (l, h, a, stance)
         };
 
@@ -2372,7 +2361,173 @@ fn blue_spawner_flag_spawns_blue_combat_units_sharing_difficulty_presets() {
     assert_eq!(
         stance_e,
         MovementStance::Hold,
-        "Blue spawner must not overwrite player's Blue frontline stance"
+        "Blue spawner must not overwrite player's Blue battle group stance"
     );
     assert_eq!(stance_h, MovementStance::Hold);
+}
+
+#[test]
+fn red_combat_ai_uses_battle_groups_holds_below_75_and_advances_in_concert() {
+    use sim::battle_groups::{BattleGroupsState, sector_cell_center};
+    use sim::config::{EnemyAiDifficulty, EnemyAiMode};
+    use sim::enemy_ai::EnemyAiState;
+    use sim::types::{CombatUnit, MovementStance, UnlimitedSupplies};
+
+    let mut app = common::build_sim_app_with_step(200);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Spawner;
+        cfg.enemy_ai.difficulty = EnemyAiDifficulty::Hard;
+        // Disable spawner waves during this controlled BG AI test by setting a huge grace period
+        cfg.enemy_ai.spawner.hard.grace_period_secs = 9999.0;
+        cfg.territory.slow_advance_pause_secs = 1.0;
+    }
+    for _ in 0..4 {
+        app.update();
+    }
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let red_hub = app
+        .world()
+        .resource::<sim::territory::TerritoryState>()
+        .red_front
+        .hub_pos
+        .expect("Red Hub should be deployed");
+
+    let spawn_red_lights = |app: &mut App, count: usize, pos: Vec2| -> Vec<Entity> {
+        let mut out = Vec::with_capacity(count);
+        let mut commands = app.world_mut().commands();
+        for i in 0..count {
+            let offset = Vec2::new(0.0, (i as f32 - count as f32 * 0.5) * 14.0);
+            let e = sim::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Red,
+                DroneKind::LightCombat,
+                pos + offset,
+            );
+            let mut cu = CombatUnit::new(
+                DroneKind::LightCombat,
+                cfg.drones.light_combat.storage_capacity,
+            );
+            cu.ammo = cu.max_ammo;
+            cu.ready_to_deploy = true;
+            commands.entity(e).try_insert((cu, UnlimitedSupplies));
+            out.push(e);
+        }
+        out
+    };
+
+    // 1. Spawn 10 Red Lights (< 75% threshold of 15) -> BG 1 created, assigned Hold sector,
+    //    and MUST NOT advance `red_front_col` while under-strength!
+    let _under_strength = spawn_red_lights(&mut app, 10, red_hub + Vec2::new(-180.0, 0.0));
+    for _ in 0..10 {
+        app.update();
+    }
+
+    let initial_col = {
+        let ai = app.world().resource::<EnemyAiState>();
+        let bgs = app.world().resource::<BattleGroupsState>();
+        let bg1 = bgs
+            .group(Faction::Red, 1)
+            .expect("Red BG 1 should be created");
+        assert!(
+            bg1.has_hold_sector_line(),
+            "Red combat AI must assign BG 1 a Hold sector line"
+        );
+        assert_eq!(bg1.stance, MovementStance::Hold);
+        ai.red_front_col
+            .expect("Red AI should initialize front col")
+    };
+
+    // Move units into BG 1's Hold sector and wait well past advance cooldown: still < 75%, must NOT advance!
+    let bg1_center = {
+        let bgs = app.world().resource::<BattleGroupsState>();
+        let c = bgs.group(Faction::Red, 1).unwrap().hold_sector_line[0];
+        sector_cell_center(c, &cfg)
+    };
+    {
+        let world = app.world_mut();
+        let mut q = world.query::<(&Faction, &mut Transform, &mut CombatUnit)>();
+        for (f, mut tf, mut cu) in q.iter_mut(world) {
+            if *f == Faction::Red {
+                tf.translation = bg1_center.extend(2.0);
+                cu.on_frontline = true;
+            }
+        }
+    }
+    for _ in 0..30 {
+        app.update();
+    }
+    assert_eq!(
+        app.world().resource::<EnemyAiState>().red_front_col,
+        Some(initial_col),
+        "Red AI must NOT advance a battle group below the 75% combat-ready threshold"
+    );
+
+    // 2. Reinforce to 35 Red Lights -> creates BG 1 (20 Lights >= 75%) and BG 2 (15 Lights >= 75%).
+    //    Red AI must assign non-overlapping Hold lanes to both BGs and advance BOTH in concert!
+    let _reinforcements = spawn_red_lights(&mut app, 25, bg1_center);
+    for _ in 0..6 {
+        app.update();
+    }
+    // Snap every Red combat drone into its assigned Hold sector so both BGs are formed up
+    {
+        let hold_centers: std::collections::HashMap<u32, Vec2> = app
+            .world()
+            .resource::<BattleGroupsState>()
+            .groups(Faction::Red)
+            .iter()
+            .filter_map(|g| {
+                g.hold_sector_line
+                    .first()
+                    .map(|&c| (g.id, sector_cell_center(c, &cfg)))
+            })
+            .collect();
+        assert!(
+            hold_centers.contains_key(&1) && hold_centers.contains_key(&2),
+            "Red AI should assign Hold sectors to both BG 1 and BG 2: {:?}",
+            hold_centers
+        );
+        let world = app.world_mut();
+        let mut q = world.query::<(
+            &Faction,
+            &mut Transform,
+            &mut CombatUnit,
+            Option<&sim::battle_groups::BattleGroupMember>,
+        )>();
+        for (f, mut tf, mut cu, mem) in q.iter_mut(world) {
+            if *f == Faction::Red
+                && let Some(m) = mem
+                && let Some(&center) = hold_centers.get(&m.group_id)
+            {
+                tf.translation = center.extend(2.0);
+                cu.on_frontline = true;
+            }
+        }
+    }
+
+    // Step past the advance cooldown so both ready BGs advance together to `initial_col - 1`
+    for _ in 0..25 {
+        app.update();
+    }
+    let bgs = app.world().resource::<BattleGroupsState>();
+    let bg1 = bgs.group(Faction::Red, 1).unwrap();
+    let bg2 = bgs.group(Faction::Red, 2).unwrap();
+    let col1 = bg1.hold_sector_line[0].0;
+    let col2 = bg2.hold_sector_line[0].0;
+    assert!(
+        col1 < initial_col,
+        "Combat-ready Red BG 1 should advance forward from col {initial_col} (got {col1})"
+    );
+    assert_eq!(
+        col1, col2,
+        "Combat-ready Red BG 1 (col {col1}) and BG 2 (col {col2}) should advance in concert on the same frontline column"
+    );
+    assert!(
+        bg1.hold_sector_line
+            .iter()
+            .all(|c| !bg2.hold_sector_line.contains(c)),
+        "Red BG 1 and BG 2 must hold non-overlapping sectors"
+    );
 }

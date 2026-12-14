@@ -111,6 +111,8 @@ pub(crate) fn sync_right_menu_panel(
                     .wrapping_mul(31)
                     .wrapping_add(g.artillery_count as u64)
                     .wrapping_mul(31)
+                    .wrapping_add(g.stance as u64)
+                    .wrapping_mul(31)
                     .wrapping_add(g.hold_sector_line.len() as u64)
                     .wrapping_mul(31)
                     .wrapping_add(g.hold_single_orientation as u64)
@@ -149,8 +151,6 @@ pub(crate) fn sync_right_menu_panel(
             let blue_sp_bits = cfg.enemy_ai.spawner.blue_spawner_enabled as u64;
             let diff_bits = cfg.enemy_ai.difficulty as u64;
             200u64
-                .wrapping_add((territory.blue_front.formation as u64).wrapping_mul(31))
-                .wrapping_add((territory.blue_front.stance as u64).wrapping_mul(997))
                 .wrapping_add(bg_hash.wrapping_mul(7919))
                 .wrapping_add(sel_bg_bits.wrapping_mul(104_729))
                 .wrapping_add(mode_bits.wrapping_mul(1_000_003))
@@ -255,8 +255,6 @@ pub(crate) fn sync_right_menu_panel(
                 }
             }
 
-            let cur_form = territory.blue_front.formation;
-            let cur_stance = territory.blue_front.stance;
             let bg_count = battle_groups.blue_groups.len();
             let max_groups = cfg.battle_groups.max_groups;
             let assigned_total: usize = battle_groups
@@ -272,16 +270,8 @@ pub(crate) fn sync_right_menu_panel(
             };
             header.0 = "Army Controls".into();
             body.0 = format!(
-                "Combat Drones: L:{}  H:{}  A:{}  (Ready: {})\nFormation: {} | Stance: {} | Battle Groups: {}/{}{}",
-                lights,
-                heavies,
-                artys,
-                ready,
-                cur_form.label(),
-                cur_stance.label(),
-                bg_count,
-                max_groups,
-                reserve_str,
+                "Combat Drones: L:{}  H:{}  A:{}  (Ready: {})\nBattle Groups: {}/{}{}",
+                lights, heavies, artys, ready, bg_count, max_groups, reserve_str,
             );
 
             if needs_rebuild {
@@ -295,47 +285,7 @@ pub(crate) fn sync_right_menu_panel(
                 commands.entity(content_root).with_children(|root| {
                     spawn_section_label(
                         root,
-                        "Formation (Army Shape):",
-                        Color::srgb(0.68, 0.82, 0.96),
-                    );
-                    root.spawn(Node {
-                        flex_wrap: FlexWrap::Wrap,
-                        column_gap: Val::Px(4.0),
-                        row_gap: Val::Px(4.0),
-                        ..default()
-                    })
-                    .with_children(|row| {
-                        for &fmt in &PerimeterFormation::ALL {
-                            spawn_styled_button(
-                                row,
-                                fmt.label(),
-                                UiAction::SetPerimeterFormation(fmt),
-                                cur_form == fmt,
-                            );
-                        }
-                    });
-
-                    spawn_section_label(root, "Movement Stance:", Color::srgb(1.0, 0.80, 0.45));
-                    root.spawn(Node {
-                        flex_wrap: FlexWrap::Wrap,
-                        column_gap: Val::Px(4.0),
-                        row_gap: Val::Px(4.0),
-                        ..default()
-                    })
-                    .with_children(|row| {
-                        for &stance in &MovementStance::ALL {
-                            spawn_styled_button(
-                                row,
-                                stance.label(),
-                                UiAction::SetMovementStance(stance),
-                                cur_stance == stance,
-                            );
-                        }
-                    });
-
-                    spawn_section_label(
-                        root,
-                        "Battle Groups (Select to assign 1-3 sectors):",
+                        "Battle Groups (Select for stance & sectors):",
                         Color::srgb(0.45, 0.92, 0.88),
                     );
                     if battle_groups.blue_groups.is_empty() {
@@ -436,7 +386,7 @@ pub(crate) fn sync_right_menu_panel(
                             format!("{ret_len}s")
                         };
                         let detail = format!(
-                            "BG {} (L:{}/{} H:{}/{} A:{}/{}) | Hold: {} | Retreat: {}",
+                            "BG {} (L:{}/{} H:{}/{} A:{}/{}) | Stance: {} | Hold: {} | Retreat: {}",
                             g.id,
                             g.light_count,
                             cfg.battle_groups.max_light_combat,
@@ -444,10 +394,29 @@ pub(crate) fn sync_right_menu_panel(
                             cfg.battle_groups.max_heavy_combat,
                             g.artillery_count,
                             cfg.battle_groups.max_artillery,
+                            g.stance.label(),
                             hold_txt,
                             ret_txt,
                         );
                         spawn_section_label(root, &detail, Color::srgb(0.76, 0.94, 0.92));
+
+                        spawn_section_label(root, "Movement Stance:", Color::srgb(1.0, 0.80, 0.45));
+                        root.spawn(Node {
+                            flex_wrap: FlexWrap::Wrap,
+                            column_gap: Val::Px(4.0),
+                            row_gap: Val::Px(4.0),
+                            ..default()
+                        })
+                        .with_children(|row| {
+                            for &stance in &MovementStance::ALL {
+                                spawn_styled_button(
+                                    row,
+                                    stance.label(),
+                                    UiAction::SetBattleGroupStance(g.id, stance),
+                                    g.stance == stance,
+                                );
+                            }
+                        });
 
                         let picking_hold =
                             control.assigning_sector == Some((g.id, SectorAssignMode::Hold));

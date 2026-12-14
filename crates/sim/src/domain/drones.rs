@@ -756,45 +756,18 @@ impl DroneCapState {
     }
 }
 
-/// Perimeter shape used by a faction's combat drones.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub enum PerimeterFormation {
-    Circle,
-    /// Half-circle (180 degrees) facing the enemy base.
-    #[default]
-    Arc,
-    /// Straight line perpendicular to the axis of movement toward the enemy base.
-    Line,
-}
-
-impl PerimeterFormation {
-    pub const ALL: [PerimeterFormation; 3] = [
-        PerimeterFormation::Circle,
-        PerimeterFormation::Arc,
-        PerimeterFormation::Line,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Circle => "Circle",
-            Self::Arc => "Arc",
-            Self::Line => "Line",
-        }
-    }
-}
-
-/// Movement stance governing whether and how a faction's frontline moves.
+/// Movement stance governing whether and how a battle group moves.
 #[derive(serde::Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum MovementStance {
-    /// Hold the current perimeter/line without advancing or retreating.
+    /// Hold the assigned Hold sector line (or Hub defense perimeter if unset).
     #[default]
     Hold,
-    /// Steady, cautious advance when the frontline is manned; yields locally under overwhelming pressure.
+    /// Steady, cautious advance in discrete steps with pauses between advances.
     SlowAdvance,
-    /// Aggressive rapid advance pushing forward without waiting for surplus.
+    /// Aggressive rapid advance pushing steadily toward the enemy.
     RapidAdvance,
-    /// Coordinated withdrawal back toward the Hub's defensive perimeter.
+    /// Coordinated withdrawal to the Retreat sector line (or back to Hub if unset).
     Retreat,
 }
 

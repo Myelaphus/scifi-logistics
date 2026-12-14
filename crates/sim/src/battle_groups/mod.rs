@@ -58,6 +58,12 @@ pub struct BattleGroup {
     pub light_count: usize,
     pub heavy_count: usize,
     pub artillery_count: usize,
+    /// Per-battle-group movement stance (Hold / SlowAdvance / RapidAdvance / Retreat).
+    pub stance: MovementStance,
+    /// Remaining pause duration (seconds) before this group's next discrete `SlowAdvance` step.
+    pub slow_advance_timer: f32,
+    /// Forward distance pushed beyond this group's base/Hold line while advancing.
+    pub advance_offset: f32,
     /// Contiguous (non-diagonal) Hold sector line assigned to this battle group.
     pub hold_sector_line: Vec<(usize, usize)>,
     /// Orientation used when `hold_sector_line` consists of a single sector (N/S or E/W).
@@ -81,6 +87,9 @@ impl BattleGroup {
             light_count: 0,
             heavy_count: 0,
             artillery_count: 0,
+            stance: MovementStance::Hold,
+            slow_advance_timer: 0.0,
+            advance_offset: 0.0,
             hold_sector_line: Vec::new(),
             hold_single_orientation: SectorLineOrientation::NorthSouth,
             hold_flip_facing: false,
@@ -147,36 +156,6 @@ impl BattleGroup {
     #[inline]
     pub fn has_retreat_sector_line(&self) -> bool {
         !self.retreat_sector_line.is_empty()
-    }
-
-    /// Returns whether this battle group has an active sector line for `stance`.
-    #[inline]
-    pub fn has_active_stance_line(&self, stance: MovementStance) -> bool {
-        match stance {
-            MovementStance::Hold => !self.hold_sector_line.is_empty(),
-            MovementStance::Retreat => !self.retreat_sector_line.is_empty(),
-            _ => false,
-        }
-    }
-
-    /// Deterministic hash of this group's active hold-line boundary for nav cache invalidation.
-    pub fn hold_constraint_hash(&self, stance: MovementStance, layout_version: u64) -> u64 {
-        if !matches!(stance, MovementStance::Hold | MovementStance::Retreat)
-            || self.hold_sector_line.is_empty()
-        {
-            return 0;
-        }
-        let mut h = (self.id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ ((stance as u64).wrapping_add(1) << 40)
-            ^ ((self.hold_single_orientation as u64) << 48)
-            ^ ((self.hold_flip_facing as u64) << 52)
-            ^ layout_version.wrapping_mul(0x517C_C1B7_2722_0A95);
-        for &(c, r) in &self.hold_sector_line {
-            h = h
-                .wrapping_mul(131)
-                .wrapping_add(((c as u64) << 16) ^ (r as u64) ^ 0x55AA);
-        }
-        h.max(1)
     }
 }
 
@@ -353,6 +332,7 @@ impl BattleGroupsState {
             if let Some(g) = self.group_mut(faction, group_id) {
                 g.hold_sector_line.clear();
                 g.hold_flip_facing = false;
+                g.advance_offset = 0.0;
                 g.retreat_sector_line.clear();
                 g.retreat_flip_facing = false;
             }
@@ -373,6 +353,7 @@ impl BattleGroupsState {
         if let Some(g) = self.group_mut(faction, group_id) {
             g.hold_sector_line = cells;
             g.hold_flip_facing = false;
+            g.advance_offset = 0.0;
             if !g.retreat_sector_line.is_empty()
                 && hub_pos.is_none_or(|h| {
                     !is_valid_retreat_sector_line(
@@ -545,8 +526,58 @@ impl BattleGroupsState {
         resolve_line_in_faction(&lines, group_id, enemy_hub_pos, default_front_dir, cfg)
     }
 
-    /// Builds the unified faction-wide Hold front covering every friendly battle group with an
-    /// active Hold line. Returns `None` if no battle group of `faction` has a Hold line set.
+    /// Sets the per-battle-group `MovementStance`. Switching to `Hold` or `Retreat` resets any
+    /// accumulated forward `advance_offset` and bumps `layout_version` to refresh cached nav paths.
+    pub fn set_group_stance(&mut self, faction: Faction, group_id: u32, stance: MovementStance) {
+        let mut changed = false;
+        if let Some(g) = self.group_mut(faction, group_id)
+            && g.stance != stance
+        {
+            g.stance = stance;
+            if matches!(stance, MovementStance::Hold | MovementStance::Retreat) {
+                g.advance_offset = 0.0;
+            }
+            changed = true;
+        }
+        if changed {
+            self.bump_layout();
+        }
+    }
+
+    /// Default defensive vertical line in front of a faction's Hub used when a battle group does
+    /// not yet have an assigned Hold sector line.
+    pub fn default_hub_defensive_line(
+        hub_pos: Vec2,
+        default_front_dir: Vec2,
+        cfg: &GameConfig,
+    ) -> ResolvedSectorLine {
+        let fwd = if default_front_dir.length_squared() > 0.001 {
+            default_front_dir.normalize()
+        } else {
+            Vec2::X
+        };
+        let vert_normal = Vec2::new(if fwd.x >= 0.0 { 1.0 } else { -1.0 }, 0.0);
+        let center = crate::map::clamp_to_map(
+            hub_pos + vert_normal * cfg.territory.hub_initial_radius,
+            cfg,
+            40.0,
+        );
+        let half_span = (cfg.territory.hub_initial_radius * 0.90).max(160.0);
+        let p0 = crate::map::clamp_to_map(center - Vec2::Y * half_span, cfg, 30.0);
+        let p1 = crate::map::clamp_to_map(center + Vec2::Y * half_span, cfg, 30.0);
+        ResolvedSectorLine {
+            points: vec![p0, p1],
+            segment_normals: vec![vert_normal],
+            has_horizontal: false,
+            has_vertical: true,
+            ew_normal: Vec2::Y,
+            is_auto_corner: false,
+            is_locked_corner: false,
+        }
+    }
+
+    /// Builds the unified faction-wide Hold front covering every friendly battle group currently
+    /// in `Hold` or `Retreat` stance with an active Hold line. Returns `None` if none exist.
     pub fn build_faction_hold_front(
         &self,
         faction: Faction,
@@ -558,7 +589,9 @@ impl BattleGroupsState {
             .groups(faction)
             .iter()
             .filter_map(|g| {
-                if g.hold_sector_line.is_empty() {
+                if g.hold_sector_line.is_empty()
+                    || !matches!(g.stance, MovementStance::Hold | MovementStance::Retreat)
+                {
                     None
                 } else {
                     Some(GroupLineRef {
@@ -583,17 +616,15 @@ impl BattleGroupsState {
     }
 
     /// Deterministic hash representing the faction-wide Hold front for nav path cache invalidation.
-    pub fn faction_hold_constraint_hash(&self, faction: Faction, stance: MovementStance) -> u64 {
-        if !matches!(stance, MovementStance::Hold | MovementStance::Retreat)
-            || !self
-                .groups(faction)
-                .iter()
-                .any(|g| !g.hold_sector_line.is_empty())
-        {
+    pub fn faction_hold_constraint_hash(&self, faction: Faction) -> u64 {
+        let has_active_hold = self.groups(faction).iter().any(|g| {
+            !g.hold_sector_line.is_empty()
+                && matches!(g.stance, MovementStance::Hold | MovementStance::Retreat)
+        });
+        if !has_active_hold {
             return 0;
         }
         let h = ((faction as u64).wrapping_add(1) << 56)
-            ^ ((stance as u64).wrapping_add(1) << 40)
             ^ self.layout_version.wrapping_mul(0x517C_C1B7_2722_0A95);
         h.max(1)
     }

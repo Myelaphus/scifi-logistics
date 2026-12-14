@@ -6,7 +6,6 @@ use sim::config::{EnemyAiDifficulty, EnemyAiMode, GameConfig};
 use sim::core::MatchRestartRequest;
 use sim::fog::FogOfWar;
 use sim::map::{overlaps_box_footprint, snap_hub_to_grid};
-use sim::territory::TerritoryState;
 use sim::types::*;
 
 use crate::ui::{
@@ -20,7 +19,6 @@ pub(crate) struct UiWorldState<'w> {
     control: ResMut<'w, PlayerControl>,
     sim: ResMut<'w, SimSpeed>,
     fog: ResMut<'w, FogOfWar>,
-    territory: ResMut<'w, TerritoryState>,
     battle_groups: ResMut<'w, BattleGroupsState>,
     restart: ResMut<'w, MatchRestartRequest>,
     tracker: ResMut<'w, SelectionUiTracker>,
@@ -298,14 +296,10 @@ pub(crate) fn process_pending_ui_actions(
                     hub.production_progress = 0.0;
                 }
             }
-            UiAction::SetPerimeterFormation(formation) => {
+            UiAction::SetBattleGroupStance(group_id, stance) => {
                 state
-                    .territory
-                    .blue_front
-                    .set_formation(formation, &state.cfg);
-            }
-            UiAction::SetMovementStance(stance) => {
-                state.territory.blue_front.stance = stance;
+                    .battle_groups
+                    .set_group_stance(Faction::Blue, group_id, stance);
             }
             UiAction::SelectBattleGroup(group_id) => {
                 state.control.assigning_sector = None;

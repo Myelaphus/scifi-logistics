@@ -464,8 +464,6 @@ fn bottom_taskbar_opens_right_side_buildings_and_army_menus() {
     use bevy::picking::hover::Hovered;
     use scifi_logistics::RightMenu;
     use scifi_logistics::ui::{RightMenuPanelRoot, TaskbarMenuButton};
-    use sim::territory::TerritoryState;
-    use sim::types::{MovementStance, PerimeterFormation};
 
     let mut app = build_app_headless();
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
@@ -568,25 +566,28 @@ fn bottom_taskbar_opens_right_side_buildings_and_army_menus() {
         Some(BuildingKind::FuelingStation)
     );
 
-    // 3. Click "Army [G]" -> switches right-side panel to Army Controls (Formation + Stance)
+    // 3. Click "Army [G]" -> switches right-side panel to Army Controls (no Formation buttons,
+    //    and Movement Stance buttons stay hidden until a Battle Group is selected)
     click_button_with_text(&mut app, "Army [G]");
     assert_eq!(
         app.world().resource::<PlayerControl>().open_menu,
         Some(RightMenu::Army)
     );
-    {
-        let terr = app.world().resource::<TerritoryState>();
-        assert_eq!(terr.blue_front.formation, PerimeterFormation::Arc);
-        assert_eq!(terr.blue_front.stance, MovementStance::Hold);
-    }
-
-    // Click "Line" and "Rapid Advance" -> updates Blue's formation & stance independently
-    click_button_with_text(&mut app, "Line");
-    click_button_with_text(&mut app, "Rapid Advance");
-    {
-        let terr = app.world().resource::<TerritoryState>();
-        assert_eq!(terr.blue_front.formation, PerimeterFormation::Line);
-        assert_eq!(terr.blue_front.stance, MovementStance::RapidAdvance);
+    let army_texts: Vec<String> = app
+        .world_mut()
+        .query::<&Text>()
+        .iter(app.world())
+        .map(|t| t.0.clone())
+        .collect();
+    assert!(
+        army_texts.iter().any(|t| t.contains("Army Controls")),
+        "Army menu should show Army Controls header"
+    );
+    for removed_label in ["Circle", "Arc", "Line", "Rapid Advance", "Slow Advance"] {
+        assert!(
+            !army_texts.iter().any(|t| t == removed_label),
+            "Army menu must not show '{removed_label}' when no battle group is selected"
+        );
     }
 
     // 4. Clicking "Army [G]" again closes the right-side popup panel
@@ -2723,14 +2724,46 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
         !labels_init.contains(&"Set Hold Location".to_string()),
         "Set Hold Location must only appear after clicking a battle group button"
     );
+    assert!(
+        !labels_init.contains(&"Hold".to_string())
+            && !labels_init.contains(&"Rapid Advance".to_string()),
+        "Movement Stance buttons must only appear when a battle group is selected"
+    );
 
-    // 2. Click BG 1 -> reveals Set Hold Location (clickable) and Set Retreat Location (disabled until Hold set)
+    // 2. Click BG 1 -> reveals per-BG Movement Stance buttons + Set Hold Location
     click_button(&mut app, &bg1_btn);
     let labels_bg1 = button_labels(&mut app);
+    assert!(labels_bg1.contains(&"Hold".to_string()));
+    assert!(labels_bg1.contains(&"Slow Advance".to_string()));
+    assert!(labels_bg1.contains(&"Rapid Advance".to_string()));
+    assert!(labels_bg1.contains(&"Retreat".to_string()));
     assert!(labels_bg1.contains(&"Set Hold Location".to_string()));
     assert!(
         !labels_bg1.contains(&"Set Retreat Location".to_string()),
         "Set Retreat Location must not be clickable until BG 1 Hold line is set"
+    );
+
+    // Setting stance on BG 1 changes ONLY BG 1 (leaving BG 2 in Hold)
+    click_button(&mut app, "Rapid Advance");
+    {
+        let bgs = app.world().resource::<BattleGroupsState>();
+        assert_eq!(
+            bgs.group(Faction::Blue, 1).unwrap().stance,
+            sim::types::MovementStance::RapidAdvance
+        );
+        assert_eq!(
+            bgs.group(Faction::Blue, 2).unwrap().stance,
+            sim::types::MovementStance::Hold
+        );
+    }
+    click_button(&mut app, "Hold");
+    assert_eq!(
+        app.world()
+            .resource::<BattleGroupsState>()
+            .group(Faction::Blue, 1)
+            .unwrap()
+            .stance,
+        sim::types::MovementStance::Hold
     );
 
     // 3. Click Set Hold Location for BG 1 -> drag diagonally + attempt 4th sector ->
