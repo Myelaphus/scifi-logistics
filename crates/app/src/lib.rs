@@ -38,7 +38,7 @@ pub enum RightMenu {
     Army,
 }
 
-/// Which strategic sector column the player is currently assigning via left-click.
+/// Which strategic sector line the player is currently drawing via click-and-drag.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum SectorAssignMode {
     Hold,
@@ -117,8 +117,10 @@ pub struct PlayerControl {
     pub assigning_recycling: Option<Entity>,
     /// If Some(aerial_drone), the player is choosing a Surveillance target location under the cursor.
     pub targeting_surveil: Option<Entity>,
-    /// If Some(mode), left-clicking on the map selects a strategic sector column for Hold or Retreat.
+    /// If Some(mode), click-and-dragging on the map draws a contiguous sector line for Hold or Retreat.
     pub assigning_sector: Option<SectorAssignMode>,
+    /// Live contiguous (non-diagonal) sector cells currently being drawn while LMB is held.
+    pub sector_line_draft: Vec<(usize, usize)>,
     pub cursor_world: Option<Vec2>,
     pub pointer_over_ui: bool,
 }

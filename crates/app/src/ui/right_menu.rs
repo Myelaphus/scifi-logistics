@@ -95,16 +95,18 @@ pub(crate) fn sync_right_menu_panel(
                 + (cfg.buildings.warehouse.metal_cost as u64).wrapping_mul(17)
         }
         RightMenu::Army => {
-            let hold_bits = territory
-                .blue_front
-                .hold_sector_col
-                .map(|c| c as u64 + 1)
-                .unwrap_or(0);
-            let ret_bits = territory
-                .blue_front
-                .retreat_sector_col
-                .map(|c| c as u64 + 1)
-                .unwrap_or(0);
+            let mut hold_hash = territory.blue_front.hold_sector_line.len() as u64;
+            for &(c, r) in &territory.blue_front.hold_sector_line {
+                hold_hash = hold_hash
+                    .wrapping_mul(131)
+                    .wrapping_add(((c as u64) << 8) ^ (r as u64));
+            }
+            let mut ret_hash = territory.blue_front.retreat_sector_line.len() as u64;
+            for &(c, r) in &territory.blue_front.retreat_sector_line {
+                ret_hash = ret_hash
+                    .wrapping_mul(131)
+                    .wrapping_add(((c as u64) << 8) ^ (r as u64));
+            }
             let mode_bits = match control.assigning_sector {
                 None => 0u64,
                 Some(SectorAssignMode::Hold) => 1,
@@ -112,13 +114,14 @@ pub(crate) fn sync_right_menu_panel(
             };
             let blue_sp_bits = cfg.enemy_ai.spawner.blue_spawner_enabled as u64;
             let diff_bits = cfg.enemy_ai.difficulty as u64;
-            200 + (territory.blue_front.formation as u64) * 31
-                + (territory.blue_front.stance as u64) * 997
-                + hold_bits * 7919
-                + ret_bits * 104_729
-                + mode_bits * 1_000_003
-                + blue_sp_bits * 7_999_999
-                + diff_bits * 15_999_991
+            200u64
+                .wrapping_add((territory.blue_front.formation as u64).wrapping_mul(31))
+                .wrapping_add((territory.blue_front.stance as u64).wrapping_mul(997))
+                .wrapping_add(hold_hash.wrapping_mul(7919))
+                .wrapping_add(ret_hash.wrapping_mul(104_729))
+                .wrapping_add(mode_bits.wrapping_mul(1_000_003))
+                .wrapping_add(blue_sp_bits.wrapping_mul(7_999_999))
+                .wrapping_add(diff_bits.wrapping_mul(15_999_991))
         }
     };
 
@@ -220,17 +223,25 @@ pub(crate) fn sync_right_menu_panel(
 
             let cur_form = territory.blue_front.formation;
             let cur_stance = territory.blue_front.stance;
-            let hold_col = territory.blue_front.hold_sector_col;
-            let retreat_col = territory.blue_front.retreat_sector_col;
-            let hold_lbl = hold_col
-                .map(|c| format!("Col {}", c + 1))
-                .unwrap_or_else(|| "Default (in place)".to_string());
-            let ret_lbl = retreat_col
-                .map(|c| format!("Col {}", c + 1))
-                .unwrap_or_else(|| "Default (Hub)".to_string());
+            let hold_len = territory.blue_front.hold_sector_line.len();
+            let retreat_len = territory.blue_front.retreat_sector_line.len();
+            let hold_lbl = if hold_len == 0 {
+                "Default (in place)".to_string()
+            } else if hold_len == 1 {
+                "1 sector".to_string()
+            } else {
+                format!("{hold_len} sectors")
+            };
+            let ret_lbl = if retreat_len == 0 {
+                "Default (Hub)".to_string()
+            } else if retreat_len == 1 {
+                "1 sector".to_string()
+            } else {
+                format!("{retreat_len} sectors")
+            };
             header.0 = "Army Controls".into();
             body.0 = format!(
-                "Combat Drones: L:{}  H:{}  A:{}  (Ready: {})\nFormation: {} | Stance: {}\nHold Sector: {} | Retreat Sector: {}",
+                "Combat Drones: L:{}  H:{}  A:{}  (Ready: {})\nFormation: {} | Stance: {}\nHold Line: {} | Retreat Line: {}",
                 lights,
                 heavies,
                 artys,
@@ -289,7 +300,7 @@ pub(crate) fn sync_right_menu_panel(
 
                     spawn_section_label(
                         root,
-                        "Sector Assignment (Click column on map):",
+                        "Sector Assignment (Click & drag on map):",
                         Color::srgb(0.45, 0.92, 0.88),
                     );
                     root.spawn(Node {
@@ -300,7 +311,7 @@ pub(crate) fn sync_right_menu_panel(
                     })
                     .with_children(|row| {
                         let hold_btn_lbl = if picking_hold {
-                            "Click Hold Column..."
+                            "Draw Hold Line..."
                         } else {
                             "Set Hold Location"
                         };
@@ -310,7 +321,7 @@ pub(crate) fn sync_right_menu_panel(
                             UiAction::StartAssignHoldSector,
                             picking_hold,
                         );
-                        if hold_col.is_some() {
+                        if hold_len > 0 {
                             spawn_styled_button(
                                 row,
                                 "Clear Hold",
@@ -318,9 +329,9 @@ pub(crate) fn sync_right_menu_panel(
                                 false,
                             );
                         }
-                        if hold_col.is_some() {
+                        if hold_len > 0 {
                             let ret_btn_lbl = if picking_retreat {
-                                "Click Retreat Column..."
+                                "Draw Retreat Line..."
                             } else {
                                 "Set Retreat Location"
                             };
@@ -330,7 +341,7 @@ pub(crate) fn sync_right_menu_panel(
                                 UiAction::StartAssignRetreatSector,
                                 picking_retreat,
                             );
-                            if retreat_col.is_some() {
+                            if retreat_len > 0 {
                                 spawn_styled_button(
                                     row,
                                     "Clear Retreat",

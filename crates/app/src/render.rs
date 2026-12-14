@@ -12,8 +12,8 @@ use sim::map::{
     snap_to_build_grid, world_to_build_grid,
 };
 use sim::territory::{
-    TerritoryState, is_valid_retreat_col, sector_col_bounds, sector_col_center_x, sector_col_for_x,
-    sector_grid_dims,
+    TerritoryState, is_valid_retreat_sector, sector_cell_center, sector_cell_for_pos,
+    sector_cell_size, sector_grid_dims, sector_line_polyline,
 };
 use sim::types::*;
 use sim::water::{footprint_grid_cells, resolve_water_pump_placement};
@@ -210,18 +210,17 @@ fn draw_world_overlays(
     // 1b. Strategic Map Sector Grid (visible while Army menu is open)
     if control.open_menu == Some(RightMenu::Army) {
         let (cols, rows) = sector_grid_dims(&cfg);
+        let cell_sz = sector_cell_size(&cfg);
         let hw = cfg.map.width * 0.5;
         let hh = cfg.map.height * 0.5;
-        let col_w = cfg.map.width / cols as f32;
-        let row_h = cfg.map.height / rows as f32;
         let grid_col = Color::srgba(0.62, 0.74, 0.88, 0.26);
 
         for c in 1..cols {
-            let x = -hw + c as f32 * col_w;
+            let x = -hw + c as f32 * cell_sz.x;
             gizmos.line_2d(Vec2::new(x, -hh), Vec2::new(x, hh), grid_col);
         }
         for r in 1..rows {
-            let y = -hh + r as f32 * row_h;
+            let y = -hh + r as f32 * cell_sz.y;
             gizmos.line_2d(Vec2::new(-hw, y), Vec2::new(hw, y), grid_col);
         }
 
@@ -236,72 +235,117 @@ fn draw_world_overlays(
             })
             .unwrap_or_else(|| Vec2::new(-sim::map::effective_start_x_offset(&cfg), 0.0));
 
-        // Shade eligible Retreat columns when picking Retreat location
+        // Shade eligible Retreat sectors when drawing Retreat line
         if control.assigning_sector == Some(SectorAssignMode::Retreat)
-            && let Some(hc) = territory.blue_front.hold_sector_col
+            && !territory.blue_front.hold_sector_line.is_empty()
         {
             let eligible_col = Color::srgba(1.0, 0.78, 0.25, 0.22);
-            for c in 0..cols {
-                if is_valid_retreat_col(blue_hub_pos, hc, c, &cfg) {
-                    let cx = sector_col_center_x(c, &cfg);
-                    gizmos.rect_2d(
-                        Isometry2d::from_translation(Vec2::new(cx, 0.0)),
-                        Vec2::new((col_w - 8.0).max(8.0), cfg.map.height - 8.0),
-                        eligible_col,
-                    );
+            let box_sz = (cell_sz - Vec2::splat(16.0)).max(Vec2::splat(8.0));
+            for r in 0..rows {
+                for c in 0..cols {
+                    if is_valid_retreat_sector(
+                        blue_hub_pos,
+                        &territory.blue_front.hold_sector_line,
+                        (c, r),
+                        &cfg,
+                    ) {
+                        let center = sector_cell_center((c, r), &cfg);
+                        gizmos.rect_2d(Isometry2d::from_translation(center), box_sz, eligible_col);
+                    }
                 }
             }
         }
 
-        // Assigned Hold column highlight (cyan)
-        if let Some(hc) = territory.blue_front.hold_sector_col {
-            let (x0, x1) = sector_col_bounds(hc, &cfg);
-            let cx = (x0 + x1) * 0.5;
-            let hold_col = Color::srgba(0.25, 0.88, 1.0, 0.85);
-            gizmos.rect_2d(
-                Isometry2d::from_translation(Vec2::new(cx, 0.0)),
-                Vec2::new((col_w - 4.0).max(8.0), cfg.map.height - 4.0),
-                hold_col,
+        let draw_sector_line = |gizmos: &mut Gizmos,
+                                cells: &[(usize, usize)],
+                                box_col: Color,
+                                line_col: Color,
+                                inset: f32| {
+            if cells.is_empty() {
+                return;
+            }
+            let box_sz = (cell_sz - Vec2::splat(inset)).max(Vec2::splat(8.0));
+            let inner_sz = (box_sz - Vec2::splat(14.0)).max(Vec2::splat(4.0));
+            for &cell in cells {
+                let center = sector_cell_center(cell, &cfg);
+                gizmos.rect_2d(Isometry2d::from_translation(center), box_sz, box_col);
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(center),
+                    inner_sz,
+                    box_col.with_alpha(box_col.alpha() * 0.45),
+                );
+            }
+            let poly =
+                sector_line_polyline(cells, territory.blue_front.normalized_front_dir(), &cfg);
+            for seg in poly.windows(2) {
+                gizmos.line_2d(seg[0], seg[1], line_col);
+            }
+        };
+
+        // Assigned Hold sector line (cyan)
+        draw_sector_line(
+            &mut gizmos,
+            &territory.blue_front.hold_sector_line,
+            Color::srgba(0.25, 0.88, 1.0, 0.85),
+            Color::srgba(0.35, 0.95, 1.0, 0.95),
+            6.0,
+        );
+
+        // Assigned Retreat sector line (amber/orange)
+        draw_sector_line(
+            &mut gizmos,
+            &territory.blue_front.retreat_sector_line,
+            Color::srgba(1.0, 0.62, 0.18, 0.88),
+            Color::srgba(1.0, 0.72, 0.25, 0.95),
+            6.0,
+        );
+
+        // Active click-and-drag draft line (bright green)
+        if control.assigning_sector.is_some() && !control.sector_line_draft.is_empty() {
+            draw_sector_line(
+                &mut gizmos,
+                &control.sector_line_draft,
+                Color::srgba(0.32, 1.0, 0.55, 0.92),
+                Color::srgba(0.55, 1.0, 0.68, 0.98),
+                12.0,
             );
-            gizmos.line_2d(Vec2::new(cx, -hh), Vec2::new(cx, hh), hold_col);
         }
 
-        // Assigned Retreat column highlight (amber/orange)
-        if let Some(rc) = territory.blue_front.retreat_sector_col {
-            let (x0, x1) = sector_col_bounds(rc, &cfg);
-            let cx = (x0 + x1) * 0.5;
-            let ret_col = Color::srgba(1.0, 0.62, 0.18, 0.88);
-            gizmos.rect_2d(
-                Isometry2d::from_translation(Vec2::new(cx, 0.0)),
-                Vec2::new((col_w - 4.0).max(8.0), cfg.map.height - 4.0),
-                ret_col,
-            );
-            gizmos.line_2d(Vec2::new(cx, -hh), Vec2::new(cx, hh), ret_col);
-        }
-
-        // Hovered column preview while assigning Hold or Retreat
+        // Hovered sector preview while assigning Hold or Retreat
         if let Some(mode) = control.assigning_sector
             && let Some(wpos) = control.cursor_world
         {
-            let hovered = sector_col_for_x(wpos.x, &cfg);
+            let hovered = sector_cell_for_pos(wpos, &cfg);
             let valid = match mode {
                 SectorAssignMode::Hold => true,
-                SectorAssignMode::Retreat => territory
-                    .blue_front
-                    .hold_sector_col
-                    .is_some_and(|hc| is_valid_retreat_col(blue_hub_pos, hc, hovered, &cfg)),
+                SectorAssignMode::Retreat => is_valid_retreat_sector(
+                    blue_hub_pos,
+                    &territory.blue_front.hold_sector_line,
+                    hovered,
+                    &cfg,
+                ),
             };
-            let cx = sector_col_center_x(hovered, &cfg);
+            let center = sector_cell_center(hovered, &cfg);
+            let box_sz = (cell_sz - Vec2::splat(10.0)).max(Vec2::splat(8.0));
             let preview_col = if valid {
                 Color::srgba(0.32, 1.0, 0.55, 0.92)
             } else {
                 Color::srgba(1.0, 0.25, 0.22, 0.92)
             };
-            gizmos.rect_2d(
-                Isometry2d::from_translation(Vec2::new(cx, 0.0)),
-                Vec2::new((col_w - 10.0).max(8.0), cfg.map.height - 10.0),
-                preview_col,
-            );
+            gizmos.rect_2d(Isometry2d::from_translation(center), box_sz, preview_col);
+            if !valid {
+                let half = box_sz * 0.35;
+                gizmos.line_2d(
+                    center + Vec2::new(-half.x, -half.y),
+                    center + Vec2::new(half.x, half.y),
+                    preview_col,
+                );
+                gizmos.line_2d(
+                    center + Vec2::new(-half.x, half.y),
+                    center + Vec2::new(half.x, -half.y),
+                    preview_col,
+                );
+            }
         }
     }
 

@@ -437,10 +437,11 @@ pub(crate) fn update_top_hud_text(
     } else if let Some(sm) = control.assigning_sector {
         match sm {
             SectorAssignMode::Hold => {
-                " | SET HOLD SECTOR: Click a sector column on map (Esc/RMB cancel)".to_string()
+                " | SET HOLD LINE: Click & drag contiguous sectors on map (Esc/RMB cancel)"
+                    .to_string()
             }
             SectorAssignMode::Retreat => {
-                " | SET RETREAT SECTOR: Click a column between Hub and Hold (Esc/RMB cancel)"
+                " | SET RETREAT LINE: Click & drag contiguous sectors between Hub and Hold (Esc/RMB cancel)"
                     .to_string()
             }
         }

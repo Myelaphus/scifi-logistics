@@ -122,16 +122,19 @@ pub(crate) fn process_pending_ui_actions(
                 if state.control.open_menu == Some(menu) {
                     state.control.open_menu = None;
                     state.control.assigning_sector = None;
+                    state.control.sector_line_draft.clear();
                 } else {
                     state.control.open_menu = Some(menu);
                     if menu != crate::RightMenu::Army {
                         state.control.assigning_sector = None;
+                        state.control.sector_line_draft.clear();
                     }
                 }
             }
             UiAction::CloseRightMenu => {
                 state.control.open_menu = None;
                 state.control.assigning_sector = None;
+                state.control.sector_line_draft.clear();
             }
             UiAction::SelectBuild(kind) => {
                 state.control.assigning_transport = None;
@@ -139,6 +142,7 @@ pub(crate) fn process_pending_ui_actions(
                 state.control.assigning_recycling = None;
                 state.control.targeting_surveil = None;
                 state.control.assigning_sector = None;
+                state.control.sector_line_draft.clear();
                 state.control.trench_start = None;
                 state.control.transport_line_points.clear();
                 state.control.extending_transport_line = None;
@@ -160,6 +164,7 @@ pub(crate) fn process_pending_ui_actions(
                 state.control.assigning_recycling = None;
                 state.control.targeting_surveil = None;
                 state.control.assigning_sector = None;
+                state.control.sector_line_draft.clear();
             }
             UiAction::TogglePause => {
                 state.sim.paused = !state.sim.paused;
@@ -312,6 +317,7 @@ pub(crate) fn process_pending_ui_actions(
                 state.control.assigning_miner = None;
                 state.control.assigning_recycling = None;
                 state.control.targeting_surveil = None;
+                state.control.sector_line_draft.clear();
                 state.control.assigning_sector =
                     if state.control.assigning_sector == Some(SectorAssignMode::Hold) {
                         None
@@ -320,7 +326,7 @@ pub(crate) fn process_pending_ui_actions(
                     };
             }
             UiAction::StartAssignRetreatSector => {
-                if state.territory.blue_front.hold_sector_col.is_some() {
+                if state.territory.blue_front.has_hold_sector_line() {
                     state.control.placing = None;
                     state.control.trench_start = None;
                     state.control.transport_line_points.clear();
@@ -332,6 +338,7 @@ pub(crate) fn process_pending_ui_actions(
                     state.control.assigning_miner = None;
                     state.control.assigning_recycling = None;
                     state.control.targeting_surveil = None;
+                    state.control.sector_line_draft.clear();
                     state.control.assigning_sector =
                         if state.control.assigning_sector == Some(SectorAssignMode::Retreat) {
                             None
@@ -344,16 +351,17 @@ pub(crate) fn process_pending_ui_actions(
                 state
                     .territory
                     .blue_front
-                    .set_hold_sector_col(None, None, &state.cfg);
+                    .set_hold_sector_line(Vec::new(), None, &state.cfg);
                 if state.control.assigning_sector == Some(SectorAssignMode::Retreat) {
                     state.control.assigning_sector = None;
+                    state.control.sector_line_draft.clear();
                 }
             }
             UiAction::ClearRetreatSector => {
                 state
                     .territory
                     .blue_front
-                    .set_retreat_sector_col(None, None, &state.cfg);
+                    .set_retreat_sector_line(Vec::new(), None, &state.cfg);
             }
             UiAction::ToggleBlueSpawner => {
                 state.cfg.enemy_ai.spawner.blue_spawner_enabled =

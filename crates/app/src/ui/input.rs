@@ -13,7 +13,9 @@ use sim::map::{
     spawn_pipe_site, spawn_power_pole_site, spawn_pumpjack_site, spawn_transport_line_site,
     spawn_water_pump_site, world_to_build_grid,
 };
-use sim::territory::{TerritoryState, sector_col_for_x};
+use sim::territory::{
+    TerritoryState, extend_sector_draft_orthogonally, is_valid_retreat_sector, sector_cell_for_pos,
+};
 use sim::types::*;
 use sim::water::{footprint_grid_cells, resolve_water_pump_placement};
 
@@ -53,6 +55,7 @@ pub(crate) fn handle_hotkeys(
             control.assigning_recycling = None;
             control.targeting_surveil = None;
             control.assigning_sector = None;
+            control.sector_line_draft.clear();
         } else {
             control.open_menu = None;
             control.selected = None;
@@ -65,10 +68,12 @@ pub(crate) fn handle_hotkeys(
             Some(RightMenu::Buildings)
         };
         control.assigning_sector = None;
+        control.sector_line_draft.clear();
     }
     if keys.just_pressed(KeyCode::KeyG) {
         control.open_menu = if control.open_menu == Some(RightMenu::Army) {
             control.assigning_sector = None;
+            control.sector_line_draft.clear();
             None
         } else {
             Some(RightMenu::Army)
@@ -124,6 +129,7 @@ pub(crate) fn handle_hotkeys(
             control.assigning_recycling = None;
             control.targeting_surveil = None;
             control.assigning_sector = None;
+            control.sector_line_draft.clear();
         }
     }
 }
@@ -283,6 +289,90 @@ pub(crate) fn handle_world_mouse_input(
     mut drones_q: InputDroneQuery,
     nodes: InputWorldNodes,
 ) {
+    // Interactive click-and-drag contiguous (no-diagonal) Hold / Retreat sector line drawing:
+    // - Hold LMB and drag across map sectors to paint a 4-connected line
+    // - Drag back onto an earlier sector in the draft to undo/shorten the tail
+    // - Release LMB to commit the drawn line (works even if cursor drifted over UI)
+    // - Right-click or Esc cancels without modifying the previously committed line
+    if let Some(sector_mode) = control.assigning_sector {
+        if mouse.just_pressed(MouseButton::Right) {
+            control.sector_line_draft.clear();
+            control.assigning_sector = None;
+            return;
+        }
+
+        let blue_hub_pos = territory
+            .blue_front
+            .hub_pos
+            .or_else(|| {
+                hubs_q
+                    .iter()
+                    .find(|(_, f, ..)| **f == Faction::Blue)
+                    .map(|(_, _, tf, ..)| tf.translation.truncate())
+            })
+            .unwrap_or_else(|| Vec2::new(-sim::map::effective_start_x_offset(&cfg), 0.0));
+
+        if !control.sector_line_draft.is_empty() {
+            if mouse.pressed(MouseButton::Left) {
+                if let Some(wpos) = control.cursor_world {
+                    let cell = sector_cell_for_pos(wpos, &cfg);
+                    let hold_snapshot = &territory.blue_front.hold_sector_line;
+                    extend_sector_draft_orthogonally(
+                        &mut control.sector_line_draft,
+                        cell,
+                        &cfg,
+                        |c| match sector_mode {
+                            SectorAssignMode::Hold => true,
+                            SectorAssignMode::Retreat => {
+                                is_valid_retreat_sector(blue_hub_pos, hold_snapshot, c, &cfg)
+                            }
+                        },
+                    );
+                }
+            } else {
+                let draft = std::mem::take(&mut control.sector_line_draft);
+                let committed = match sector_mode {
+                    SectorAssignMode::Hold => {
+                        territory
+                            .blue_front
+                            .set_hold_sector_line(draft, Some(blue_hub_pos), &cfg)
+                    }
+                    SectorAssignMode::Retreat => territory.blue_front.set_retreat_sector_line(
+                        draft,
+                        Some(blue_hub_pos),
+                        &cfg,
+                    ),
+                };
+                if committed {
+                    control.assigning_sector = None;
+                }
+            }
+            return;
+        }
+
+        if control.pointer_over_ui {
+            return;
+        }
+        if mouse.just_pressed(MouseButton::Left)
+            && let Some(wpos) = control.cursor_world
+        {
+            let cell = sector_cell_for_pos(wpos, &cfg);
+            let valid = match sector_mode {
+                SectorAssignMode::Hold => true,
+                SectorAssignMode::Retreat => is_valid_retreat_sector(
+                    blue_hub_pos,
+                    &territory.blue_front.hold_sector_line,
+                    cell,
+                    &cfg,
+                ),
+            };
+            if valid {
+                control.sector_line_draft.push(cell);
+            }
+        }
+        return;
+    }
+
     // Interactive multi-waypoint Transport Line drawing & extension controls:
     // - Left-click empty tile: designate start tile for a new line
     // - Left-click Start or End tile of an existing friendly line: extend that line from that endpoint
@@ -1108,6 +1198,7 @@ pub(crate) fn handle_world_mouse_input(
             control.assigning_recycling = None;
             control.targeting_surveil = None;
             control.assigning_sector = None;
+            control.sector_line_draft.clear();
             return;
         }
         if let Some(sel) = control.selected
@@ -1120,34 +1211,8 @@ pub(crate) fn handle_world_mouse_input(
         return;
     }
 
-    // Left click: assign hold/retreat sector column, dispatch surveil mission, assign transport/miner/recycling, place structure, OR select Blue entity
+    // Left click: dispatch surveil mission, assign transport/miner/recycling, place structure, OR select Blue entity
     if mouse.just_pressed(MouseButton::Left) {
-        if let Some(sector_mode) = control.assigning_sector {
-            let col = sector_col_for_x(wpos.x, &cfg);
-            let hub_fallback = hubs_q
-                .iter()
-                .find(|(_, f, ..)| **f == Faction::Blue)
-                .map(|(_, _, tf, ..)| tf.translation.truncate())
-                .or_else(|| Some(Vec2::new(-sim::map::effective_start_x_offset(&cfg), 0.0)));
-            match sector_mode {
-                SectorAssignMode::Hold => {
-                    territory
-                        .blue_front
-                        .set_hold_sector_col(Some(col), hub_fallback, &cfg);
-                    control.assigning_sector = None;
-                }
-                SectorAssignMode::Retreat => {
-                    if territory
-                        .blue_front
-                        .set_retreat_sector_col(Some(col), hub_fallback, &cfg)
-                    {
-                        control.assigning_sector = None;
-                    }
-                }
-            }
-            return;
-        }
-
         if let Some(drone_e) = control.targeting_surveil {
             let station_pos = |ls_e: Entity| -> Option<Vec2> {
                 bldgs_q

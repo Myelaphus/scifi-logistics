@@ -2602,7 +2602,9 @@ fn drone_center_build_menu_module_buttons_and_hud_caps_work() {
 #[test]
 fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
     use scifi_logistics::SectorAssignMode;
-    use sim::territory::{TerritoryState, sector_col_center_x, sector_col_for_x};
+    use sim::territory::{
+        TerritoryState, is_contiguous_sector_line, sector_cell_center, sector_cell_for_pos,
+    };
 
     let mut app = build_app_headless();
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
@@ -2612,16 +2614,18 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
     app.update();
 
     let cfg = app.world().resource::<GameConfig>().clone();
-    let blue_hub_x = -sim::map::effective_start_x_offset(&cfg);
-    let hub_col = sector_col_for_x(blue_hub_x, &cfg);
+    let blue_hub_pos = Vec2::new(-sim::map::effective_start_x_offset(&cfg), 0.0);
+    let (hub_col, hub_row) = sector_cell_for_pos(blue_hub_pos, &cfg);
     let hold_col = hub_col + 5;
     let retreat_col = hub_col + 2;
 
-    let click_world_x = |app: &mut App, wx: f32| {
+    // Simulates pressing LMB on the first sector, dragging across `cells`, and releasing LMB.
+    let drag_sectors = |app: &mut App, cells: &[(usize, usize)]| {
+        assert!(!cells.is_empty());
         {
             let mut ctrl = app.world_mut().resource_mut::<PlayerControl>();
             ctrl.pointer_over_ui = false;
-            ctrl.cursor_world = Some(Vec2::new(wx, 0.0));
+            ctrl.cursor_world = Some(sector_cell_center(cells[0], &cfg));
         }
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
@@ -2630,9 +2634,23 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
             .clear_just_pressed(MouseButton::Left);
+
+        for &cell in &cells[1..] {
+            {
+                let mut ctrl = app.world_mut().resource_mut::<PlayerControl>();
+                ctrl.pointer_over_ui = false;
+                ctrl.cursor_world = Some(sector_cell_center(cell, &cfg));
+            }
+            app.update();
+        }
+
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
             .release(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear_just_released(MouseButton::Left);
         app.update();
     };
 
@@ -2645,19 +2663,31 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
         "Set Retreat Location must not be a clickable UiAction button until Hold is set"
     );
 
-    // 2. Click Set Hold Location -> click column `hold_col` -> Hold set & Set Retreat Location enabled
+    // 2. Click Set Hold Location -> click & drag across sectors including a diagonal cursor sweep
+    //    (must automatically bridge orthogonally with NO diagonals!)
     click_button(&mut app, "Set Hold Location");
     assert_eq!(
         app.world().resource::<PlayerControl>().assigning_sector,
         Some(SectorAssignMode::Hold)
     );
-    click_world_x(&mut app, sector_col_center_x(hold_col, &cfg));
-    assert_eq!(
-        app.world()
-            .resource::<TerritoryState>()
-            .blue_front
-            .hold_sector_col,
-        Some(hold_col)
+    let hold_drag = [
+        (hold_col, hub_row.saturating_sub(1)),
+        (hold_col, hub_row),
+        (hold_col + 1, hub_row + 1), // diagonal cursor jump -> bridged orthogonally
+    ];
+    drag_sectors(&mut app, &hold_drag);
+    let committed_hold = app
+        .world()
+        .resource::<TerritoryState>()
+        .blue_front
+        .hold_sector_line
+        .clone();
+    assert!(
+        committed_hold.len() >= 4
+            && is_contiguous_sector_line(&committed_hold, &cfg)
+            && committed_hold.first() == Some(&hold_drag[0])
+            && committed_hold.last() == Some(&hold_drag[2]),
+        "Drawn Hold line must be strictly 4-connected with no diagonals, got {committed_hold:?}"
     );
     assert!(
         app.world()
@@ -2667,44 +2697,53 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
     );
     assert!(
         button_labels(&mut app).contains(&"Set Retreat Location".to_string()),
-        "Set Retreat Location button must become clickable once Hold location is set"
+        "Set Retreat Location button must become clickable once Hold line is set"
     );
 
-    // 3. Click Set Retreat Location -> clicking Hold column or beyond Hold is rejected; between Hub and Hold succeeds
+    // 3. Click Set Retreat Location -> starting on Hold sector or beyond Hold is rejected;
+    //    drawing contiguous sectors between Hub and Hold succeeds
     click_button(&mut app, "Set Retreat Location");
     assert_eq!(
         app.world().resource::<PlayerControl>().assigning_sector,
         Some(SectorAssignMode::Retreat)
     );
-    click_world_x(&mut app, sector_col_center_x(hold_col, &cfg));
-    assert_eq!(
-        app.world()
+    drag_sectors(&mut app, &[(hold_col, hub_row)]);
+    assert!(
+        !app.world()
             .resource::<TerritoryState>()
             .blue_front
-            .retreat_sector_col,
-        None,
-        "Retreat column cannot be set in the same column as Hold"
+            .has_retreat_sector_line(),
+        "Retreat line cannot overlap Hold sectors"
     );
     assert_eq!(
         app.world().resource::<PlayerControl>().assigning_sector,
         Some(SectorAssignMode::Retreat)
     );
-    click_world_x(&mut app, sector_col_center_x(hold_col + 2, &cfg));
-    assert_eq!(
-        app.world()
+    drag_sectors(&mut app, &[(hold_col + 2, hub_row)]);
+    assert!(
+        !app.world()
             .resource::<TerritoryState>()
             .blue_front
-            .retreat_sector_col,
-        None,
-        "Retreat column cannot be set ahead of Hold"
+            .has_retreat_sector_line(),
+        "Retreat line cannot be drawn ahead of Hold line"
     );
-    click_world_x(&mut app, sector_col_center_x(retreat_col, &cfg));
+    let retreat_drag = [
+        (retreat_col, hub_row.saturating_sub(1)),
+        (retreat_col, hub_row),
+        (retreat_col + 1, hub_row),
+        (retreat_col + 1, hub_row + 1),
+    ];
+    drag_sectors(&mut app, &retreat_drag);
+    let committed_retreat = app
+        .world()
+        .resource::<TerritoryState>()
+        .blue_front
+        .retreat_sector_line
+        .clone();
     assert_eq!(
-        app.world()
-            .resource::<TerritoryState>()
-            .blue_front
-            .retreat_sector_col,
-        Some(retreat_col)
+        committed_retreat,
+        retreat_drag.to_vec(),
+        "Valid contiguous Retreat line between Hub and Hold should commit"
     );
     assert!(
         app.world()
@@ -2717,25 +2756,39 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
     click_button(&mut app, "Clear Hold");
     {
         let terr = app.world().resource::<TerritoryState>();
-        assert!(terr.blue_front.hold_sector_col.is_none());
-        assert!(terr.blue_front.retreat_sector_col.is_none());
+        assert!(!terr.blue_front.has_hold_sector_line());
+        assert!(!terr.blue_front.has_retreat_sector_line());
     }
 
-    // 5. Blue Spawner toggle flips GameConfig flag
-    assert!(
-        !app.world()
-            .resource::<GameConfig>()
-            .enemy_ai
-            .spawner
-            .blue_spawner_enabled
+    // 5. Blue Spawner toggle flips GameConfig flag regardless of initial config.toml value
+    let initial_blue_spawner = app
+        .world()
+        .resource::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled;
+    let diff_lbl = app
+        .world()
+        .resource::<GameConfig>()
+        .enemy_ai
+        .difficulty
+        .label();
+    let before_lbl = format!(
+        "Blue Spawner: {} ({diff_lbl})",
+        if initial_blue_spawner { "ON" } else { "OFF" }
     );
-    click_button(&mut app, "Blue Spawner: OFF (Med)");
-    assert!(
+    let after_lbl = format!(
+        "Blue Spawner: {} ({diff_lbl})",
+        if initial_blue_spawner { "OFF" } else { "ON" }
+    );
+    click_button(&mut app, &before_lbl);
+    assert_eq!(
         app.world()
             .resource::<GameConfig>()
             .enemy_ai
             .spawner
-            .blue_spawner_enabled
+            .blue_spawner_enabled,
+        !initial_blue_spawner
     );
-    assert!(button_labels(&mut app).contains(&"Blue Spawner: ON (Med)".to_string()));
+    assert!(button_labels(&mut app).contains(&after_lbl));
 }
