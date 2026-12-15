@@ -2168,7 +2168,7 @@ fn recycling_plant_unpowered_drone_staffing_speed_and_partial_passability() {
 }
 
 #[test]
-fn spawner_enemy_ai_respects_grace_period_difficulty_presets_cap_and_unlimited_supplies() {
+fn spawner_enemy_ai_respects_grace_period_difficulty_presets_and_unlimited_supplies() {
     use sim::config::{EnemyAiDifficulty, EnemyAiMode};
     use sim::enemy_ai::EnemyAiState;
     use sim::types::{CombatUnit, Power, UnlimitedSupplies};
@@ -2176,7 +2176,6 @@ fn spawner_enemy_ai_respects_grace_period_difficulty_presets_cap_and_unlimited_s
     // Helper: run a tiny accelerated spawner scenario and return (lights, heavies, artys, all_unlimited_and_full)
     let run_preset = |mode: EnemyAiMode,
                       difficulty: EnemyAiDifficulty,
-                      cap_override: Option<usize>,
                       ticks: usize|
      -> (usize, usize, usize, bool) {
         let mut app = common::build_sim_app_with_step(1000);
@@ -2194,9 +2193,6 @@ fn spawner_enemy_ai_respects_grace_period_difficulty_presets_cap_and_unlimited_s
                 p.light_interval_secs *= 0.25;
                 p.heavy_interval_secs *= 0.25;
                 p.artillery_interval_secs *= 0.25;
-                if let Some(cap) = cap_override {
-                    p.max_combat_cap = cap;
-                }
             }
         }
         app.update();
@@ -2242,11 +2238,11 @@ fn spawner_enemy_ai_respects_grace_period_difficulty_presets_cap_and_unlimited_s
     };
 
     // 1. Disabled mode spawns zero combat drones
-    let (dl, dh, da, _) = run_preset(EnemyAiMode::Disabled, EnemyAiDifficulty::Hard, None, 60);
+    let (dl, dh, da, _) = run_preset(EnemyAiMode::Disabled, EnemyAiDifficulty::Hard, 60);
     assert_eq!(dl + dh + da, 0, "Disabled AI must not spawn any drones");
 
     // 2. Grace period: 8s (< 10s grace) spawns zero drones even on Hard
-    let (gl, gh, ga, _) = run_preset(EnemyAiMode::Spawner, EnemyAiDifficulty::Hard, None, 8);
+    let (gl, gh, ga, _) = run_preset(EnemyAiMode::Spawner, EnemyAiDifficulty::Hard, 8);
     assert_eq!(
         gl + gh + ga,
         0,
@@ -2254,7 +2250,7 @@ fn spawner_enemy_ai_respects_grace_period_difficulty_presets_cap_and_unlimited_s
     );
 
     // 3. Before heavy_unlock_secs (20s): only LightCombat spawns, no Heavy or Artillery yet
-    let (el, eh, ea, _) = run_preset(EnemyAiMode::Spawner, EnemyAiDifficulty::Hard, None, 20);
+    let (el, eh, ea, _) = run_preset(EnemyAiMode::Spawner, EnemyAiDifficulty::Hard, 20);
     assert!(el >= 2, "LightCombat should spawn after grace period");
     assert_eq!(eh, 0, "HeavyCombat must not spawn before heavy_unlock_secs");
     assert_eq!(
@@ -2264,11 +2260,11 @@ fn spawner_enemy_ai_respects_grace_period_difficulty_presets_cap_and_unlimited_s
 
     // 4. Difficulty ordering over 80s: Hard > Medium > Easy, and all units have UnlimitedSupplies
     let (easy_l, easy_h, easy_a, easy_ok) =
-        run_preset(EnemyAiMode::Spawner, EnemyAiDifficulty::Easy, None, 80);
+        run_preset(EnemyAiMode::Spawner, EnemyAiDifficulty::Easy, 80);
     let (med_l, med_h, med_a, med_ok) =
-        run_preset(EnemyAiMode::Spawner, EnemyAiDifficulty::Medium, None, 80);
+        run_preset(EnemyAiMode::Spawner, EnemyAiDifficulty::Medium, 80);
     let (hard_l, hard_h, hard_a, hard_ok) =
-        run_preset(EnemyAiMode::Spawner, EnemyAiDifficulty::Hard, None, 80);
+        run_preset(EnemyAiMode::Spawner, EnemyAiDifficulty::Hard, 80);
 
     let easy_tot = easy_l + easy_h + easy_a;
     let med_tot = med_l + med_h + med_a;
@@ -2284,14 +2280,6 @@ fn spawner_enemy_ai_respects_grace_period_difficulty_presets_cap_and_unlimited_s
     assert!(
         easy_ok && med_ok && hard_ok,
         "All spawner combat drones with unlimited_ammo_and_power=true must have UnlimitedSupplies, full ammo, full power, and ready_to_deploy=true"
-    );
-
-    // 5. Cap enforcement: never exceeds max_combat_cap
-    let (cl, ch, ca, _) = run_preset(EnemyAiMode::Spawner, EnemyAiDifficulty::Hard, Some(5), 80);
-    assert_eq!(
-        cl + ch + ca,
-        5,
-        "Spawner AI must strictly enforce max_combat_cap"
     );
 }
 

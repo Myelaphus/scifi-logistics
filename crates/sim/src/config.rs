@@ -588,7 +588,6 @@ pub struct SpawnerPresetConfig {
     pub artillery_interval_secs: f32,
     pub ramp_per_minute: f32,
     pub max_ramp_mult: f32,
-    pub max_combat_cap: usize,
     #[serde(default = "default_advance_cooldown_secs")]
     pub advance_cooldown_secs: f32,
     #[serde(default = "default_aggressiveness")]
@@ -1111,8 +1110,6 @@ mod tests {
         let sp = &cfg.enemy_ai.spawner;
         assert!(sp.easy.light_interval_secs > sp.medium.light_interval_secs);
         assert!(sp.medium.light_interval_secs > sp.hard.light_interval_secs);
-        assert!(sp.easy.max_combat_cap < sp.medium.max_combat_cap);
-        assert!(sp.medium.max_combat_cap < sp.hard.max_combat_cap);
         assert!(cfg.health.wreckage_merge_radius > 0.0);
         assert!(cfg.health.wreckage_merge_threshold >= 2);
         assert!(cfg.perf.enabled);

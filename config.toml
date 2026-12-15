@@ -963,7 +963,6 @@ artillery_unlock_secs = 1560.0
 artillery_interval_secs = 300.0
 ramp_per_minute = 0.03
 max_ramp_mult = 2.0
-max_combat_cap = 35
 advance_cooldown_secs = 14.0
 aggressiveness = 0.25
 
@@ -976,7 +975,6 @@ artillery_unlock_secs = 600.0
 artillery_interval_secs = 100.0
 ramp_per_minute = 0.05
 max_ramp_mult = 2.2
-max_combat_cap = 60
 advance_cooldown_secs = 10.0
 aggressiveness = 0.55
 
@@ -989,7 +987,6 @@ artillery_unlock_secs = 420.0
 artillery_interval_secs = 70.0
 ramp_per_minute = 0.08
 max_ramp_mult = 2.5
-max_combat_cap = 95
 advance_cooldown_secs = 4.0
 aggressiveness = 0.85
 

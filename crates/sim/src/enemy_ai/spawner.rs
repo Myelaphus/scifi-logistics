@@ -39,31 +39,14 @@ pub(crate) fn run_spawner_enemy_ai(
 
     let mut red_hub_pos: Option<Vec2> = None;
     let mut blue_hub_pos: Option<Vec2> = None;
-    let mut live_red_combat = 0usize;
-    let mut live_blue_combat = 0usize;
     for (faction, drone, tf, health) in drones_q.iter() {
-        if health.is_destroyed() {
+        if health.is_destroyed() || drone.kind != DroneKind::Hub || health.is_disabled(&cfg.health)
+        {
             continue;
         }
         match *faction {
-            Faction::Red => {
-                if drone.kind == DroneKind::Hub {
-                    if !health.is_disabled(&cfg.health) {
-                        red_hub_pos = Some(tf.translation.truncate());
-                    }
-                } else if drone.kind.is_combat() {
-                    live_red_combat += 1;
-                }
-            }
-            Faction::Blue => {
-                if drone.kind == DroneKind::Hub {
-                    if !health.is_disabled(&cfg.health) {
-                        blue_hub_pos = Some(tf.translation.truncate());
-                    }
-                } else if drone.kind.is_combat() {
-                    live_blue_combat += 1;
-                }
-            }
+            Faction::Red => red_hub_pos = Some(tf.translation.truncate()),
+            Faction::Blue => blue_hub_pos = Some(tf.translation.truncate()),
         }
     }
 
@@ -72,7 +55,6 @@ pub(crate) fn run_spawner_enemy_ai(
             &mut commands,
             Faction::Red,
             hub_pos,
-            &mut live_red_combat,
             dt,
             preset,
             &cfg,
@@ -90,7 +72,6 @@ pub(crate) fn run_spawner_enemy_ai(
             &mut commands,
             Faction::Blue,
             hub_pos,
-            &mut live_blue_combat,
             dt,
             preset,
             &cfg,
@@ -109,7 +90,6 @@ fn step_faction_spawner(
     commands: &mut Commands,
     faction: Faction,
     hub_pos: Vec2,
-    live_combat: &mut usize,
     dt: f32,
     preset: &SpawnerPresetConfig,
     cfg: &GameConfig,
@@ -130,54 +110,45 @@ fn step_faction_spawner(
         (1.0 + minutes_active * preset.ramp_per_minute).clamp(1.0, preset.max_ramp_mult.max(1.0));
     let unlimited = cfg.enemy_ai.spawner.unlimited_ammo_and_power;
 
-    let spawn_unit =
-        |commands: &mut Commands, sim_rng: &mut SimRng, kind: DroneKind, live_count: &mut usize| {
-            if *live_count >= preset.max_combat_cap {
-                return;
-            }
-            let body_r = kind.stats(cfg).body_radius;
-            let hub_r = cfg.drones.hub.body_radius.max(40.0);
-            let angle = sim_rng.rng.random_range(0.0..std::f32::consts::TAU);
-            let dist = hub_r + body_r + sim_rng.rng.random_range(26.0..58.0);
-            let raw_pos = clamp_to_map(hub_pos + Vec2::from_angle(angle) * dist, cfg, 40.0);
-            let pos = nav.nearest_clear_point(raw_pos, body_r, Some(hub_pos));
+    let spawn_unit = |commands: &mut Commands, sim_rng: &mut SimRng, kind: DroneKind| {
+        let body_r = kind.stats(cfg).body_radius;
+        let hub_r = cfg.drones.hub.body_radius.max(40.0);
+        let angle = sim_rng.rng.random_range(0.0..std::f32::consts::TAU);
+        let dist = hub_r + body_r + sim_rng.rng.random_range(26.0..58.0);
+        let raw_pos = clamp_to_map(hub_pos + Vec2::from_angle(angle) * dist, cfg, 40.0);
+        let pos = nav.nearest_clear_point(raw_pos, body_r, Some(hub_pos));
 
-            let entity = spawn_drone(commands, cfg, faction, kind, pos);
-            if unlimited {
-                let mut cu = CombatUnit::new(kind, kind.stats(cfg).storage_capacity);
-                cu.ammo = cu.max_ammo;
-                cu.ready_to_deploy = true;
-                commands.entity(entity).try_insert((cu, UnlimitedSupplies));
-            }
-            *live_count += 1;
-        };
-
-    let at_cap = *live_combat >= preset.max_combat_cap;
+        let entity = spawn_drone(commands, cfg, faction, kind, pos);
+        if unlimited {
+            let mut cu = CombatUnit::new(kind, kind.stats(cfg).storage_capacity);
+            cu.ammo = cu.max_ammo;
+            cu.ready_to_deploy = true;
+            commands.entity(entity).try_insert((cu, UnlimitedSupplies));
+        }
+    };
 
     let light_iv = preset.light_interval_secs.max(0.5);
-    *light_timer = (*light_timer + dt * ramp).min(if at_cap { light_iv } else { f32::INFINITY });
-    while *light_timer >= light_iv && *live_combat < preset.max_combat_cap {
+    *light_timer += dt * ramp;
+    while *light_timer >= light_iv {
         *light_timer -= light_iv;
-        spawn_unit(commands, sim_rng, DroneKind::LightCombat, live_combat);
+        spawn_unit(commands, sim_rng, DroneKind::LightCombat);
     }
 
     if *elapsed >= preset.heavy_unlock_secs {
         let heavy_iv = preset.heavy_interval_secs.max(1.0);
-        *heavy_timer =
-            (*heavy_timer + dt * ramp).min(if at_cap { heavy_iv } else { f32::INFINITY });
-        while *heavy_timer >= heavy_iv && *live_combat < preset.max_combat_cap {
+        *heavy_timer += dt * ramp;
+        while *heavy_timer >= heavy_iv {
             *heavy_timer -= heavy_iv;
-            spawn_unit(commands, sim_rng, DroneKind::HeavyCombat, live_combat);
+            spawn_unit(commands, sim_rng, DroneKind::HeavyCombat);
         }
     }
 
     if *elapsed >= preset.artillery_unlock_secs {
         let arty_iv = preset.artillery_interval_secs.max(1.0);
-        *artillery_timer =
-            (*artillery_timer + dt * ramp).min(if at_cap { arty_iv } else { f32::INFINITY });
-        while *artillery_timer >= arty_iv && *live_combat < preset.max_combat_cap {
+        *artillery_timer += dt * ramp;
+        while *artillery_timer >= arty_iv {
             *artillery_timer -= arty_iv;
-            spawn_unit(commands, sim_rng, DroneKind::Artillery, live_combat);
+            spawn_unit(commands, sim_rng, DroneKind::Artillery);
         }
     }
 }
