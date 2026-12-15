@@ -148,6 +148,10 @@ pub struct TerritoryState {
     /// `Unexplored` or `Shrouded` fog of war).
     pub blue_known_owners: Vec<Option<Faction>>,
     pub red_known_owners: Vec<Option<Faction>>,
+    /// Incremented whenever a faction's perceived enemy territory changes (used to invalidate
+    /// macro pathfinding corridor caches without triggering mass repaths).
+    pub blue_enemy_known_version: u64,
+    pub red_enemy_known_version: u64,
     pub pocket_decay: Vec<f32>,
     /// Ground-truth border segments (used when `FogOfWar::debug_reveal_all` is enabled).
     pub blue_border_segments: Vec<(Vec2, Vec2)>,
@@ -179,6 +183,8 @@ impl TerritoryState {
             owners: vec![None; total],
             blue_known_owners: vec![None; total],
             red_known_owners: vec![None; total],
+            blue_enemy_known_version: 1,
+            red_enemy_known_version: 1,
             pocket_decay: vec![0.0; total],
             blue_border_segments: Vec::new(),
             red_border_segments: Vec::new(),
@@ -225,6 +231,8 @@ impl TerritoryState {
     pub fn sync_known_from_owners(&mut self) {
         self.blue_known_owners.clone_from(&self.owners);
         self.red_known_owners.clone_from(&self.owners);
+        self.blue_enemy_known_version = self.blue_enemy_known_version.wrapping_add(1);
+        self.red_enemy_known_version = self.red_enemy_known_version.wrapping_add(1);
     }
 
     fn sector_territory_fractions_in_grid(
@@ -827,6 +835,8 @@ fn update_territory_and_frontline(
     //     (`FogCellState::Visible`, ignoring `debug_reveal_all` so toggling F never pollutes
     //     perceived intel). Own-faction interior fills (`owners[idx] == Some(faction)` when
     //     previously unknown) also sync cleanly without ever leaking enemy actions.
+    let mut blue_enemy_changed = false;
+    let mut red_enemy_changed = false;
     for cy in 0..rows {
         let wy = (cy as f32 + 0.5) * cell - hh;
         for cx in 0..cols {
@@ -841,6 +851,10 @@ fn update_territory_and_frontline(
             if vis_blue
                 || (owner == Some(Faction::Blue) && territory.blue_known_owners[idx].is_none())
             {
+                let prev = territory.blue_known_owners[idx];
+                if (prev == Some(Faction::Red)) != (owner == Some(Faction::Red)) {
+                    blue_enemy_changed = true;
+                }
                 territory.blue_known_owners[idx] = owner;
             }
 
@@ -849,9 +863,19 @@ fn update_territory_and_frontline(
                 .is_none_or(|f| f.state_at(Faction::Red, pos) == FogCellState::Visible);
             if vis_red || (owner == Some(Faction::Red) && territory.red_known_owners[idx].is_none())
             {
+                let prev = territory.red_known_owners[idx];
+                if (prev == Some(Faction::Blue)) != (owner == Some(Faction::Blue)) {
+                    red_enemy_changed = true;
+                }
                 territory.red_known_owners[idx] = owner;
             }
         }
+    }
+    if blue_enemy_changed {
+        territory.blue_enemy_known_version = territory.blue_enemy_known_version.wrapping_add(1);
+    }
+    if red_enemy_changed {
+        territory.red_enemy_known_version = territory.red_enemy_known_version.wrapping_add(1);
     }
 
     // 4. Extract crisp visual border segments from both ground-truth and Blue-perceived grids

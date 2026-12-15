@@ -166,6 +166,18 @@ impl NavGrid {
         (cc.hits, cc.misses)
     }
 
+    /// Clears the macro HPA* corridor cache without incrementing `nav.version` (used when
+    /// dynamic soft-cost layers like known enemy territory change, so new path queries reflect
+    /// updated danger zones without forcing mass repathing of already-en-route units).
+    #[inline]
+    pub fn clear_corridor_cache(&self) {
+        let mut cc = self
+            .corridor_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cc.clear();
+    }
+
     #[inline]
     pub fn hpa_portal_count(&self) -> usize {
         self.hpa.live_portal_count()

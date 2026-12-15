@@ -122,6 +122,7 @@ pub(crate) fn move_combat_units(
     fog: Res<FogOfWar>,
     nav: Res<NavGrid>,
     mut mask_cache: Option<ResMut<HoldFrontMaskCache>>,
+    mut last_enemy_terr_ver: Local<(u64, u64)>,
     territory: Option<Res<TerritoryState>>,
     battle_groups: Option<Res<BattleGroupsState>>,
     suppliers_q: ActiveSupplierQuery,
@@ -174,6 +175,13 @@ pub(crate) fn move_combat_units(
     let red_hold_front = build_front(Faction::Red);
     let rear_clearance = cfg.territory.heavy_offset_behind + 38.0;
 
+    if let Some(t) = territory.as_deref() {
+        let cur_vers = (t.blue_enemy_known_version, t.red_enemy_known_version);
+        if *last_enemy_terr_ver != cur_vers {
+            *last_enemy_terr_ver = cur_vers;
+            nav.clear_corridor_cache();
+        }
+    }
     // Sync O(1) pre-rasterized Hold-front cell masks once per layout change so A* inner loops
     // avoid per-node segment-distance math.
     if let Some(cache) = mask_cache.as_deref_mut() {
@@ -488,6 +496,24 @@ pub(crate) fn move_combat_units(
             }
         }
         let speed = stats.speed * health.mobility_multiplier(&cfg.health);
+        let enemy = faction.enemy();
+        let target_unexplored =
+            fog.state_at(*faction, target) == crate::fog::FogCellState::Unexplored;
+        let start_unexplored = fog.state_at(*faction, pos) == crate::fog::FogCellState::Unexplored;
+        let penalize_unexplored = !target_unexplored && !start_unexplored;
+        let danger_cost = |p: Vec2| -> u32 {
+            if let Some(t) = territory.as_deref()
+                && t.known_owner_at(*faction, p) == Some(enemy)
+            {
+                return 90;
+            }
+            if penalize_unexplored
+                && fog.state_at(*faction, p) == crate::fog::FogCellState::Unexplored
+            {
+                return 20;
+            }
+            0
+        };
         let (next, dir) = if let Some((hold_front, c_hash)) = hold_constraint {
             let approach_r = match drone.kind {
                 DroneKind::LightCombat => rear_clearance + 18.0,
@@ -519,19 +545,22 @@ pub(crate) fn move_combat_units(
                 &|cur, nxt| (nxt - cur).dot(hold_front.nearest_normal(cur)) <= 0.1,
                 &|p| {
                     if p.distance_squared(target) <= approach_r_sq {
-                        0
-                    } else if let Some(m) = faction_mask {
-                        if m.is_transit_band(p) { 30 } else { 0 }
-                    } else if hold_front.is_in_frontline_transit_band(p, rear_clearance) {
-                        30
-                    } else {
-                        0
+                        return 0;
                     }
+                    let mut cost = danger_cost(p);
+                    if let Some(m) = faction_mask {
+                        if m.is_transit_band(p) {
+                            cost = cost.saturating_add(30);
+                        }
+                    } else if hold_front.is_in_frontline_transit_band(p, rear_clearance) {
+                        cost = cost.saturating_add(30);
+                    }
+                    cost
                 },
                 Some(&mut astar_budget),
             )
         } else {
-            steer_with_nav_budget(
+            steer_with_nav_budgeted(
                 &nav,
                 &mut nav_path,
                 pos,
@@ -540,6 +569,16 @@ pub(crate) fn move_combat_units(
                 dt,
                 &cfg,
                 stats.body_radius,
+                0,
+                &|_| false,
+                &|_, _| false,
+                &|p| {
+                    if p.distance_squared(target) <= 80.0 * 80.0 {
+                        0
+                    } else {
+                        danger_cost(p)
+                    }
+                },
                 Some(&mut astar_budget),
             )
         };

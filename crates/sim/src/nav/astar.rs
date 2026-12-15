@@ -101,6 +101,10 @@ impl CorridorCache {
         }
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     pub(crate) fn get(&mut self, nav_version: u64, key: &CorridorKey) -> Option<CachedCorridor> {
         if self.nav_version != nav_version {
             self.entries.clear();

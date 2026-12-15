@@ -687,3 +687,108 @@ fn procedural_water_bodies_block_ground_units_and_recede_toward_center_when_drai
         "Once completely drained, ground units must be able to move straight across the dried lakebed"
     );
 }
+
+#[test]
+fn hpa_optimal_corridor_and_enemy_territory_avoidance_route_via_friendly_south_corridor() {
+    use sim::battle_groups::{BattleGroup, BattleGroupsState, SectorLineOrientation};
+    use sim::core::SimRng;
+    use sim::nav::{HoldFrontMask, NavGrid};
+
+    let mut app = common::build_sim_app_with_step(50);
+    app.insert_resource(SimRng::from_seed(1909439474));
+    app.update();
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let blue_hub = Vec2::new(-cfg.map.start_x_offset, 0.0);
+    let red_hub = Vec2::new(cfg.map.start_x_offset, 0.0);
+
+    // Exact Seed 1909439474 screenshot layout: BG 1 at (6, 4) E/W facing South, BG 2 at (8, 3) N/S
+    let mut bgs = BattleGroupsState::new();
+    bgs.blue_groups.push(BattleGroup::new(1, Faction::Blue));
+    bgs.blue_groups.push(BattleGroup::new(2, Faction::Blue));
+    assert!(bgs.set_group_hold_line(Faction::Blue, 1, vec![(6, 4)], Some(blue_hub), &cfg));
+    bgs.set_group_hold_orientation(Faction::Blue, 1, SectorLineOrientation::EastWest);
+    if let Some(res) = bgs.resolve_group_line(Faction::Blue, 1, false, Some(red_hub), Vec2::X, &cfg)
+        && res.ew_normal.y > 0.0
+    {
+        bgs.flip_group_hold_facing(Faction::Blue, 1);
+    }
+    assert!(bgs.set_group_hold_line(Faction::Blue, 2, vec![(8, 3)], Some(blue_hub), &cfg));
+    let hf = bgs
+        .build_faction_hold_front(Faction::Blue, Some(red_hub), Vec2::X, &cfg)
+        .expect("Blue hold front should build");
+
+    let nav = app.world().resource::<NavGrid>();
+    let mut mask = HoldFrontMask::default();
+    mask.sync(nav, &hf, 1, 80.0);
+
+    let r = cfg.drones.light_combat.body_radius;
+    let goal = Vec2::new(-1750.0, -180.0);
+
+    // 1. Pure HPA* (no enemy territory penalty): from (-3650, -50) (slightly south of the lake
+    //    midpoint), optimal bidirectional termination must pick the shorter southern corridor.
+    let start_south_bias = Vec2::new(-3650.0, -50.0);
+    let path_pure = nav.find_path_weighted(
+        start_south_bias,
+        goal,
+        r,
+        &|p| mask.is_forbidden_exact(p, &hf),
+        &|cur, nxt| (nxt - cur).dot(hf.nearest_normal(cur)) <= 0.1,
+        &|p| {
+            if p.distance(goal) <= 100.0 {
+                0
+            } else if mask.is_transit_band(p) {
+                30
+            } else {
+                0
+            }
+        },
+    );
+    let pure_max_y = path_pure
+        .iter()
+        .map(|p| p.y)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        pure_max_y < 300.0,
+        "Optimal bidirectional HPA* must pick the shorter southern corridor (got max_y={pure_max_y:.0}, wps={path_pure:?})"
+    );
+
+    // 2. With known Red territory north of the western lake (matching the screenshot: y > 350
+    //    around x in [-3400..-2700]), even replacement drones spawning north of Blue's Hub must
+    //    reject the enemy-held northern pass and route cleanly through the broad friendly
+    //    southern corridor east to BG 1!
+    for start in [
+        Vec2::new(-4000.0, 120.0),
+        Vec2::new(-3800.0, 150.0),
+        Vec2::new(-3650.0, 50.0),
+    ] {
+        nav.clear_corridor_cache();
+        let path_safe = nav.find_path_weighted(
+            start,
+            goal,
+            r,
+            &|p| mask.is_forbidden_exact(p, &hf),
+            &|cur, nxt| (nxt - cur).dot(hf.nearest_normal(cur)) <= 0.1,
+            &|p| {
+                if p.distance(goal) <= 100.0 {
+                    return 0;
+                }
+                let in_red_north_tip = p.y > 350.0 && (-3400.0..=-2600.0).contains(&p.x);
+                let mut c = if in_red_north_tip { 90 } else { 0 };
+                if mask.is_transit_band(p) {
+                    c += 30;
+                }
+                c
+            },
+        );
+        let max_y = path_safe
+            .iter()
+            .map(|p| p.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_y < 300.0,
+            "Replacement drone from {start:?} must avoid known enemy territory north of the lake and take the southern corridor (got max_y={max_y:.0}, wps={path_safe:?})"
+        );
+    }
+}

@@ -152,6 +152,22 @@ impl HpaGraph {
             ((dmin * 14.0) + (dmax - dmin) * 10.0) as u32
         };
 
+        // Match fine-grid A* cost scaling (`extra_cell_cost` per cell traversed) by sampling
+        // 3 points (1/3, 2/3, endpoint) of each macro hop so even narrow enemy-territory strips
+        // across a 640px chunk are reliably penalized.
+        let segment_extra = |a: Vec2, b: Vec2| -> u32 {
+            let p1 = a.lerp(b, 1.0 / 3.0);
+            let p2 = a.lerp(b, 2.0 / 3.0);
+            let e_sum = extra_cell_cost(p1)
+                .saturating_add(extra_cell_cost(p2))
+                .saturating_add(extra_cell_cost(b));
+            if e_sum == 0 {
+                return 0;
+            }
+            let cells = (a.distance(b) / cell_size).clamp(2.0, 48.0) as u32;
+            (e_sum / 3).saturating_mul(cells)
+        };
+
         let mut scratch = self
             .search_scratch
             .lock()
@@ -170,6 +186,9 @@ impl HpaGraph {
             ..
         } = &mut *scratch;
 
+        let mut best_cost: u32 = u32::MAX;
+        let mut meet_portal: Option<u32> = None;
+
         // Seed goal-side portals (backward frontier)
         let mut has_goal_portal = false;
         for &pid in &self.chunks[g_cidx as usize].portals {
@@ -178,13 +197,14 @@ impl HpaGraph {
                 let idx = pid as usize;
                 goal_gen[idx] = gen_id;
                 has_goal_portal = true;
-                let g0 = octile_world(p.world_pos, goal_w) + extra_cell_cost(p.world_pos) * 4;
+                let g0 = octile_world(p.world_pos, goal_w)
+                    .saturating_add(segment_extra(goal_w, p.world_pos));
                 let h0 = octile_world(start_w, p.world_pos);
                 bwd_gen[idx] = gen_id;
                 bwd_g[idx] = g0;
                 bwd_parent[idx] = u32::MAX;
                 bwd_open.push(PortalOpenNode {
-                    f_cost: g0.saturating_add(h0).saturating_add(h0 >> 3),
+                    f_cost: g0.saturating_add(h0),
                     g_cost: g0,
                     portal_id: pid,
                 });
@@ -205,18 +225,24 @@ impl HpaGraph {
                 continue;
             }
             let idx = pid as usize;
-            let g0 = octile_world(start_w, p.world_pos)
-                + if p_forb {
-                    250
-                } else {
-                    extra_cell_cost(p.world_pos) * 4
-                };
+            let g0 = octile_world(start_w, p.world_pos).saturating_add(if p_forb {
+                250
+            } else {
+                segment_extra(start_w, p.world_pos)
+            });
             let h0 = octile_world(p.world_pos, goal_w);
             fwd_gen[idx] = gen_id;
             fwd_g[idx] = g0;
             fwd_parent[idx] = u32::MAX;
+            if bwd_gen[idx] == gen_id {
+                let cand = g0.saturating_add(bwd_g[idx]);
+                if cand < best_cost {
+                    best_cost = cand;
+                    meet_portal = Some(pid);
+                }
+            }
             fwd_open.push(PortalOpenNode {
-                f_cost: g0.saturating_add(h0).saturating_add(h0 >> 3),
+                f_cost: g0.saturating_add(h0),
                 g_cost: g0,
                 portal_id: pid,
             });
@@ -228,19 +254,38 @@ impl HpaGraph {
         // Use bidirectional search whenever starting in friendly space (99.9% of queries):
         // if either `start` or `goal` is inside a sealed pocket or behind a Hold line, the smaller
         // frontier empties in ~1-10 steps (< 0.005ms) instead of flooding the entire map!
+        // Terminate only once both frontiers' minimum admissible `f_cost >= best_cost` so we
+        // always find the true lowest-cost corridor around lakes and enemy territory.
         let use_bidirectional = !start_forb;
-        let mut meet_portal: Option<u32> = None;
 
         while !fwd_open.is_empty() && (!use_bidirectional || !bwd_open.is_empty()) {
+            let min_fwd_f = fwd_open.peek().map(|n| n.f_cost).unwrap_or(u32::MAX);
+            let min_bwd_f = if use_bidirectional {
+                bwd_open.peek().map(|n| n.f_cost).unwrap_or(u32::MAX)
+            } else {
+                u32::MAX
+            };
+            if min_fwd_f >= best_cost && min_bwd_f >= best_cost {
+                break;
+            }
+
             // 1. Expand 1 step from the forward frontier
-            if let Some(cur) = fwd_open.pop() {
+            if min_fwd_f < best_cost
+                && let Some(cur) = fwd_open.pop()
+            {
                 let pid = cur.portal_id as usize;
                 if fwd_gen[pid] != gen_id || cur.g_cost > fwd_g[pid] {
                     continue;
                 }
-                if goal_gen[pid] == gen_id || (use_bidirectional && bwd_gen[pid] == gen_id) {
-                    meet_portal = Some(cur.portal_id);
-                    break;
+                if bwd_gen[pid] == gen_id {
+                    let cand = cur.g_cost.saturating_add(bwd_g[pid]);
+                    if cand < best_cost {
+                        best_cost = cand;
+                        meet_portal = Some(cur.portal_id);
+                    }
+                    if !use_bidirectional {
+                        continue;
+                    }
                 }
                 let cur_w = self.portals[pid].world_pos;
                 let cur_forb = is_forbidden(cur_w);
@@ -265,9 +310,12 @@ impl HpaGraph {
                     let extra = if next_forb {
                         250
                     } else {
-                        extra_cell_cost(tp.world_pos) * 4
+                        segment_extra(cur_w, tp.world_pos)
                     };
                     let ng = cur.g_cost.saturating_add(step).saturating_add(extra);
+                    if ng >= best_cost {
+                        continue;
+                    }
                     let prev_g = if fwd_gen[tid] == gen_id {
                         fwd_g[tid]
                     } else {
@@ -277,12 +325,22 @@ impl HpaGraph {
                         fwd_gen[tid] = gen_id;
                         fwd_g[tid] = ng;
                         fwd_parent[tid] = cur.portal_id;
+                        if bwd_gen[tid] == gen_id {
+                            let cand = ng.saturating_add(bwd_g[tid]);
+                            if cand < best_cost {
+                                best_cost = cand;
+                                meet_portal = Some(edge.target);
+                            }
+                        }
                         let h = octile_world(tp.world_pos, goal_w);
-                        fwd_open.push(PortalOpenNode {
-                            f_cost: ng.saturating_add(h).saturating_add(h >> 3),
-                            g_cost: ng,
-                            portal_id: edge.target,
-                        });
+                        let nf = ng.saturating_add(h);
+                        if nf < best_cost {
+                            fwd_open.push(PortalOpenNode {
+                                f_cost: nf,
+                                g_cost: ng,
+                                portal_id: edge.target,
+                            });
+                        }
                     }
                 }
             }
@@ -292,15 +350,22 @@ impl HpaGraph {
             }
 
             // 2. Expand 1 step from the backward frontier
-            if let Some(cur) = bwd_open.pop() {
+            let min_bwd_f = bwd_open.peek().map(|n| n.f_cost).unwrap_or(u32::MAX);
+            if min_bwd_f < best_cost
+                && let Some(cur) = bwd_open.pop()
+            {
                 let pid = cur.portal_id as usize;
                 if bwd_gen[pid] != gen_id || cur.g_cost > bwd_g[pid] {
                     continue;
                 }
                 if fwd_gen[pid] == gen_id {
-                    meet_portal = Some(cur.portal_id);
-                    break;
+                    let cand = fwd_g[pid].saturating_add(cur.g_cost);
+                    if cand < best_cost {
+                        best_cost = cand;
+                        meet_portal = Some(cur.portal_id);
+                    }
                 }
+                let cur_w = self.portals[pid].world_pos;
                 for edge in &self.adj[pid] {
                     let step = match tier {
                         ClearanceTier::Small => edge.cost_small,
@@ -314,8 +379,11 @@ impl HpaGraph {
                     if !tp.alive || tp.clearance < req_clear || is_forbidden(tp.world_pos) {
                         continue;
                     }
-                    let extra = extra_cell_cost(tp.world_pos) * 4;
+                    let extra = segment_extra(tp.world_pos, cur_w);
                     let ng = cur.g_cost.saturating_add(step).saturating_add(extra);
+                    if ng >= best_cost {
+                        continue;
+                    }
                     let prev_g = if bwd_gen[tid] == gen_id {
                         bwd_g[tid]
                     } else {
@@ -325,12 +393,22 @@ impl HpaGraph {
                         bwd_gen[tid] = gen_id;
                         bwd_g[tid] = ng;
                         bwd_parent[tid] = cur.portal_id;
+                        if fwd_gen[tid] == gen_id {
+                            let cand = fwd_g[tid].saturating_add(ng);
+                            if cand < best_cost {
+                                best_cost = cand;
+                                meet_portal = Some(edge.target);
+                            }
+                        }
                         let h = octile_world(start_w, tp.world_pos);
-                        bwd_open.push(PortalOpenNode {
-                            f_cost: ng.saturating_add(h).saturating_add(h >> 3),
-                            g_cost: ng,
-                            portal_id: edge.target,
-                        });
+                        let nf = ng.saturating_add(h);
+                        if nf < best_cost {
+                            bwd_open.push(PortalOpenNode {
+                                f_cost: nf,
+                                g_cost: ng,
+                                portal_id: edge.target,
+                            });
+                        }
                     }
                 }
             }
