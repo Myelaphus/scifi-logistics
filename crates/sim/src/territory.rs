@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use crate::battle_groups::{
     BattleGroupMember, BattleGroupsState, PassableSpan, ResolvedSectorLine,
-    abandon_revealed_majority_lake_orders, init_battle_groups_resource, nearest_point_on_spans,
+    abandon_revealed_majority_lake_orders, filter_spans_to_anchor_bank,
+    filter_spans_to_single_river_bank, init_battle_groups_resource, nearest_point_on_spans,
     offset_passable_spans, offset_resolved_line, on_match_reset_battle_groups,
     resolve_effective_spans, sample_ranked_slots_from_spans, sector_cell_for_pos,
     sync_battle_groups,
@@ -1700,6 +1701,7 @@ fn assign_combat_positions(
                         &active_res.points,
                         &active_res,
                         active_cells,
+                        Some(hub_pos),
                         &nav,
                         light_r,
                         &is_hostile,
@@ -1975,6 +1977,12 @@ fn assign_combat_positions(
                 }
 
                 let extra_back_q = (extra_light_rank_back * 2.0).round() as i32;
+                let light_bank_anchor = cached
+                    .light_spans
+                    .iter()
+                    .max_by(|a, b| a.length.total_cmp(&b.length))
+                    .map(|s| s.sample_at(s.length * 0.5).0)
+                    .unwrap_or(hub_pos);
 
                 // Heavy Combat: spread cleanly across dry rear spans behind the deepest Light rank
                 if !grp_heavies.is_empty() {
@@ -1983,42 +1991,78 @@ fn assign_combat_positions(
                         let heavy_poly =
                             offset_resolved_line(&cached.active_res, eff_heavy_offset, &cfg, 30.0);
                         let heavy_spans = if cached.used_pullback {
-                            let pulled = offset_passable_spans(
-                                &cached.light_spans,
-                                eff_heavy_offset,
+                            let pulled = filter_spans_to_anchor_bank(
+                                filter_spans_to_single_river_bank(
+                                    offset_passable_spans(
+                                        &cached.light_spans,
+                                        eff_heavy_offset,
+                                        &nav,
+                                        heavy_r,
+                                        &is_hostile,
+                                        30.0,
+                                        &cfg,
+                                    ),
+                                    Some(light_bank_anchor),
+                                    &nav,
+                                    heavy_r,
+                                    &is_hostile,
+                                ),
+                                light_bank_anchor,
                                 &nav,
                                 heavy_r,
                                 &is_hostile,
-                                30.0,
-                                &cfg,
                             );
                             if pulled.is_empty() {
+                                let resolved = filter_spans_to_anchor_bank(
+                                    resolve_effective_spans(
+                                        &heavy_poly,
+                                        &cached.active_res,
+                                        active_cells,
+                                        Some(light_bank_anchor),
+                                        &nav,
+                                        heavy_r,
+                                        &is_hostile,
+                                        30.0,
+                                        &cfg,
+                                    )
+                                    .0,
+                                    light_bank_anchor,
+                                    &nav,
+                                    heavy_r,
+                                    &is_hostile,
+                                );
+                                if resolved.is_empty() {
+                                    cached.light_spans.clone()
+                                } else {
+                                    resolved
+                                }
+                            } else {
+                                pulled
+                            }
+                        } else {
+                            let resolved = filter_spans_to_anchor_bank(
                                 resolve_effective_spans(
                                     &heavy_poly,
                                     &cached.active_res,
                                     active_cells,
+                                    Some(light_bank_anchor),
                                     &nav,
                                     heavy_r,
                                     &is_hostile,
                                     30.0,
                                     &cfg,
                                 )
-                                .0
-                            } else {
-                                pulled
-                            }
-                        } else {
-                            resolve_effective_spans(
-                                &heavy_poly,
-                                &cached.active_res,
-                                active_cells,
+                                .0,
+                                light_bank_anchor,
                                 &nav,
                                 heavy_r,
                                 &is_hostile,
-                                30.0,
-                                &cfg,
-                            )
-                            .0
+                            );
+                            if resolved.is_empty() {
+                                cached.light_spans.clone()
+                            } else {
+                                resolved
+                            }
                         };
                         cached.heavy_extra_back_q = extra_back_q;
                         cached.heavy_poly = heavy_poly;
@@ -2144,42 +2188,78 @@ fn assign_combat_positions(
                         let aim_poly =
                             offset_resolved_line(&cached.active_res, target_beyond, &cfg, 24.0);
                         let arty_spans = if cached.used_pullback {
-                            let pulled = offset_passable_spans(
-                                &cached.light_spans,
-                                -eff_arty_behind,
+                            let pulled = filter_spans_to_anchor_bank(
+                                filter_spans_to_single_river_bank(
+                                    offset_passable_spans(
+                                        &cached.light_spans,
+                                        -eff_arty_behind,
+                                        &nav,
+                                        arty_r,
+                                        &is_hostile,
+                                        34.0,
+                                        &cfg,
+                                    ),
+                                    Some(light_bank_anchor),
+                                    &nav,
+                                    arty_r,
+                                    &is_hostile,
+                                ),
+                                light_bank_anchor,
                                 &nav,
                                 arty_r,
                                 &is_hostile,
-                                34.0,
-                                &cfg,
                             );
                             if pulled.is_empty() {
+                                let resolved = filter_spans_to_anchor_bank(
+                                    resolve_effective_spans(
+                                        &arty_poly,
+                                        &cached.active_res,
+                                        active_cells,
+                                        Some(light_bank_anchor),
+                                        &nav,
+                                        arty_r,
+                                        &is_hostile,
+                                        34.0,
+                                        &cfg,
+                                    )
+                                    .0,
+                                    light_bank_anchor,
+                                    &nav,
+                                    arty_r,
+                                    &is_hostile,
+                                );
+                                if resolved.is_empty() {
+                                    cached.light_spans.clone()
+                                } else {
+                                    resolved
+                                }
+                            } else {
+                                pulled
+                            }
+                        } else {
+                            let resolved = filter_spans_to_anchor_bank(
                                 resolve_effective_spans(
                                     &arty_poly,
                                     &cached.active_res,
                                     active_cells,
+                                    Some(light_bank_anchor),
                                     &nav,
                                     arty_r,
                                     &is_hostile,
                                     34.0,
                                     &cfg,
                                 )
-                                .0
-                            } else {
-                                pulled
-                            }
-                        } else {
-                            resolve_effective_spans(
-                                &arty_poly,
-                                &cached.active_res,
-                                active_cells,
+                                .0,
+                                light_bank_anchor,
                                 &nav,
                                 arty_r,
                                 &is_hostile,
-                                34.0,
-                                &cfg,
-                            )
-                            .0
+                            );
+                            if resolved.is_empty() {
+                                cached.light_spans.clone()
+                            } else {
+                                resolved
+                            }
                         };
                         cached.arty_extra_back_q = extra_back_q;
                         cached.arty_poly = arty_poly;
@@ -4465,6 +4545,7 @@ mod tests {
             &res_sub.points,
             &res_sub,
             &[cell_sub],
+            Some(blue_hub),
             &nav2,
             cfg.drones.light_combat.body_radius,
             &|p| is_beyond_resolved_hold_line(p, &res_sub, Vec2::X),
@@ -5261,6 +5342,7 @@ mod tests {
         let arrived: std::collections::HashMap<u32, bool> =
             [(1, true), (2, true), (3, true)].into_iter().collect();
 
+        let red_hub = Vec2::new(cfg.map.start_x_offset, 0.0);
         update_operation_plan(
             1.0,
             &mut op,
@@ -5269,6 +5351,7 @@ mod tests {
             blue_col,
             cols,
             rows,
+            red_hub,
             &ready,
             &arrived,
             &no_hub_threat,
@@ -5381,6 +5464,7 @@ mod tests {
             blue_col,
             cols,
             rows,
+            red_hub,
             &ready,
             &arrived,
             &mid_threat,
@@ -5475,6 +5559,7 @@ mod tests {
             blue_col,
             cols,
             rows,
+            red_hub,
             &ready,
             &arrived,
             &threat,
@@ -5558,6 +5643,7 @@ mod tests {
             blue_col,
             cols,
             rows,
+            red_hub,
             &ready_one,
             &arrived,
             &rear_threat,
@@ -6040,7 +6126,21 @@ mod tests {
         }
         let bands = build_lane_bands(5, 10, LaneDoctrine::OuterPincer);
         let picked = pick_advance_lane_cells(
-            &bgs2, 1, 9, 17, 2, 5, 20, &bands, 0, &nav, &terr, &intel, 0.72, &cfg,
+            &bgs2,
+            1,
+            9,
+            17,
+            2,
+            5,
+            20,
+            &bands,
+            0,
+            Vec2::new(cfg.map.start_x_offset, 0.0),
+            &nav,
+            &terr,
+            &intel,
+            0.72,
+            &cfg,
         )
         .expect("should pick lane");
         assert_eq!(

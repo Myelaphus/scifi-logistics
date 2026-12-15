@@ -515,7 +515,7 @@ fn chunked_hpa_dirty_rebuild_corridor_cache_and_instant_unreachable_rejection() 
 
     // 2. Sealed pocket goal is rejected instantaneously by HPA* without wasting A* expansions
     let start = Vec2::new(-6000.0, 0.0);
-    let (wps_u, tail_u, exp_u) = nav.find_path_hpa_windowed(
+    let (wps_u, tail_u, exp_u, unreach_u) = nav.find_path_hpa_windowed(
         start,
         pocket,
         r,
@@ -526,8 +526,9 @@ fn chunked_hpa_dirty_rebuild_corridor_cache_and_instant_unreachable_rejection() 
         5_000,
     );
     assert!(
-        wps_u.is_empty() && tail_u.is_empty() && exp_u <= 1,
-        "Sealed pocket must be rejected immediately by HPA* (wps={}, tail={}, exp={})",
+        unreach_u && wps_u.is_empty() && tail_u.is_empty() && exp_u <= 1,
+        "Sealed pocket must be rejected immediately by HPA* (unreach={}, wps={}, tail={}, exp={})",
+        unreach_u,
         wps_u.len(),
         tail_u.len(),
         exp_u
@@ -535,10 +536,10 @@ fn chunked_hpa_dirty_rebuild_corridor_cache_and_instant_unreachable_rejection() 
 
     // 3. Cross-map path around the central lake succeeds AND hits CorridorCache for sibling drones
     let goal = Vec2::new(6000.0, 0.0);
-    let (wps1, tail1, exp1) =
+    let (wps1, tail1, exp1, unreach1) =
         nav.find_path_hpa_windowed(start, goal, r, 42, &|_| false, &|_, _| false, &|_| 0, 5_000);
     assert!(
-        !wps1.is_empty() && !tail1.is_empty(),
+        !unreach1 && !wps1.is_empty() && !tail1.is_empty(),
         "Cross-map 12,000u HPA* path must produce local horizon waypoints + remaining macro portals"
     );
     assert!(
@@ -546,7 +547,7 @@ fn chunked_hpa_dirty_rebuild_corridor_cache_and_instant_unreachable_rejection() 
         "Windowed local refinement must keep fine-grid expansions bounded (got {exp1})"
     );
     let (hits_before, _) = nav.corridor_cache_stats();
-    let (wps2, tail2, _) = nav.find_path_hpa_windowed(
+    let (wps2, tail2, _, unreach2) = nav.find_path_hpa_windowed(
         start + Vec2::new(20.0, 15.0),
         goal + Vec2::new(0.0, 20.0),
         r,
@@ -557,7 +558,7 @@ fn chunked_hpa_dirty_rebuild_corridor_cache_and_instant_unreachable_rejection() 
         5_000,
     );
     let (hits_after, _) = nav.corridor_cache_stats();
-    assert!(!wps2.is_empty() && !tail2.is_empty());
+    assert!(!unreach2 && !wps2.is_empty() && !tail2.is_empty());
     assert!(
         hits_after > hits_before,
         "Sibling drone in same chunk heading to same goal chunk must hit CorridorCache!"

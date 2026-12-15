@@ -5,9 +5,9 @@ use crate::battle_groups::{BattleGroupsState, SectorLineOrientation, is_sector_m
 use crate::config::GameConfig;
 use crate::enemy_ai::combat::intel::{BlueThrust, HubThreat, HubThreatLevel, SectorIntelGrid};
 use crate::enemy_ai::combat::tactics::{
-    assign_hold_with_retreat, bg_combat_power, ensure_ns_facing_east, lane_dry_fraction,
-    lane_territory_fractions, occupied_by_other_red_groups, pick_advance_lane_cells,
-    pick_single_sector_near,
+    assign_hold_with_retreat, bg_combat_power, column_has_reachable_sector, ensure_ns_facing_east,
+    is_sector_reachable_from, lane_dry_fraction, lane_territory_fractions,
+    occupied_by_other_red_groups, pick_advance_lane_cells, pick_single_sector_near,
 };
 use crate::nav::NavGrid;
 use crate::territory::TerritoryState;
@@ -94,6 +94,7 @@ fn evaluate_outer_flank(
     north: bool,
     col: usize,
     rows: usize,
+    origin: Vec2,
     intel: &SectorIntelGrid,
     nav: &NavGrid,
     territory: &TerritoryState,
@@ -118,7 +119,9 @@ fn evaluate_outer_flank(
             continue;
         }
         let cell = (col, r);
-        if crate::battle_groups::is_sector_majority_lake(cell, nav, cfg) {
+        if crate::battle_groups::is_sector_majority_lake(cell, nav, cfg)
+            || !is_sector_reachable_from(origin, cell, SectorLineOrientation::NorthSouth, nav, cfg)
+        {
             continue;
         }
         let dry = lane_dry_fraction(&[cell], nav, cfg);
@@ -151,6 +154,7 @@ fn pick_hub_defense_cell(
     preferred: (usize, usize),
     threat_cell: (usize, usize),
     red_hub_cell: (usize, usize),
+    origin: Vec2,
     cols: usize,
     rows: usize,
     nav: &NavGrid,
@@ -158,7 +162,15 @@ fn pick_hub_defense_cell(
 ) -> Option<(usize, usize)> {
     let occupied = occupied_by_other_red_groups(bgs, gid);
     let is_usable = |c: (usize, usize)| -> bool {
-        c.0 < cols && c.1 < rows && !occupied.contains(&c) && !is_sector_majority_lake(c, nav, cfg)
+        if c.0 >= cols
+            || c.1 >= rows
+            || occupied.contains(&c)
+            || is_sector_majority_lake(c, nav, cfg)
+        {
+            return false;
+        }
+        let (orient, _, _) = defense_line_facing(c, threat_cell, red_hub_cell);
+        is_sector_reachable_from(origin, c, orient, nav, cfg)
     };
     if is_usable(preferred) && lane_dry_fraction(&[preferred], nav, cfg) >= 0.30 {
         return Some(preferred);
@@ -237,6 +249,7 @@ pub(crate) fn update_operation_plan(
     blue_col: usize,
     cols: usize,
     rows: usize,
+    red_hub_pos: Vec2,
     ready_groups: &[(u32, usize)],
     group_arrived: &HashMap<u32, bool>,
     hub_threat: &HubThreat,
@@ -344,15 +357,23 @@ pub(crate) fn update_operation_plan(
                 .get(1)
                 .is_some_and(|&(id, _)| group_arrived.get(&id).copied().unwrap_or(false));
             let focus_blue_pwr = intel.lane_blue_power(&[(target_col, focus_row)], false);
+            let next_target_col = target_col.saturating_sub(1).max(blue_col);
             if assault_arrived
                 && focus_blue_pwr < 3.0
                 && target_col > blue_col
                 && op.elapsed_secs >= min_op_duration * 0.6
+                && is_sector_reachable_from(
+                    red_hub_pos,
+                    (next_target_col, focus_row),
+                    SectorLineOrientation::NorthSouth,
+                    nav,
+                    cfg,
+                )
             {
                 op.kind = OperationKind::LocalBreakthrough {
                     focus_row,
                     pin_row,
-                    target_col: target_col.saturating_sub(1).max(blue_col),
+                    target_col: next_target_col,
                 };
                 op.elapsed_secs = 0.0;
                 op.orders_applied = false;
@@ -396,10 +417,24 @@ pub(crate) fn update_operation_plan(
             };
             let flank_clear = intel.lane_blue_power(&flank_cells, false) < 3.5;
             if hook_arrived && flank_clear && op.elapsed_secs >= min_op_duration {
-                if hook_col > blue_col {
+                let next_hook_col = hook_col.saturating_sub(1).max(blue_col);
+                if hook_col > blue_col
+                    && evaluate_outer_flank(
+                        hook_north,
+                        next_hook_col,
+                        rows,
+                        red_hub_pos,
+                        intel,
+                        nav,
+                        territory,
+                        a,
+                        cfg,
+                    )
+                    .is_some()
+                {
                     op.kind = OperationKind::FlankingHook {
                         hook_north,
-                        hook_col: hook_col.saturating_sub(1).max(blue_col),
+                        hook_col: next_hook_col,
                         turn_inward: false,
                     };
                     op.elapsed_secs = 0.0;
@@ -438,10 +473,28 @@ pub(crate) fn update_operation_plan(
             let min_counter_bgs = if a >= 0.60 { 2 } else { 3 };
             if op.elapsed_secs >= contain_counter_secs && ready_groups.len() >= min_counter_bgs {
                 let counter_col = front_col.saturating_sub(1).max(blue_col);
-                let north_opt =
-                    evaluate_outer_flank(true, counter_col, rows, intel, nav, territory, a, cfg);
-                let south_opt =
-                    evaluate_outer_flank(false, counter_col, rows, intel, nav, territory, a, cfg);
+                let north_opt = evaluate_outer_flank(
+                    true,
+                    counter_col,
+                    rows,
+                    red_hub_pos,
+                    intel,
+                    nav,
+                    territory,
+                    a,
+                    cfg,
+                );
+                let south_opt = evaluate_outer_flank(
+                    false,
+                    counter_col,
+                    rows,
+                    red_hub_pos,
+                    intel,
+                    nav,
+                    territory,
+                    a,
+                    cfg,
+                );
                 let chosen_north = match (north_opt, south_opt) {
                     (Some(_), None) => Some(true),
                     (None, Some(_)) => Some(false),
@@ -491,6 +544,12 @@ pub(crate) fn update_operation_plan(
 
     // 3. Evaluate Phase C offensive opportunities (Feint & Shift, Flanking Hook, Local Breakthrough)
     let next_col = front_col.saturating_sub(1).max(blue_col);
+    if !column_has_reachable_sector(next_col, rows, red_hub_pos, nav, cfg) {
+        if op.kind != OperationKind::BroadFront && op.elapsed_secs >= max_op_duration {
+            op.switch_to(OperationKind::BroadFront);
+        }
+        return;
+    }
 
     // 3a. Feint & Shift when deadlocked in a high-attrition stalemate with >= 3 ready BGs
     if ready_groups.len() >= 3 && intel.stalemate_secs >= stalemate_trigger {
@@ -519,8 +578,28 @@ pub(crate) fn update_operation_plan(
     let has_blue_anchor = blue_centroid.is_some_and(|(_, _, pwr)| pwr >= 6.0) || center_bf >= 0.20;
 
     if has_blue_anchor && next_col + 1 < cols {
-        let north_opt = evaluate_outer_flank(true, next_col, rows, intel, nav, territory, a, cfg);
-        let south_opt = evaluate_outer_flank(false, next_col, rows, intel, nav, territory, a, cfg);
+        let north_opt = evaluate_outer_flank(
+            true,
+            next_col,
+            rows,
+            red_hub_pos,
+            intel,
+            nav,
+            territory,
+            a,
+            cfg,
+        );
+        let south_opt = evaluate_outer_flank(
+            false,
+            next_col,
+            rows,
+            red_hub_pos,
+            intel,
+            nav,
+            territory,
+            a,
+            cfg,
+        );
         let mid_row = (rows as f32 - 1.0) * 0.5;
         let chosen_north = match (north_opt, south_opt) {
             (Some(_), None) => Some(true),
@@ -565,7 +644,16 @@ pub(crate) fn update_operation_plan(
         }
 
         let dry = lane_dry_fraction(&[(next_col, r)], nav, cfg);
-        if dry >= 0.45 {
+        if dry >= 0.45
+            && !is_sector_majority_lake((next_col, r), nav, cfg)
+            && is_sector_reachable_from(
+                red_hub_pos,
+                (next_col, r),
+                SectorLineOrientation::NorthSouth,
+                nav,
+                cfg,
+            )
+        {
             let next_pwr = intel.lane_blue_power(&[(next_col, r)], false);
             let heat = intel.lane_attrition(&[(next_col, r)]);
             let (next_bf, _) = lane_territory_fractions(&[(next_col, r)], territory, cfg);
@@ -731,6 +819,7 @@ pub(crate) fn apply_coordinated_operation(
                     preferred,
                     threat_cell,
                     red_hub_cell,
+                    red_hub_pos,
                     cols,
                     rows,
                     nav,
@@ -748,6 +837,7 @@ pub(crate) fn apply_coordinated_operation(
                         cols,
                         red_hub_pos,
                         blue_hub_pos,
+                        nav,
                         cfg,
                     );
                     if orient == SectorLineOrientation::NorthSouth {
@@ -770,6 +860,7 @@ pub(crate) fn apply_coordinated_operation(
                     cols,
                     bands,
                     slot_idx,
+                    red_hub_pos,
                     nav,
                     territory,
                     intel,
@@ -786,14 +877,18 @@ pub(crate) fn apply_coordinated_operation(
                         cols,
                         red_hub_pos,
                         blue_hub_pos,
+                        nav,
                         cfg,
                     );
                 }
             }
 
-            // Anchor `front_col` to the active defense/counterattack column so BroadFront resumes
-            // cleanly from here once the Hub threat is neutralized.
-            *front_col = target_col.min(hub_shield_col);
+            // Anchor `front_col` to the active defense/counterattack column (if reachable) so
+            // BroadFront resumes cleanly from here once the Hub threat is neutralized.
+            let def_col = target_col.min(hub_shield_col);
+            if column_has_reachable_sector(def_col, rows, red_hub_pos, nav, cfg) {
+                *front_col = def_col;
+            }
             op.orders_applied = true;
             op.applied_group_ids = ready_groups.iter().map(|&(id, _)| id).collect();
             true
@@ -817,9 +912,17 @@ pub(crate) fn apply_coordinated_operation(
                 if thrust_row > 0 {
                     rows_pref.push(thrust_row - 1);
                 }
-                if let Some(cell) =
-                    pick_single_sector_near(bgs, blocker_gid, block_col, &rows_pref, rows, nav, cfg)
-                {
+                if let Some(cell) = pick_single_sector_near(
+                    bgs,
+                    blocker_gid,
+                    block_col,
+                    &rows_pref,
+                    rows,
+                    red_hub_pos,
+                    SectorLineOrientation::NorthSouth,
+                    nav,
+                    cfg,
+                ) {
                     let mut hold_cells = vec![cell];
                     let second_row = if is_northern_half && cell.1 > 0 {
                         Some(cell.1 - 1)
@@ -829,6 +932,14 @@ pub(crate) fn apply_coordinated_operation(
                         None
                     };
                     if let Some(r2) = second_row
+                        && !is_sector_majority_lake((block_col, r2), nav, cfg)
+                        && is_sector_reachable_from(
+                            red_hub_pos,
+                            (block_col, r2),
+                            SectorLineOrientation::NorthSouth,
+                            nav,
+                            cfg,
+                        )
                         && !bgs.is_sector_taken_by_other_group(
                             Faction::Red,
                             blocker_gid,
@@ -848,6 +959,7 @@ pub(crate) fn apply_coordinated_operation(
                         cols,
                         red_hub_pos,
                         blue_hub_pos,
+                        nav,
                         cfg,
                     );
                 }
@@ -867,9 +979,17 @@ pub(crate) fn apply_coordinated_operation(
                 } else {
                     thrust_col.min(hub_shield_col)
                 };
-                if let Some(flank_cell) =
-                    pick_single_sector_near(bgs, flank_gid, ew_col, &flank_rows, rows, nav, cfg)
-                {
+                if let Some(flank_cell) = pick_single_sector_near(
+                    bgs,
+                    flank_gid,
+                    ew_col,
+                    &flank_rows,
+                    rows,
+                    red_hub_pos,
+                    SectorLineOrientation::EastWest,
+                    nav,
+                    cfg,
+                ) {
                     assign_hold_with_retreat(
                         bgs,
                         flank_gid,
@@ -880,6 +1000,7 @@ pub(crate) fn apply_coordinated_operation(
                         cols,
                         red_hub_pos,
                         blue_hub_pos,
+                        nav,
                         cfg,
                     );
                 }
@@ -899,6 +1020,7 @@ pub(crate) fn apply_coordinated_operation(
                     try_north,
                     counter_col,
                     rows,
+                    red_hub_pos,
                     intel,
                     nav,
                     territory,
@@ -907,8 +1029,17 @@ pub(crate) fn apply_coordinated_operation(
                 )
                 .is_some();
                 if flank_viable
-                    && let Some(cell) =
-                        pick_single_sector_near(bgs, gid, counter_col, &outer_rows, rows, nav, cfg)
+                    && let Some(cell) = pick_single_sector_near(
+                        bgs,
+                        gid,
+                        counter_col,
+                        &outer_rows,
+                        rows,
+                        red_hub_pos,
+                        SectorLineOrientation::NorthSouth,
+                        nav,
+                        cfg,
+                    )
                 {
                     assign_hold_with_retreat(
                         bgs,
@@ -920,6 +1051,7 @@ pub(crate) fn apply_coordinated_operation(
                         cols,
                         red_hub_pos,
                         blue_hub_pos,
+                        nav,
                         cfg,
                     );
                 } else if let Some(cells) = pick_advance_lane_cells(
@@ -932,6 +1064,7 @@ pub(crate) fn apply_coordinated_operation(
                     cols,
                     bands,
                     slot_idx,
+                    red_hub_pos,
                     nav,
                     territory,
                     intel,
@@ -948,6 +1081,7 @@ pub(crate) fn apply_coordinated_operation(
                         cols,
                         red_hub_pos,
                         blue_hub_pos,
+                        nav,
                         cfg,
                     );
                 }
@@ -967,32 +1101,66 @@ pub(crate) fn apply_coordinated_operation(
             }
             // Pinning BG (first ready BG): holds wider 2-sector line on `front_col` opposite `pin_row`
             if let Some(&(pin_gid, _)) = ready_groups.first() {
-                let mut pin_cells = vec![(*front_col, pin_row)];
-                let adj_r = if pin_row + 1 < rows && pin_row + 1 != focus_row {
-                    Some(pin_row + 1)
-                } else if pin_row > 0 && pin_row - 1 != focus_row {
-                    Some(pin_row - 1)
-                } else {
-                    None
-                };
-                if let Some(r2) = adj_r
-                    && !bgs.is_sector_taken_by_other_group(Faction::Red, pin_gid, (*front_col, r2))
-                {
-                    pin_cells.push((*front_col, r2));
-                    pin_cells.sort_by_key(|c| c.1);
+                let mut pin_rows = vec![pin_row];
+                for delta in 1..rows {
+                    if pin_row + delta < rows {
+                        pin_rows.push(pin_row + delta);
+                    }
+                    if pin_row >= delta {
+                        pin_rows.push(pin_row - delta);
+                    }
                 }
-                assign_hold_with_retreat(
+                if let Some(c0) = pick_single_sector_near(
                     bgs,
                     pin_gid,
-                    pin_cells,
-                    SectorLineOrientation::NorthSouth,
-                    None,
-                    hub_shield_col,
-                    cols,
+                    *front_col,
+                    &pin_rows,
+                    rows,
                     red_hub_pos,
-                    blue_hub_pos,
+                    SectorLineOrientation::NorthSouth,
+                    nav,
                     cfg,
-                );
+                ) {
+                    let mut pin_cells = vec![c0];
+                    let adj_r = if c0.1 + 1 < rows && c0.1 + 1 != focus_row {
+                        Some(c0.1 + 1)
+                    } else if c0.1 > 0 && c0.1 - 1 != focus_row {
+                        Some(c0.1 - 1)
+                    } else {
+                        None
+                    };
+                    if let Some(r2) = adj_r
+                        && !is_sector_majority_lake((*front_col, r2), nav, cfg)
+                        && is_sector_reachable_from(
+                            red_hub_pos,
+                            (*front_col, r2),
+                            SectorLineOrientation::NorthSouth,
+                            nav,
+                            cfg,
+                        )
+                        && !bgs.is_sector_taken_by_other_group(
+                            Faction::Red,
+                            pin_gid,
+                            (*front_col, r2),
+                        )
+                    {
+                        pin_cells.push((*front_col, r2));
+                        pin_cells.sort_by_key(|c| c.1);
+                    }
+                    assign_hold_with_retreat(
+                        bgs,
+                        pin_gid,
+                        pin_cells,
+                        SectorLineOrientation::NorthSouth,
+                        None,
+                        hub_shield_col,
+                        cols,
+                        red_hub_pos,
+                        blue_hub_pos,
+                        nav,
+                        cfg,
+                    );
+                }
             }
 
             // Assault BGs: concentrated narrow 1-sector lanes at `target_col` around `focus_row`!
@@ -1012,6 +1180,8 @@ pub(crate) fn apply_coordinated_operation(
                     target_col,
                     &focus_rows,
                     rows,
+                    red_hub_pos,
+                    SectorLineOrientation::NorthSouth,
                     nav,
                     cfg,
                 ) {
@@ -1025,11 +1195,14 @@ pub(crate) fn apply_coordinated_operation(
                         cols,
                         red_hub_pos,
                         blue_hub_pos,
+                        nav,
                         cfg,
                     );
                 }
             }
-            *front_col = (*front_col).min(target_col);
+            if column_has_reachable_sector(target_col, rows, red_hub_pos, nav, cfg) {
+                *front_col = (*front_col).min(target_col);
+            }
             op.orders_applied = true;
             op.applied_group_ids = ready_groups.iter().map(|&(id, _)| id).collect();
             true
@@ -1068,6 +1241,8 @@ pub(crate) fn apply_coordinated_operation(
                     (*front_col).min(hub_shield_col),
                     &anvil_rows,
                     rows,
+                    red_hub_pos,
+                    SectorLineOrientation::NorthSouth,
                     nav,
                     cfg,
                 ) {
@@ -1081,6 +1256,13 @@ pub(crate) fn apply_coordinated_operation(
                     };
                     if let Some(r2) = adj_r
                         && !is_sector_majority_lake((c0.0, r2), nav, cfg)
+                        && is_sector_reachable_from(
+                            red_hub_pos,
+                            (c0.0, r2),
+                            SectorLineOrientation::NorthSouth,
+                            nav,
+                            cfg,
+                        )
                         && !bgs.is_sector_taken_by_other_group(Faction::Red, anvil_gid, (c0.0, r2))
                     {
                         cells.push((c0.0, r2));
@@ -1096,6 +1278,7 @@ pub(crate) fn apply_coordinated_operation(
                         cols,
                         red_hub_pos,
                         blue_hub_pos,
+                        nav,
                         cfg,
                     );
                 } else if let Some(cells) = pick_advance_lane_cells(
@@ -1108,6 +1291,7 @@ pub(crate) fn apply_coordinated_operation(
                     cols,
                     bands,
                     slot_idx,
+                    red_hub_pos,
                     nav,
                     territory,
                     intel,
@@ -1124,6 +1308,7 @@ pub(crate) fn apply_coordinated_operation(
                         cols,
                         red_hub_pos,
                         blue_hub_pos,
+                        nav,
                         cfg,
                     );
                 }
@@ -1147,6 +1332,7 @@ pub(crate) fn apply_coordinated_operation(
                 !hook_north,
                 hook_col,
                 rows,
+                red_hub_pos,
                 intel,
                 nav,
                 territory,
@@ -1176,12 +1362,22 @@ pub(crate) fn apply_coordinated_operation(
                         hook_col,
                         target_rows,
                         rows,
+                        red_hub_pos,
+                        SectorLineOrientation::EastWest,
                         nav,
                         cfg,
                     ) {
                         let mut cells = vec![c0];
                         let east_c = (c0.0 + 1).min(hub_shield_col);
                         if east_c != c0.0
+                            && !is_sector_majority_lake((east_c, c0.1), nav, cfg)
+                            && is_sector_reachable_from(
+                                red_hub_pos,
+                                (east_c, c0.1),
+                                SectorLineOrientation::EastWest,
+                                nav,
+                                cfg,
+                            )
                             && !bgs.is_sector_taken_by_other_group(
                                 Faction::Red,
                                 hook_gid,
@@ -1200,12 +1396,21 @@ pub(crate) fn apply_coordinated_operation(
                             cols,
                             red_hub_pos,
                             blue_hub_pos,
+                            nav,
                             cfg,
                         );
                     }
-                } else if let Some(c0) =
-                    pick_single_sector_near(bgs, hook_gid, hook_col, target_rows, rows, nav, cfg)
-                {
+                } else if let Some(c0) = pick_single_sector_near(
+                    bgs,
+                    hook_gid,
+                    hook_col,
+                    target_rows,
+                    rows,
+                    red_hub_pos,
+                    SectorLineOrientation::NorthSouth,
+                    nav,
+                    cfg,
+                ) {
                     assign_hold_with_retreat(
                         bgs,
                         hook_gid,
@@ -1216,6 +1421,7 @@ pub(crate) fn apply_coordinated_operation(
                         cols,
                         red_hub_pos,
                         blue_hub_pos,
+                        nav,
                         cfg,
                     );
                 }
@@ -1247,9 +1453,17 @@ pub(crate) fn apply_coordinated_operation(
 
             for &(gid, slot_idx) in ready_groups {
                 if gid == feint_group_id {
-                    if let Some(cell) =
-                        pick_single_sector_near(bgs, gid, next_col, &feint_rows, rows, nav, cfg)
-                    {
+                    if let Some(cell) = pick_single_sector_near(
+                        bgs,
+                        gid,
+                        next_col,
+                        &feint_rows,
+                        rows,
+                        red_hub_pos,
+                        SectorLineOrientation::NorthSouth,
+                        nav,
+                        cfg,
+                    ) {
                         assign_hold_with_retreat(
                             bgs,
                             gid,
@@ -1260,13 +1474,22 @@ pub(crate) fn apply_coordinated_operation(
                             cols,
                             red_hub_pos,
                             blue_hub_pos,
+                            nav,
                             cfg,
                         );
                     }
                 } else if exploiting {
-                    if let Some(cell) =
-                        pick_single_sector_near(bgs, gid, next_col, &exploit_rows, rows, nav, cfg)
-                    {
+                    if let Some(cell) = pick_single_sector_near(
+                        bgs,
+                        gid,
+                        next_col,
+                        &exploit_rows,
+                        rows,
+                        red_hub_pos,
+                        SectorLineOrientation::NorthSouth,
+                        nav,
+                        cfg,
+                    ) {
                         assign_hold_with_retreat(
                             bgs,
                             gid,
@@ -1277,6 +1500,7 @@ pub(crate) fn apply_coordinated_operation(
                             cols,
                             red_hub_pos,
                             blue_hub_pos,
+                            nav,
                             cfg,
                         );
                     }
@@ -1290,6 +1514,7 @@ pub(crate) fn apply_coordinated_operation(
                     cols,
                     bands,
                     slot_idx,
+                    red_hub_pos,
                     nav,
                     territory,
                     intel,
@@ -1306,11 +1531,12 @@ pub(crate) fn apply_coordinated_operation(
                         cols,
                         red_hub_pos,
                         blue_hub_pos,
+                        nav,
                         cfg,
                     );
                 }
             }
-            if exploiting {
+            if exploiting && column_has_reachable_sector(next_col, rows, red_hub_pos, nav, cfg) {
                 *front_col = next_col;
             }
             op.orders_applied = true;

@@ -13,15 +13,18 @@ use crate::config::{EnemyAiMode, GameConfig};
 use crate::core::SimRng;
 use crate::enemy_ai::EnemyAiState;
 use crate::enemy_ai::combat::intel::{HubThreatLevel, SectorIntelGrid};
-use crate::enemy_ai::combat::operations::{apply_coordinated_operation, update_operation_plan};
+use crate::enemy_ai::combat::operations::{
+    OperationKind, apply_coordinated_operation, update_operation_plan,
+};
 use crate::enemy_ai::combat::tactics::{
     LaneDoctrine, SHATTERED_LIGHT_COUNT, SHATTERED_MIN_PEAK, assign_hold_with_retreat,
-    build_lane_bands, lane_dry_fraction, lane_enemy_threat, lane_territory_fractions,
-    occupied_by_other_red_groups, pick_advance_lane_cells, pick_safe_rebuild_cells,
-    red_held_frontline_col, red_hub_shield_col, should_elastic_retreat,
+    build_lane_bands, column_has_reachable_sector, is_hold_line_reachable, lane_dry_fraction,
+    lane_enemy_threat, lane_territory_fractions, occupied_by_other_red_groups,
+    pick_advance_lane_cells, pick_safe_rebuild_cells, red_held_frontline_col, red_hub_shield_col,
+    should_elastic_retreat,
 };
 use crate::fog::FogOfWar;
-use crate::nav::NavGrid;
+use crate::nav::{NavGrid, NavPath};
 use crate::territory::TerritoryState;
 use crate::types::*;
 
@@ -37,6 +40,7 @@ type CombatAiUnitQuery<'w, 's> = Query<
         &'static Transform,
         &'static Health,
         &'static CombatUnit,
+        Option<&'static NavPath>,
         Option<&'static BattleGroupMember>,
         Has<OverCapDisabled>,
     ),
@@ -124,10 +128,15 @@ pub(crate) fn run_red_battle_group_ai(
     let mut group_total_lights: HashMap<u32, usize> = HashMap::new();
     let mut group_arrived_hold: HashMap<u32, usize> = HashMap::new();
     let mut group_arrived_retreat: HashMap<u32, usize> = HashMap::new();
+    let mut group_enroute_lights: HashMap<u32, usize> = HashMap::new();
+    let mut group_unreachable_lights: HashMap<u32, usize> = HashMap::new();
+    let mut group_hub_side_lights: HashMap<u32, usize> = HashMap::new();
+    let mut group_sample_pos: HashMap<u32, Vec2> = HashMap::new();
     let mut total_armed_red_lights = 0usize;
     let mut visible_blue_positions: Vec<Vec2> = Vec::new();
     let mut visible_blue_weighted: Vec<(Vec2, f32)> = Vec::new();
     let mut live_red_combat: Vec<(Entity, Vec2)> = Vec::new();
+    let light_r = cfg.drones.light_combat.body_radius;
 
     let group_lines: HashMap<u32, _> = bgs
         .groups(Faction::Red)
@@ -148,7 +157,9 @@ pub(crate) fn run_red_battle_group_ai(
         })
         .collect();
 
-    for (entity, faction, drone, tf, health, combat, bg_mem, over_cap) in combat_q.iter() {
+    for (entity, faction, drone, tf, health, combat, nav_path_opt, bg_mem, over_cap) in
+        combat_q.iter()
+    {
         if health.is_destroyed() || health.is_disabled(&cfg.health) || over_cap {
             continue;
         }
@@ -172,6 +183,10 @@ pub(crate) fn run_red_battle_group_ai(
         }
         if let Some(m) = bg_mem {
             *group_total_lights.entry(m.group_id).or_insert(0) += 1;
+            group_sample_pos.entry(m.group_id).or_insert(pos);
+            if nav.is_ground_reachable(red_hub_pos, pos, light_r) {
+                *group_hub_side_lights.entry(m.group_id).or_insert(0) += 1;
+            }
             let cell = sector_cell_for_pos(pos, &cfg);
             if let Some((hold_cells, ret_cells, hold_pts)) = group_lines.get(&m.group_id) {
                 let near_hold_line = if hold_pts.len() >= 2 {
@@ -179,8 +194,14 @@ pub(crate) fn run_red_battle_group_ai(
                 } else {
                     true
                 };
-                if combat.on_frontline && hold_cells.contains(&cell) && near_hold_line {
+                let arrived = combat.on_frontline && hold_cells.contains(&cell) && near_hold_line;
+                if arrived {
                     *group_arrived_hold.entry(m.group_id).or_insert(0) += 1;
+                } else if !hold_cells.is_empty() {
+                    *group_enroute_lights.entry(m.group_id).or_insert(0) += 1;
+                    if nav_path_opt.is_some_and(|p| p.unreachable) {
+                        *group_unreachable_lights.entry(m.group_id).or_insert(0) += 1;
+                    }
                 }
                 if ret_cells.contains(&cell) {
                     *group_arrived_retreat.entry(m.group_id).or_insert(0) += 1;
@@ -239,6 +260,76 @@ pub(crate) fn run_red_battle_group_ai(
     let alive_ids: HashSet<u32> = bgs.groups(Faction::Red).iter().map(|g| g.id).collect();
     ai.rebuilding_groups.retain(|id| alive_ids.contains(id));
     ai.committed_groups.retain(|id| alive_ids.contains(id));
+
+    // 1b. Dynamic terrain reachability & unreachable-sector give-up:
+    //     If a river has no crossings or a bridge was destroyed, immediately abandon any Hold or
+    //     Retreat line that is no longer ground-reachable (or where >= 75% of en-route Lights
+    //     report `NavPath::unreachable`) and pull `front_col` back to the nearest reachable column.
+    let group_origin = |gid: u32| -> Vec2 {
+        let total = group_total_lights.get(&gid).copied().unwrap_or(0);
+        let hub_side = group_hub_side_lights.get(&gid).copied().unwrap_or(0);
+        if total == 0 || hub_side * 2 >= total {
+            red_hub_pos
+        } else {
+            group_sample_pos.get(&gid).copied().unwrap_or(red_hub_pos)
+        }
+    };
+    let mut abandoned_unreachable = false;
+    let reach_checks: Vec<_> = bgs
+        .groups(Faction::Red)
+        .iter()
+        .map(|g| {
+            let origin = group_origin(g.id);
+            let enroute = group_enroute_lights.get(&g.id).copied().unwrap_or(0);
+            let unreach = group_unreachable_lights.get(&g.id).copied().unwrap_or(0);
+            let hold_bad = g.has_hold_sector_line()
+                && (!is_hold_line_reachable(
+                    origin,
+                    &g.hold_sector_line,
+                    g.hold_single_orientation,
+                    &nav,
+                    &cfg,
+                ) || (enroute >= 2 && unreach * 4 >= enroute * 3));
+            let retreat_bad = g.has_retreat_sector_line()
+                && !is_hold_line_reachable(
+                    origin,
+                    &g.retreat_sector_line,
+                    g.retreat_single_orientation,
+                    &nav,
+                    &cfg,
+                );
+            (g.id, hold_bad, retreat_bad, g.stance)
+        })
+        .collect();
+    for (gid, hold_bad, retreat_bad, stance) in reach_checks {
+        if hold_bad {
+            let _ = bgs.set_group_hold_line(Faction::Red, gid, Vec::new(), Some(red_hub_pos), &cfg);
+            abandoned_unreachable = true;
+        }
+        if retreat_bad {
+            let _ =
+                bgs.set_group_retreat_line(Faction::Red, gid, Vec::new(), Some(red_hub_pos), &cfg);
+            if stance == MovementStance::Retreat {
+                bgs.set_group_stance(Faction::Red, gid, MovementStance::Hold);
+            }
+        }
+    }
+    while front_col < hub_shield_col
+        && !column_has_reachable_sector(front_col, rows, red_hub_pos, &nav, &cfg)
+    {
+        front_col += 1;
+        ai.red_front_col = Some(front_col);
+        abandoned_unreachable = true;
+    }
+    if abandoned_unreachable {
+        ai.operation.orders_applied = false;
+        if !matches!(
+            ai.operation.kind,
+            OperationKind::BroadFront | OperationKind::DefendHub { .. }
+        ) {
+            ai.operation.switch_to(OperationKind::BroadFront);
+        }
+    }
 
     // Evaluate proximity-scaled Hub threat early so Critical Hub emergencies can immediately
     // mobilize forming BGs (>= 50% Lights) and disable elastic retreat on the Hub's doorstep.
@@ -367,7 +458,13 @@ pub(crate) fn run_red_battle_group_ai(
             is_group_ready(gid, &ai, &retreating_groups) && hold_col == Some(front_col)
         });
     if !any_ready_at_front && front_col + 1 < held_front_col {
-        front_col = held_front_col.saturating_sub(1).max(blue_col);
+        let mut candidate = held_front_col.saturating_sub(1).max(blue_col);
+        while candidate < hub_shield_col
+            && !column_has_reachable_sector(candidate, rows, red_hub_pos, &nav, &cfg)
+        {
+            candidate += 1;
+        }
+        front_col = candidate;
         ai.red_front_col = Some(front_col);
     }
 
@@ -407,6 +504,7 @@ pub(crate) fn run_red_battle_group_ai(
                 cols,
                 &bands,
                 slot_idx,
+                group_origin(gid),
                 &nav,
                 &territory,
                 &ai.intel,
@@ -424,6 +522,7 @@ pub(crate) fn run_red_battle_group_ai(
                 cols,
                 red_hub_pos,
                 blue_hub_pos,
+                &nav,
                 &cfg,
             );
         }
@@ -458,6 +557,7 @@ pub(crate) fn run_red_battle_group_ai(
         blue_col,
         cols,
         rows,
+        red_hub_pos,
         &ready_groups,
         &group_arrived,
         &hub_threat,
@@ -521,6 +621,7 @@ pub(crate) fn run_red_battle_group_ai(
                 cols,
                 &bands,
                 slot_idx,
+                group_origin(gid),
                 &nav,
                 &territory,
                 &ai.intel,
@@ -537,6 +638,7 @@ pub(crate) fn run_red_battle_group_ai(
                     cols,
                     red_hub_pos,
                     blue_hub_pos,
+                    &nav,
                     &cfg,
                 );
             }
@@ -591,6 +693,13 @@ pub(crate) fn run_red_battle_group_ai(
                 || probe_cells
                     .iter()
                     .any(|&c| is_sector_majority_lake(c, &nav, &cfg))
+                || !is_hold_line_reachable(
+                    group_origin(gid),
+                    &probe_cells,
+                    SectorLineOrientation::NorthSouth,
+                    &nav,
+                    &cfg,
+                )
             {
                 continue;
             }
@@ -608,6 +717,7 @@ pub(crate) fn run_red_battle_group_ai(
                     cols,
                     red_hub_pos,
                     blue_hub_pos,
+                    &nav,
                     &cfg,
                 );
                 probed_any = true;
@@ -628,6 +738,9 @@ pub(crate) fn run_red_battle_group_ai(
 
     if front_col > blue_col {
         let next_col = front_col.saturating_sub(1).max(blue_col);
+        if !column_has_reachable_sector(next_col, rows, red_hub_pos, &nav, &cfg) {
+            return;
+        }
         ai.red_front_col = Some(next_col);
         for &(gid, slot_idx) in &ready_groups {
             // Preserve a flank BG that is ALREADY further west than `next_col` instead of pulling
@@ -648,6 +761,7 @@ pub(crate) fn run_red_battle_group_ai(
                 cols,
                 &bands,
                 slot_idx,
+                group_origin(gid),
                 &nav,
                 &territory,
                 &ai.intel,
@@ -664,6 +778,7 @@ pub(crate) fn run_red_battle_group_ai(
                     cols,
                     red_hub_pos,
                     blue_hub_pos,
+                    &nav,
                     &cfg,
                 );
             }

@@ -124,13 +124,26 @@ impl NavGrid {
         let water_rows = (water_half_rows * 2 + 1) as usize;
         let hpa = HpaGraph::new(cols, rows);
         let num_chunks = hpa.chunk_cols * hpa.chunk_rows;
+        let hw = cfg.map.width * 0.5;
+        let hh = cfg.map.height * 0.5;
+        let mut base_clear = vec![999.0; total];
+        for cy in 0..rows {
+            let wy = cy as f32 * cell_size - hh;
+            let dy_edge = (hh - wy.abs()).max(0.0);
+            let r_off = cy * cols;
+            for cx in 0..cols {
+                let wx = cx as f32 * cell_size - hw;
+                let dx_edge = (hw - wx.abs()).max(0.0);
+                base_clear[r_off + cx] = dx_edge.min(dy_edge).min(999.0);
+            }
+        }
         Self {
             cols,
             rows,
             cell_size,
             map_width: cfg.map.width,
             map_height: cfg.map.height,
-            clearance: vec![999.0; total],
+            clearance: base_clear.clone(),
             obstacles: Vec::new(),
             box_obstacles: Vec::new(),
             build_grid_size: g,
@@ -140,7 +153,7 @@ impl NavGrid {
             water_rows,
             water_cells: vec![false; water_cols * water_rows],
             water_tile_count: 0,
-            water_base_clearance: vec![999.0; total],
+            water_base_clearance: base_clear,
             water_hash: 0,
             obstacles_hash: 0,
             chunk_obs_hashes: vec![u64::MAX; num_chunks],
@@ -269,10 +282,21 @@ impl NavGrid {
                 let half_w = Vec2::splat(g * 0.5);
 
                 if !self.has_built {
-                    // Initial build: stamp all water tiles directly into `water_base_clearance`
+                    // Initial build: seed map-border clearance, then stamp all water tiles into
+                    // `water_base_clearance` so lakes touching a map edge never leave fake passable
+                    // perimeter corridors that `clamp_to_map` physically blocks.
                     self.water_cells.fill(false);
                     self.water_tile_count = 0;
-                    self.water_base_clearance.fill(999.0);
+                    for cy in 0..rows {
+                        let wy = cy as f32 * cell_size - hh;
+                        let dy_edge = (hh - wy.abs()).max(0.0);
+                        let r_off = cy * cols;
+                        for cx in 0..cols {
+                            let wx = cx as f32 * cell_size - hw;
+                            let dx_edge = (hw - wx.abs()).max(0.0);
+                            self.water_base_clearance[r_off + cx] = dx_edge.min(dy_edge).min(999.0);
+                        }
+                    }
                     water_dirty_chunks.fill(true);
                     let pad = 64.0_f32;
                     for &(gx, gy) in water_grid_cells {
@@ -369,11 +393,13 @@ impl NavGrid {
                             let cy1 = (cy0 + CHUNK_CELLS).min(rows) - 1;
                             for cy in cy0..=cy1 {
                                 let wy = cy as f32 * cell_size - hh;
+                                let dy_edge = (hh - wy.abs()).max(0.0);
                                 let r_off = cy * cols;
                                 for cx in cx0..=cx1 {
                                     let wx = cx as f32 * cell_size - hw;
+                                    let edge_c = (hw - wx.abs()).max(0.0).min(dy_edge);
                                     self.water_base_clearance[r_off + cx] =
-                                        self.water_clearance(Vec2::new(wx, wy), 2);
+                                        self.water_clearance(Vec2::new(wx, wy), 2).min(edge_c);
                                 }
                             }
                         }

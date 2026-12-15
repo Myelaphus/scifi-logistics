@@ -23,6 +23,9 @@ pub struct WaterTile {
     /// Normalized depth ratio in `0.0..=1.0` relative to the body's full maximum depth
     /// (used for visual depth shading: deep blue in center, shallow cyan near shorelines).
     pub depth_fraction: f32,
+    /// True for shallow river crossing (ford) tiles: visually water and blocks building placement,
+    /// but passable to ground units (`NavGrid` excludes shallow crossings from water obstacles).
+    pub is_shallow_crossing: bool,
 }
 
 /// Aggregate state for a single body of water.

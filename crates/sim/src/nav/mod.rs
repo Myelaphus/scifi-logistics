@@ -162,7 +162,7 @@ pub(crate) fn update_nav_grid(
     if water_changed || !nav.has_built {
         let water_cells: Vec<(i32, i32)> = waters_q
             .iter()
-            .filter(|w| w.remaining > WATER_DRY_EPS)
+            .filter(|w| w.remaining > WATER_DRY_EPS && !w.is_shallow_crossing)
             .map(|w| w.cell)
             .collect();
         nav.rebuild_from_shapes_with_dynamic_circles(
@@ -398,6 +398,30 @@ pub(crate) fn resolve_collisions(
                                     );
                                     mobiles[i].pos += slide_i;
                                     mobiles[j].pos += slide_j;
+                                } else if both_moving
+                                    && mobiles[i].heading.dot(mobiles[j].heading) > 0.45
+                                {
+                                    let i_behind = mobiles[i].heading.dot(dir) > 0.45;
+                                    let j_behind = mobiles[j].heading.dot(-dir) > 0.45;
+                                    if i_behind && ratio_i > 0.0 {
+                                        let slide = overtake_passing_slide(
+                                            &nav,
+                                            mobiles[i].pos,
+                                            ri,
+                                            dir,
+                                            overlap * ratio_i,
+                                        );
+                                        mobiles[i].pos += slide;
+                                    } else if j_behind && ratio_j > 0.0 {
+                                        let slide = overtake_passing_slide(
+                                            &nav,
+                                            mobiles[j].pos,
+                                            rj,
+                                            -dir,
+                                            overlap * ratio_j,
+                                        );
+                                        mobiles[j].pos += slide;
+                                    }
                                 }
                             } else if !mobiles[i].rail_locked && !mobiles[j].rail_locked {
                                 mobiles[i].pos -= dir * (overlap * 0.5);
@@ -549,5 +573,30 @@ pub(crate) fn opposing_passing_slide(
                 -right_slide * (slide_mag * 0.5 * ratio_j),
             )
         }
+    }
+}
+
+/// Computes a gentle clearance-verified lateral overtake nudge when a faster moving unit bumps
+/// the rear of a slower unit moving in the same direction (e.g. Lights passing Heavies across a
+/// shallow river crossing) so traffic flows smoothly instead of bouncing backward.
+fn overtake_passing_slide(
+    nav: &NavGrid,
+    pos: Vec2,
+    radius: f32,
+    forward_dir: Vec2,
+    overlap: f32,
+) -> Vec2 {
+    let right = Vec2::new(forward_dir.y, -forward_dir.x);
+    let probe = radius + 12.0;
+    let need = radius + 2.5;
+    let c_right = nav.exact_clearance(pos + right * probe);
+    let c_left = nav.exact_clearance(pos - right * probe);
+    let mag = (overlap * 0.70).clamp(0.8, 3.0);
+    if c_right >= need && c_right >= c_left {
+        right * mag
+    } else if c_left >= need {
+        -right * mag
+    } else {
+        Vec2::ZERO
     }
 }

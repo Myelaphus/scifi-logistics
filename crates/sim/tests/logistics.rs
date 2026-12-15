@@ -1673,6 +1673,7 @@ fn demolition_evacuates_stored_resources_before_salvaging_and_depositing_to_ware
 
     let cfg = app.world().resource::<GameConfig>().clone();
     let base = Vec2::new(-520.0, 240.0);
+    common::clear_procedural_terrain_near(&mut app, base, 420.0);
 
     // Remove starting Blue drones so a single Constructor handles evacuation + demolition cleanly
     let existing_blue_workers: Vec<Entity> = {
@@ -1907,6 +1908,7 @@ fn cancelled_partial_construction_evacuates_delivered_metal_before_despawning() 
 
     let cfg = app.world().resource::<GameConfig>().clone();
     let base = Vec2::new(-520.0, 360.0);
+    common::clear_procedural_terrain_near(&mut app, base, 420.0);
 
     let existing_blue_workers: Vec<Entity> = {
         let mut q = app
@@ -2017,6 +2019,7 @@ fn offline_transport_toggle_disables_unassigned_hauling_while_keeping_lines_acti
     // Two Warehouses connected by a 2-tile Transport Line (src_wh -> dst_wh)
     let src_pos = Vec2::new(-16.0 * g, 8.0 * g);
     let dst_pos = Vec2::new(-12.0 * g, 8.0 * g);
+    common::clear_procedural_terrain_near(&mut app, (src_pos + dst_pos) * 0.5, 420.0);
     let (src_wh, dst_wh, tr) = {
         let mut commands = app.world_mut().commands();
         let sw = sim::map::spawn_completed_building(

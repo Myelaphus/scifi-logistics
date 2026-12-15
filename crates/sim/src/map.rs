@@ -5,8 +5,9 @@ use std::collections::HashSet;
 use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimRng};
 use crate::nav::NavPath;
+use crate::river::{generate_procedural_rivers, merge_lakes_and_rivers};
 use crate::types::*;
-use crate::water::{generate_water_body_cells, spawn_water_body};
+use crate::water::{generate_water_body_cells, spawn_water_body, spawn_water_body_with_crossings};
 
 /// Marker for entities that belong to a match (cleaned up on match reset).
 #[derive(Component)]
@@ -275,6 +276,8 @@ pub fn spawn_initial_match_entities(
 
     // Procedurally generated bodies of water (mirrored pairs; terrain obstacles placed
     // before scattered patches so lakes form clean, cohesive basins with navigable corridors)
+    let protected_starting_cells = occupied_cells.clone();
+    let mut scattered_lakes: Vec<Vec<(i32, i32)>> = Vec::new();
     let water_pairs = cfg.map.water_bodies;
     let water_min_t = cfg.map.water_tiles_min.max(4);
     let water_max_t = cfg.map.water_tiles_max.max(water_min_t);
@@ -338,11 +341,36 @@ pub fn spawn_initial_match_entities(
 
                 patch_centers.push(p1);
                 patch_centers.push(p2);
-                spawn_water_body(commands, cfg, water_bodies, &cells1, cfg.map.water_per_tile);
-                spawn_water_body(commands, cfg, water_bodies, &cells2, cfg.map.water_per_tile);
+                scattered_lakes.push(cells1);
+                scattered_lakes.push(cells2);
                 break;
             }
         }
+    }
+
+    // Optional procedural snaking rivers (may seamlessly merge into scattered lakes and include
+    // 1-2 shallow crossings, while staying strictly clear of Hubs & starting base nodes).
+    let river_hub_keep_clear = [(blue_start, 520.0), (red_start, 520.0)];
+    let rivers = generate_procedural_rivers(
+        &scattered_lakes,
+        &protected_starting_cells,
+        &river_hub_keep_clear,
+        cfg,
+        rng,
+    );
+    for river in &rivers {
+        reserve_patch_cells_with_margin(&river.cells, 1, &mut occupied_cells);
+    }
+    let merged_waters = merge_lakes_and_rivers(scattered_lakes, rivers, cfg);
+    for feature in merged_waters {
+        spawn_water_body_with_crossings(
+            commands,
+            cfg,
+            water_bodies,
+            &feature.cells,
+            &feature.shallow_crossings,
+            feature.water_per_tile,
+        );
     }
 
     let ore_pairs = cfg.map.extra_ore_deposits / 2;

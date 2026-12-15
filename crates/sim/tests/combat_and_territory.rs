@@ -564,6 +564,7 @@ fn hold_sector_advance_crosses_large_lake_without_stalling() {
                         max_water: 500.0,
                         bed_elevation: 0.2,
                         depth_fraction: 0.8,
+                        is_shallow_crossing: false,
                     },
                     Transform::from_translation(Vec3::new(wx, wy, 0.0)),
                 ));

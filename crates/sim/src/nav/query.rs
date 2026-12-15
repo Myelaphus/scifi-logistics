@@ -84,10 +84,12 @@ impl NavGrid {
         !self.is_passable(cx, cy, 10.0)
     }
 
-    /// Exact signed distance from `pos` to the nearest solid obstacle or water surface (negative inside).
-    /// Uses per-chunk spatial obstacle buckets so lookup cost is O(1) even on large maps.
+    /// Exact signed distance from `pos` to the nearest solid obstacle, water surface, or map border
+    /// (negative inside). Uses per-chunk spatial obstacle buckets so lookup cost is O(1) even on large maps.
     pub fn exact_clearance(&self, pos: Vec2) -> f32 {
-        let mut min_c = 999.0_f32;
+        let mut min_c = (self.map_width * 0.5 - pos.x.abs())
+            .min(self.map_height * 0.5 - pos.y.abs())
+            .min(999.0);
         let (cx, cy) = self.world_to_cell(pos);
         let (qx, qy) = self.hpa.cell_to_chunk(cx, cy);
         let cidx = self.hpa.chunk_index(qx, qy);
@@ -379,5 +381,62 @@ impl NavGrid {
             }
         }
         None
+    }
+
+    /// O(1) dynamic reachability check between `start_world` and `goal_world` across the
+    /// HPA* global connected components. Automatically reflects terrain transitions between
+    /// passable and impassable (rivers, crossings, water receding, buildable/destroyable bridges).
+    ///
+    /// Returns `false` if `goal_world` has no passable cell within 2 nav cells (`40px`, avoiding
+    /// snapping across a river onto the wrong bank) or lies in a disconnected component.
+    pub fn is_ground_reachable(
+        &self,
+        start_world: Vec2,
+        goal_world: Vec2,
+        body_radius: f32,
+    ) -> bool {
+        if !self.has_built {
+            return true;
+        }
+        let Some(start_cell) = self.nearest_reachable_start_cell(start_world, body_radius) else {
+            return false;
+        };
+        let (gcx, gcy) = self.world_to_cell(goal_world);
+        let goal_cell = if self.is_passable(gcx, gcy, body_radius) {
+            (gcx, gcy)
+        } else {
+            let mut found: Option<((usize, usize), isize)> = None;
+            for ring in 1..=2isize {
+                for dy in -ring..=ring {
+                    for dx in -ring..=ring {
+                        if dx.abs() != ring && dy.abs() != ring {
+                            continue;
+                        }
+                        let nx = gcx as isize + dx;
+                        let ny = gcy as isize + dy;
+                        if nx < 0 || ny < 0 || nx >= self.cols as isize || ny >= self.rows as isize
+                        {
+                            continue;
+                        }
+                        let (ux, uy) = (nx as usize, ny as usize);
+                        if self.is_passable(ux, uy, body_radius) {
+                            let d2 = dx * dx + dy * dy;
+                            if found.is_none_or(|(_, bd)| d2 < bd) {
+                                found = Some(((ux, uy), d2));
+                            }
+                        }
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            let Some((cell, _)) = found else {
+                return false;
+            };
+            cell
+        };
+        self.hpa
+            .same_global_component(start_cell, goal_cell, body_radius)
     }
 }

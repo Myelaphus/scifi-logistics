@@ -390,6 +390,10 @@ impl NavGrid {
     }
 
     /// Queries the HPA* portal graph (backed by `CorridorCache`) for a cross-map macro route.
+    ///
+    /// When `force_hpa` is `true` (or when `start` and `goal` lie in disconnected local regions
+    /// of the same chunk, e.g. opposite banks of a river), runs portal A* even for `<= 1` chunk
+    /// separation so units route around long contiguous obstacles via distant crossings.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn query_macro_corridor_cached(
         &self,
@@ -397,27 +401,56 @@ impl NavGrid {
         goal_cell: (usize, usize),
         body_radius: f32,
         constraint_hash: u64,
+        force_hpa: bool,
         is_forbidden: &impl Fn(Vec2) -> bool,
         allow_retreat_step: &impl Fn(Vec2, Vec2) -> bool,
         extra_cell_cost: &impl Fn(Vec2) -> u32,
     ) -> MacroCorridorResult {
-        let (sqx, sqy) = self.hpa.cell_to_chunk(start_cell.0, start_cell.1);
-        let (gqx, gqy) = self.hpa.cell_to_chunk(goal_cell.0, goal_cell.1);
-        if sqx.abs_diff(gqx) <= 1 && sqy.abs_diff(gqy) <= 1 {
+        if !self.has_built {
             return MacroCorridorResult::UseLocal;
         }
+        if !self
+            .hpa
+            .same_global_component(start_cell, goal_cell, body_radius)
+        {
+            return MacroCorridorResult::Unreachable;
+        }
 
+        let (sqx, sqy) = self.hpa.cell_to_chunk(start_cell.0, start_cell.1);
+        let (gqx, gqy) = self.hpa.cell_to_chunk(goal_cell.0, goal_cell.1);
         let tier = ClearanceTier::for_radius(body_radius);
         let (start_chunk, start_reg) = self.hpa.region_at(start_cell.0, start_cell.1, tier);
         let (goal_chunk, goal_reg) = self.hpa.region_at(goal_cell.0, goal_cell.1, tier);
         if start_reg == 0 || goal_reg == 0 {
             return MacroCorridorResult::UseLocal;
         }
+        if start_chunk == goal_chunk && start_reg == goal_reg {
+            return MacroCorridorResult::UseLocal;
+        }
 
-        // Only cache when `body_radius <= 18.0` (exact match for Small/Heavy tiers) and
-        // `start` is not starting inside forbidden territory (where retreat-step depends on exact pos).
-        let can_cache =
-            body_radius <= 18.0 && !is_forbidden(self.cell_to_world(start_cell.0, start_cell.1));
+        // Only cache when `body_radius <= 18.0` (exact match for Small/Heavy tiers), `start` is
+        // not inside forbidden territory, and neither endpoint chunk is an obstacle chunk split by
+        // `is_forbidden` (where one `reg` can span opposite banks across a forbidden crossing).
+        let chunk_split_by_forb = |cidx: u32| -> bool {
+            let ch = &self.hpa.chunks[cidx as usize];
+            if ch.uniformly_clear {
+                return false;
+            }
+            let hw = self.map_width * 0.5;
+            let hh = self.map_height * 0.5;
+            let x0 = ch.cx0 as f32 * self.cell_size - hw;
+            let y0 = ch.cy0 as f32 * self.cell_size - hh;
+            let x1 = (ch.cx0 + ch.w - 1) as f32 * self.cell_size - hw;
+            let y1 = (ch.cy0 + ch.h - 1) as f32 * self.cell_size - hh;
+            is_forbidden(Vec2::new(x0, y0))
+                || is_forbidden(Vec2::new(x1, y0))
+                || is_forbidden(Vec2::new(x0, y1))
+                || is_forbidden(Vec2::new(x1, y1))
+        };
+        let can_cache = body_radius <= 18.0
+            && !is_forbidden(self.cell_to_world(start_cell.0, start_cell.1))
+            && !chunk_split_by_forb(start_chunk)
+            && !chunk_split_by_forb(goal_chunk);
         let key = CorridorKey {
             start_chunk,
             start_reg,
@@ -440,13 +473,28 @@ impl NavGrid {
             }
         }
 
+        // For adjacent chunks (`<= 1` chunk apart) not yet in `CorridorCache`, prefer fast local
+        // windowed A* first unless `force_hpa` is set (after local A* hit a long obstacle).
+        // When `start_chunk == goal_chunk && start_reg != goal_reg` (a river bisects one chunk),
+        // skip `UseLocal` and route directly through HPA* portals.
+        if !force_hpa
+            && start_chunk != goal_chunk
+            && sqx.abs_diff(gqx) <= 1
+            && sqy.abs_diff(gqy) <= 1
+        {
+            return MacroCorridorResult::UseLocal;
+        }
+
         let res = self.hpa.find_macro_corridor(
             start_cell,
             goal_cell,
             body_radius,
+            &self.clearance,
+            self.cols,
             self.cell_size,
             self.map_width,
             self.map_height,
+            force_hpa,
             is_forbidden,
             allow_retreat_step,
             extra_cell_cost,

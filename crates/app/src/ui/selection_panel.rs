@@ -1819,8 +1819,13 @@ pub(crate) fn sync_selection_panel(
         if !lines.is_empty() {
             lines.push('\n');
         }
+        let terrain_line = if water.is_shallow_crossing {
+            "Terrain: Shallow Crossing (Passable to ground units)"
+        } else {
+            "Terrain: Impassable to ground units"
+        };
         lines.push_str(&format!(
-            "Tile Volume: {:.0}/{:.0}\nTerrain: Impassable to ground units",
+            "Tile Volume: {:.0}/{:.0}\n{terrain_line}",
             tile_rem, water.max_water
         ));
         body.0 = lines;

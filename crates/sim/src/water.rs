@@ -578,6 +578,28 @@ pub fn spawn_water_body(
     cells: &[(i32, i32)],
     water_per_tile: f32,
 ) -> u32 {
+    let no_crossings = HashSet::new();
+    spawn_water_body_with_crossings(
+        commands,
+        cfg,
+        water_bodies,
+        cells,
+        &no_crossings,
+        water_per_tile,
+    )
+}
+
+/// Spawns a body of water (lake, river, or seamlessly merged lake+river system) where any cell in
+/// `shallow_crossings` is marked `WaterTile::is_shallow_crossing = true` (visually shallow ford
+/// water, blocks building placement, and remains passable to ground units in `NavGrid`).
+pub fn spawn_water_body_with_crossings(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    water_bodies: &mut WaterBodies,
+    cells: &[(i32, i32)],
+    shallow_crossings: &HashSet<(i32, i32)>,
+    water_per_tile: f32,
+) -> u32 {
     if cells.is_empty() {
         return 0;
     }
@@ -589,6 +611,7 @@ pub fn spawn_water_body(
     water_bodies.register(profile.body);
 
     for tile in profile.tiles {
+        let is_shallow_crossing = shallow_crossings.contains(&tile.cell);
         commands.spawn((
             MatchEntity,
             WaterTile {
@@ -598,6 +621,7 @@ pub fn spawn_water_body(
                 remaining: tile.remaining,
                 max_water: tile.remaining,
                 depth_fraction: tile.depth_fraction,
+                is_shallow_crossing,
             },
             BodyRadius(half.x),
             BodyHalfExtents(half),

@@ -497,6 +497,10 @@ pub(crate) fn move_combat_units(
         }
         let speed = stats.speed * health.mobility_multiplier(&cfg.health);
         let enemy = faction.enemy();
+        let target_in_enemy = territory
+            .as_deref()
+            .is_some_and(|t| t.known_owner_at(*faction, target) == Some(enemy));
+        let enemy_territory_cost: u32 = if target_in_enemy { 25 } else { 90 };
         let target_unexplored =
             fog.state_at(*faction, target) == crate::fog::FogCellState::Unexplored;
         let start_unexplored = fog.state_at(*faction, pos) == crate::fog::FogCellState::Unexplored;
@@ -505,7 +509,7 @@ pub(crate) fn move_combat_units(
             if let Some(t) = territory.as_deref()
                 && t.known_owner_at(*faction, p) == Some(enemy)
             {
-                return 90;
+                return enemy_territory_cost;
             }
             if penalize_unexplored
                 && fog.state_at(*faction, p) == crate::fog::FogCellState::Unexplored

@@ -214,6 +214,7 @@ fn recycling_plant_6x2_decommission_bay_self_drive_queuing_and_worker_speed_scal
     assert_eq!(cfg.buildings.recycling_plant.grid_h, 2);
 
     let rp_pos = Vec2::new(-12.0 * grid, -8.0 * grid);
+    common::clear_procedural_terrain_near(&mut app, rp_pos, 520.0);
     let rp = {
         let mut commands = app.world_mut().commands();
         spawn_completed_building(
@@ -510,6 +511,7 @@ fn hauler_delivers_immobile_marked_drone_and_salvages_safe_enemy_below_friendly_
 
     // 2. End-to-end priority & Hauler execution test
     let rp_pos = Vec2::new(-16.0 * grid, -10.0 * grid);
+    common::clear_procedural_terrain_near(&mut app, rp_pos + Vec2::new(160.0, 120.0), 640.0);
     let repair_pos = Vec2::new(-16.0 * grid, -4.0 * grid);
     let hauler_pos = Vec2::new(-10.0 * grid, -7.0 * grid);
     let friendly_disabled_pos = Vec2::new(-7.0 * grid, -4.0 * grid);

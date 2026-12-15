@@ -13,6 +13,7 @@ pub mod map;
 pub mod nav;
 pub mod perf;
 pub mod power;
+pub mod river;
 pub mod spatial;
 pub mod territory;
 pub mod water;

@@ -81,6 +81,26 @@ pub struct MapConfig {
     pub water_tiles_min: usize,
     pub water_tiles_max: usize,
     pub water_per_tile: f32,
+    #[serde(default = "default_rivers_enabled")]
+    pub rivers_enabled: bool,
+    #[serde(default = "default_river_spawn_chance")]
+    pub river_spawn_chance: f32,
+    #[serde(default = "default_rivers_min")]
+    pub rivers_min: usize,
+    #[serde(default = "default_rivers_max")]
+    pub rivers_max: usize,
+    #[serde(default = "default_river_half_width_min")]
+    pub river_half_width_min: f32,
+    #[serde(default = "default_river_half_width_max")]
+    pub river_half_width_max: f32,
+    #[serde(default = "default_river_crossings_min")]
+    pub river_crossings_min: usize,
+    #[serde(default = "default_river_crossings_max")]
+    pub river_crossings_max: usize,
+    #[serde(default = "default_river_crossing_length_tiles")]
+    pub river_crossing_length_tiles: usize,
+    #[serde(default = "default_river_water_per_tile")]
+    pub river_water_per_tile: f32,
     pub oil_patches: usize,
     pub oil_min_start_dist: f32,
     pub oil_wells_per_patch_min: usize,
@@ -88,6 +108,37 @@ pub struct MapConfig {
     pub oil_per_well: f32,
     pub oil_well_radius: f32,
     pub build_grid_size: f32,
+}
+
+fn default_rivers_enabled() -> bool {
+    true
+}
+fn default_river_spawn_chance() -> f32 {
+    0.75
+}
+fn default_rivers_min() -> usize {
+    1
+}
+fn default_rivers_max() -> usize {
+    2
+}
+fn default_river_half_width_min() -> f32 {
+    0.85
+}
+fn default_river_half_width_max() -> f32 {
+    2.3
+}
+fn default_river_crossings_min() -> usize {
+    0
+}
+fn default_river_crossings_max() -> usize {
+    2
+}
+fn default_river_crossing_length_tiles() -> usize {
+    3
+}
+fn default_river_water_per_tile() -> f32 {
+    500.0
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -1118,6 +1169,19 @@ mod tests {
         assert!(cfg.perf.spike_frame_ms > 0.0);
         assert!(cfg.perf.min_cpu_ms_for_spike >= 0.0);
         assert!(cfg.perf.rolling_window_frames >= 5);
+        // Procedural river config invariants
+        assert!(
+            (0.0..=1.0).contains(&cfg.map.river_spawn_chance),
+            "river_spawn_chance must be in 0.0..=1.0"
+        );
+        assert!(cfg.map.rivers_max >= cfg.map.rivers_min);
+        assert!(
+            cfg.map.river_half_width_min > 0.0
+                && cfg.map.river_half_width_max >= cfg.map.river_half_width_min
+        );
+        assert!(cfg.map.river_crossings_max >= cfg.map.river_crossings_min);
+        assert!(cfg.map.river_crossing_length_tiles >= 2);
+        assert!(cfg.map.river_water_per_tile > 0.0);
 
         // Both Hubs must spawn well inside a single strategic sector (never on a 4-sector vertex)
         // so Heavy Combat units holding the Hub's sector can comfortably target the Hub from their line.

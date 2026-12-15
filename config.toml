@@ -67,6 +67,23 @@ water_tiles_min = 100
 water_tiles_max = 520
 # Average water volume per tile when a water body is completely full
 water_per_tile = 500.0
+# Optional procedural rivers (snaking waterways that may seamlessly connect to lakes and spawn 1-2 shallow crossings)
+rivers_enabled = true
+# Probability (0.0..=1.0) that a map spawns procedural rivers when rivers_enabled = true
+river_spawn_chance = 0.75
+# Minimum and maximum number of rivers when rivers spawn on a map
+rivers_min = 1
+rivers_max = 2
+# Variable river half-width in build-grid tiles (min..=max; 0.85 ≈ 2-3 tiles wide, 2.3 ≈ 5-6 tiles wide)
+river_half_width_min = 0.85
+river_half_width_max = 2.3
+# Optional shallow ford crossings per river (passable by ground units; edge-to-edge dividing rivers always get >= 1)
+river_crossings_min = 0
+river_crossings_max = 2
+# Along-river length of each shallow crossing in build-grid tiles (wide enough for smooth army movement)
+river_crossing_length_tiles = 3
+# Water volume per tile in procedural rivers
+river_water_per_tile = 500.0
 # Number of procedurally generated clustered oil well patches scattered across the map (mirrored pairs)
 oil_patches = 2
 # Minimum distance from each player's starting location (Hub) for spawned oil fields

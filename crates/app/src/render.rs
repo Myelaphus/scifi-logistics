@@ -905,6 +905,7 @@ fn draw_world_overlays(
         let g = cfg.map.build_grid_size.max(8.0);
         let half = g * 0.5;
         let mut active_water_cells: HashSet<(i32, i32)> = HashSet::new();
+        let mut crossing_water_cells: HashSet<(i32, i32)> = HashSet::new();
         let mut selected_body_id: Option<u32> = None;
         for (entity, tf, w) in nodes.waters_q.iter() {
             if w.remaining > WATER_DRY_EPS {
@@ -913,10 +914,14 @@ fn draw_world_overlays(
                 }
                 if view.contains(tf.translation.truncate(), g * 2.5) {
                     active_water_cells.insert(w.cell);
+                    if w.is_shallow_crossing {
+                        crossing_water_cells.insert(w.cell);
+                    }
                 }
             }
         }
         let shore_col = Color::srgba(0.62, 0.86, 0.98, 0.82);
+        let ford_edge_col = Color::srgba(0.86, 0.80, 0.56, 0.72);
         let sel_body_col = Color::srgba(1.0, 0.95, 0.35, 0.92);
         for (entity, tf, w) in nodes.waters_q.iter() {
             if w.remaining <= WATER_DRY_EPS {
@@ -929,6 +934,8 @@ fn draw_world_overlays(
             let is_body_selected = selected_body_id == Some(w.body_id);
             let edge_col = if is_body_selected {
                 sel_body_col
+            } else if w.is_shallow_crossing {
+                ford_edge_col
             } else {
                 shore_col
             };
@@ -942,8 +949,35 @@ fn draw_world_overlays(
                 &active_water_cells,
                 edge_col,
             );
-            // Subtle water ripple highlight on checkerboard tiles so large lakes read as water
-            if draw_tile_detail && (gx + gy).rem_euclid(2) == 0 {
+            if w.is_shallow_crossing {
+                // Mark borders between passable shallow crossing and deep impassable river channel
+                for ((dx, dy), (a, b)) in [
+                    ((1, 0), (Vec2::new(half, -half), Vec2::new(half, half))),
+                    ((-1, 0), (Vec2::new(-half, -half), Vec2::new(-half, half))),
+                    ((0, 1), (Vec2::new(-half, half), Vec2::new(half, half))),
+                    ((0, -1), (Vec2::new(-half, -half), Vec2::new(half, -half))),
+                ] {
+                    let nb = (gx + dx, gy + dy);
+                    if active_water_cells.contains(&nb) && !crossing_water_cells.contains(&nb) {
+                        gizmos.line_2d(pos + a, pos + b, ford_edge_col);
+                    }
+                }
+                if draw_tile_detail {
+                    let shoal_col = Color::srgba(0.88, 0.82, 0.62, 0.42);
+                    let rw = half * 0.44;
+                    gizmos.line_2d(
+                        pos + Vec2::new(-rw, half * 0.25),
+                        pos + Vec2::new(rw * 0.45, half * 0.25),
+                        shoal_col,
+                    );
+                    gizmos.line_2d(
+                        pos + Vec2::new(-rw * 0.35, -half * 0.25),
+                        pos + Vec2::new(rw, -half * 0.25),
+                        shoal_col,
+                    );
+                }
+            } else if draw_tile_detail && (gx + gy).rem_euclid(2) == 0 {
+                // Subtle water ripple highlight on checkerboard tiles so large lakes/rivers read as water
                 let rip_col = Color::srgba(0.55, 0.82, 0.98, 0.25 + 0.20 * w.depth_fraction);
                 let rw = half * 0.42;
                 gizmos.line_2d(

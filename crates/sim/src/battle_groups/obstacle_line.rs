@@ -291,11 +291,280 @@ pub fn nearest_point_on_spans(p: Vec2, spans: &[PassableSpan]) -> Option<(Vec2, 
     best_pt.map(|pt| (pt, best_sq.sqrt()))
 }
 
+/// Returns `true` if any point strictly between `a` and `b` falls within impassable water clearance.
+fn segment_crosses_water(a: Vec2, b: Vec2, nav: &NavGrid, unit_r: f32) -> bool {
+    if nav.water_tile_count == 0 {
+        return false;
+    }
+    let dist = a.distance(b);
+    if dist < 4.0 {
+        return false;
+    }
+    let req_clear = unit_r + 2.0;
+    let steps = (dist / 16.0).ceil().clamp(2.0, 64.0) as usize;
+    for s in 1..steps {
+        let p = a.lerp(b, s as f32 / steps as f32);
+        if nav.water_clearance(p, 1) < req_clear {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ensures a battle group's formation spans never split across opposite sides of a river or
+/// dividing water barrier. Consecutive spans separated by water that cannot be bypassed locally
+/// on the friendly side (without crossing `is_hostile` or detouring to a distant crossing) are
+/// placed in separate bank clusters, and only ONE bank cluster is retained — strictly preferring
+/// the reachable near/friendly side of the river relative to `approach_origin`.
+pub fn filter_spans_to_single_river_bank(
+    spans: Vec<PassableSpan>,
+    approach_origin: Option<Vec2>,
+    nav: &NavGrid,
+    unit_r: f32,
+    is_hostile: &impl Fn(Vec2) -> bool,
+) -> Vec<PassableSpan> {
+    if spans.len() <= 1 || nav.water_tile_count == 0 {
+        return spans;
+    }
+
+    let mut clusters: Vec<Vec<usize>> = vec![vec![0]];
+    for i in 1..spans.len() {
+        let end_a = *spans[i - 1].points.last().unwrap();
+        let start_b = spans[i].points[0];
+        let split_by_river = segment_crosses_water(end_a, start_b, nav, unit_r)
+            && !nav.can_locally_bypass_obstacle(end_a, start_b, unit_r, 18, 650.0, is_hostile);
+        if split_by_river {
+            clusters.push(vec![i]);
+        } else {
+            clusters.last_mut().unwrap().push(i);
+        }
+    }
+    if clusters.len() <= 1 {
+        return spans;
+    }
+
+    struct ClusterEval {
+        indices: Vec<usize>,
+        total_len: f32,
+        path_dist: Option<f32>,
+    }
+
+    let evals: Vec<ClusterEval> = clusters
+        .into_iter()
+        .map(|indices| {
+            let total_len: f32 = indices.iter().map(|&idx| spans[idx].length).sum();
+            let rep = indices
+                .iter()
+                .map(|&idx| &spans[idx])
+                .max_by(|a, b| a.length.total_cmp(&b.length))
+                .map(|s| s.sample_at(s.length * 0.5).0)
+                .unwrap_or(Vec2::ZERO);
+            let path_dist = approach_origin
+                .and_then(|orig| nav.friendly_path_distance(orig, rep, unit_r, is_hostile));
+            ClusterEval {
+                indices,
+                total_len,
+                path_dist,
+            }
+        })
+        .collect();
+
+    let any_reachable = evals.iter().any(|e| e.path_dist.is_some());
+    let any_wide_reachable = evals
+        .iter()
+        .any(|e| e.path_dist.is_some() && e.total_len >= 80.0);
+
+    let best_idx = if any_reachable {
+        evals
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.path_dist.is_some() && (!any_wide_reachable || e.total_len >= 60.0))
+            .min_by(|(_, a), (_, b)| {
+                let da = a.path_dist.unwrap_or(f32::MAX);
+                let db = b.path_dist.unwrap_or(f32::MAX);
+                if (da - db).abs() <= 160.0 {
+                    b.total_len.total_cmp(&a.total_len)
+                } else {
+                    da.total_cmp(&db)
+                }
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    } else {
+        evals
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_len.total_cmp(&b.total_len))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    };
+
+    let keep = &evals[best_idx].indices;
+    spans
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| keep.contains(i))
+        .map(|(_, s)| s)
+        .collect()
+}
+
+/// Filters `spans` (such as Heavy Combat or Artillery support lines) to only those lying on the
+/// same side of any river/water barrier as `anchor` (the BG's Light Combat bank). Returns an
+/// empty `Vec` if all candidate spans ended up on the opposite side of a river from `anchor`.
+pub fn filter_spans_to_anchor_bank(
+    spans: Vec<PassableSpan>,
+    anchor: Vec2,
+    nav: &NavGrid,
+    unit_r: f32,
+    is_hostile: &impl Fn(Vec2) -> bool,
+) -> Vec<PassableSpan> {
+    if spans.is_empty() || nav.water_tile_count == 0 {
+        return spans;
+    }
+    spans
+        .into_iter()
+        .filter(|s| {
+            let mid = s.sample_at(s.length * 0.5).0;
+            !segment_crosses_water(anchor, mid, nav, unit_r)
+                || nav.can_locally_bypass_obstacle(anchor, mid, unit_r, 18, 650.0, is_hostile)
+        })
+        .collect()
+}
+
+/// When a Hold line's dry centerline sits perched on the far bank of a river with impassable water
+/// immediately behind it along `-normal` (leaving no room for rear ranks, Heavies, or Artillery on
+/// the same bank), pulls the formation across that river onto the dry near/friendly shoreline so
+/// Lights, Heavies, and Artillery form up coherently on the near bank facing across the river.
+#[allow(clippy::too_many_arguments)]
+fn extract_near_bank_pullback_spans(
+    polyline: &[Vec2],
+    active_res: &ResolvedSectorLine,
+    nav: &NavGrid,
+    unit_r: f32,
+    is_hostile: &impl Fn(Vec2) -> bool,
+    margin: f32,
+    cfg: &GameConfig,
+) -> Vec<PassableSpan> {
+    let (samples, _) = discretize_polyline(polyline, 16.0);
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let req_clear = unit_r + 2.0;
+    let step_back = 16.0_f32;
+    let max_pullback = 340.0_f32;
+    let mut spans: Vec<PassableSpan> = Vec::new();
+    let mut cur_pts: Vec<Vec2> = Vec::new();
+    let mut cur_norms: Vec<Vec2> = Vec::new();
+
+    for &p in &samples {
+        let n = active_res.nearest_normal(p);
+        // Step back along `-n`: first verify we encounter water within `0..=96px`, then keep
+        // stepping past the water until hitting dry, non-hostile ground on the near bank.
+        let mut saw_water = nav.water_clearance(p, 1) < req_clear;
+        let mut d = step_back;
+        let mut hit = None;
+        while d <= max_pullback {
+            let q = clamp_to_map(p - n * d, cfg, margin);
+            let wc = nav.water_clearance(q, 1);
+            if wc < req_clear {
+                saw_water = true;
+            } else if saw_water && nav.exact_clearance(q) >= req_clear && !is_hostile(q) {
+                hit = Some(q);
+                break;
+            }
+            if !saw_water && d > 96.0 {
+                break;
+            }
+            d += step_back;
+        }
+        // If this segment of the line had no river behind it, accept a dry point at `p` only if
+        // we didn't already jump across water; otherwise start a fresh span.
+        if hit.is_none() && !saw_water && nav.exact_clearance(p) >= req_clear && !is_hostile(p) {
+            hit = Some(p);
+        }
+
+        if let Some(pt) = hit {
+            if let Some(&prev) = cur_pts.last()
+                && (prev.distance_squared(pt) > 72.0 * 72.0
+                    || segment_crosses_water(prev, pt, nav, unit_r))
+            {
+                spans.push(PassableSpan::from_samples(
+                    std::mem::take(&mut cur_pts),
+                    std::mem::take(&mut cur_norms),
+                ));
+            }
+            cur_pts.push(pt);
+            cur_norms.push(n);
+        } else if !cur_pts.is_empty() {
+            spans.push(PassableSpan::from_samples(
+                std::mem::take(&mut cur_pts),
+                std::mem::take(&mut cur_norms),
+            ));
+        }
+    }
+    if !cur_pts.is_empty() {
+        spans.push(PassableSpan::from_samples(cur_pts, cur_norms));
+    }
+
+    for span in &mut spans {
+        if span.points.len() >= 3 {
+            let orig = span.points.clone();
+            for i in 1..(orig.len() - 1) {
+                let cand = (orig[i - 1] + orig[i] * 2.0 + orig[i + 1]) * 0.25;
+                if nav.exact_clearance(cand) >= req_clear && !is_hostile(cand) {
+                    span.points[i] = cand;
+                }
+            }
+            let mut len = 0.0_f32;
+            for seg in span.points.windows(2) {
+                len += seg[0].distance(seg[1]);
+            }
+            span.length = len;
+        }
+    }
+    spans
+}
+
+/// Returns the fraction of sampled points along `spans` that have impassable water directly
+/// behind them along `-normal` within `24..=96px` (blocking rear ranks, Heavies, and Artillery).
+fn rear_river_backed_fraction(spans: &[PassableSpan], nav: &NavGrid, unit_r: f32) -> f32 {
+    if spans.is_empty() || nav.water_tile_count == 0 {
+        return 0.0;
+    }
+    let req_clear = unit_r + 2.0;
+    let mut blocked = 0usize;
+    let mut total = 0usize;
+    for span in spans {
+        let steps = (span.length / 24.0).ceil().clamp(1.0, 24.0) as usize;
+        for k in 0..=steps {
+            let d = (k as f32 / steps as f32) * span.length;
+            let (p, n) = span.sample_at(d);
+            total += 1;
+            if [32.0_f32, 60.0, 88.0]
+                .iter()
+                .any(|&off| nav.water_clearance(p - n * off, 1) < req_clear)
+            {
+                blocked += 1;
+            }
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        blocked as f32 / total as f32
+    }
+}
+
 /// Resolves the effective passable spans for a battle group's polyline:
 /// - If `>= 40%` of the drawn line is passable dry ground, trims out submerged/blocked segments
 ///   so all units distribute cleanly across the dry frontage (no shoreline clumping).
 /// - If `< 40%` of the drawn line is dry (mostly submerged), pulls obstructed samples back onto
 ///   the dry friendly shoreline inside `active_cells` whenever that recovers wider frontage.
+/// - Never splits a formation across opposite sides of a river or dividing water barrier: keeps
+///   only the single reachable near-bank side relative to `approach_origin`.
+/// - If a river-spanning sector's dry centerline sits perched on the far bank with water directly
+///   at its back (preventing rear ranks, Heavies, and Artillery from deploying on the same bank),
+///   pulls the whole formation onto the dry near/friendly riverbank instead.
 ///
 /// Returns `(spans, used_shoreline_pullback)`.
 #[allow(clippy::too_many_arguments)]
@@ -303,18 +572,68 @@ pub fn resolve_effective_spans(
     polyline: &[Vec2],
     active_res: &ResolvedSectorLine,
     active_cells: &[(usize, usize)],
+    approach_origin: Option<Vec2>,
     nav: &NavGrid,
     unit_r: f32,
     is_hostile: &impl Fn(Vec2) -> bool,
     margin: f32,
     cfg: &GameConfig,
 ) -> (Vec<PassableSpan>, bool) {
-    let (direct_spans, dry_ratio) =
+    let (raw_direct_spans, dry_ratio) =
         extract_passable_spans(polyline, active_res, nav, unit_r, is_hostile);
-    if dry_ratio >= 0.40 {
+    let direct_spans = filter_spans_to_single_river_bank(
+        raw_direct_spans,
+        approach_origin,
+        nav,
+        unit_r,
+        is_hostile,
+    );
+    if dry_ratio >= 0.40 && !direct_spans.is_empty() {
+        // Check if `direct_spans` sits perched on the far edge of a river with water directly
+        // behind it along `-normal`, while `approach_origin` approaches from the near bank.
+        if let Some(orig) = approach_origin
+            && rear_river_backed_fraction(&direct_spans, nav, unit_r) >= 0.50
+        {
+            let near_raw = extract_near_bank_pullback_spans(
+                polyline, active_res, nav, unit_r, is_hostile, margin, cfg,
+            );
+            let near_spans =
+                filter_spans_to_single_river_bank(near_raw, Some(orig), nav, unit_r, is_hostile);
+            let direct_len: f32 = direct_spans.iter().map(|s| s.length).sum();
+            let near_len: f32 = near_spans.iter().map(|s| s.length).sum();
+            if near_len >= 96.0_f32.min(direct_len * 0.55) {
+                let direct_mid = direct_spans
+                    .iter()
+                    .max_by(|a, b| a.length.total_cmp(&b.length))
+                    .map(|s| s.sample_at(s.length * 0.5).0)
+                    .unwrap_or(Vec2::ZERO);
+                let near_mid = near_spans
+                    .iter()
+                    .max_by(|a, b| a.length.total_cmp(&b.length))
+                    .map(|s| s.sample_at(s.length * 0.5).0)
+                    .unwrap_or(Vec2::ZERO);
+                let separated_by_river = segment_crosses_water(direct_mid, near_mid, nav, unit_r)
+                    && !nav.can_locally_bypass_obstacle(
+                        direct_mid, near_mid, unit_r, 18, 650.0, is_hostile,
+                    );
+                if separated_by_river {
+                    let near_dist = nav.friendly_path_distance(orig, near_mid, unit_r, is_hostile);
+                    let direct_dist =
+                        nav.friendly_path_distance(orig, direct_mid, unit_r, is_hostile);
+                    let near_is_closer_bank = match (near_dist, direct_dist) {
+                        (Some(_), None) => true,
+                        (Some(nd), Some(dd)) => nd + 60.0 < dd,
+                        _ => false,
+                    };
+                    if near_is_closer_bank {
+                        return (near_spans, true);
+                    }
+                }
+            }
+        }
         return (direct_spans, false);
     }
-    let pullback_spans = extract_shoreline_pullback_spans(
+    let raw_pullback_spans = extract_shoreline_pullback_spans(
         polyline,
         active_res,
         active_cells,
@@ -323,6 +642,13 @@ pub fn resolve_effective_spans(
         is_hostile,
         margin,
         cfg,
+    );
+    let pullback_spans = filter_spans_to_single_river_bank(
+        raw_pullback_spans,
+        approach_origin,
+        nav,
+        unit_r,
+        is_hostile,
     );
     let direct_len: f32 = direct_spans.iter().map(|s| s.length).sum();
     let pull_len: f32 = pullback_spans.iter().map(|s| s.length).sum();
@@ -459,10 +785,14 @@ pub fn sample_ranked_slots_from_spans(
                 }
                 let (p, n) = span.sample_at(t * span.length);
                 let raw = clamp_to_map(p - n * back_offset, cfg, margin);
-                let friendly_bias = raw - n * 45.0;
+                let raw_in_water =
+                    nav.water_tile_count > 0 && nav.water_clearance(raw, 1) < unit_r + 1.5;
+                let prefer_pt = if raw_in_water { p } else { raw - n * 45.0 };
                 let clear =
-                    nav.nearest_clear_point_filtered(raw, unit_r, Some(friendly_bias), &|cand| {
+                    nav.nearest_clear_point_filtered(raw, unit_r, Some(prefer_pt), &|cand| {
                         is_hostile(cand)
+                            || !nav.is_ground_reachable(p, cand, unit_r)
+                            || (raw_in_water && segment_crosses_water(p, cand, nav, unit_r))
                             || chosen_all
                                 .iter()
                                 .any(|&s| cand.distance_squared(s) < min_sep_sq)

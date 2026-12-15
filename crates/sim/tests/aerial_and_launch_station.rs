@@ -276,6 +276,7 @@ fn surveillance_drone_ignores_obstacles_orbits_target_reveals_fog_and_returns() 
                     max_water: 500.0,
                     bed_elevation: 0.2,
                     depth_fraction: 0.8,
+                    is_shallow_crossing: false,
                 },
                 Transform::from_translation(Vec3::new(
                     (gx as f32 + 0.5) * g,

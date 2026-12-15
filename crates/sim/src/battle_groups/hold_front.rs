@@ -188,9 +188,34 @@ impl FactionHoldFront {
         }
 
         // 2. Off-endpoint / exterior corner fallback: evaluate nearest non-shadowed segment(s).
+        //    A recessed vertical Hold segment (`seg_mid_x` strictly behind the faction's forwardmost
+        //    same-facing Hold line `max_x` / `min_x`) still guards its own direct front via Step 1,
+        //    but must NOT cast a hostile shadow past its vertical endpoints onto open ground (such as
+        //    a river crossing) that lies strictly behind a more-forward friendly BG's Hold line!
+        let is_recessed_vert = |a: Vec2, b: Vec2, n: Vec2| -> bool {
+            if n.x.abs() <= 0.5 {
+                return false;
+            }
+            let seg_mid_x = (a.x + b.x) * 0.5;
+            if east_front {
+                n.x > 0.5 && seg_mid_x < self.max_x - 40.0
+            } else {
+                n.x < -0.5 && seg_mid_x > self.min_x + 40.0
+            }
+        };
+        let behind_forward_front = !has_reverse_vert
+            && if east_front {
+                pos.x <= self.max_x + HOLD_HOSTILE_MARGIN
+            } else {
+                pos.x >= self.min_x - HOLD_HOSTILE_MARGIN
+            };
+
         let mut best_sq = f32::MAX;
         for &(a, b, n) in &self.segments {
             if n.y.abs() > 0.5 && behind_hub_x {
+                continue;
+            }
+            if behind_forward_front && is_recessed_vert(a, b, n) {
                 continue;
             }
             let closest = closest_point_on_segment(pos, a, b);
@@ -211,6 +236,9 @@ impl FactionHoldFront {
         let mut max_sd = f32::NEG_INFINITY;
         for &(a, b, n) in &self.segments {
             if n.y.abs() > 0.5 && behind_hub_x {
+                continue;
+            }
+            if behind_forward_front && is_recessed_vert(a, b, n) {
                 continue;
             }
             let closest = closest_point_on_segment(pos, a, b);

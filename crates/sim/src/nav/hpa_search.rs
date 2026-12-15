@@ -2,7 +2,10 @@ use bevy::prelude::*;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use crate::nav::hpa::{ClearanceTier, HpaGraph, MacroCorridorResult, PortalNode};
+use crate::nav::hpa::{
+    CHUNK_CELLS, CLEAR_TIER_HEAVY, CLEAR_TIER_SMALL, ChunkData, ClearanceTier, HpaGraph,
+    MacroCorridorResult, PortalNode,
+};
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 struct PortalOpenNode {
@@ -39,6 +42,11 @@ pub(crate) struct PortalSearchScratch {
     cur_gen: u32,
     fwd_open: BinaryHeap<PortalOpenNode>,
     bwd_open: BinaryHeap<PortalOpenNode>,
+    /// Reusable chunk-local BFS visited stamp (`32x32 = 1024` cells) for verifying intra-chunk
+    /// connectivity around `is_forbidden` walls without heap allocation.
+    local_vis: Vec<u32>,
+    local_gen: u32,
+    local_queue: std::collections::VecDeque<(usize, usize)>,
 }
 
 impl PortalSearchScratch {
@@ -54,7 +62,77 @@ impl PortalSearchScratch {
             cur_gen: 0,
             fwd_open: BinaryHeap::with_capacity(64),
             bwd_open: BinaryHeap::with_capacity(64),
+            local_vis: vec![0; CHUNK_CELLS * CHUNK_CELLS],
+            local_gen: 0,
+            local_queue: std::collections::VecDeque::with_capacity(128),
         }
+    }
+
+    /// Runs a zero-allocation 4-connected BFS strictly inside `chunk` from `start_cell`,
+    /// avoiding cells with `clearance < min_clear` or `is_forbidden == true`.
+    /// Returns the stamp ID written into `self.local_vis[ly * chunk.w + lx]` for all reachable cells.
+    #[allow(clippy::too_many_arguments)]
+    fn flood_chunk_respecting_forbidden(
+        &mut self,
+        chunk: &ChunkData,
+        start_cell: (usize, usize),
+        clearance: &[f32],
+        cols: usize,
+        min_clear: f32,
+        cell_size: f32,
+        hw: f32,
+        hh: f32,
+        is_forbidden: &impl Fn(Vec2) -> bool,
+    ) -> u32 {
+        self.local_gen = self.local_gen.wrapping_add(1);
+        if self.local_gen == 0 {
+            self.local_vis.fill(0);
+            self.local_gen = 1;
+        }
+        let stamp = self.local_gen;
+        self.local_queue.clear();
+
+        if start_cell.0 < chunk.cx0
+            || start_cell.1 < chunk.cy0
+            || start_cell.0 >= chunk.cx0 + chunk.w
+            || start_cell.1 >= chunk.cy0 + chunk.h
+        {
+            return stamp;
+        }
+        let sx = start_cell.0 - chunk.cx0;
+        let sy = start_cell.1 - chunk.cy0;
+        let w = chunk.w;
+        let h = chunk.h;
+        self.local_vis[sy * w + sx] = stamp;
+        self.local_queue.push_back((sx, sy));
+
+        const DIRS: [(isize, isize); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+        while let Some((x, y)) = self.local_queue.pop_front() {
+            for &(dx, dy) in &DIRS {
+                let nx = x as isize + dx;
+                let ny = y as isize + dy;
+                if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
+                    continue;
+                }
+                let (ux, uy) = (nx as usize, ny as usize);
+                let l_idx = uy * w + ux;
+                if self.local_vis[l_idx] == stamp {
+                    continue;
+                }
+                let gx = chunk.cx0 + ux;
+                let gy = chunk.cy0 + uy;
+                if clearance[gy * cols + gx] < min_clear {
+                    continue;
+                }
+                let wp = Vec2::new(gx as f32 * cell_size - hw, gy as f32 * cell_size - hh);
+                if is_forbidden(wp) {
+                    continue;
+                }
+                self.local_vis[l_idx] = stamp;
+                self.local_queue.push_back((ux, uy));
+            }
+        }
+        stamp
     }
 
     fn begin(&mut self, n: usize) -> u32 {
@@ -90,19 +168,24 @@ impl HpaGraph {
         start_cell: (usize, usize),
         goal_cell: (usize, usize),
         body_radius: f32,
+        clearance: &[f32],
+        cols: usize,
         cell_size: f32,
         map_width: f32,
         map_height: f32,
+        force_hpa: bool,
         is_forbidden: &impl Fn(Vec2) -> bool,
         allow_retreat_step: &impl Fn(Vec2, Vec2) -> bool,
         extra_cell_cost: &impl Fn(Vec2) -> u32,
     ) -> MacroCorridorResult {
-        let (sqx, sqy) = self.cell_to_chunk(start_cell.0, start_cell.1);
-        let (gqx, gqy) = self.cell_to_chunk(goal_cell.0, goal_cell.1);
-        if sqx.abs_diff(gqx) <= 1 && sqy.abs_diff(gqy) <= 1 {
+        if !self.has_built {
             return MacroCorridorResult::UseLocal;
         }
-
+        if !self.same_global_component(start_cell, goal_cell, body_radius) {
+            return MacroCorridorResult::Unreachable;
+        }
+        let (sqx, sqy) = self.cell_to_chunk(start_cell.0, start_cell.1);
+        let (gqx, gqy) = self.cell_to_chunk(goal_cell.0, goal_cell.1);
         let tier = ClearanceTier::for_radius(body_radius);
         let req_clear = body_radius + 1.5;
         let s_cidx = self.chunk_index(sqx, sqy) as u32;
@@ -110,6 +193,12 @@ impl HpaGraph {
         let s_reg = self.chunks[s_cidx as usize].region_at(start_cell.0, start_cell.1, tier);
         let g_reg = self.chunks[g_cidx as usize].region_at(goal_cell.0, goal_cell.1, tier);
         if s_reg == 0 || g_reg == 0 {
+            return MacroCorridorResult::UseLocal;
+        }
+        if s_cidx == g_cidx && s_reg == g_reg {
+            return MacroCorridorResult::UseLocal;
+        }
+        if !force_hpa && s_cidx != g_cidx && sqx.abs_diff(gqx) <= 1 && sqy.abs_diff(gqy) <= 1 {
             return MacroCorridorResult::UseLocal;
         }
 
@@ -173,37 +262,76 @@ impl HpaGraph {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let gen_id = scratch.begin(self.portals.len());
-        let PortalSearchScratch {
-            fwd_gen,
-            fwd_g,
-            fwd_parent,
-            bwd_gen,
-            bwd_g,
-            bwd_parent,
-            goal_gen,
-            fwd_open,
-            bwd_open,
-            ..
-        } = &mut *scratch;
+        let min_clear_tier = match tier {
+            ClearanceTier::Small => CLEAR_TIER_SMALL,
+            ClearanceTier::Heavy => CLEAR_TIER_HEAVY,
+        }
+        .min(req_clear);
+
+        let chunk_touches_forbidden = |chunk: &ChunkData| -> bool {
+            let x0 = chunk.cx0 as f32 * cell_size - hw;
+            let y0 = chunk.cy0 as f32 * cell_size - hh;
+            let x1 = (chunk.cx0 + chunk.w - 1) as f32 * cell_size - hw;
+            let y1 = (chunk.cy0 + chunk.h - 1) as f32 * cell_size - hh;
+            is_forbidden(Vec2::new(x0, y0))
+                || is_forbidden(Vec2::new(x1, y0))
+                || is_forbidden(Vec2::new(x0, y1))
+                || is_forbidden(Vec2::new(x1, y1))
+        };
+
+        let portal_cell_in_chunk = |p: &PortalNode, cidx: u32| -> (usize, usize) {
+            if p.chunk_a == cidx {
+                p.cell_a
+            } else {
+                p.cell_b
+            }
+        };
 
         let mut best_cost: u32 = u32::MAX;
         let mut meet_portal: Option<u32> = None;
 
-        // Seed goal-side portals (backward frontier)
+        // Seed goal-side portals (backward frontier). If the goal chunk intersects `is_forbidden`
+        // (e.g. a river shallow crossing sitting just past a Hold line inside the same chunk),
+        // run a fast 32x32 chunk-local BFS so portals only reachable through forbidden space are
+        // never seeded!
+        let g_chunk = &self.chunks[g_cidx as usize];
+        let g_forb_stamp = if !g_chunk.uniformly_clear && chunk_touches_forbidden(g_chunk) {
+            Some(scratch.flood_chunk_respecting_forbidden(
+                g_chunk,
+                goal_cell,
+                clearance,
+                cols,
+                min_clear_tier,
+                cell_size,
+                hw,
+                hh,
+                is_forbidden,
+            ))
+        } else {
+            None
+        };
         let mut has_goal_portal = false;
         for &pid in &self.chunks[g_cidx as usize].portals {
             let p = &self.portals[pid as usize];
             if portal_matches_region(p, g_cidx, g_reg) && !is_forbidden(p.world_pos) {
+                if let Some(stamp) = g_forb_stamp {
+                    let pc = portal_cell_in_chunk(p, g_cidx);
+                    let lx = pc.0 - g_chunk.cx0;
+                    let ly = pc.1 - g_chunk.cy0;
+                    if scratch.local_vis[ly * g_chunk.w + lx] != stamp {
+                        continue;
+                    }
+                }
                 let idx = pid as usize;
-                goal_gen[idx] = gen_id;
+                scratch.goal_gen[idx] = gen_id;
                 has_goal_portal = true;
                 let g0 = octile_world(p.world_pos, goal_w)
                     .saturating_add(segment_extra(goal_w, p.world_pos));
                 let h0 = octile_world(start_w, p.world_pos);
-                bwd_gen[idx] = gen_id;
-                bwd_g[idx] = g0;
-                bwd_parent[idx] = u32::MAX;
-                bwd_open.push(PortalOpenNode {
+                scratch.bwd_gen[idx] = gen_id;
+                scratch.bwd_g[idx] = g0;
+                scratch.bwd_parent[idx] = u32::MAX;
+                scratch.bwd_open.push(PortalOpenNode {
                     f_cost: g0.saturating_add(h0),
                     g_cost: g0,
                     portal_id: pid,
@@ -214,7 +342,25 @@ impl HpaGraph {
             return MacroCorridorResult::Unreachable;
         }
 
-        // Seed start-side portals (forward frontier)
+        // Seed start-side portals (forward frontier), verifying chunk-local reachability when
+        // starting in friendly space inside an obstacle chunk intersecting `is_forbidden`.
+        let s_chunk = &self.chunks[s_cidx as usize];
+        let s_forb_stamp =
+            if !start_forb && !s_chunk.uniformly_clear && chunk_touches_forbidden(s_chunk) {
+                Some(scratch.flood_chunk_respecting_forbidden(
+                    s_chunk,
+                    start_cell,
+                    clearance,
+                    cols,
+                    min_clear_tier,
+                    cell_size,
+                    hw,
+                    hh,
+                    is_forbidden,
+                ))
+            } else {
+                None
+            };
         for &pid in &self.chunks[s_cidx as usize].portals {
             let p = &self.portals[pid as usize];
             if !portal_matches_region(p, s_cidx, s_reg) {
@@ -224,6 +370,14 @@ impl HpaGraph {
             if p_forb && !allow_retreat_step(start_w, p.world_pos) {
                 continue;
             }
+            if let Some(stamp) = s_forb_stamp {
+                let pc = portal_cell_in_chunk(p, s_cidx);
+                let lx = pc.0 - s_chunk.cx0;
+                let ly = pc.1 - s_chunk.cy0;
+                if scratch.local_vis[ly * s_chunk.w + lx] != stamp {
+                    continue;
+                }
+            }
             let idx = pid as usize;
             let g0 = octile_world(start_w, p.world_pos).saturating_add(if p_forb {
                 250
@@ -231,23 +385,23 @@ impl HpaGraph {
                 segment_extra(start_w, p.world_pos)
             });
             let h0 = octile_world(p.world_pos, goal_w);
-            fwd_gen[idx] = gen_id;
-            fwd_g[idx] = g0;
-            fwd_parent[idx] = u32::MAX;
-            if bwd_gen[idx] == gen_id {
-                let cand = g0.saturating_add(bwd_g[idx]);
+            scratch.fwd_gen[idx] = gen_id;
+            scratch.fwd_g[idx] = g0;
+            scratch.fwd_parent[idx] = u32::MAX;
+            if scratch.bwd_gen[idx] == gen_id {
+                let cand = g0.saturating_add(scratch.bwd_g[idx]);
                 if cand < best_cost {
                     best_cost = cand;
                     meet_portal = Some(pid);
                 }
             }
-            fwd_open.push(PortalOpenNode {
+            scratch.fwd_open.push(PortalOpenNode {
                 f_cost: g0.saturating_add(h0),
                 g_cost: g0,
                 portal_id: pid,
             });
         }
-        if fwd_open.is_empty() {
+        if scratch.fwd_open.is_empty() {
             return MacroCorridorResult::Unreachable;
         }
 
@@ -258,10 +412,18 @@ impl HpaGraph {
         // always find the true lowest-cost corridor around lakes and enemy territory.
         let use_bidirectional = !start_forb;
 
-        while !fwd_open.is_empty() && (!use_bidirectional || !bwd_open.is_empty()) {
-            let min_fwd_f = fwd_open.peek().map(|n| n.f_cost).unwrap_or(u32::MAX);
+        while !scratch.fwd_open.is_empty() && (!use_bidirectional || !scratch.bwd_open.is_empty()) {
+            let min_fwd_f = scratch
+                .fwd_open
+                .peek()
+                .map(|n| n.f_cost)
+                .unwrap_or(u32::MAX);
             let min_bwd_f = if use_bidirectional {
-                bwd_open.peek().map(|n| n.f_cost).unwrap_or(u32::MAX)
+                scratch
+                    .bwd_open
+                    .peek()
+                    .map(|n| n.f_cost)
+                    .unwrap_or(u32::MAX)
             } else {
                 u32::MAX
             };
@@ -271,14 +433,14 @@ impl HpaGraph {
 
             // 1. Expand 1 step from the forward frontier
             if min_fwd_f < best_cost
-                && let Some(cur) = fwd_open.pop()
+                && let Some(cur) = scratch.fwd_open.pop()
             {
                 let pid = cur.portal_id as usize;
-                if fwd_gen[pid] != gen_id || cur.g_cost > fwd_g[pid] {
+                if scratch.fwd_gen[pid] != gen_id || cur.g_cost > scratch.fwd_g[pid] {
                     continue;
                 }
-                if bwd_gen[pid] == gen_id {
-                    let cand = cur.g_cost.saturating_add(bwd_g[pid]);
+                if scratch.bwd_gen[pid] == gen_id {
+                    let cand = cur.g_cost.saturating_add(scratch.bwd_g[pid]);
                     if cand < best_cost {
                         best_cost = cand;
                         meet_portal = Some(cur.portal_id);
@@ -287,7 +449,10 @@ impl HpaGraph {
                         continue;
                     }
                 }
-                let cur_w = self.portals[pid].world_pos;
+                let cur_p = &self.portals[pid];
+                let cur_w = cur_p.world_pos;
+                let cur_forb = is_forbidden(cur_w);
+                let mut verified_chunk: Option<(u32, u32)> = None;
 
                 for edge in &self.adj[pid] {
                     let step = match tier {
@@ -306,6 +471,38 @@ impl HpaGraph {
                     if next_forb && !allow_retreat_step(cur_w, tp.world_pos) {
                         continue;
                     }
+                    // When both portals are in friendly space inside an obstacle chunk touching
+                    // `is_forbidden`, verify the intra-chunk path doesn't sneak through a hostile
+                    // crossing inside that chunk!
+                    let ec = &self.chunks[edge.chunk_idx as usize];
+                    if !cur_forb && !next_forb && !ec.uniformly_clear && chunk_touches_forbidden(ec)
+                    {
+                        let stamp = match verified_chunk {
+                            Some((vc, st)) if vc == edge.chunk_idx => st,
+                            _ => {
+                                let from_cell = portal_cell_in_chunk(cur_p, edge.chunk_idx);
+                                let st = scratch.flood_chunk_respecting_forbidden(
+                                    ec,
+                                    from_cell,
+                                    clearance,
+                                    cols,
+                                    min_clear_tier,
+                                    cell_size,
+                                    hw,
+                                    hh,
+                                    is_forbidden,
+                                );
+                                verified_chunk = Some((edge.chunk_idx, st));
+                                st
+                            }
+                        };
+                        let tc = portal_cell_in_chunk(tp, edge.chunk_idx);
+                        let lx = tc.0 - ec.cx0;
+                        let ly = tc.1 - ec.cy0;
+                        if scratch.local_vis[ly * ec.w + lx] != stamp {
+                            continue;
+                        }
+                    }
                     let extra = if next_forb {
                         250
                     } else {
@@ -315,17 +512,17 @@ impl HpaGraph {
                     if ng >= best_cost {
                         continue;
                     }
-                    let prev_g = if fwd_gen[tid] == gen_id {
-                        fwd_g[tid]
+                    let prev_g = if scratch.fwd_gen[tid] == gen_id {
+                        scratch.fwd_g[tid]
                     } else {
                         u32::MAX
                     };
                     if ng < prev_g {
-                        fwd_gen[tid] = gen_id;
-                        fwd_g[tid] = ng;
-                        fwd_parent[tid] = cur.portal_id;
-                        if bwd_gen[tid] == gen_id {
-                            let cand = ng.saturating_add(bwd_g[tid]);
+                        scratch.fwd_gen[tid] = gen_id;
+                        scratch.fwd_g[tid] = ng;
+                        scratch.fwd_parent[tid] = cur.portal_id;
+                        if scratch.bwd_gen[tid] == gen_id {
+                            let cand = ng.saturating_add(scratch.bwd_g[tid]);
                             if cand < best_cost {
                                 best_cost = cand;
                                 meet_portal = Some(edge.target);
@@ -334,7 +531,7 @@ impl HpaGraph {
                         let h = octile_world(tp.world_pos, goal_w);
                         let nf = ng.saturating_add(h);
                         if nf < best_cost {
-                            fwd_open.push(PortalOpenNode {
+                            scratch.fwd_open.push(PortalOpenNode {
                                 f_cost: nf,
                                 g_cost: ng,
                                 portal_id: edge.target,
@@ -349,22 +546,28 @@ impl HpaGraph {
             }
 
             // 2. Expand 1 step from the backward frontier
-            let min_bwd_f = bwd_open.peek().map(|n| n.f_cost).unwrap_or(u32::MAX);
+            let min_bwd_f = scratch
+                .bwd_open
+                .peek()
+                .map(|n| n.f_cost)
+                .unwrap_or(u32::MAX);
             if min_bwd_f < best_cost
-                && let Some(cur) = bwd_open.pop()
+                && let Some(cur) = scratch.bwd_open.pop()
             {
                 let pid = cur.portal_id as usize;
-                if bwd_gen[pid] != gen_id || cur.g_cost > bwd_g[pid] {
+                if scratch.bwd_gen[pid] != gen_id || cur.g_cost > scratch.bwd_g[pid] {
                     continue;
                 }
-                if fwd_gen[pid] == gen_id {
-                    let cand = fwd_g[pid].saturating_add(cur.g_cost);
+                if scratch.fwd_gen[pid] == gen_id {
+                    let cand = scratch.fwd_g[pid].saturating_add(cur.g_cost);
                     if cand < best_cost {
                         best_cost = cand;
                         meet_portal = Some(cur.portal_id);
                     }
                 }
-                let cur_w = self.portals[pid].world_pos;
+                let cur_p = &self.portals[pid];
+                let cur_w = cur_p.world_pos;
+                let mut verified_chunk: Option<(u32, u32)> = None;
                 for edge in &self.adj[pid] {
                     let step = match tier {
                         ClearanceTier::Small => edge.cost_small,
@@ -378,22 +581,50 @@ impl HpaGraph {
                     if !tp.alive || tp.clearance < req_clear || is_forbidden(tp.world_pos) {
                         continue;
                     }
+                    let ec = &self.chunks[edge.chunk_idx as usize];
+                    if !ec.uniformly_clear && chunk_touches_forbidden(ec) {
+                        let stamp = match verified_chunk {
+                            Some((vc, st)) if vc == edge.chunk_idx => st,
+                            _ => {
+                                let from_cell = portal_cell_in_chunk(cur_p, edge.chunk_idx);
+                                let st = scratch.flood_chunk_respecting_forbidden(
+                                    ec,
+                                    from_cell,
+                                    clearance,
+                                    cols,
+                                    min_clear_tier,
+                                    cell_size,
+                                    hw,
+                                    hh,
+                                    is_forbidden,
+                                );
+                                verified_chunk = Some((edge.chunk_idx, st));
+                                st
+                            }
+                        };
+                        let tc = portal_cell_in_chunk(tp, edge.chunk_idx);
+                        let lx = tc.0 - ec.cx0;
+                        let ly = tc.1 - ec.cy0;
+                        if scratch.local_vis[ly * ec.w + lx] != stamp {
+                            continue;
+                        }
+                    }
                     let extra = segment_extra(tp.world_pos, cur_w);
                     let ng = cur.g_cost.saturating_add(step).saturating_add(extra);
                     if ng >= best_cost {
                         continue;
                     }
-                    let prev_g = if bwd_gen[tid] == gen_id {
-                        bwd_g[tid]
+                    let prev_g = if scratch.bwd_gen[tid] == gen_id {
+                        scratch.bwd_g[tid]
                     } else {
                         u32::MAX
                     };
                     if ng < prev_g {
-                        bwd_gen[tid] = gen_id;
-                        bwd_g[tid] = ng;
-                        bwd_parent[tid] = cur.portal_id;
-                        if fwd_gen[tid] == gen_id {
-                            let cand = fwd_g[tid].saturating_add(ng);
+                        scratch.bwd_gen[tid] = gen_id;
+                        scratch.bwd_g[tid] = ng;
+                        scratch.bwd_parent[tid] = cur.portal_id;
+                        if scratch.fwd_gen[tid] == gen_id {
+                            let cand = scratch.fwd_g[tid].saturating_add(ng);
                             if cand < best_cost {
                                 best_cost = cand;
                                 meet_portal = Some(edge.target);
@@ -402,7 +633,7 @@ impl HpaGraph {
                         let h = octile_world(start_w, tp.world_pos);
                         let nf = ng.saturating_add(h);
                         if nf < best_cost {
-                            bwd_open.push(PortalOpenNode {
+                            scratch.bwd_open.push(PortalOpenNode {
                                 f_cost: nf,
                                 g_cost: ng,
                                 portal_id: edge.target,
@@ -420,17 +651,17 @@ impl HpaGraph {
         // Reconstruct forward half (start -> meet) + backward half (meet -> goal)
         let mut chain: Vec<Vec2> = Vec::new();
         let mut cur = meet;
-        while cur != u32::MAX && fwd_gen[cur as usize] == gen_id {
+        while cur != u32::MAX && scratch.fwd_gen[cur as usize] == gen_id {
             chain.push(self.portals[cur as usize].world_pos);
-            cur = fwd_parent[cur as usize];
+            cur = scratch.fwd_parent[cur as usize];
         }
         chain.reverse();
 
-        if use_bidirectional && bwd_gen[meet as usize] == gen_id {
-            let mut next = bwd_parent[meet as usize];
-            while next != u32::MAX && bwd_gen[next as usize] == gen_id {
+        if use_bidirectional && scratch.bwd_gen[meet as usize] == gen_id {
+            let mut next = scratch.bwd_parent[meet as usize];
+            while next != u32::MAX && scratch.bwd_gen[next as usize] == gen_id {
                 chain.push(self.portals[next as usize].world_pos);
-                next = bwd_parent[next as usize];
+                next = scratch.bwd_parent[next as usize];
             }
         }
         MacroCorridorResult::Portals(chain)

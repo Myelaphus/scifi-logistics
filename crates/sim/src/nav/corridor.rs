@@ -25,6 +25,10 @@ pub struct NavPath {
     /// Consecutive stuck-triggered repaths; drives exponential repath backoff (`0.5s -> 2.5s`)
     /// so a blocked drone doesn't hammer A* every 0.3s.
     pub stuck_repath_streak: u8,
+    /// True when the latest path query proved `goal` is unreachable (e.g. across an un-crossed
+    /// river or sealed behind a Hold front). Cleared automatically when `goal`, constraints, or
+    /// `nav.version` change (such as a bridge being built).
+    pub unreachable: bool,
 }
 
 impl Default for NavPath {
@@ -41,6 +45,7 @@ impl Default for NavPath {
             sidestep_timer: 0.0,
             sidestep_sign: 1.0,
             stuck_repath_streak: 0,
+            unreachable: false,
         }
     }
 }
@@ -86,7 +91,7 @@ impl NavGrid {
         allow_retreat_step: &impl Fn(Vec2, Vec2) -> bool,
         extra_cell_cost: &impl Fn(Vec2) -> u32,
     ) -> VecDeque<Vec2> {
-        let (mut local_wps, macro_tail, _) = self.find_path_hpa_windowed(
+        let (mut local_wps, macro_tail, _, _) = self.find_path_hpa_windowed(
             start_world,
             goal_world,
             body_radius,
@@ -100,14 +105,85 @@ impl NavGrid {
         local_wps
     }
 
+    /// Returns `true` if a unit can locally bypass the obstacle between `a` and `b` within a tight
+    /// `pad_cells`-padded window (without crossing `is_forbidden`) with total path length
+    /// `<= a.distance(b) + max_detour`. Used by battle-group formations to distinguish small
+    /// bypassable ponds/buildings from rivers or wide lakes that divide two opposing banks.
+    pub fn can_locally_bypass_obstacle(
+        &self,
+        a: Vec2,
+        b: Vec2,
+        body_radius: f32,
+        pad_cells: usize,
+        max_detour: f32,
+        is_forbidden: &impl Fn(Vec2) -> bool,
+    ) -> bool {
+        let win = self.padded_window_for_points(&[a, b], pad_cells);
+        let (wps, _, reached) = self.find_path_windowed(
+            a,
+            b,
+            body_radius,
+            is_forbidden,
+            &|_, _| false,
+            &|_| 0,
+            1_400,
+            Some(win),
+        );
+        if !reached {
+            return false;
+        }
+        let mut prev = a;
+        let mut total = 0.0_f32;
+        for wp in &wps {
+            total += prev.distance(*wp);
+            prev = *wp;
+        }
+        total += prev.distance(b);
+        total <= a.distance(b) + max_detour
+    }
+
+    /// Returns an approximate path length from `start_world` to `goal_world` respecting
+    /// `is_forbidden` (or `None` if unreachable without crossing forbidden/impassable barriers).
+    /// Used by cached formation layout to pick the single reachable near-bank side of a river.
+    pub fn friendly_path_distance(
+        &self,
+        start_world: Vec2,
+        goal_world: Vec2,
+        body_radius: f32,
+        is_forbidden: &impl Fn(Vec2) -> bool,
+    ) -> Option<f32> {
+        let (local_wps, macro_tail, _, unreachable) = self.find_path_hpa_windowed(
+            start_world,
+            goal_world,
+            body_radius,
+            0,
+            is_forbidden,
+            &|_, _| false,
+            &|_| 0,
+            1_800,
+        );
+        if unreachable || (local_wps.is_empty() && macro_tail.is_empty()) {
+            return None;
+        }
+        let mut prev = start_world;
+        let mut total = 0.0_f32;
+        for wp in local_wps.iter().chain(macro_tail.iter()) {
+            total += prev.distance(*wp);
+            prev = *wp;
+        }
+        total += prev.distance(goal_world);
+        Some(total)
+    }
+
     /// Chunked HPA* + Corridor Cache + Windowed Local Refinement planner.
     ///
-    /// Returns `(local_waypoints, remaining_macro_portals, fine_grid_expansions)`:
-    /// - For nearby goals (`<= 1` chunk apart), runs fine-grid A* inside a tight padded window.
-    /// - For cross-map goals (`> 1` chunk apart), resolves (or reuses from `CorridorCache`) the
-    ///   abstract portal chain, rejects unreachable/sealed goals in microseconds, and refines ONLY
-    ///   the next 2 portals ahead in a small L1-cache-friendly window, leaving the rest in
-    ///   `remaining_macro_portals` for incremental refinement as the drone advances.
+    /// Returns `(local_waypoints, remaining_macro_portals, fine_grid_expansions, unreachable)`:
+    /// - Rejects globally disconnected goals (e.g. across a 0-crossing river) in O(1).
+    /// - For nearby goals (`<= 1` chunk apart), runs fine-grid A* inside a tight padded window
+    ///   and automatically falls back to forced HPA* portal search if a long contiguous obstacle
+    ///   (such as a river whose crossing is several chunks away) blocks the local window.
+    /// - For cross-map goals (`> 1` chunk apart) or same-chunk split regions, resolves (or reuses
+    ///   from `CorridorCache`) the abstract portal chain and refines ONLY the next 2 portals ahead.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn find_path_hpa_windowed(
         &self,
@@ -119,7 +195,7 @@ impl NavGrid {
         allow_retreat_step: &impl Fn(Vec2, Vec2) -> bool,
         extra_cell_cost: &impl Fn(Vec2) -> u32,
         max_expansions: usize,
-    ) -> (VecDeque<Vec2>, VecDeque<Vec2>, usize) {
+    ) -> (VecDeque<Vec2>, VecDeque<Vec2>, usize, bool) {
         if start_world.distance_squared(goal_world) <= 900.0 * 900.0
             && self.line_of_sight_clear_filtered(start_world, goal_world, body_radius, &|p| {
                 is_forbidden(p)
@@ -128,20 +204,20 @@ impl NavGrid {
         {
             let mut wps = VecDeque::new();
             wps.push_back(goal_world);
-            return (wps, VecDeque::new(), 0);
+            return (wps, VecDeque::new(), 0, false);
         }
 
         let Some(start_cell) = self.nearest_reachable_start_cell(start_world, body_radius) else {
             let mut wps = VecDeque::new();
             wps.push_back(goal_world);
-            return (wps, VecDeque::new(), 0);
+            return (wps, VecDeque::new(), 0, false);
         };
         let (gcx, gcy) = self.world_to_cell(goal_world);
         let Some(goal_cell) =
             self.nearest_free_cell_filtered(gcx, gcy, body_radius, Some(start_world), is_forbidden)
         else {
             // Goal has no reachable non-forbidden cell within 56 cells (e.g. deep beyond Hold line)
-            return (VecDeque::new(), VecDeque::new(), 0);
+            return (VecDeque::new(), VecDeque::new(), 0, true);
         };
         let resolved_goal = self.cell_to_world(goal_cell.0, goal_cell.1);
 
@@ -150,6 +226,7 @@ impl NavGrid {
             goal_cell,
             body_radius,
             constraint_hash,
+            false,
             is_forbidden,
             allow_retreat_step,
             extra_cell_cost,
@@ -163,48 +240,119 @@ impl NavGrid {
                     is_forbidden,
                     allow_retreat_step,
                     extra_cell_cost,
-                    max_expansions.min(2_500),
+                    max_expansions.min(1_600),
                     Some(win),
                 );
-                if reached || exp >= max_expansions {
-                    return (wps, VecDeque::new(), exp);
+                if reached {
+                    return (wps, VecDeque::new(), exp, false);
                 }
-                // If a local U-shaped wall wraps outside the 1-chunk pad, retry once with a 2-chunk pad
+
+                // Local 1-chunk window could not reach `resolved_goal` — a long contiguous
+                // obstacle (like a river whose crossing is multiple chunks away) likely sits
+                // between adjacent chunks! Fall back to forced HPA* portal search (cached for
+                // all sibling units).
+                match self.query_macro_corridor_cached(
+                    start_cell,
+                    goal_cell,
+                    body_radius,
+                    constraint_hash,
+                    true,
+                    is_forbidden,
+                    allow_retreat_step,
+                    extra_cell_cost,
+                ) {
+                    MacroCorridorResult::Portals(portals) => {
+                        let rem = max_expansions.saturating_sub(exp).max(600);
+                        let (lw, mt, re, failed) = self.refine_portal_horizon(
+                            start_world,
+                            resolved_goal,
+                            portals,
+                            body_radius,
+                            is_forbidden,
+                            allow_retreat_step,
+                            extra_cell_cost,
+                            rem,
+                        );
+                        return (lw, mt, exp + re, failed);
+                    }
+                    MacroCorridorResult::Unreachable => {
+                        return (VecDeque::new(), VecDeque::new(), exp + 1, true);
+                    }
+                    MacroCorridorResult::UseLocal => {}
+                }
+
+                // Same-chunk U-shaped wall, river crossing, or heavy soft-cost zone (`extra_cell_cost`
+                // inflating g-scores and starving the budget): retry with a 2-chunk pad, and if
+                // weighted A* still hits its expansion budget without reaching `resolved_goal`,
+                // fall back to unweighted A* (`&|_| 0`) so soft penalties like enemy territory or
+                // transit bands never trap units on the wrong bank of a river!
                 let wider =
                     self.padded_window_for_points(&[start_world, resolved_goal], CHUNK_CELLS * 2);
                 let rem = max_expansions.saturating_sub(exp).max(1);
-                let (wps2, exp2, _) = self.find_path_windowed(
+                let (wps2, exp2, reached2) = if exp < max_expansions {
+                    self.find_path_windowed(
+                        start_world,
+                        resolved_goal,
+                        body_radius,
+                        is_forbidden,
+                        allow_retreat_step,
+                        extra_cell_cost,
+                        rem,
+                        Some(wider),
+                    )
+                } else {
+                    (wps, 0, false)
+                };
+                if reached2 {
+                    return (wps2, VecDeque::new(), exp + exp2, false);
+                }
+                let sealed = exp2 > 0 && exp2 < rem;
+                if sealed {
+                    return (VecDeque::new(), VecDeque::new(), exp + exp2, true);
+                }
+                // Budget exhausted under soft `extra_cell_cost` penalties — retry unweighted!
+                let uw_limit = max_expansions.min(2_500);
+                let (wps_uw, exp_uw, reached_uw) = self.find_path_windowed(
                     start_world,
                     resolved_goal,
                     body_radius,
                     is_forbidden,
                     allow_retreat_step,
-                    extra_cell_cost,
-                    rem,
+                    &|_| 0,
+                    uw_limit,
                     Some(wider),
                 );
-                (wps2, VecDeque::new(), exp + exp2)
+                if reached_uw {
+                    (wps_uw, VecDeque::new(), exp + exp2 + exp_uw, false)
+                } else if exp_uw < uw_limit {
+                    (VecDeque::new(), VecDeque::new(), exp + exp2 + exp_uw, true)
+                } else {
+                    (wps_uw, VecDeque::new(), exp + exp2 + exp_uw, false)
+                }
             }
             MacroCorridorResult::Unreachable => {
-                // Instant HPA* rejection: goal is walled off, across an impassable barrier, or
+                // Instant HPA* rejection: goal is walled off, across an impassable river, or
                 // sealed behind a Hold front. Return immediately without burning thousands of A* nodes!
-                (VecDeque::new(), VecDeque::new(), 1)
+                (VecDeque::new(), VecDeque::new(), 1, true)
             }
-            MacroCorridorResult::Portals(portals) => self.refine_portal_horizon(
-                start_world,
-                resolved_goal,
-                portals,
-                body_radius,
-                is_forbidden,
-                allow_retreat_step,
-                extra_cell_cost,
-                max_expansions,
-            ),
+            MacroCorridorResult::Portals(portals) => {
+                let (lw, mt, exp, failed) = self.refine_portal_horizon(
+                    start_world,
+                    resolved_goal,
+                    portals,
+                    body_radius,
+                    is_forbidden,
+                    allow_retreat_step,
+                    extra_cell_cost,
+                    max_expansions,
+                );
+                (lw, mt, exp, failed)
+            }
         }
     }
 
     /// Refines the first 1–2 portals from `portals` via windowed local fine-grid A* and returns
-    /// `(local_waypoints, remaining_macro_portals, expanded_nodes)`.
+    /// `(local_waypoints, remaining_macro_portals, expanded_nodes, unreachable)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn refine_portal_horizon(
         &self,
@@ -216,20 +364,26 @@ impl NavGrid {
         allow_retreat_step: &impl Fn(Vec2, Vec2) -> bool,
         extra_cell_cost: &impl Fn(Vec2) -> u32,
         max_expansions: usize,
-    ) -> (VecDeque<Vec2>, VecDeque<Vec2>, usize) {
+    ) -> (VecDeque<Vec2>, VecDeque<Vec2>, usize, bool) {
         if portals.is_empty() {
             let win = self.padded_window_for_points(&[start_world, final_goal], CHUNK_CELLS);
-            let (wps, exp, _) = self.find_path_windowed(
+            let limit = max_expansions.min(2_500);
+            let (wps, exp, reached) = self.find_path_windowed(
                 start_world,
                 final_goal,
                 body_radius,
                 is_forbidden,
                 allow_retreat_step,
                 extra_cell_cost,
-                max_expansions.min(2_500),
+                limit,
                 Some(win),
             );
-            return (wps, VecDeque::new(), exp);
+            let failed = !reached && exp < limit;
+            return if failed {
+                (VecDeque::new(), VecDeque::new(), exp, true)
+            } else {
+                (wps, VecDeque::new(), exp, false)
+            };
         }
 
         // Choose local refinement horizon: 2 portals ahead (or final_goal if <= 1 portal remains)
@@ -256,11 +410,12 @@ impl NavGrid {
         if !reached {
             // Curved obstacle/lake bulged past the tight 14-cell pad of the 2-portal span:
             // fall back to a full-chunk-padded window to the immediate next portal `portals[0]`,
-            // which HPA* guarantees is reachable inside the adjacent chunk pair.
+            // which HPA* guarantees is reachable inside the adjacent chunk pair unless a local
+            // `is_forbidden` wall cuts through the chunk.
             let fallback_win =
                 self.padded_window_for_points(&[start_world, portals[0]], CHUNK_CELLS);
             let rem = max_expansions.saturating_sub(exp).clamp(600, 2_500);
-            let (fb_wps, fb_exp, _) = self.find_path_windowed(
+            let (fb_wps, fb_exp, fb_reached) = self.find_path_windowed(
                 start_world,
                 portals[0],
                 body_radius,
@@ -270,8 +425,33 @@ impl NavGrid {
                 rem,
                 Some(fallback_win),
             );
-            local_wps = fb_wps;
             exp += fb_exp;
+            if !fb_reached && fb_exp < rem {
+                // Exhausted the full chunk-padded window without reaching `portals[0]` — sealed off
+                // (e.g. by a Hold front or dead-end terrain pocket). Stop cleanly instead of pacing.
+                return (VecDeque::new(), VecDeque::new(), exp, true);
+            }
+            if !fb_reached {
+                // Hit expansion cap under heavy soft penalties (e.g. enemy territory on a river
+                // crossing): retry unweighted so soft costs never stall portal advancement.
+                let (uw_wps, uw_exp, uw_reached) = self.find_path_windowed(
+                    start_world,
+                    portals[0],
+                    body_radius,
+                    is_forbidden,
+                    allow_retreat_step,
+                    &|_| 0,
+                    rem,
+                    Some(fallback_win),
+                );
+                exp += uw_exp;
+                if !uw_reached && uw_exp < rem {
+                    return (VecDeque::new(), VecDeque::new(), exp, true);
+                }
+                local_wps = uw_wps;
+            } else {
+                local_wps = fb_wps;
+            }
             used_idx = 1;
         }
 
@@ -288,7 +468,7 @@ impl NavGrid {
                 tail.push_back(final_goal);
             }
         }
-        (local_wps, tail, exp)
+        (local_wps, tail, exp, false)
     }
 
     fn padded_window_for_points(
@@ -472,6 +652,10 @@ pub fn steer_with_nav_budgeted(
         path.stuck_repath_streak = 0;
         path.sidestep_timer = 0.0;
         path.macro_portals.clear();
+        path.unreachable = false;
+    }
+    if path.nav_version != nav.version {
+        path.unreachable = false;
     }
 
     path.stuck_timer += dt;
@@ -500,8 +684,10 @@ pub fn steer_with_nav_budgeted(
         path.waypoints.clear();
         path.macro_portals.clear();
         path.goal = Some(goal);
+        path.nav_version = nav.version;
         path.constraint_hash = constraint_hash;
         path.stuck_repath_streak = 0;
+        path.unreachable = false;
         let delta = goal - pos;
         let dist = delta.length();
         let dir = delta / dist;
@@ -514,7 +700,9 @@ pub fn steer_with_nav_budgeted(
         path.waypoints.clear();
         path.macro_portals.clear();
         path.goal = Some(goal);
+        path.nav_version = nav.version;
         path.constraint_hash = constraint_hash;
+        path.unreachable = false;
         goal
     } else {
         let needs_full_repath = force_repath
@@ -524,6 +712,10 @@ pub fn steer_with_nav_budgeted(
             || (path.waypoints.is_empty()
                 && path.macro_portals.is_empty()
                 && path.repath_timer <= 0.0);
+
+        if path.unreachable && !needs_full_repath {
+            return (pos, Vec2::ZERO);
+        }
 
         // Incremental windowed refinement: only advance the local horizon when the drone has
         // finished its current local waypoints OR is within 280u of the final local checkpoint.
@@ -542,7 +734,7 @@ pub fn steer_with_nav_budgeted(
                 None => 5_000,
             };
             if search_limit > 0 {
-                let (local_wps, macro_tail, expanded) = nav.find_path_hpa_windowed(
+                let (local_wps, macro_tail, expanded, is_unreachable) = nav.find_path_hpa_windowed(
                     pos,
                     goal,
                     body_radius,
@@ -560,6 +752,16 @@ pub fn steer_with_nav_budgeted(
                 path.goal = Some(goal);
                 path.nav_version = nav.version;
                 path.constraint_hash = constraint_hash;
+                let no_route =
+                    is_unreachable || (path.waypoints.is_empty() && path.macro_portals.is_empty());
+                path.unreachable = no_route;
+                if no_route {
+                    path.waypoints.clear();
+                    path.macro_portals.clear();
+                    path.sidestep_timer = 0.0;
+                    path.repath_timer = 1.50;
+                    return (pos, Vec2::ZERO);
+                }
                 if force_repath && !goal_changed && !constraint_changed {
                     path.stuck_repath_streak = (path.stuck_repath_streak + 1).min(4);
                     let backoff = 0.50 * (1u32 << (path.stuck_repath_streak - 1)) as f32;
@@ -584,22 +786,34 @@ pub fn steer_with_nav_budgeted(
                     portal_vec.push(cur_wp);
                 }
                 portal_vec.extend(path.macro_portals.iter().copied());
-                let (local_wps, macro_tail, expanded) = nav.refine_portal_horizon(
-                    pos,
-                    goal,
-                    portal_vec,
-                    body_radius,
-                    is_forbidden,
-                    allow_retreat_step,
-                    extra_cell_cost,
-                    search_limit,
-                );
+                let (local_wps, macro_tail, expanded, failed_unreachable) = nav
+                    .refine_portal_horizon(
+                        pos,
+                        goal,
+                        portal_vec,
+                        body_radius,
+                        is_forbidden,
+                        allow_retreat_step,
+                        extra_cell_cost,
+                        search_limit,
+                    );
                 if let Some(rem) = astar_budget {
                     *rem = rem.saturating_sub(expanded.max(1));
+                }
+                if failed_unreachable {
+                    path.waypoints.clear();
+                    path.macro_portals.clear();
+                    path.sidestep_timer = 0.0;
+                    path.unreachable = true;
+                    path.repath_timer = 1.50;
+                    return (pos, Vec2::ZERO);
                 }
                 path.waypoints = local_wps;
                 path.macro_portals = macro_tail;
             }
+        }
+        if path.unreachable {
+            return (pos, Vec2::ZERO);
         }
 
         // Pop reached waypoints without cutting corners back into narrow gaps, hostile territory,
@@ -666,42 +880,48 @@ pub fn steer_with_nav_budgeted(
     // sidestep. Skip when docking right against a solid destination building so drones never bounce
     // sideways off their delivery face.
     if stuck_detected {
-        let here_clear = nav.exact_clearance(pos);
-        let near_solid_goal =
-            pos.distance(goal) <= body_radius + 110.0 && nav.exact_clearance(goal) < body_radius;
-        if here_clear >= body_radius + 3.0 || !near_solid_goal {
-            let right = Vec2::new(dir.y, -dir.x);
-            let probe = body_radius + 14.0;
-            let mid_probe = probe * 0.5;
-            let side_clearance = |side_dir: Vec2| -> f32 {
-                let mid = pos + side_dir * mid_probe;
-                let far = pos + side_dir * probe;
-                let mid_ok = !is_forbidden(mid) || allow_retreat_step(pos, mid);
-                let far_ok = !is_forbidden(far) || allow_retreat_step(pos, far);
-                if !mid_ok || !far_ok {
-                    return -999.0;
-                }
-                nav.exact_clearance(mid).min(nav.exact_clearance(far))
-            };
-            let right_clear = side_clearance(right);
-            let left_clear = side_clearance(-right);
-            let min_side = body_radius + 3.0;
-            if right_clear >= min_side || left_clear >= min_side {
-                path.sidestep_timer = 0.65;
-                if right_clear >= min_side && left_clear < min_side {
-                    path.sidestep_sign = 1.0;
-                } else if left_clear >= min_side && right_clear < min_side {
-                    path.sidestep_sign = -1.0;
-                } else if (right_clear - left_clear).abs() > 6.0 {
-                    path.sidestep_sign = if right_clear > left_clear { 1.0 } else { -1.0 };
+        // After 3+ consecutive stuck repaths without making progress, stop oscillating left/right
+        // in dead-end pockets so the unit settles calmly until terrain or orders change.
+        if path.stuck_repath_streak >= 3 {
+            path.sidestep_timer = 0.0;
+        } else {
+            let here_clear = nav.exact_clearance(pos);
+            let near_solid_goal = pos.distance(goal) <= body_radius + 110.0
+                && nav.exact_clearance(goal) < body_radius;
+            if here_clear >= body_radius + 3.0 || !near_solid_goal {
+                let right = Vec2::new(dir.y, -dir.x);
+                let probe = body_radius + 14.0;
+                let mid_probe = probe * 0.5;
+                let side_clearance = |side_dir: Vec2| -> f32 {
+                    let mid = pos + side_dir * mid_probe;
+                    let far = pos + side_dir * probe;
+                    let mid_ok = !is_forbidden(mid) || allow_retreat_step(pos, mid);
+                    let far_ok = !is_forbidden(far) || allow_retreat_step(pos, far);
+                    if !mid_ok || !far_ok {
+                        return -999.0;
+                    }
+                    nav.exact_clearance(mid).min(nav.exact_clearance(far))
+                };
+                let right_clear = side_clearance(right);
+                let left_clear = side_clearance(-right);
+                let min_side = body_radius + 3.0;
+                if right_clear >= min_side || left_clear >= min_side {
+                    path.sidestep_timer = 0.65;
+                    if right_clear >= min_side && left_clear < min_side {
+                        path.sidestep_sign = 1.0;
+                    } else if left_clear >= min_side && right_clear < min_side {
+                        path.sidestep_sign = -1.0;
+                    } else if (right_clear - left_clear).abs() > 6.0 {
+                        path.sidestep_sign = if right_clear > left_clear { 1.0 } else { -1.0 };
+                    } else {
+                        path.sidestep_sign = -path.sidestep_sign;
+                    }
                 } else {
-                    path.sidestep_sign = -path.sidestep_sign;
+                    path.sidestep_timer = 0.0;
                 }
             } else {
                 path.sidestep_timer = 0.0;
             }
-        } else {
-            path.sidestep_timer = 0.0;
         }
     }
 
@@ -711,7 +931,7 @@ pub fn steer_with_nav_budgeted(
         let probe = pos + right * (body_radius + 10.0);
         let probe_forb_ok = !is_forbidden(probe) || allow_retreat_step(pos, probe);
         if probe_forb_ok && nav.exact_clearance(probe) >= body_radius + 1.5 {
-            dir = (dir * 0.50 + right * 0.86).normalize_or_zero();
+            dir = (dir * 0.62 + right * 0.78).normalize_or_zero();
         } else {
             path.sidestep_timer = 0.0;
         }

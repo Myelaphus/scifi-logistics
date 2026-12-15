@@ -136,6 +136,75 @@ pub(crate) fn build_lane_bands(
     result
 }
 
+/// Returns `true` if at least one passable point along `cell`'s hold centerline for `orient`
+/// is dynamically ground-reachable from `origin` via the HPA* connected-component graph.
+pub(crate) fn is_sector_reachable_from(
+    origin: Vec2,
+    cell: (usize, usize),
+    orient: SectorLineOrientation,
+    nav: &NavGrid,
+    cfg: &GameConfig,
+) -> bool {
+    let r = cfg.drones.light_combat.body_radius;
+    let center = sector_cell_center(cell, cfg);
+    let size = sector_cell_size(cfg);
+    let samples = 7usize;
+    for i in 0..samples {
+        let t = (i as f32 + 0.5) / samples as f32 - 0.5;
+        let p = match orient {
+            SectorLineOrientation::NorthSouth => Vec2::new(center.x, center.y + t * size.y * 0.88),
+            SectorLineOrientation::EastWest => Vec2::new(center.x + t * size.x * 0.88, center.y),
+        };
+        if nav.is_ground_reachable(origin, p, r) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if a Hold or Retreat sector line has at least one dynamically ground-reachable
+/// centerline position from `origin`.
+pub(crate) fn is_hold_line_reachable(
+    origin: Vec2,
+    cells: &[(usize, usize)],
+    single_orient: SectorLineOrientation,
+    nav: &NavGrid,
+    cfg: &GameConfig,
+) -> bool {
+    if cells.is_empty() {
+        return false;
+    }
+    let orient = if cells.len() == 1 {
+        single_orient
+    } else {
+        let all_same_col = cells.iter().all(|&(c, _)| c == cells[0].0);
+        let all_same_row = cells.iter().all(|&(_, r)| r == cells[0].1);
+        if all_same_row && !all_same_col {
+            SectorLineOrientation::EastWest
+        } else {
+            SectorLineOrientation::NorthSouth
+        }
+    };
+    cells
+        .iter()
+        .any(|&c| is_sector_reachable_from(origin, c, orient, nav, cfg))
+}
+
+/// Returns `true` if any non-lake sector in `col` has a ground-reachable N/S centerline from `origin`.
+pub(crate) fn column_has_reachable_sector(
+    col: usize,
+    rows: usize,
+    origin: Vec2,
+    nav: &NavGrid,
+    cfg: &GameConfig,
+) -> bool {
+    (0..rows).any(|r| {
+        let cell = (col, r);
+        !is_sector_majority_lake(cell, nav, cfg)
+            && is_sector_reachable_from(origin, cell, SectorLineOrientation::NorthSouth, nav, cfg)
+    })
+}
+
 /// Estimates the fraction of dry, passable ground along the N/S centerline of `cells`.
 pub(crate) fn lane_dry_fraction(cells: &[(usize, usize)], nav: &NavGrid, cfg: &GameConfig) -> f32 {
     if cells.is_empty() {
@@ -319,6 +388,7 @@ pub(crate) fn assign_hold_with_retreat(
     cols: usize,
     red_hub_pos: Vec2,
     blue_hub_pos: Option<Vec2>,
+    nav: &NavGrid,
     cfg: &GameConfig,
 ) -> bool {
     let changed = bgs.set_group_hold_line(
@@ -377,6 +447,19 @@ pub(crate) fn assign_hold_with_retreat(
                     .iter()
                     .map(|&r| (ret_col, (r as isize + shift) as usize))
                     .collect();
+                if ret_cells
+                    .iter()
+                    .any(|&c| is_sector_majority_lake(c, nav, cfg))
+                    || !is_hold_line_reachable(
+                        red_hub_pos,
+                        &ret_cells,
+                        SectorLineOrientation::NorthSouth,
+                        nav,
+                        cfg,
+                    )
+                {
+                    continue;
+                }
                 if bgs.set_group_retreat_line(Faction::Red, gid, ret_cells, Some(red_hub_pos), cfg)
                 {
                     bgs.set_group_retreat_orientation(
@@ -428,6 +511,7 @@ pub(crate) fn pick_safe_rebuild_cells(
     cols: usize,
     bands: &[Vec<usize>],
     preferred_band_idx: usize,
+    origin: Vec2,
     nav: &NavGrid,
     territory: &TerritoryState,
     intel: &SectorIntelGrid,
@@ -445,6 +529,13 @@ pub(crate) fn pick_safe_rebuild_cells(
             let cells: Vec<(usize, usize)> = band.iter().map(|&r| (col, r)).collect();
             if cells.iter().any(|c| occupied.contains(c))
                 || cells.iter().any(|&c| is_sector_majority_lake(c, nav, cfg))
+                || !is_hold_line_reachable(
+                    origin,
+                    &cells,
+                    SectorLineOrientation::NorthSouth,
+                    nav,
+                    cfg,
+                )
             {
                 continue;
             }
@@ -494,6 +585,7 @@ pub(crate) fn pick_advance_lane_cells(
     cols: usize,
     bands: &[Vec<usize>],
     preferred_band_idx: usize,
+    origin: Vec2,
     nav: &NavGrid,
     territory: &TerritoryState,
     intel: &SectorIntelGrid,
@@ -538,6 +630,13 @@ pub(crate) fn pick_advance_lane_cells(
             let cells: Vec<(usize, usize)> = band.iter().map(|&r| (col, r)).collect();
             if cells.iter().any(|c| occupied.contains(c))
                 || cells.iter().any(|&c| is_sector_majority_lake(c, nav, cfg))
+                || !is_hold_line_reachable(
+                    origin,
+                    &cells,
+                    SectorLineOrientation::NorthSouth,
+                    nav,
+                    cfg,
+                )
             {
                 continue;
             }
@@ -640,13 +739,18 @@ pub(crate) fn pick_single_sector_near(
     col: usize,
     preferred_rows: &[usize],
     rows: usize,
+    origin: Vec2,
+    orient: SectorLineOrientation,
     nav: &NavGrid,
     cfg: &GameConfig,
 ) -> Option<(usize, usize)> {
     let occupied = occupied_by_other_red_groups(bgs, gid);
     let mut best: Option<(f32, (usize, usize))> = None;
     for (rank, &r) in preferred_rows.iter().enumerate() {
-        if r >= rows || occupied.contains(&(col, r)) || is_sector_majority_lake((col, r), nav, cfg)
+        if r >= rows
+            || occupied.contains(&(col, r))
+            || is_sector_majority_lake((col, r), nav, cfg)
+            || !is_sector_reachable_from(origin, (col, r), orient, nav, cfg)
         {
             continue;
         }

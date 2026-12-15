@@ -65,6 +65,7 @@ pub struct VisualAssets {
     pub forest_mat: Handle<ColorMaterial>,
     pub forest_mid_mat: Handle<ColorMaterial>,
     pub forest_low_mat: Handle<ColorMaterial>,
+    pub water_crossing_mat: Handle<ColorMaterial>,
     pub water_shallow_mat: Handle<ColorMaterial>,
     pub water_mid_mat: Handle<ColorMaterial>,
     pub water_deep_mat: Handle<ColorMaterial>,
@@ -229,6 +230,7 @@ fn init_visual_assets(
         forest_mat: materials.add(Color::srgb(0.12, 0.30, 0.13)),
         forest_mid_mat: materials.add(Color::srgb(0.15, 0.27, 0.14)),
         forest_low_mat: materials.add(Color::srgb(0.18, 0.24, 0.15)),
+        water_crossing_mat: materials.add(Color::srgb(0.42, 0.63, 0.66)),
         water_shallow_mat: materials.add(Color::srgb(0.22, 0.54, 0.78)),
         water_mid_mat: materials.add(Color::srgb(0.13, 0.38, 0.68)),
         water_deep_mat: materials.add(Color::srgb(0.08, 0.25, 0.52)),
@@ -603,10 +605,12 @@ fn sync_resource_tile_materials(
     }
 }
 
-fn water_material_for_depth(assets: &VisualAssets, depth_fraction: f32) -> Handle<ColorMaterial> {
-    if depth_fraction >= 0.62 {
+fn water_material_for_tile(assets: &VisualAssets, tile: &WaterTile) -> Handle<ColorMaterial> {
+    if tile.is_shallow_crossing {
+        assets.water_crossing_mat.clone()
+    } else if tile.depth_fraction >= 0.62 {
         assets.water_deep_mat.clone()
-    } else if depth_fraction >= 0.30 {
+    } else if tile.depth_fraction >= 0.30 {
         assets.water_mid_mat.clone()
     } else {
         assets.water_shallow_mat.clone()
@@ -619,13 +623,13 @@ fn on_water_tile_added(
     assets: Res<VisualAssets>,
     q: Query<&WaterTile>,
 ) {
-    let depth = q
+    let mat = q
         .get(trigger.entity)
-        .map(|w| w.depth_fraction)
-        .unwrap_or(0.5);
+        .map(|w| water_material_for_tile(&assets, w))
+        .unwrap_or_else(|_| assets.water_mid_mat.clone());
     commands.entity(trigger.entity).try_insert((
         Mesh2d(assets.rect.clone()),
-        MeshMaterial2d(water_material_for_depth(&assets, depth)),
+        MeshMaterial2d(mat),
         Visibility::Visible,
     ));
 }
@@ -655,7 +659,7 @@ fn sync_water_tile_materials(
 ) {
     let _perf = perf.as_deref().map(|p| p.scope(PerfScope::AppVisuals));
     for (tile, mut mat) in q.iter_mut() {
-        let desired = water_material_for_depth(&assets, tile.depth_fraction);
+        let desired = water_material_for_tile(&assets, tile);
         if mat.0 != desired {
             mat.0 = desired;
         }
