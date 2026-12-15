@@ -3,8 +3,8 @@ use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 use sim::battle_groups::{
-    BattleGroupsState, extend_sector_draft_orthogonally, is_valid_retreat_sector,
-    sector_cell_for_pos,
+    BattleGroupsState, extend_sector_draft_orthogonally, is_sector_known_majority_lake,
+    is_valid_retreat_sector, sector_cell_for_pos,
 };
 use sim::config::GameConfig;
 use sim::flight::{dispatch_surveillance_mission, resolve_aerial_return_pos};
@@ -17,6 +17,7 @@ use sim::map::{
     spawn_pipe_site, spawn_power_pole_site, spawn_pumpjack_site, spawn_transport_line_site,
     spawn_water_pump_site, world_to_build_grid,
 };
+use sim::nav::NavGrid;
 use sim::territory::TerritoryState;
 use sim::types::*;
 use sim::water::{footprint_grid_cells, resolve_water_pump_placement};
@@ -231,6 +232,7 @@ pub(crate) struct InputWorldNodes<'w, 's> {
     piles_q: Query<'w, 's, (Entity, &'static Transform, &'static BodyRadius), With<ResourcePile>>,
     pipe_net: Res<'w, PipeNetworkState>,
     fluid_storage_q: Query<'w, 's, &'static FluidStorage, With<Building>>,
+    nav: Option<Res<'w, NavGrid>>,
 }
 
 fn build_blue_pipe_preview(
@@ -339,17 +341,23 @@ pub(crate) fn handle_world_mouse_input(
             .unwrap_or_else(|| Vec2::new(-sim::map::effective_start_x_offset(&cfg), 0.0));
         let max_len = cfg.battle_groups.max_sectors_per_group.max(1);
 
-        let is_cell_allowed = |bgs: &BattleGroupsState, cell: (usize, usize)| -> bool {
-            if bgs.is_sector_taken_by_other_group(Faction::Blue, group_id, cell) {
-                return false;
-            }
-            match sector_mode {
-                SectorAssignMode::Hold => true,
-                SectorAssignMode::Retreat => {
-                    is_valid_retreat_sector(blue_hub_pos, &hold_snapshot, cell, &cfg)
+        let is_cell_allowed =
+            |bgs: &BattleGroupsState, cell: (usize, usize)| -> bool {
+                if bgs.is_sector_taken_by_other_group(Faction::Blue, group_id, cell) {
+                    return false;
                 }
-            }
-        };
+                if nodes.nav.as_deref().is_some_and(|n| {
+                    is_sector_known_majority_lake(cell, Faction::Blue, n, &fog, &cfg)
+                }) {
+                    return false;
+                }
+                match sector_mode {
+                    SectorAssignMode::Hold => true,
+                    SectorAssignMode::Retreat => {
+                        is_valid_retreat_sector(blue_hub_pos, &hold_snapshot, cell, &cfg)
+                    }
+                }
+            };
 
         if !control.sector_line_draft.is_empty() {
             if mouse.pressed(MouseButton::Left) {

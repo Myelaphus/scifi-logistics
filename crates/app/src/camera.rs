@@ -4,6 +4,7 @@ use bevy::prelude::*;
 use sim::config::GameConfig;
 use sim::core::MatchResetWorld;
 use sim::map::effective_start_x_offset;
+use sim::perf::{PerfScope, perf_begin, perf_end};
 
 use crate::PlayerControl;
 
@@ -23,7 +24,16 @@ impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, setup_camera_and_ground)
             .add_observer(on_match_reset_camera)
-            .add_systems(Update, (camera_pan_and_zoom, update_cursor_world));
+            .add_systems(
+                Update,
+                (
+                    perf_begin(PerfScope::AppCamera),
+                    camera_pan_and_zoom,
+                    update_cursor_world,
+                    perf_end(PerfScope::AppCamera),
+                )
+                    .chain(),
+            );
     }
 }
 

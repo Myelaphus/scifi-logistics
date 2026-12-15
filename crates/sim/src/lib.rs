@@ -11,6 +11,7 @@ pub mod fog;
 pub mod logistics;
 pub mod map;
 pub mod nav;
+pub mod perf;
 pub mod power;
 pub mod spatial;
 pub mod territory;
@@ -33,6 +34,7 @@ use crate::fog::FogPlugin;
 use crate::logistics::LogisticsPlugin;
 use crate::map::MapPlugin;
 use crate::nav::NavPlugin;
+use crate::perf::PerfPlugin;
 use crate::power::PowerPlugin;
 use crate::spatial::SpatialPlugin;
 use crate::territory::TerritoryPlugin;
@@ -45,6 +47,7 @@ impl Plugin for SimPlugins {
     fn build(&self, app: &mut App) {
         app.add_plugins((
             CoreSimPlugin,
+            PerfPlugin,
             MapPlugin,
             WaterPlugin,
             FluidsPlugin,

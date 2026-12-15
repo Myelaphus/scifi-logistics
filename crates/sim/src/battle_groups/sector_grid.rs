@@ -3,7 +3,14 @@ use std::collections::{HashSet, VecDeque};
 
 use crate::battle_groups::SectorLineOrientation;
 use crate::config::GameConfig;
+use crate::fog::FogOfWar;
 use crate::map::clamp_to_map;
+use crate::nav::NavGrid;
+use crate::types::Faction;
+
+/// Water-area fraction threshold above which a strategic sector is considered majority-lake
+/// and therefore invalid for Hold/Retreat sector orders.
+pub const SECTOR_LAKE_INVALID_FRACTION: f32 = 0.50;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum CardinalDir {
@@ -128,6 +135,76 @@ pub fn sector_cell_center(cell: (usize, usize), cfg: &GameConfig) -> Vec2 {
     let c = cell.0.min(cols - 1);
     let r = cell.1.min(rows - 1);
     Vec2::new(-hw + (c as f32 + 0.5) * sz.x, -hh + (r as f32 + 0.5) * sz.y)
+}
+
+/// Samples a uniform 10x10 grid inside strategic sector `cell` and returns the fraction
+/// (`0.0..=1.0`) covered by impassable water (`NavGrid::is_water_at`).
+pub fn sector_water_fraction(cell: (usize, usize), nav: &NavGrid, cfg: &GameConfig) -> f32 {
+    let center = sector_cell_center(cell, cfg);
+    let sz = sector_cell_size(cfg);
+    let x0 = center.x - sz.x * 0.5;
+    let y0 = center.y - sz.y * 0.5;
+    const STEPS: usize = 10;
+    let mut water = 0usize;
+    for iy in 0..STEPS {
+        let wy = y0 + ((iy as f32 + 0.5) / STEPS as f32) * sz.y;
+        for ix in 0..STEPS {
+            let wx = x0 + ((ix as f32 + 0.5) / STEPS as f32) * sz.x;
+            if nav.is_water_at(Vec2::new(wx, wy)) {
+                water += 1;
+            }
+        }
+    }
+    water as f32 / (STEPS * STEPS) as f32
+}
+
+/// Returns `true` if strictly more than half of sector `cell` is covered by lake/water.
+#[inline]
+pub fn is_sector_majority_lake(cell: (usize, usize), nav: &NavGrid, cfg: &GameConfig) -> bool {
+    sector_water_fraction(cell, nav, cfg) > SECTOR_LAKE_INVALID_FRACTION
+}
+
+/// Samples a uniform 10x10 grid inside strategic sector `cell` and returns the fraction
+/// (`0.0..=1.0`) of the sector's total area that has BOTH been revealed to `faction` in
+/// `FogOfWar` AND is covered by water. Hidden fog tiles never count as water, so unexplored
+/// sectors remain selectable until revealed.
+pub fn sector_revealed_water_fraction(
+    cell: (usize, usize),
+    faction: Faction,
+    nav: &NavGrid,
+    fog: &FogOfWar,
+    cfg: &GameConfig,
+) -> f32 {
+    let center = sector_cell_center(cell, cfg);
+    let sz = sector_cell_size(cfg);
+    let x0 = center.x - sz.x * 0.5;
+    let y0 = center.y - sz.y * 0.5;
+    const STEPS: usize = 10;
+    let mut revealed_water = 0usize;
+    for iy in 0..STEPS {
+        let wy = y0 + ((iy as f32 + 0.5) / STEPS as f32) * sz.y;
+        for ix in 0..STEPS {
+            let wx = x0 + ((ix as f32 + 0.5) / STEPS as f32) * sz.x;
+            let p = Vec2::new(wx, wy);
+            if fog.is_revealed(faction, p) && nav.is_water_at(p) {
+                revealed_water += 1;
+            }
+        }
+    }
+    revealed_water as f32 / (STEPS * STEPS) as f32
+}
+
+/// Returns `true` if `faction` has revealed enough of sector `cell` to know that strictly more
+/// than half of the sector is lake/water (never leaks unexplored fog information).
+#[inline]
+pub fn is_sector_known_majority_lake(
+    cell: (usize, usize),
+    faction: Faction,
+    nav: &NavGrid,
+    fog: &FogOfWar,
+    cfg: &GameConfig,
+) -> bool {
+    sector_revealed_water_fraction(cell, faction, nav, fog, cfg) > SECTOR_LAKE_INVALID_FRACTION
 }
 
 /// Returns `true` iff two strategic sectors share an orthogonal edge (strictly 4-neighbor, no diagonals).

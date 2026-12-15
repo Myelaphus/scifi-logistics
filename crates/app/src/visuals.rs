@@ -6,6 +6,7 @@ use sim::config::GameConfig;
 use sim::core::MatchResetWorld;
 use sim::fog::{FogCellState, FogOfWar};
 use sim::map::MatchEntity;
+use sim::perf::{PerfScope, perf_begin, perf_end};
 use sim::types::*;
 
 use crate::PlayerControl;
@@ -167,12 +168,16 @@ impl Plugin for VisualsPlugin {
                 Update,
                 (
                     toggle_fog_hotkey,
+                    perf_begin(PerfScope::AppFogOverlay),
                     sync_fog_overlay_image,
+                    perf_end(PerfScope::AppFogOverlay),
+                    perf_begin(PerfScope::AppVisuals),
                     sync_water_tile_materials,
                     sync_resource_tile_materials,
                     sync_power_wire_visuals,
                     sync_aerial_flight_visuals,
                     apply_fog_visibility,
+                    perf_end(PerfScope::AppVisuals),
                 )
                     .chain(),
             );

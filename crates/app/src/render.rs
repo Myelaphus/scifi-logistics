@@ -3,8 +3,8 @@ use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 use sim::battle_groups::{
-    BattleGroupsState, ResolvedSectorLine, is_valid_retreat_sector, sector_cell_center,
-    sector_cell_for_pos, sector_cell_size, sector_grid_dims,
+    BattleGroupsState, ResolvedSectorLine, is_sector_known_majority_lake, is_valid_retreat_sector,
+    sector_cell_center, sector_cell_for_pos, sector_cell_size, sector_grid_dims,
 };
 use sim::config::GameConfig;
 use sim::flight::resolve_aerial_return_pos;
@@ -16,6 +16,7 @@ use sim::map::{
     snap_to_build_grid, world_to_build_grid,
 };
 use sim::nav::NavGrid;
+use sim::perf::{PerfScope, perf_begin, perf_end};
 use sim::territory::TerritoryState;
 use sim::types::*;
 use sim::water::{footprint_grid_cells, resolve_water_pump_placement};
@@ -31,7 +32,13 @@ impl Plugin for RenderOverlayPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             Update,
-            (draw_world_overlays, draw_aerial_flight_and_surveil_overlays),
+            (
+                perf_begin(PerfScope::AppRenderOverlays),
+                draw_world_overlays,
+                draw_aerial_flight_and_surveil_overlays,
+                perf_end(PerfScope::AppRenderOverlays),
+            )
+                .chain(),
         );
     }
 }
@@ -249,6 +256,9 @@ fn draw_world_overlays(
             for r in 0..rows {
                 for c in 0..cols {
                     if !battle_groups.is_sector_taken_by_other_group(Faction::Blue, gid, (c, r))
+                        && !nav.as_deref().is_some_and(|n| {
+                            is_sector_known_majority_lake((c, r), Faction::Blue, n, &fog, &cfg)
+                        })
                         && is_valid_retreat_sector(
                             blue_hub_pos,
                             &group.hold_sector_line,
@@ -417,9 +427,13 @@ fn draw_world_overlays(
             let max_len = cfg.battle_groups.max_sectors_per_group.max(1);
             let taken_by_other =
                 battle_groups.is_sector_taken_by_other_group(Faction::Blue, gid, hovered);
+            let known_lake = nav.as_deref().is_some_and(|n| {
+                is_sector_known_majority_lake(hovered, Faction::Blue, n, &fog, &cfg)
+            });
             let in_draft = control.sector_line_draft.contains(&hovered);
             let at_cap = control.sector_line_draft.len() >= max_len && !in_draft;
             let valid = !taken_by_other
+                && !known_lake
                 && !at_cap
                 && match mode {
                     SectorAssignMode::Hold => true,

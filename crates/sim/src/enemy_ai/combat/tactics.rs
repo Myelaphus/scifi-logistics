@@ -2,7 +2,8 @@ use bevy::prelude::*;
 use std::collections::HashSet;
 
 use crate::battle_groups::{
-    BattleGroup, BattleGroupsState, SectorLineOrientation, sector_cell_center, sector_cell_size,
+    BattleGroup, BattleGroupsState, SectorLineOrientation, is_sector_majority_lake,
+    sector_cell_center, sector_cell_size,
 };
 use crate::config::GameConfig;
 use crate::enemy_ai::combat::intel::SectorIntelGrid;
@@ -328,7 +329,9 @@ pub(crate) fn pick_safe_rebuild_cells(
         for offset in 0..bands.len() {
             let band = &bands[(preferred_band_idx + offset) % bands.len()];
             let cells: Vec<(usize, usize)> = band.iter().map(|&r| (col, r)).collect();
-            if cells.iter().any(|c| occupied.contains(c)) {
+            if cells.iter().any(|c| occupied.contains(c))
+                || cells.iter().any(|&c| is_sector_majority_lake(c, nav, cfg))
+            {
                 continue;
             }
             let dry = lane_dry_fraction(&cells, nav, cfg);
@@ -396,7 +399,9 @@ pub(crate) fn pick_advance_lane_cells(
         for offset in 0..bands.len() {
             let band = &bands[(preferred_band_idx + offset) % bands.len()];
             let cells: Vec<(usize, usize)> = band.iter().map(|&r| (col, r)).collect();
-            if cells.iter().any(|c| occupied.contains(c)) {
+            if cells.iter().any(|c| occupied.contains(c))
+                || cells.iter().any(|&c| is_sector_majority_lake(c, nav, cfg))
+            {
                 continue;
             }
             let dry = lane_dry_fraction(&cells, nav, cfg);
@@ -451,7 +456,8 @@ pub(crate) fn pick_single_sector_near(
     let occupied = occupied_by_other_red_groups(bgs, gid);
     let mut best: Option<(f32, (usize, usize))> = None;
     for (rank, &r) in preferred_rows.iter().enumerate() {
-        if r >= rows || occupied.contains(&(col, r)) {
+        if r >= rows || occupied.contains(&(col, r)) || is_sector_majority_lake((col, r), nav, cfg)
+        {
             continue;
         }
         let dry = lane_dry_fraction(&[(col, r)], nav, cfg);

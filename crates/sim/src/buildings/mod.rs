@@ -9,6 +9,7 @@ use bevy::prelude::*;
 use crate::config::GameConfig;
 use crate::core::SimSet;
 use crate::fluids::{update_fueling_stations, update_industrial_fluids};
+use crate::perf::{PerfScope, perf_begin, perf_end};
 use crate::types::{DamageTier, DroneCapState, Health, PowerStatus};
 
 pub struct BuildingsPlugin;
@@ -20,6 +21,7 @@ impl Plugin for BuildingsPlugin {
             .add_systems(
                 FixedUpdate,
                 (
+                    perf_begin(PerfScope::SimBuildings),
                     drone_caps::update_drone_centers,
                     drone_caps::update_drone_caps_and_overcap,
                     hub::update_hub_vehicle_and_production,
@@ -34,6 +36,7 @@ impl Plugin for BuildingsPlugin {
                     support::update_ammo_depots_and_hub_ammo,
                     support::update_repair_stations,
                     support::complete_finished_constructions,
+                    perf_end(PerfScope::SimBuildings),
                 )
                     .chain()
                     .in_set(SimSet::Production),

@@ -7,6 +7,7 @@ use serde::Serialize;
 use sim::SimPlugins;
 use sim::config::GameConfig;
 use sim::core::{DEFAULT_SIM_SEED, SimRng};
+use sim::perf::{PerfCollector, PerfScope};
 use sim::power::PowerSummary;
 use sim::types::*;
 
@@ -30,6 +31,7 @@ struct SimReport {
     ticks: usize,
     wall_ms: u128,
     outcome: String,
+    perf_avg_ms_per_tick: BTreeMap<String, f32>,
     blue: FactionMetrics,
     red: FactionMetrics,
 }
@@ -165,8 +167,9 @@ fn main() {
         .insert_resource(SimRng::from_seed(seed))
         .add_plugins(SimPlugins);
 
-    // Startup + initial tick
+    // Startup + initial tick (drain startup tick before timing steady-state run)
     app.update();
+    let _ = app.world().resource::<PerfCollector>().drain_frame();
 
     let ticks = ((seconds * 1000.0) / dt_ms as f64).ceil() as usize;
     let start = Instant::now();
@@ -174,6 +177,17 @@ fn main() {
         app.update();
     }
     let wall_ms = start.elapsed().as_millis();
+
+    let perf_sample = app.world().resource::<PerfCollector>().drain_frame();
+    let denom = perf_sample.fixed_ticks.max(1) as f32;
+    let mut perf_avg_ms_per_tick = BTreeMap::new();
+    for scope in PerfScope::ALL {
+        let total_ms = perf_sample.ms(scope);
+        if total_ms > 0.0001 {
+            let avg = (total_ms / denom * 1000.0).round() / 1000.0;
+            perf_avg_ms_per_tick.insert(scope.label().to_string(), avg);
+        }
+    }
 
     let outcome = format!("{:?}", *app.world().resource::<MatchOutcome>());
     let blue = collect_faction_metrics(app.world_mut(), Faction::Blue);
@@ -185,6 +199,7 @@ fn main() {
         ticks,
         wall_ms,
         outcome,
+        perf_avg_ms_per_tick,
         blue,
         red,
     };
@@ -216,6 +231,26 @@ fn main() {
             report.blue.power_supply,
             report.blue.power_demand,
             report.blue.starved_buildings
+        );
+        let mut top_perf: Vec<(&String, &f32)> = report
+            .perf_avg_ms_per_tick
+            .iter()
+            .filter(|(k, _)| k.as_str() != "SimTotal" && k.as_str() != "FrameTotal")
+            .collect();
+        top_perf.sort_by(|a, b| b.1.total_cmp(a.1));
+        top_perf.truncate(6);
+        let perf_summary: Vec<String> = top_perf
+            .into_iter()
+            .map(|(k, v)| format!("{k}:{v:.3}ms"))
+            .collect();
+        let sim_total = report
+            .perf_avg_ms_per_tick
+            .get("SimTotal")
+            .copied()
+            .unwrap_or(0.0);
+        println!(
+            "  PERF: avg_sim={sim_total:.3}ms/tick top=[{}]",
+            perf_summary.join(", ")
         );
     }
 }

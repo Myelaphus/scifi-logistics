@@ -5,6 +5,7 @@ use crate::buildings::production::pick_decommission_bay_target;
 use crate::config::GameConfig;
 use crate::core::SimSet;
 use crate::map::clamp_to_map;
+use crate::perf::{PerfScope, perf_begin, perf_end};
 use crate::types::*;
 
 pub struct FlightPlugin;
@@ -13,9 +14,24 @@ impl Plugin for FlightPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             FixedUpdate,
-            maintain_launch_stations_and_assign_aerial_drones.in_set(SimSet::Logistics),
+            (
+                perf_begin(PerfScope::SimFlight),
+                maintain_launch_stations_and_assign_aerial_drones,
+                perf_end(PerfScope::SimFlight),
+            )
+                .chain()
+                .in_set(SimSet::Logistics),
         )
-        .add_systems(FixedUpdate, run_aerial_flight.in_set(SimSet::Combat));
+        .add_systems(
+            FixedUpdate,
+            (
+                perf_begin(PerfScope::SimFlight),
+                run_aerial_flight,
+                perf_end(PerfScope::SimFlight),
+            )
+                .chain()
+                .in_set(SimSet::Combat),
+        );
     }
 }
 

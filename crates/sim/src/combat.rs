@@ -8,6 +8,7 @@ use crate::core::{MatchState, SimRng, SimSet};
 use crate::fog::FogOfWar;
 use crate::map::{MatchEntity, clamp_to_map, roll_drone_wreckage, spawn_wreckage_pile};
 use crate::nav::{NavGrid, NavPath, steer_with_nav, steer_with_nav_weighted};
+use crate::perf::{PerfScope, perf_begin, perf_end};
 use crate::spatial::SpatialIndex;
 use crate::territory::TerritoryState;
 use crate::types::*;
@@ -19,9 +20,13 @@ impl Plugin for CombatPlugin {
         app.add_systems(
             FixedUpdate,
             (
+                perf_begin(PerfScope::SimCombatMove),
                 move_combat_units,
+                perf_end(PerfScope::SimCombatMove),
+                perf_begin(PerfScope::SimCombatFire),
                 run_combat_firing,
                 update_projectiles_and_explosions,
+                perf_end(PerfScope::SimCombatFire),
             )
                 .chain()
                 .in_set(SimSet::Combat),

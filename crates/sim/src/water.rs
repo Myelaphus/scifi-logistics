@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimSet};
 use crate::map::{MatchEntity, build_grid_to_world, world_to_build_grid};
-use crate::nav::{NavGrid, update_nav_grid};
+use crate::nav::{NavGrid, NavGridSet};
+use crate::perf::{PerfScope, perf_begin, perf_end};
 use crate::types::{
     BodyHalfExtents, BodyRadius, Building, BuildingKind, DamageTier, DemolitionOrder, Faction,
     FluidKind, FluidStorage, Health, Inventory, PipeNetworkState, PipeTile, PowerPlantState,
@@ -22,9 +23,14 @@ impl Plugin for WaterPlugin {
             .add_observer(on_match_reset_water)
             .add_systems(
                 FixedUpdate,
-                sync_water_bodies
+                (
+                    perf_begin(PerfScope::SimWater),
+                    sync_water_bodies,
+                    perf_end(PerfScope::SimWater),
+                )
+                    .chain()
                     .in_set(SimSet::Spatial)
-                    .before(update_nav_grid),
+                    .before(NavGridSet),
             );
     }
 }

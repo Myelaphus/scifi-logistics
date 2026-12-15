@@ -25,6 +25,7 @@ use crate::map::{
     build_grid_to_world, overlaps_ore_deposit, spawn_construction_site, spawn_water_pump_site,
     world_to_build_grid,
 };
+use crate::perf::{PerfScope, perf_begin, perf_end};
 use crate::power::PowerSummary;
 use crate::territory::TerritoryState;
 use crate::types::*;
@@ -76,10 +77,15 @@ impl Plugin for EnemyAiPlugin {
             .add_systems(
                 FixedUpdate,
                 (
+                    perf_begin(PerfScope::SimEnemyAi),
                     run_enemy_ai,
                     spawner::run_spawner_enemy_ai,
+                    perf_end(PerfScope::SimEnemyAi),
+                    perf_begin(PerfScope::SimEnemyCombatAi),
                     combat::run_red_battle_group_ai,
+                    perf_end(PerfScope::SimEnemyCombatAi),
                 )
+                    .chain()
                     .in_set(SimSet::Ai),
             );
     }

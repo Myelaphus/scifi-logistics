@@ -2,15 +2,17 @@ use bevy::prelude::*;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use crate::battle_groups::{
-    BattleGroupMember, BattleGroupsState, ResolvedSectorLine, init_battle_groups_resource,
-    nearest_point_on_spans, offset_passable_spans, offset_resolved_line,
-    on_match_reset_battle_groups, resolve_effective_spans, sample_ranked_slots_from_spans,
-    sector_cell_for_pos, sync_battle_groups,
+    BattleGroupMember, BattleGroupsState, ResolvedSectorLine,
+    abandon_revealed_majority_lake_orders, init_battle_groups_resource, nearest_point_on_spans,
+    offset_passable_spans, offset_resolved_line, on_match_reset_battle_groups,
+    resolve_effective_spans, sample_ranked_slots_from_spans, sector_cell_for_pos,
+    sync_battle_groups,
 };
 use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimSet};
 use crate::map::clamp_to_map;
 use crate::nav::NavGrid;
+use crate::perf::{PerfScope, perf_begin, perf_end};
 use crate::types::*;
 
 /// Distance from the active frontline (or support band) within which an en-route combat unit
@@ -545,9 +547,16 @@ impl Plugin for TerritoryPlugin {
         .add_systems(
             FixedUpdate,
             (
+                perf_begin(PerfScope::SimBattleGroups),
                 sync_battle_groups,
+                abandon_revealed_majority_lake_orders,
+                perf_end(PerfScope::SimBattleGroups),
+                perf_begin(PerfScope::SimTerritory),
                 update_territory_and_frontline,
+                perf_end(PerfScope::SimTerritory),
+                perf_begin(PerfScope::SimCombatPositions),
                 assign_combat_positions,
+                perf_end(PerfScope::SimCombatPositions),
             )
                 .chain()
                 .in_set(SimSet::Environment),
@@ -4202,6 +4211,126 @@ mod tests {
                 &cfg
             ),
             "Neutral tie in upper half of map must fall back to facing South toward enemy Hub Y"
+        );
+    }
+
+    #[test]
+    fn majority_lake_sector_invalid_when_revealed_and_hidden_order_abandoned_on_reveal() {
+        use crate::battle_groups::{
+            BattleGroup, BattleGroupsState, abandon_revealed_majority_lake_orders,
+            is_sector_known_majority_lake, is_sector_majority_lake, sector_cell_center,
+            sector_cell_size,
+        };
+        use crate::fog::FogOfWar;
+
+        let cfg = GameConfig::load_from_disk();
+        let grid = cfg.map.build_grid_size;
+        let blue_hub = Vec2::new(-cfg.map.width * 0.4, 0.0);
+
+        let lake_cell = (10usize, 5usize);
+        let partial_cell = (11usize, 5usize);
+        let lake_center = sector_cell_center(lake_cell, &cfg);
+        let partial_center = sector_cell_center(partial_cell, &cfg);
+        let sz = sector_cell_size(&cfg);
+
+        // Paint ~75% water in `lake_cell` (majority lake) and ~30% water in `partial_cell` (valid)
+        let mut water_cells = Vec::new();
+        for (center, x_frac, y_frac) in [
+            (lake_center, 0.45_f32, 0.45_f32),    // 90% x 90% = ~81% water
+            (partial_center, 0.25_f32, 0.25_f32), // 50% x 50% = ~25% water
+        ] {
+            let gx_min = ((center.x - sz.x * x_frac) / grid).floor() as i32;
+            let gx_max = ((center.x + sz.x * x_frac) / grid).ceil() as i32;
+            let gy_min = ((center.y - sz.y * y_frac) / grid).floor() as i32;
+            let gy_max = ((center.y + sz.y * y_frac) / grid).ceil() as i32;
+            for gy in gy_min..=gy_max {
+                for gx in gx_min..=gx_max {
+                    water_cells.push((gx, gy));
+                }
+            }
+        }
+        let mut nav = NavGrid::new(&cfg);
+        nav.rebuild_from_shapes_and_water(&[], &[], &water_cells);
+        let fog = FogOfWar::new(&cfg);
+
+        assert!(is_sector_majority_lake(lake_cell, &nav, &cfg));
+        assert!(!is_sector_majority_lake(partial_cell, &nav, &cfg));
+
+        // While hidden in fog, `lake_cell` is NOT known to be majority lake (selectable!)
+        assert!(
+            !is_sector_known_majority_lake(lake_cell, Faction::Blue, &nav, &fog, &cfg),
+            "Hidden majority-lake sector must remain selectable until revealed"
+        );
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(cfg.clone());
+        app.insert_resource(nav);
+        app.insert_resource(fog);
+
+        let mut bgs = BattleGroupsState::new();
+        bgs.blue_groups.push(BattleGroup::new(1, Faction::Blue));
+        bgs.blue_groups.push(BattleGroup::new(2, Faction::Blue));
+        assert!(bgs.set_group_hold_line(Faction::Blue, 1, vec![lake_cell], Some(blue_hub), &cfg));
+        assert!(bgs.set_group_hold_line(
+            Faction::Blue,
+            2,
+            vec![partial_cell],
+            Some(blue_hub),
+            &cfg
+        ));
+        app.insert_resource(bgs);
+        app.add_systems(Update, abandon_revealed_majority_lake_orders);
+
+        // Tick while hidden: BG 1's Hold order on the hidden lake must stay active
+        app.update();
+        assert!(
+            app.world()
+                .resource::<BattleGroupsState>()
+                .group(Faction::Blue, 1)
+                .unwrap()
+                .has_hold_sector_line(),
+            "Hold order on unexplored majority-lake sector must persist while hidden"
+        );
+
+        // Now reveal both sectors in Blue fog-of-war:
+        // BG 1's order on majority-lake `lake_cell` must be abandoned, while BG 2's order on
+        // minority-lake `partial_cell` stays intact!
+        app.world_mut().resource_mut::<FogOfWar>().debug_reveal_all = true;
+        {
+            let nav_r = app.world().resource::<NavGrid>();
+            let fog_r = app.world().resource::<FogOfWar>();
+            assert!(is_sector_known_majority_lake(
+                lake_cell,
+                Faction::Blue,
+                nav_r,
+                fog_r,
+                &cfg
+            ));
+            assert!(!is_sector_known_majority_lake(
+                partial_cell,
+                Faction::Blue,
+                nav_r,
+                fog_r,
+                &cfg
+            ));
+        }
+        app.update();
+
+        let bgs_after = app.world().resource::<BattleGroupsState>();
+        assert!(
+            !bgs_after
+                .group(Faction::Blue, 1)
+                .unwrap()
+                .has_hold_sector_line(),
+            "Hold order on hidden sector revealed to be majority lake must be automatically abandoned"
+        );
+        assert!(
+            bgs_after
+                .group(Faction::Blue, 2)
+                .unwrap()
+                .has_hold_sector_line(),
+            "Hold order on revealed minority-lake sector must remain active"
         );
     }
 }

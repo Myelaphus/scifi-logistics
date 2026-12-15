@@ -12,6 +12,8 @@ use bevy::prelude::*;
 
 use crate::config::GameConfig;
 use crate::core::MatchResetWorld;
+use crate::fog::FogOfWar;
+use crate::nav::NavGrid;
 use crate::types::*;
 
 /// Component attached to every combat drone indicating which faction battle group it belongs to.
@@ -808,6 +810,49 @@ pub fn sync_battle_groups(
             commands
                 .entity(e)
                 .try_insert(BattleGroupMember { group_id });
+        }
+    }
+}
+
+/// Abandons any Hold or Retreat sector order once fog-of-war reveals that a sector in the order
+/// is majority lake (`> 50%` revealed water), preventing battle groups from bunching up on lakes
+/// that were selected while hidden in unexplored fog.
+pub fn abandon_revealed_majority_lake_orders(
+    cfg: Res<GameConfig>,
+    nav: Option<Res<NavGrid>>,
+    fog: Option<Res<FogOfWar>>,
+    mut bg_state: ResMut<BattleGroupsState>,
+) {
+    let (Some(nav), Some(fog)) = (nav.as_deref(), fog.as_deref()) else {
+        return;
+    };
+    for faction in [Faction::Blue, Faction::Red] {
+        let hold_to_clear: Vec<u32> = bg_state
+            .groups(faction)
+            .iter()
+            .filter(|g| {
+                g.hold_sector_line
+                    .iter()
+                    .any(|&c| is_sector_known_majority_lake(c, faction, nav, fog, &cfg))
+            })
+            .map(|g| g.id)
+            .collect();
+        for gid in hold_to_clear {
+            bg_state.set_group_hold_line(faction, gid, Vec::new(), None, &cfg);
+        }
+
+        let retreat_to_clear: Vec<u32> = bg_state
+            .groups(faction)
+            .iter()
+            .filter(|g| {
+                g.retreat_sector_line
+                    .iter()
+                    .any(|&c| is_sector_known_majority_lake(c, faction, nav, fog, &cfg))
+            })
+            .map(|g| g.id)
+            .collect();
+        for gid in retreat_to_clear {
+            bg_state.set_group_retreat_line(faction, gid, Vec::new(), None, &cfg);
         }
     }
 }

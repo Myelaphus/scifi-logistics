@@ -1003,3 +1003,24 @@ spawn_new_group_threshold = 0.75
 # Minimum and maximum contiguous (non-diagonal) sectors assignable per battle group
 min_sectors_per_group = 1
 max_sectors_per_group = 3
+
+# ==============================================================================
+# Performance Profiler & FPS Drop Logger
+# ==============================================================================
+[perf]
+# Run performance profiling automatically at game start
+enabled = true
+# Write FPS drop diagnostics and session summaries to disk
+write_log_file = true
+# Path to the performance log file (parent directories are created automatically)
+log_file = "logs/perf.log"
+# Trigger a sustained FPS drop log entry when smoothed FPS falls below this threshold
+fps_drop_threshold = 45.0
+# Trigger an instant frame spike log entry when a single frame exceeds this duration (ms)
+spike_frame_ms = 33.3
+# Startup warmup seconds ignored before logging FPS drops (avoids initial load spikes)
+warmup_secs = 3.0
+# Minimum wall-clock seconds between consecutive FPS drop log entries
+log_cooldown_secs = 2.0
+# Number of recent frames used for rolling average and peak metrics
+rolling_window_frames = 60

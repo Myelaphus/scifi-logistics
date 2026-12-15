@@ -7,6 +7,7 @@ pub mod selection_panel;
 use bevy::prelude::*;
 use sim::core::MatchResetWorld;
 pub use sim::core::{MatchClock, MatchRestartRequest};
+use sim::perf::{PerfScope, perf_begin, perf_end};
 use sim::types::*;
 
 use crate::{RightMenu, TransportLineExtendEnd};
@@ -23,16 +24,20 @@ impl Plugin for UiPlugin {
             .add_systems(
                 Update,
                 (
+                    perf_begin(PerfScope::AppUiInput),
                     hud::update_pointer_over_ui,
                     hud::highlight_hovered_buttons,
                     hud::poll_ui_button_clicks,
                     input::handle_hotkeys,
                     input::handle_world_mouse_input,
                     actions::process_pending_ui_actions,
+                    perf_end(PerfScope::AppUiInput),
+                    perf_begin(PerfScope::AppUiPanels),
                     hud::update_top_hud_text,
                     right_menu::sync_right_menu_panel,
                     selection_panel::sync_selection_panel,
                     hud::sync_victory_banner,
+                    perf_end(PerfScope::AppUiPanels),
                 )
                     .chain(),
             );

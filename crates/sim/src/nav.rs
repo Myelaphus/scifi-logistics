@@ -1143,14 +1143,40 @@ pub fn steer_with_nav_weighted(
     (next_pos, dir)
 }
 
+use crate::perf::{PerfScope, perf_begin, perf_end};
+
+/// SystemSet grouping `update_nav_grid` and its perf wrappers so `WaterPlugin` can order strictly
+/// before navigation grid refresh without overlapping timers.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NavGridSet;
+
 pub struct NavPlugin;
 
 impl Plugin for NavPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, init_nav_grid)
             .add_observer(on_match_reset_nav)
-            .add_systems(FixedUpdate, update_nav_grid.in_set(SimSet::Spatial))
-            .add_systems(FixedUpdate, resolve_collisions.in_set(SimSet::Physics));
+            .add_systems(
+                FixedUpdate,
+                (
+                    perf_begin(PerfScope::SimNavGrid),
+                    update_nav_grid,
+                    perf_end(PerfScope::SimNavGrid),
+                )
+                    .chain()
+                    .in_set(SimSet::Spatial)
+                    .in_set(NavGridSet),
+            )
+            .add_systems(
+                FixedUpdate,
+                (
+                    perf_begin(PerfScope::SimCollisions),
+                    resolve_collisions,
+                    perf_end(PerfScope::SimCollisions),
+                )
+                    .chain()
+                    .in_set(SimSet::Physics),
+            );
     }
 }
 

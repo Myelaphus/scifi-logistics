@@ -14,7 +14,8 @@ use sim::types::{
 };
 
 fn build_app_headless() -> App {
-    let cfg = GameConfig::load_from_disk();
+    let mut cfg = GameConfig::load_from_disk();
+    cfg.perf.write_log_file = false;
     let mut gizmo_store = GizmoConfigStore::default();
     gizmo_store.insert(GizmoConfig::default(), DefaultGizmoConfigGroup);
     let mut app = App::new();
@@ -3018,4 +3019,151 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
         !initial_blue_spawner
     );
     assert!(button_labels(&mut app).contains(&after_lbl));
+}
+
+#[test]
+fn perf_profiler_instruments_modules_detects_fps_drops_and_writes_log_file() {
+    use sim::perf::{PerfCollector, PerfRollingStats, PerfScope};
+    use std::time::Duration;
+
+    let mut log_path = std::env::temp_dir();
+    log_path.push(format!(
+        "scifi_logistics_perf_test_{}_{}.log",
+        std::process::id(),
+        scifi_logistics::fresh_random_seed()
+    ));
+    let _ = std::fs::remove_file(&log_path);
+
+    let mut cfg = GameConfig::load_from_disk();
+    cfg.perf.enabled = true;
+    cfg.perf.write_log_file = true;
+    cfg.perf.log_file = log_path.to_string_lossy().to_string();
+    cfg.perf.warmup_secs = 0.05;
+    cfg.perf.log_cooldown_secs = 0.05;
+    cfg.perf.fps_drop_threshold = 45.0;
+    cfg.perf.spike_frame_ms = 33.3;
+    cfg.perf.rolling_window_frames = 12;
+
+    let mut gizmo_store = GizmoConfigStore::default();
+    gizmo_store.insert(GizmoConfig::default(), DefaultGizmoConfigGroup);
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<ColorMaterial>>()
+        .init_resource::<Assets<Image>>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .add_message::<MouseWheel>()
+        .add_message::<MouseMotion>()
+        .insert_resource(gizmo_store)
+        .init_resource::<GizmoStorage<DefaultGizmoConfigGroup, ()>>()
+        .insert_resource(cfg)
+        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::from_millis(16),
+        ))
+        .add_plugins((SimPlugins, AppPlugins));
+
+    // Warmup at healthy ~62.5 FPS (16ms/frame) across enough frames to run FixedUpdate ticks too
+    for _ in 0..8 {
+        app.update();
+    }
+
+    // Verify both sim and app modules were instrumented automatically at startup
+    {
+        let stats = app.world().resource::<PerfRollingStats>();
+        assert!(
+            stats.total_frames >= 6,
+            "Perf must run by default from game start"
+        );
+        let last = stats
+            .last_sample
+            .as_ref()
+            .expect("PerfRollingStats must record frame samples");
+        assert!(
+            last.scope_calls[PerfScope::AppRenderOverlays.index()] >= 1,
+            "RenderOverlayPlugin must be instrumented"
+        );
+        assert!(
+            last.scope_calls[PerfScope::AppUiPanels.index()] >= 1,
+            "UiPlugin must be instrumented"
+        );
+        assert!(
+            last.scope_calls[PerfScope::AppCamera.index()] >= 1,
+            "CameraPlugin must be instrumented"
+        );
+        assert!(
+            last.scope_calls[PerfScope::AppVisuals.index()] >= 1,
+            "VisualsPlugin must be instrumented"
+        );
+    }
+
+    // Inject a 50ms frame spike (20 FPS) and record a synthetic slow module duration so it ranks top
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        Duration::from_millis(50),
+    ));
+    app.world()
+        .resource::<PerfCollector>()
+        .record_ns(PerfScope::SimLogistics, 12_500_000);
+    app.update();
+
+    // Sustain 28ms frames (~35.7 FPS < 45.0 threshold, below 33.3ms spike) to trigger SUSTAINED drop
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        Duration::from_millis(28),
+    ));
+    for _ in 0..14 {
+        app.update();
+    }
+
+    // Recover back to 16ms frames (~62.5 FPS >= 50 FPS) to trigger RECOVERED entry
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        Duration::from_millis(16),
+    ));
+    for _ in 0..16 {
+        app.update();
+    }
+
+    // Trigger match restart to confirm restart summary is logged
+    app.world_mut()
+        .resource_mut::<MatchRestartRequest>()
+        .requested = true;
+    app.update();
+
+    let stats = app.world().resource::<PerfRollingStats>();
+    assert!(
+        stats.spike_events >= 1,
+        "50ms frame must be detected as an FPS spike"
+    );
+    assert!(
+        stats.sustained_events >= 1,
+        "28ms sustained frames must be detected as a sustained FPS drop"
+    );
+
+    let log_contents = std::fs::read_to_string(&log_path)
+        .expect("Perf logger must create and write to configured log file");
+    let _ = std::fs::remove_file(&log_path);
+
+    assert!(
+        log_contents.contains("PERF SESSION START"),
+        "Log file must contain startup header:\n{log_contents}"
+    );
+    assert!(
+        log_contents.contains("SPIKE"),
+        "Log file must record frame spike:\n{log_contents}"
+    );
+    assert!(
+        log_contents.contains("SimLogistics"),
+        "Log file must report top culprit modules:\n{log_contents}"
+    );
+    assert!(
+        log_contents.contains("SUSTAINED"),
+        "Log file must record sustained FPS drop:\n{log_contents}"
+    );
+    assert!(
+        log_contents.contains("RECOVERED"),
+        "Log file must record FPS recovery:\n{log_contents}"
+    );
+    assert!(
+        log_contents.contains("MATCH RESTART"),
+        "Log file must record match restart summary:\n{log_contents}"
+    );
 }

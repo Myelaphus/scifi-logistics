@@ -34,6 +34,7 @@ use crate::logistics::snapshot::{
     build_building_snap,
 };
 use crate::nav::NavGrid;
+use crate::perf::{PerfScope, perf_begin, perf_end};
 use crate::territory::TerritoryState;
 use crate::types::*;
 
@@ -41,8 +42,17 @@ pub struct LogisticsPlugin;
 
 impl Plugin for LogisticsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(FixedUpdate, run_worker_logistics.in_set(SimSet::Logistics))
-            .add_systems(FixedUpdate, sync_carried_units.in_set(SimSet::Physics));
+        app.add_systems(
+            FixedUpdate,
+            (
+                perf_begin(PerfScope::SimLogistics),
+                run_worker_logistics,
+                perf_end(PerfScope::SimLogistics),
+            )
+                .chain()
+                .in_set(SimSet::Logistics),
+        )
+        .add_systems(FixedUpdate, sync_carried_units.in_set(SimSet::Physics));
     }
 }
 

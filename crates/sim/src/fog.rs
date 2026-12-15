@@ -107,13 +107,24 @@ impl FogOfWar {
     }
 }
 
+use crate::perf::{PerfScope, perf_begin, perf_end};
+
 pub struct FogPlugin;
 
 impl Plugin for FogPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, setup_fog_of_war)
             .add_observer(on_match_reset_fog)
-            .add_systems(FixedUpdate, update_fog_of_war.in_set(SimSet::Environment));
+            .add_systems(
+                FixedUpdate,
+                (
+                    perf_begin(PerfScope::SimFog),
+                    update_fog_of_war,
+                    perf_end(PerfScope::SimFog),
+                )
+                    .chain()
+                    .in_set(SimSet::Environment),
+            );
     }
 }
 

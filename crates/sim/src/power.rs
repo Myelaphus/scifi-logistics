@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimSet};
 use crate::map::world_to_build_grid;
+use crate::perf::{PerfScope, perf_begin, perf_end};
 use crate::types::*;
 use crate::water::update_water_pipes_and_power_plants;
 
@@ -26,9 +27,11 @@ impl Plugin for PowerPlugin {
             .add_systems(
                 FixedUpdate,
                 (
+                    perf_begin(PerfScope::SimPower),
                     update_water_pipes_and_power_plants,
                     update_building_power_network,
                     run_transport_line_recharging,
+                    perf_end(PerfScope::SimPower),
                 )
                     .chain()
                     .in_set(SimSet::PowerNetwork),

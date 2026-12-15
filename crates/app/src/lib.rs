@@ -1,4 +1,5 @@
 pub mod camera;
+pub mod perf;
 pub mod render;
 pub mod ui;
 pub mod visuals;
@@ -13,6 +14,7 @@ use sim::battle_groups::SectorLineOrientation;
 use sim::types::BuildingKind;
 
 use crate::camera::CameraPlugin;
+use crate::perf::AppPerfPlugin;
 use crate::render::RenderOverlayPlugin;
 use crate::ui::UiPlugin;
 use crate::visuals::VisualsPlugin;
@@ -138,6 +140,7 @@ pub struct AppPlugins;
 impl Plugin for AppPlugins {
     fn build(&self, app: &mut App) {
         app.init_resource::<PlayerControl>().add_plugins((
+            AppPerfPlugin,
             VisualsPlugin,
             CameraPlugin,
             RenderOverlayPlugin,
