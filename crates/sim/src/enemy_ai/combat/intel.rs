@@ -330,7 +330,8 @@ impl SectorIntelGrid {
                         )
                     })
                     .unwrap_or((0.0, 0.0));
-                let (blue_frac, _) = territory.sector_territory_fractions((col, row), cfg);
+                let (blue_frac, _) =
+                    territory.sector_territory_fractions_for(Faction::Red, (col, row), cfg);
                 // Deeper eastward penetration multiplies urgency; require either visible Blue
                 // combat force or significant Blue territory encroachment past `front_col`.
                 let depth_bonus = (col.saturating_sub(front_col) as f32) * 5.0;

@@ -921,7 +921,7 @@ pub fn find_nearest_friendly_unoccupied_sector(
             }
             let (friendly_frac, enemy_frac) = territory
                 .map(|t| {
-                    let (bf, rf) = t.sector_territory_fractions(cell, cfg);
+                    let (bf, rf) = t.sector_territory_fractions_for(faction, cell, cfg);
                     match faction {
                         Faction::Blue => (bf, rf),
                         Faction::Red => (rf, bf),

@@ -10,6 +10,7 @@ use crate::battle_groups::{
 };
 use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimSet};
+use crate::fog::{FogCellState, FogOfWar};
 use crate::map::clamp_to_map;
 use crate::nav::NavGrid;
 use crate::perf::{PerfCollector, PerfScope};
@@ -142,9 +143,18 @@ pub struct TerritoryState {
     pub blue_exertion: Vec<f32>,
     pub red_exertion: Vec<f32>,
     pub owners: Vec<Option<Faction>>,
+    /// Per-faction fog-perceived territory snapshots: each cell only updates when that faction
+    /// has active live vision (`FogCellState::Visible`) over it (never leaking changes through
+    /// `Unexplored` or `Shrouded` fog of war).
+    pub blue_known_owners: Vec<Option<Faction>>,
+    pub red_known_owners: Vec<Option<Faction>>,
     pub pocket_decay: Vec<f32>,
+    /// Ground-truth border segments (used when `FogOfWar::debug_reveal_all` is enabled).
     pub blue_border_segments: Vec<(Vec2, Vec2)>,
     pub red_border_segments: Vec<(Vec2, Vec2)>,
+    /// Fog-fair border segments perceived by Blue (strictly derived from `blue_known_owners`).
+    pub blue_known_blue_border_segments: Vec<(Vec2, Vec2)>,
+    pub blue_known_red_border_segments: Vec<(Vec2, Vec2)>,
     pub blue_front: FactionFrontline,
     pub red_front: FactionFrontline,
     pub timer: f32,
@@ -167,9 +177,13 @@ impl TerritoryState {
             blue_exertion: vec![0.0; total],
             red_exertion: vec![0.0; total],
             owners: vec![None; total],
+            blue_known_owners: vec![None; total],
+            red_known_owners: vec![None; total],
             pocket_decay: vec![0.0; total],
             blue_border_segments: Vec::new(),
             red_border_segments: Vec::new(),
+            blue_known_blue_border_segments: Vec::new(),
+            blue_known_red_border_segments: Vec::new(),
             blue_front,
             red_front,
             timer: 999.0,
@@ -189,8 +203,36 @@ impl TerritoryState {
         self.owners[cy * self.cols + cx]
     }
 
-    /// Returns `(blue_fraction, red_fraction)` of territory cells inside sector `cell`.
-    pub fn sector_territory_fractions(&self, cell: (usize, usize), cfg: &GameConfig) -> (f32, f32) {
+    #[inline]
+    pub fn known_owners(&self, faction: Faction) -> &[Option<Faction>] {
+        match faction {
+            Faction::Blue => &self.blue_known_owners,
+            Faction::Red => &self.red_known_owners,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn known_owner_at(&self, faction: Faction, pos: Vec2) -> Option<Faction> {
+        let cx = (((pos.x + self.map_width * 0.5) / self.cell_size).floor() as isize)
+            .clamp(0, self.cols as isize - 1) as usize;
+        let cy = (((pos.y + self.map_height * 0.5) / self.cell_size).floor() as isize)
+            .clamp(0, self.rows as isize - 1) as usize;
+        self.known_owners(faction)[cy * self.cols + cx]
+    }
+
+    /// Copies ground-truth `owners` into both factions' perceived snapshots (helper for synthetic
+    /// tests that paint `owners` directly without stepping `FogOfWar`).
+    pub fn sync_known_from_owners(&mut self) {
+        self.blue_known_owners.clone_from(&self.owners);
+        self.red_known_owners.clone_from(&self.owners);
+    }
+
+    fn sector_territory_fractions_in_grid(
+        &self,
+        grid: &[Option<Faction>],
+        cell: (usize, usize),
+        cfg: &GameConfig,
+    ) -> (f32, f32) {
         let sz = crate::battle_groups::sector_cell_size(cfg);
         let center = crate::battle_groups::sector_cell_center(cell, cfg);
         let hw = self.map_width * 0.5;
@@ -209,7 +251,7 @@ impl TerritoryState {
         for cy in min_cy..=max_cy {
             for cx in min_cx..=max_cx {
                 total += 1;
-                match self.owners[cy * self.cols + cx] {
+                match grid[cy * self.cols + cx] {
                     Some(Faction::Blue) => blue += 1,
                     Some(Faction::Red) => red += 1,
                     None => {}
@@ -221,6 +263,22 @@ impl TerritoryState {
         } else {
             (blue as f32 / total as f32, red as f32 / total as f32)
         }
+    }
+
+    /// Returns ground-truth `(blue_fraction, red_fraction)` of territory cells inside sector `cell`.
+    pub fn sector_territory_fractions(&self, cell: (usize, usize), cfg: &GameConfig) -> (f32, f32) {
+        self.sector_territory_fractions_in_grid(&self.owners, cell, cfg)
+    }
+
+    /// Returns fog-fair `(blue_fraction, red_fraction)` of territory cells inside sector `cell`
+    /// as perceived by `faction` (only reflecting cells seen while `FogCellState::Visible`).
+    pub fn sector_territory_fractions_for(
+        &self,
+        faction: Faction,
+        cell: (usize, usize),
+        cfg: &GameConfig,
+    ) -> (f32, f32) {
+        self.sector_territory_fractions_in_grid(self.known_owners(faction), cell, cfg)
     }
 
     /// Suggests whether a horizontal (E/W) sector line placed across `cells` should face North
@@ -244,6 +302,7 @@ impl TerritoryState {
         let hh = self.map_height * 0.5;
         let enemy = faction.enemy();
 
+        let known = self.known_owners(faction);
         let sample_band = |x0: f32, x1: f32, y0: f32, y1: f32| -> (usize, usize, usize) {
             let cy0 = y0.max(-hh);
             let cy1 = y1.min(hh);
@@ -266,7 +325,7 @@ impl TerritoryState {
             for cy in min_cy..=max_cy {
                 for cx in min_cx..=max_cx {
                     total += 1;
-                    match self.owners[cy * self.cols + cx] {
+                    match known[cy * self.cols + cx] {
                         Some(f) if f == faction => friendly += 1,
                         Some(f) if f == enemy => hostile += 1,
                         _ => {}
@@ -549,7 +608,7 @@ impl Plugin for TerritoryPlugin {
             (
                 sync_battle_groups,
                 abandon_revealed_majority_lake_orders,
-                update_territory_and_frontline,
+                update_territory_and_frontline.after(crate::fog::update_fog_of_war),
                 assign_combat_positions,
             )
                 .chain()
@@ -614,6 +673,7 @@ fn update_territory_and_frontline(
     time: Res<Time>,
     cfg: Res<GameConfig>,
     perf: Option<Res<PerfCollector>>,
+    fog: Option<Res<FogOfWar>>,
     mut territory: ResMut<TerritoryState>,
     hubs_q: Query<(&Faction, &Transform, &HubState, &Health)>,
     combat_q: TerritoryUpdateCombatQuery,
@@ -763,11 +823,60 @@ fn update_territory_and_frontline(
         }
     }
 
-    // 4. Extract crisp visual border segments from the territory grid (design.txt L143)
+    // 3b. Update per-faction fog-perceived territory snapshots strictly from live vision
+    //     (`FogCellState::Visible`, ignoring `debug_reveal_all` so toggling F never pollutes
+    //     perceived intel). Own-faction interior fills (`owners[idx] == Some(faction)` when
+    //     previously unknown) also sync cleanly without ever leaking enemy actions.
+    for cy in 0..rows {
+        let wy = (cy as f32 + 0.5) * cell - hh;
+        for cx in 0..cols {
+            let idx = cy * cols + cx;
+            let wx = (cx as f32 + 0.5) * cell - hw;
+            let pos = Vec2::new(wx, wy);
+            let owner = territory.owners[idx];
+
+            let vis_blue = fog
+                .as_deref()
+                .is_none_or(|f| f.state_at(Faction::Blue, pos) == FogCellState::Visible);
+            if vis_blue
+                || (owner == Some(Faction::Blue) && territory.blue_known_owners[idx].is_none())
+            {
+                territory.blue_known_owners[idx] = owner;
+            }
+
+            let vis_red = fog
+                .as_deref()
+                .is_none_or(|f| f.state_at(Faction::Red, pos) == FogCellState::Visible);
+            if vis_red || (owner == Some(Faction::Red) && territory.red_known_owners[idx].is_none())
+            {
+                territory.red_known_owners[idx] = owner;
+            }
+        }
+    }
+
+    // 4. Extract crisp visual border segments from both ground-truth and Blue-perceived grids
     territory.blue_border_segments =
         extract_border_segments(&territory.owners, cols, rows, cell, hw, hh, Faction::Blue);
     territory.red_border_segments =
         extract_border_segments(&territory.owners, cols, rows, cell, hw, hh, Faction::Red);
+    territory.blue_known_blue_border_segments = extract_border_segments(
+        &territory.blue_known_owners,
+        cols,
+        rows,
+        cell,
+        hw,
+        hh,
+        Faction::Blue,
+    );
+    territory.blue_known_red_border_segments = extract_border_segments(
+        &territory.blue_known_owners,
+        cols,
+        rows,
+        cell,
+        hw,
+        hh,
+        Faction::Red,
+    );
 }
 
 fn extract_border_segments(
@@ -4426,6 +4535,7 @@ mod tests {
                 }
             }
         }
+        territory.sync_known_from_owners();
         assert!(
             territory.suggest_ew_facing_north(Faction::Blue, &[(c + 1, r)], Some(red_hub), &cfg),
             "With Blue South and Red North, territory-aware facing must suggest North (+Y)"
@@ -4540,6 +4650,7 @@ mod tests {
                 }
             }
         }
+        terr.sync_known_from_owners();
         app.insert_resource(terr);
 
         let mut bgs = BattleGroupsState::new();
@@ -5171,5 +5282,212 @@ mod tests {
             "BG 1 drones should spread cleanly across the E/W Hold line instead of bunching! span={:.1}",
             max_x - min_x
         );
+    }
+
+    #[test]
+    fn territory_changes_never_leak_through_shrouded_or_unexplored_fog_for_either_faction() {
+        use crate::battle_groups::sector_cell_center;
+        use crate::fog::{FogCellState, FogOfWar, update_fog_of_war};
+
+        let cfg = GameConfig::load_from_disk();
+        let mut app = App::new();
+        app.insert_resource(cfg.clone());
+        let mut time: Time = Time::default();
+        time.advance_by(std::time::Duration::from_millis(300));
+        app.insert_resource(time);
+        app.insert_resource(FogOfWar::new(&cfg));
+        app.insert_resource(TerritoryState::new(&cfg));
+        app.add_systems(
+            Update,
+            (update_fog_of_war, update_territory_and_frontline).chain(),
+        );
+
+        let step = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(300));
+            app.update();
+        };
+
+        let north_sector = (6, 5);
+        let south_sector = (5, 1);
+        let north_pos = sector_cell_center(north_sector, &cfg);
+        let south_pos = sector_cell_center(south_sector, &cfg);
+
+        // 1. Blue scout reveals `north_sector` while it is empty, then leaves -> `Shrouded`.
+        let blue_scout = {
+            let mut cmds = app.world_mut().commands();
+            crate::map::spawn_drone(
+                &mut cmds,
+                &cfg,
+                Faction::Blue,
+                DroneKind::Surveillance,
+                north_pos,
+            )
+        };
+        app.world_mut().flush();
+        step(&mut app);
+        assert_eq!(
+            app.world()
+                .resource::<FogOfWar>()
+                .state_at(Faction::Blue, north_pos),
+            FogCellState::Visible
+        );
+        // Move Blue scout far away so `north_sector` becomes `Shrouded`
+        app.world_mut()
+            .entity_mut(blue_scout)
+            .get_mut::<Transform>()
+            .unwrap()
+            .translation = Vec3::new(-4000.0, -1500.0, 3.2);
+        step(&mut app);
+        assert_eq!(
+            app.world()
+                .resource::<FogOfWar>()
+                .state_at(Faction::Blue, north_pos),
+            FogCellState::Shrouded
+        );
+
+        // 2. Red Light Combat drone moves into Blue's `Shrouded` north_sector and claims Red territory!
+        {
+            let mut cmds = app.world_mut().commands();
+            let e = crate::map::spawn_drone(
+                &mut cmds,
+                &cfg,
+                Faction::Red,
+                DroneKind::LightCombat,
+                north_pos,
+            );
+            let mut cu = CombatUnit::new(DroneKind::LightCombat, 20.0);
+            cu.ammo = 20.0;
+            cu.ready_to_deploy = true;
+            cmds.entity(e).insert((cu, UnlimitedSupplies));
+        }
+        app.world_mut().flush();
+        step(&mut app);
+
+        {
+            let terr = app.world().resource::<TerritoryState>();
+            assert_eq!(
+                terr.owner_at(north_pos),
+                Some(Faction::Red),
+                "Ground truth at north_pos should be Red"
+            );
+            assert_eq!(
+                terr.known_owner_at(Faction::Blue, north_pos),
+                None,
+                "Blue must NOT see Red territorial changes inside Shrouded fog!"
+            );
+            assert!(
+                terr.blue_known_red_border_segments.is_empty(),
+                "Blue must see zero Red border segments when Red only expanded under Shrouded fog"
+            );
+            assert!(
+                !terr.red_border_segments.is_empty(),
+                "Ground-truth Red border segments should exist"
+            );
+        }
+
+        // 3. Toggling `debug_reveal_all` ON must NOT pollute `blue_known_owners`!
+        app.world_mut().resource_mut::<FogOfWar>().debug_reveal_all = true;
+        step(&mut app);
+        assert_eq!(
+            app.world()
+                .resource::<TerritoryState>()
+                .known_owner_at(Faction::Blue, north_pos),
+            None,
+            "debug_reveal_all must not permanently pollute blue_known_owners"
+        );
+        app.world_mut().resource_mut::<FogOfWar>().debug_reveal_all = false;
+
+        // 4. Blue scout flies back over `north_pos` (`Visible`) -> NOW Blue discovers Red territory!
+        app.world_mut()
+            .entity_mut(blue_scout)
+            .get_mut::<Transform>()
+            .unwrap()
+            .translation = Vec3::new(north_pos.x, north_pos.y, 12.0);
+        step(&mut app);
+        {
+            let terr = app.world().resource::<TerritoryState>();
+            assert_eq!(
+                terr.known_owner_at(Faction::Blue, north_pos),
+                Some(Faction::Red),
+                "Blue should reveal Red territory once actively visible"
+            );
+            assert!(
+                !terr.blue_known_red_border_segments.is_empty(),
+                "Blue should now have Red border segments where it actively spotted Red territory"
+            );
+        }
+
+        // 5. Symmetrical test for Red: Red scout reveals `south_sector` while empty, then leaves
+        //    (`Shrouded`). Blue claims `south_sector` -> Red MUST NOT know until Red sees it!
+        let red_scout = {
+            let mut cmds = app.world_mut().commands();
+            crate::map::spawn_drone(
+                &mut cmds,
+                &cfg,
+                Faction::Red,
+                DroneKind::Surveillance,
+                south_pos,
+            )
+        };
+        app.world_mut().flush();
+        step(&mut app);
+        app.world_mut()
+            .entity_mut(red_scout)
+            .get_mut::<Transform>()
+            .unwrap()
+            .translation = Vec3::new(4000.0, 1500.0, 3.2);
+        step(&mut app);
+        assert_eq!(
+            app.world()
+                .resource::<FogOfWar>()
+                .state_at(Faction::Red, south_pos),
+            FogCellState::Shrouded
+        );
+
+        {
+            let mut cmds = app.world_mut().commands();
+            let e = crate::map::spawn_drone(
+                &mut cmds,
+                &cfg,
+                Faction::Blue,
+                DroneKind::LightCombat,
+                south_pos,
+            );
+            let mut cu = CombatUnit::new(DroneKind::LightCombat, 20.0);
+            cu.ammo = 20.0;
+            cu.ready_to_deploy = true;
+            cmds.entity(e).insert((cu, UnlimitedSupplies));
+        }
+        app.world_mut().flush();
+        step(&mut app);
+        {
+            let terr = app.world().resource::<TerritoryState>();
+            assert_eq!(terr.owner_at(south_pos), Some(Faction::Blue));
+            let (bf_red_known, _) =
+                terr.sector_territory_fractions_for(Faction::Red, south_sector, &cfg);
+            assert_eq!(
+                bf_red_known, 0.0,
+                "Red AI must NOT see Blue territorial changes inside Shrouded fog!"
+            );
+        }
+
+        // Red scout flies back over `south_pos` -> Red now perceives Blue's territory
+        app.world_mut()
+            .entity_mut(red_scout)
+            .get_mut::<Transform>()
+            .unwrap()
+            .translation = Vec3::new(south_pos.x, south_pos.y, 12.0);
+        step(&mut app);
+        {
+            let terr = app.world().resource::<TerritoryState>();
+            let (bf_red_known, _) =
+                terr.sector_territory_fractions_for(Faction::Red, south_sector, &cfg);
+            assert!(
+                bf_red_known > 0.0,
+                "Red AI should perceive Blue territory once actively visible"
+            );
+        }
     }
 }

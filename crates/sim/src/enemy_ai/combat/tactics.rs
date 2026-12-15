@@ -178,7 +178,7 @@ pub(crate) fn lane_territory_fractions(
     let mut blue_sum = 0.0_f32;
     let mut red_sum = 0.0_f32;
     for &c in cells {
-        let (bf, rf) = territory.sector_territory_fractions(c, cfg);
+        let (bf, rf) = territory.sector_territory_fractions_for(Faction::Red, c, cfg);
         blue_sum += bf;
         red_sum += rf;
     }
@@ -251,7 +251,7 @@ pub(crate) fn red_held_frontline_col(
     let min_c = blue_col.min(hub_shield_col);
     for col in min_c..=hub_shield_col {
         for r in 0..rows {
-            let (bf, rf) = territory.sector_territory_fractions((col, r), cfg);
+            let (bf, rf) = territory.sector_territory_fractions_for(Faction::Red, (col, r), cfg);
             if rf >= 0.20 && rf >= bf {
                 return col;
             }

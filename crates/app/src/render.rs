@@ -591,15 +591,32 @@ fn draw_world_overlays(
         }
     }
 
-    // 2. Dynamic Territory / Frontline Borders (design.txt L143)
-    for &(a, b) in &territory.blue_border_segments {
+    // 2. Dynamic Territory / Frontline Borders (strictly fog-fair unless FoW debug reveal is ON)
+    let (blue_segs, red_segs) = if fog.debug_reveal_all {
+        (
+            &territory.blue_border_segments,
+            &territory.red_border_segments,
+        )
+    } else {
+        (
+            &territory.blue_known_blue_border_segments,
+            &territory.blue_known_red_border_segments,
+        )
+    };
+    for &(a, b) in blue_segs {
         if view.intersects_segment(a, b, 24.0) {
             gizmos.line_2d(a, b, Color::srgba(0.25, 0.62, 1.0, 0.85));
         }
     }
-    for &(a, b) in &territory.red_border_segments {
-        if view.intersects_segment(a, b, 24.0) && fog.is_revealed(Faction::Blue, (a + b) * 0.5) {
-            gizmos.line_2d(a, b, Color::srgba(1.0, 0.28, 0.25, 0.85));
+    for &(a, b) in red_segs {
+        if view.intersects_segment(a, b, 24.0) {
+            let mid = (a + b) * 0.5;
+            let alpha = if fog.debug_reveal_all || fog.is_visible(Faction::Blue, mid) {
+                0.85
+            } else {
+                0.45
+            };
+            gizmos.line_2d(a, b, Color::srgba(1.0, 0.28, 0.25, alpha));
         }
     }
 

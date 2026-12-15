@@ -2573,6 +2573,7 @@ fn red_combat_ai_uses_battle_groups_holds_below_75_and_advances_in_concert() {
                 }
             }
         }
+        terr.sync_known_from_owners();
     }
 
     // Spawn 1 replacement Red Light (auto-assigned to wiped-out BG 1) and tick AI:
@@ -3125,6 +3126,7 @@ fn red_ai_stays_committed_after_minor_losses_regroups_near_front_and_tasks_new_b
                 }
             }
         }
+        terr.sync_known_from_owners();
     }
     app.world_mut().resource_mut::<EnemyAiState>().red_front_col = Some(6);
     let red1 = spawn_lights(&mut app, Faction::Red, 15, sector_cell_center((6, 4), &cfg));

@@ -143,7 +143,7 @@ type FogSensorQuery<'w, 's> = Query<
     ),
 >;
 
-fn update_fog_of_war(
+pub(crate) fn update_fog_of_war(
     time: Res<Time>,
     cfg: Res<GameConfig>,
     perf: Option<Res<PerfCollector>>,

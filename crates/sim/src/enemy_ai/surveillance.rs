@@ -423,7 +423,8 @@ fn score_surveil_candidate(
     let heat = cell.map(|c| c.attrition_heat).unwrap_or(0.0);
     let stale = cell.map(|c| c.staleness_secs).unwrap_or(60.0);
     let blue_delta = (obs - prev_obs).abs();
-    let (blue_frac, red_frac) = territory.sector_territory_fractions((col, row), cfg);
+    let (blue_frac, red_frac) =
+        territory.sector_territory_fractions_for(Faction::Red, (col, row), cfg);
 
     let dark_frac = (shrouded_frac + unexplored_frac * 0.65).clamp(0.0, 1.0);
     let mut movement_score = 0.0_f32;
