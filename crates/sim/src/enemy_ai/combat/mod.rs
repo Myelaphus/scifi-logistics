@@ -82,7 +82,6 @@ pub(crate) fn run_red_battle_group_ai(
     if dt <= 0.0 {
         return;
     }
-    ai.red_advance_cooldown = (ai.red_advance_cooldown - dt).max(0.0);
     ai.combat_ai_timer += dt;
     if ai.combat_ai_timer < COMBAT_AI_DECISION_INTERVAL {
         return;
@@ -134,9 +133,17 @@ pub(crate) fn run_red_battle_group_ai(
         .groups(Faction::Red)
         .iter()
         .map(|g| {
+            let hold_pts = bgs
+                .resolve_group_line(Faction::Red, g.id, false, blue_hub_pos, -Vec2::X, &cfg)
+                .map(|r| r.points)
+                .unwrap_or_default();
             (
                 g.id,
-                (g.hold_sector_line.clone(), g.retreat_sector_line.clone()),
+                (
+                    g.hold_sector_line.clone(),
+                    g.retreat_sector_line.clone(),
+                    hold_pts,
+                ),
             )
         })
         .collect();
@@ -166,8 +173,13 @@ pub(crate) fn run_red_battle_group_ai(
         if let Some(m) = bg_mem {
             *group_total_lights.entry(m.group_id).or_insert(0) += 1;
             let cell = sector_cell_for_pos(pos, &cfg);
-            if let Some((hold_cells, ret_cells)) = group_lines.get(&m.group_id) {
-                if combat.on_frontline || hold_cells.contains(&cell) {
+            if let Some((hold_cells, ret_cells, hold_pts)) = group_lines.get(&m.group_id) {
+                let near_hold_line = if hold_pts.len() >= 2 {
+                    dist_to_open_polyline(pos, hold_pts) <= 95.0
+                } else {
+                    true
+                };
+                if combat.on_frontline && hold_cells.contains(&cell) && near_hold_line {
                     *group_arrived_hold.entry(m.group_id).or_insert(0) += 1;
                 }
                 if ret_cells.contains(&cell) {
@@ -353,17 +365,15 @@ pub(crate) fn run_red_battle_group_ai(
         }
         bgs.set_group_stance(Faction::Red, gid, MovementStance::Hold);
         let is_rebuilding = ai.rebuilding_groups.contains(&gid);
+        // Shattered/rebuilding BGs regroup 2-3 sectors behind the front; newly forming BGs
+        // assemble calmly near Red's Hub/rear instead of chasing `front_col` forward in trickles.
         let start_col = if is_rebuilding {
             safe_rear_start_col
         } else {
-            (front_col.max(held_front_col) + 1).min(hub_shield_col)
+            hub_shield_col.saturating_sub(1).max(safe_rear_start_col)
         };
-        let min_safe_col = if is_rebuilding {
-            safe_rear_start_col
-        } else {
-            held_front_col.min(hub_shield_col)
-        };
-        let max_staging_col = (start_col + 3).min(hub_shield_col);
+        let min_safe_col = safe_rear_start_col;
+        let max_staging_col = hub_shield_col;
         let hold_is_safe = has_hold
             && blue_frac < 0.05
             && threat == 0
@@ -413,7 +423,7 @@ pub(crate) fn run_red_battle_group_ai(
     for &(gid, _) in &ready_groups {
         let total = group_total_lights.get(&gid).copied().unwrap_or(0);
         let arrived = group_arrived_hold.get(&gid).copied().unwrap_or(0);
-        group_arrived.insert(gid, total > 0 && (arrived as f32 / total as f32) >= 0.50);
+        group_arrived.insert(gid, total > 0 && (arrived as f32 / total as f32) >= 0.75);
         bgs.set_group_stance(Faction::Red, gid, MovementStance::Hold);
     }
 
@@ -516,12 +526,9 @@ pub(crate) fn run_red_battle_group_ai(
         }
     }
 
-    if ai.red_advance_cooldown > 0.0 {
-        return;
-    }
-
     // Advance quorum scales from 100% (passive) down to 50% (aggressive) so trailing BGs don't
-    // stall an entire offensive wave.
+    // stall an entire offensive wave, while each BG must have >= 75% of its Lights formed up on
+    // its Hold line before counting as arrived.
     let quorum_frac = 1.0 + (0.50 - 1.0) * aggr;
     let required_arrived = ((ready_groups.len() as f32) * quorum_frac).ceil().max(1.0) as usize;
     if aligned_and_arrived < required_arrived {
@@ -532,6 +539,10 @@ pub(crate) fn run_red_battle_group_ai(
             || ai.intel.column_blue_power(front_col.saturating_sub(1)) >= 2.0
             || ai.operation.elapsed_secs >= 12.0;
         if !front_contested {
+            return;
+        }
+        ai.red_advance_cooldown = (ai.red_advance_cooldown - step_dt).max(0.0);
+        if ai.red_advance_cooldown > 0.0 {
             return;
         }
         let mut probed_any = false;
@@ -587,25 +598,15 @@ pub(crate) fn run_red_battle_group_ai(
         return;
     }
 
+    // Hold the newly formed sector line for `advance_cooldown` AFTER the quorum has actually
+    // arrived on the line (never ticking down during cross-sector transit), then advance 1 column.
+    ai.red_advance_cooldown = (ai.red_advance_cooldown - step_dt).max(0.0);
+    if ai.red_advance_cooldown > 0.0 {
+        return;
+    }
+
     if front_col > blue_col {
-        let col_is_empty_of_blue = |c: usize| -> bool {
-            if ai.intel.column_blue_power(c) >= 2.0 {
-                return false;
-            }
-            let cells: Vec<(usize, usize)> = (0..rows).map(|r| (c, r)).collect();
-            let (bf, _) = lane_territory_fractions(&cells, &territory, &cfg);
-            bf < 0.15
-        };
-        let step_cols = if aggr >= 0.50
-            && front_col >= blue_col + 2
-            && col_is_empty_of_blue(front_col - 1)
-            && (aggr >= 0.75 || col_is_empty_of_blue(front_col - 2))
-        {
-            2
-        } else {
-            1
-        };
-        let next_col = front_col.saturating_sub(step_cols).max(blue_col);
+        let next_col = front_col.saturating_sub(1).max(blue_col);
         ai.red_front_col = Some(next_col);
         for &(gid, slot_idx) in &ready_groups {
             // Preserve a flank BG that is ALREADY further west than `next_col` instead of pulling
@@ -648,4 +649,24 @@ pub(crate) fn run_red_battle_group_ai(
         }
         ai.red_advance_cooldown = advance_cooldown;
     }
+}
+
+fn dist_to_open_polyline(pos: Vec2, pts: &[Vec2]) -> f32 {
+    let mut best_sq = f32::MAX;
+    for seg in pts.windows(2) {
+        let a = seg[0];
+        let b = seg[1];
+        let ab = b - a;
+        let len_sq = ab.length_squared();
+        let t = if len_sq > 0.0001 {
+            ((pos - a).dot(ab) / len_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let d_sq = pos.distance_squared(a + ab * t);
+        if d_sq < best_sq {
+            best_sq = d_sq;
+        }
+    }
+    best_sq.sqrt()
 }

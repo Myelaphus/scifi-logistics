@@ -979,16 +979,16 @@ advance_cooldown_secs = 10.0
 aggressiveness = 0.55
 
 [enemy_ai.spawner.hard]
-grace_period_secs = 75.0
-light_interval_secs = 11.0
-heavy_unlock_secs = 240.0
-heavy_interval_secs = 40.0
-artillery_unlock_secs = 420.0
-artillery_interval_secs = 70.0
-ramp_per_minute = 0.08
+grace_period_secs = 95.0
+light_interval_secs = 13.5
+heavy_unlock_secs = 270.0
+heavy_interval_secs = 45.0
+artillery_unlock_secs = 450.0
+artillery_interval_secs = 75.0
+ramp_per_minute = 0.06
 max_ramp_mult = 2.5
-advance_cooldown_secs = 4.0
-aggressiveness = 0.85
+advance_cooldown_secs = 7.5
+aggressiveness = 0.72
 
 # ==============================================================================
 # Battle Groups (Per-Group Sector Hold & Retreat Assignment)

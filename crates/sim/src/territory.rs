@@ -5490,4 +5490,92 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn deep_rear_hold_line_does_not_shadow_forward_bg_and_advances_preserve_lane_continuity() {
+        use crate::battle_groups::{BattleGroup, sector_cell_center};
+        use crate::enemy_ai::combat::intel::SectorIntelGrid;
+        use crate::enemy_ai::combat::tactics::{
+            LaneDoctrine, build_lane_bands, pick_advance_lane_cells,
+        };
+
+        let cfg = GameConfig::load_from_disk();
+        let blue_hub = Vec2::new(-cfg.map.start_x_offset, 0.0);
+        let red_hub = Vec2::new(cfg.map.start_x_offset, 0.0);
+
+        // 1. Rear BG 2 at col 7 rows [8, 9] must NOT shadow forward BG 1's corridor at col 4 rows [8, 9]
+        //    when BG 1 holds col 2 rows [4, 5], while still guarding immediately in front of BG 2!
+        let mut bgs = BattleGroupsState::new();
+        bgs.red_groups.push(BattleGroup::new(1, Faction::Red));
+        bgs.red_groups.push(BattleGroup::new(2, Faction::Red));
+        assert!(bgs.set_group_hold_line(
+            Faction::Red,
+            1,
+            vec![(2, 4), (2, 5)],
+            Some(red_hub),
+            &cfg
+        ));
+        assert!(bgs.set_group_hold_line(
+            Faction::Red,
+            2,
+            vec![(7, 8), (7, 9)],
+            Some(red_hub),
+            &cfg
+        ));
+        let hold_front = bgs
+            .build_faction_hold_front(Faction::Red, Some(blue_hub), -Vec2::X, &cfg)
+            .expect("Red hold front should build");
+
+        let forward_corridor_pt = sector_cell_center((4, 8), &cfg);
+        assert!(
+            !hold_front.is_beyond(forward_corridor_pt),
+            "Rear staging BG 2 at col 7 must NOT cast a forbidden shadow onto forward corridor {forward_corridor_pt:?}"
+        );
+        let right_in_front_of_bg2 = sector_cell_center((7, 8), &cfg) + Vec2::new(-50.0, 0.0);
+        assert!(
+            hold_front.is_beyond(right_in_front_of_bg2),
+            "Local guard zone immediately in front of rear BG 2 must still block crossing"
+        );
+        let past_bg1 = sector_cell_center((2, 4), &cfg) + Vec2::new(-60.0, 0.0);
+        assert!(
+            hold_front.is_beyond(past_bg1),
+            "Enemy territory past forwardmost BG 1 must remain strictly forbidden"
+        );
+
+        // 2. Lane continuity: a forward-deployed BG on rows [8, 9] at col 10 advancing to col 9
+        //    must stay on rows [8, 9] even if [6, 7] has higher staleness!
+        let mut bgs2 = BattleGroupsState::new();
+        bgs2.red_groups.push(BattleGroup::new(1, Faction::Red));
+        assert!(bgs2.set_group_hold_line(
+            Faction::Red,
+            1,
+            vec![(10, 8), (10, 9)],
+            Some(red_hub),
+            &cfg
+        ));
+        let mut nav = NavGrid::new(&cfg);
+        nav.rebuild_from_shapes_and_water(&[], &[], &[]);
+        let terr = TerritoryState::new(&cfg);
+        let mut intel = SectorIntelGrid::default();
+        intel.ensure_dims(&cfg);
+        // Make [8, 9] freshly scouted (staleness = 0) while [6, 7] is very stale (staleness = 90)
+        for r in [8usize, 9] {
+            let idx = r * intel.cols + 9;
+            intel.cells[idx].staleness_secs = 0.0;
+        }
+        for r in [6usize, 7] {
+            let idx = r * intel.cols + 9;
+            intel.cells[idx].staleness_secs = 90.0;
+        }
+        let bands = build_lane_bands(5, 10, LaneDoctrine::OuterPincer);
+        let picked = pick_advance_lane_cells(
+            &bgs2, 1, 9, 17, 2, 5, 20, &bands, 0, &nav, &terr, &intel, 0.72, &cfg,
+        )
+        .expect("should pick lane");
+        assert_eq!(
+            picked,
+            vec![(9, 8), (9, 9)],
+            "Forward BG on [8, 9] should preserve lane continuity instead of zig-zagging onto [6, 7]"
+        );
+    }
 }

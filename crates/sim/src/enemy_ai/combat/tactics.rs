@@ -486,6 +486,18 @@ pub(crate) fn pick_advance_lane_cells(
         .group(Faction::Red, gid)
         .map(bg_combat_power)
         .unwrap_or(15.0);
+    // Preserve lane continuity once a BG has already deployed forward of Red's Hub staging zone
+    // so it pushes straight down its assigned lane instead of zig-zagging across rows on staleness
+    // noise (while still allowing smooth 1-band detours around lakes or strong Blue walls).
+    let current_lane_rows: Vec<usize> = bgs
+        .group(Faction::Red, gid)
+        .filter(|g| {
+            g.hold_sector_line
+                .first()
+                .is_some_and(|&(c, _)| c < hub_shield_col.saturating_sub(1))
+        })
+        .map(|g| g.hold_sector_line.iter().map(|&(_, r)| r).collect())
+        .unwrap_or_default();
     // Required Red/Blue local power ratio to willingly assault a contested sector directly
     let required_ratio = 1.60 + (0.95 - 1.60) * a;
     // Avoidance multiplier drops from 1.25 (cautious) down to 0.30 (relentlessly aggressive)
@@ -530,6 +542,26 @@ pub(crate) fn pick_advance_lane_cells(
                 -80.0 + dry * 50.0
             };
             score += backing_red_frac * 35.0 + red_frac * 25.0;
+            if !current_lane_rows.is_empty() {
+                let overlap = band
+                    .iter()
+                    .filter(|r| current_lane_rows.contains(r))
+                    .count();
+                let min_row_dist = band
+                    .iter()
+                    .flat_map(|&r| current_lane_rows.iter().map(move |&cr| r.abs_diff(cr)))
+                    .min()
+                    .unwrap_or(0);
+                if overlap == band.len() && overlap == current_lane_rows.len() {
+                    score += 36.0;
+                } else if overlap > 0 {
+                    score += 22.0;
+                } else if min_row_dist == 1 {
+                    score += 10.0;
+                } else {
+                    score -= min_row_dist.saturating_sub(1) as f32 * 12.0;
+                }
+            }
             // Reward probing dry, uncontested, unexplored/stale lanes (especially map edges)
             // so Red actively explores and exploits open flanks instead of bunching in the center.
             if dry >= 0.45 && blue_pwr < 1.0 && blue_frac < 0.10 && heat < 2.0 {

@@ -3271,3 +3271,73 @@ fn red_ai_stays_committed_after_minor_losses_regroups_near_front_and_tasks_new_b
         "Newly ready BG 3 must immediately be tasked into the active forward operation (col <= 10), not parked near Red Hub (got col {bg3_col})"
     );
 }
+
+#[test]
+fn hard_ai_advances_cohesively_one_column_at_a_time_and_does_not_rush_hub_by_five_minutes() {
+    use sim::battle_groups::{BattleGroupsState, sector_cell_for_pos};
+    use sim::config::{EnemyAiDifficulty, EnemyAiMode};
+    use sim::core::SimRng;
+    use sim::enemy_ai::EnemyAiState;
+    use sim::territory::TerritoryState;
+
+    let mut app = common::build_sim_app_with_step(100);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Spawner;
+        cfg.enemy_ai.difficulty = EnemyAiDifficulty::Hard;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+    }
+    app.insert_resource(SimRng::from_seed(1654451892));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let blue_hub = app
+        .world()
+        .resource::<TerritoryState>()
+        .blue_front
+        .hub_pos
+        .unwrap_or(Vec2::new(-cfg.map.start_x_offset, 0.0));
+    let (blue_col, _) = sector_cell_for_pos(blue_hub, &cfg);
+
+    // Run 5 full minutes (300s = 3000 ticks * 100ms) on Hard:
+    // 1. Red must advance at most 1 column per step (never skipping 2 columns at a time).
+    // 2. Under-strength forming BG 2 must stay staged calmly in Red's rear (col >= 14), not
+    //    chasing `front_col` across the map.
+    // 3. By 5:00, Red must NOT already be attacking Blue's Hub (`front_col > blue_col + 2`).
+    let mut prev_front: Option<usize> = None;
+    for _ in 0..3000 {
+        app.update();
+        let ai = app.world().resource::<EnemyAiState>();
+        if let (Some(prev), Some(cur)) = (prev_front, ai.red_front_col)
+            && cur < prev
+        {
+            assert!(
+                prev - cur <= 1,
+                "Red BroadFront should advance 1 column at a time instead of skipping columns ({prev} -> {cur})"
+            );
+        }
+        prev_front = ai.red_front_col;
+
+        let bgs = app.world().resource::<BattleGroupsState>();
+        if let Some(bg2) = bgs.group(Faction::Red, 2)
+            && !ai.committed_groups.contains(&2)
+            && !ai.rebuilding_groups.contains(&2)
+            && let Some(&(c2, _)) = bg2.hold_sector_line.first()
+        {
+            assert!(
+                c2 >= 14,
+                "Under-strength forming Red BG 2 should stay staged near Red's rear (got col {c2})"
+            );
+        }
+    }
+
+    let front_at_5m = app
+        .world()
+        .resource::<EnemyAiState>()
+        .red_front_col
+        .expect("Red front_col should be active by 5:00 on Hard");
+    assert!(
+        front_at_5m > blue_col + 2,
+        "Hard AI should not already be launching an attack on Blue's Hub at 5:00 (front_col={front_at_5m}, blue_col={blue_col})"
+    );
+}

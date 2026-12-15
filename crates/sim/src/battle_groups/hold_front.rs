@@ -18,6 +18,12 @@ pub struct FactionHoldFront {
     pub max_x: f32,
 }
 
+/// Depth of the local non-crossing wall immediately in front of a deeply recessed rear/staging
+/// Hold line (`> 600u` behind the faction's forwardmost Hold line). Keeps rear units behind their
+/// own line without casting an infinite hostile shadow across forward battle groups' corridors.
+const DEEP_REAR_RECESS_THRESHOLD: f32 = 600.0;
+const DEEP_REAR_GUARD_DEPTH: f32 = 220.0;
+
 impl FactionHoldFront {
     pub fn from_resolved_lines(
         lines: &[ResolvedSectorLine],
@@ -92,11 +98,24 @@ impl FactionHoldFront {
             pos.x > self.max_x + 36.0
         };
 
+        let is_deep_rear_seg = |a: Vec2, b: Vec2, n: Vec2| -> bool {
+            if n.x.abs() <= 0.5 {
+                return false;
+            }
+            let seg_mid_x = (a.x + b.x) * 0.5;
+            if east_front {
+                n.x > 0.5 && (self.max_x - seg_mid_x) > DEEP_REAR_RECESS_THRESHOLD
+            } else {
+                n.x < -0.5 && (seg_mid_x - self.min_x) > DEEP_REAR_RECESS_THRESHOLD
+            }
+        };
+
         // 1. Check segments whose span directly covers `pos` (orthogonal projection falls on the
         //    segment within a 2u corner tolerance). If ANY covering segment places `pos` on its
         //    friendly side (`sd <= HOLD_HOSTILE_MARGIN`), `pos` is behind a friendly Hold line
         //    and is friendly (handles L-corners, salients, and staggered echelons cleanly without
-        //    Voronoi shadows).
+        //    Voronoi shadows). Deeply recessed rear/staging lines only guard their immediate front
+        //    (`<= DEEP_REAR_GUARD_DEPTH`) so they never shadow forward battle groups.
         let mut min_covering_sd = f32::INFINITY;
         for &(a, b, n) in &self.segments {
             if n.y.abs() > 0.5 && behind_hub_x {
@@ -112,6 +131,9 @@ impl FactionHoldFront {
             if proj >= -2.0 && proj <= len + 2.0 {
                 let closest = a + ab * (proj / len).clamp(0.0, 1.0);
                 let sd = (pos - closest).dot(n);
+                if sd > DEEP_REAR_GUARD_DEPTH && is_deep_rear_seg(a, b, n) {
+                    continue;
+                }
                 if sd < min_covering_sd {
                     min_covering_sd = sd;
                 }
@@ -121,28 +143,39 @@ impl FactionHoldFront {
             return min_covering_sd > HOLD_HOSTILE_MARGIN;
         }
 
-        // 2. Off-endpoint / exterior corner fallback: evaluate nearest segment(s).
+        // 2. Off-endpoint / exterior corner fallback: evaluate nearest non-shadowed segment(s).
         let mut best_sq = f32::MAX;
-        for &(a, b, _) in &self.segments {
+        for &(a, b, n) in &self.segments {
+            if n.y.abs() > 0.5 && behind_hub_x {
+                continue;
+            }
             let closest = closest_point_on_segment(pos, a, b);
+            let sd = (pos - closest).dot(n);
+            if sd > DEEP_REAR_GUARD_DEPTH && is_deep_rear_seg(a, b, n) {
+                continue;
+            }
             let d_sq = pos.distance_squared(closest);
             if d_sq < best_sq {
                 best_sq = d_sq;
             }
         }
+        if !best_sq.is_finite() {
+            return false;
+        }
         let best_d = best_sq.sqrt();
 
         let mut max_sd = f32::NEG_INFINITY;
         for &(a, b, n) in &self.segments {
+            if n.y.abs() > 0.5 && behind_hub_x {
+                continue;
+            }
             let closest = closest_point_on_segment(pos, a, b);
-            if pos.distance(closest) <= best_d + 1.5 {
-                if n.y.abs() > 0.5 && behind_hub_x {
-                    continue;
-                }
-                let sd = (pos - closest).dot(n);
-                if sd > max_sd {
-                    max_sd = sd;
-                }
+            let sd = (pos - closest).dot(n);
+            if sd > DEEP_REAR_GUARD_DEPTH && is_deep_rear_seg(a, b, n) {
+                continue;
+            }
+            if pos.distance(closest) <= best_d + 1.5 && sd > max_sd {
+                max_sd = sd;
             }
         }
         max_sd > HOLD_HOSTILE_MARGIN
