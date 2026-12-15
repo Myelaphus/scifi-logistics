@@ -158,12 +158,13 @@ fn init_app_perf_logger(
 
     monitor.open_log(&cfg.perf.log_file);
     let header = format!(
-        "=== PERF SESSION START | seed={} | map={:.0}x{:.0} | drop<{:.1}fps spike>={:.1}ms warmup={:.1}s cooldown={:.1}s ===",
+        "=== PERF SESSION START | seed={} | map={:.0}x{:.0} | drop<{:.1}fps spike>={:.1}ms(cpu>={:.1}ms) warmup={:.1}s cooldown={:.1}s ===",
         rng.seed,
         cfg.map.width,
         cfg.map.height,
         cfg.perf.fps_drop_threshold,
         cfg.perf.spike_frame_ms,
+        cfg.perf.min_cpu_ms_for_spike,
         cfg.perf.warmup_secs,
         cfg.perf.log_cooldown_secs,
     );
@@ -266,7 +267,9 @@ fn evaluate_frame_perf_and_log(
         monitor.consecutive_low_frames = 0;
     }
 
-    let is_spike = frame_ms >= cfg.perf.spike_frame_ms;
+    let sim_ms = sample.ms(PerfScope::SimTotal);
+    let cpu_ms = sim_ms + app_cpu_ms(&sample);
+    let is_spike = frame_ms >= cfg.perf.spike_frame_ms && cpu_ms >= cfg.perf.min_cpu_ms_for_spike;
     let is_sustained = stats.window_len() >= 10
         && monitor.consecutive_low_frames >= SUSTAINED_CONSECUTIVE_FRAMES
         && rolling_fps > 0.0
@@ -300,8 +303,6 @@ fn evaluate_frame_perf_and_log(
         } else {
             format!("{:.0}x", sim_speed.multiplier)
         };
-        let sim_ms = sample.ms(PerfScope::SimTotal);
-        let cpu_ms = sim_ms + app_cpu_ms(&sample);
         let frame_top = format_scope_list(&sample.top_scopes(0.05, 6));
         let avg_top = format_avg_list(&stats.top_avg_scopes(0.05, 5));
         let ent_str = entities.summary();

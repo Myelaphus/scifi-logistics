@@ -3043,6 +3043,7 @@ fn perf_profiler_instruments_modules_detects_fps_drops_and_writes_log_file() {
     cfg.perf.log_cooldown_secs = 0.05;
     cfg.perf.fps_drop_threshold = 45.0;
     cfg.perf.spike_frame_ms = 33.3;
+    cfg.perf.min_cpu_ms_for_spike = 40.0;
     cfg.perf.rolling_window_frames = 12;
 
     let mut gizmo_store = GizmoConfigStore::default();
@@ -3098,13 +3099,27 @@ fn perf_profiler_instruments_modules_detects_fps_drops_and_writes_log_file() {
         );
     }
 
-    // Inject a 50ms frame spike (20 FPS) and record a synthetic slow module duration so it ranks top
+    // An external OS/VSync 50ms frame with low game CPU (< min_cpu_ms_for_spike) must NOT log as a SPIKE
+    let spikes_before = app.world().resource::<PerfRollingStats>().spike_events;
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         Duration::from_millis(50),
     ));
-    app.world()
-        .resource::<PerfCollector>()
-        .record_ns(PerfScope::SimLogistics, 12_500_000);
+    app.update();
+    assert_eq!(
+        app.world().resource::<PerfRollingStats>().spike_events,
+        spikes_before,
+        "External VSync/OS 50ms hitch with low game CPU must be filtered out by min_cpu_ms_for_spike"
+    );
+
+    // Inject a genuine 55ms CPU frame spike and record slow SimTotal + SimLogistics duration (>= 40ms)
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        Duration::from_millis(55),
+    ));
+    {
+        let collector = app.world().resource::<PerfCollector>();
+        collector.record_ns(PerfScope::SimTotal, 45_000_000);
+        collector.record_ns(PerfScope::SimLogistics, 42_500_000);
+    }
     app.update();
 
     // Sustain 28ms frames (~35.7 FPS < 45.0 threshold, below 33.3ms spike) to trigger SUSTAINED drop

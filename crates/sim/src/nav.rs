@@ -3,6 +3,7 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::Mutex;
 
+use crate::battle_groups::FactionHoldFront;
 use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimSet};
 use crate::map::clamp_to_map;
@@ -80,6 +81,9 @@ pub struct NavPath {
     pub stuck_timer: f32,
     pub sidestep_timer: f32,
     pub sidestep_sign: f32,
+    /// Consecutive stuck-triggered repaths; drives exponential repath backoff (`0.5s -> 2.5s`)
+    /// so a blocked drone doesn't hammer A* every 0.3s.
+    pub stuck_repath_streak: u8,
 }
 
 impl Default for NavPath {
@@ -94,7 +98,141 @@ impl Default for NavPath {
             stuck_timer: 0.0,
             sidestep_timer: 0.0,
             sidestep_sign: 1.0,
+            stuck_repath_streak: 0,
         }
+    }
+}
+
+/// Pre-rasterized O(1) cell mask of a faction's `FactionHoldFront` (`0 = open`, `1 = transit_band`,
+/// `2 = forbidden`), rebuilt only when `constraint_hash` or grid dimensions change.
+#[derive(Clone, Debug, Default)]
+pub struct HoldFrontMask {
+    hash: u64,
+    rear_clearance_q: i32,
+    cols: usize,
+    rows: usize,
+    cell_size: f32,
+    hw: f32,
+    hh: f32,
+    cells: Vec<u8>,
+}
+
+impl HoldFrontMask {
+    pub fn clear(&mut self) {
+        self.hash = 0;
+        self.cells.clear();
+    }
+
+    pub fn sync(
+        &mut self,
+        nav: &NavGrid,
+        hold_front: &FactionHoldFront,
+        hash: u64,
+        rear_clearance: f32,
+    ) {
+        let rc_q = (rear_clearance * 2.0).round() as i32;
+        if self.hash == hash
+            && self.rear_clearance_q == rc_q
+            && self.cols == nav.cols
+            && self.rows == nav.rows
+            && !self.cells.is_empty()
+        {
+            return;
+        }
+        self.hash = hash;
+        self.rear_clearance_q = rc_q;
+        self.cols = nav.cols;
+        self.rows = nav.rows;
+        self.cell_size = nav.cell_size;
+        self.hw = nav.map_width * 0.5;
+        self.hh = nav.map_height * 0.5;
+        self.cells.resize(nav.cols * nav.rows, 0);
+
+        let east_front = hold_front.default_front_dir.x >= 0.0;
+        let far_forbid_x = if east_front {
+            hold_front.max_x + 36.0
+        } else {
+            hold_front.min_x - 36.0
+        };
+        let safe_open_x = if east_front {
+            hold_front.min_x - 36.0 - rear_clearance - 20.0
+        } else {
+            hold_front.max_x + 36.0 + rear_clearance + 20.0
+        };
+
+        for cy in 0..nav.rows {
+            let wy = (cy as f32 + 0.5) * nav.cell_size - self.hh;
+            let row_off = cy * nav.cols;
+            for cx in 0..nav.cols {
+                let wx = (cx as f32 + 0.5) * nav.cell_size - self.hw;
+                let state = if east_front {
+                    if wx > far_forbid_x {
+                        2u8
+                    } else if wx < safe_open_x {
+                        0u8
+                    } else {
+                        let p = Vec2::new(wx, wy);
+                        if hold_front.is_beyond(p) {
+                            2u8
+                        } else if hold_front.is_in_frontline_transit_band(p, rear_clearance) {
+                            1u8
+                        } else {
+                            0u8
+                        }
+                    }
+                } else if wx < far_forbid_x {
+                    2u8
+                } else if wx > safe_open_x {
+                    0u8
+                } else {
+                    let p = Vec2::new(wx, wy);
+                    if hold_front.is_beyond(p) {
+                        2u8
+                    } else if hold_front.is_in_frontline_transit_band(p, rear_clearance) {
+                        1u8
+                    } else {
+                        0u8
+                    }
+                };
+                self.cells[row_off + cx] = state;
+            }
+        }
+    }
+
+    #[inline]
+    fn state_at(&self, pos: Vec2) -> u8 {
+        if self.cells.is_empty() || self.cols == 0 || self.rows == 0 {
+            return 0;
+        }
+        let cx = (((pos.x + self.hw) / self.cell_size).floor() as isize)
+            .clamp(0, self.cols as isize - 1) as usize;
+        let cy = (((pos.y + self.hh) / self.cell_size).floor() as isize)
+            .clamp(0, self.rows as isize - 1) as usize;
+        self.cells[cy * self.cols + cx]
+    }
+
+    #[inline]
+    pub fn is_forbidden(&self, pos: Vec2) -> bool {
+        self.state_at(pos) == 2
+    }
+
+    #[inline]
+    pub fn is_transit_band(&self, pos: Vec2) -> bool {
+        self.state_at(pos) == 1
+    }
+}
+
+/// Per-faction cached `HoldFrontMask` resource so A* avoids recomputing segment distances per node.
+#[derive(Resource, Default)]
+pub struct HoldFrontMaskCache {
+    pub blue: HoldFrontMask,
+    pub red: HoldFrontMask,
+}
+
+impl HoldFrontMaskCache {
+    pub fn clear(&mut self) {
+        self.blue.clear();
+        self.red.clear();
     }
 }
 
@@ -867,7 +1005,7 @@ impl NavGrid {
         ];
 
         let mut expanded = 0usize;
-        let max_expansions = 45_000;
+        let max_expansions = 12_000;
         let mut found = false;
         let mut best_idx = start_idx;
         let mut best_h = heuristic(start.0, start.1);
@@ -945,8 +1083,11 @@ impl NavGrid {
                     visited_gen[n_idx] = gen_id;
                     g_scores[n_idx] = ng;
                     came_from[n_idx] = cur.idx;
+                    // Mild 1.25x weighted A* heuristic focuses search around lakes/obstacles with
+                    // far fewer expanded nodes while string-pulling keeps final paths smooth.
+                    let h = heuristic(ux, uy);
                     open.push(AStarNode {
-                        f_cost: ng + heuristic(ux, uy),
+                        f_cost: ng + h + (h >> 2),
                         g_cost: ng,
                         idx: n_idx,
                     });
@@ -1077,6 +1218,36 @@ pub fn steer_with_nav_filtered(
     )
 }
 
+/// Like `steer_with_nav`, with an optional deterministic per-tick A* search budget.
+#[allow(clippy::too_many_arguments)]
+pub fn steer_with_nav_budget(
+    nav: &NavGrid,
+    path: &mut NavPath,
+    pos: Vec2,
+    goal: Vec2,
+    speed: f32,
+    dt: f32,
+    cfg: &GameConfig,
+    body_radius: f32,
+    astar_budget: Option<&mut usize>,
+) -> (Vec2, Vec2) {
+    steer_with_nav_budgeted(
+        nav,
+        path,
+        pos,
+        goal,
+        speed,
+        dt,
+        cfg,
+        body_radius,
+        0,
+        &|_| false,
+        &|_, _| true,
+        &|_| 0,
+        astar_budget,
+    )
+}
+
 /// Like `steer_with_nav_filtered`, additionally respecting a soft cell-cost avoidance function
 /// (`extra_cell_cost`) so transiting troops stay cleanly behind holding frontline units.
 #[allow(clippy::too_many_arguments)]
@@ -1094,31 +1265,72 @@ pub fn steer_with_nav_weighted(
     allow_retreat_step: &impl Fn(Vec2, Vec2) -> bool,
     extra_cell_cost: &impl Fn(Vec2) -> u32,
 ) -> (Vec2, Vec2) {
+    steer_with_nav_budgeted(
+        nav,
+        path,
+        pos,
+        goal,
+        speed,
+        dt,
+        cfg,
+        body_radius,
+        constraint_hash,
+        is_forbidden,
+        allow_retreat_step,
+        extra_cell_cost,
+        None,
+    )
+}
+
+/// Like `steer_with_nav_weighted`, enforcing a deterministic per-tick A* budget (`astar_budget`)
+/// so herd repaths stagger smoothly across ticks and using exponential backoff on repeated stuck
+/// repaths (`0.5s -> 1.0s -> 2.0s -> 2.5s`).
+#[allow(clippy::too_many_arguments)]
+pub fn steer_with_nav_budgeted(
+    nav: &NavGrid,
+    path: &mut NavPath,
+    pos: Vec2,
+    goal: Vec2,
+    speed: f32,
+    dt: f32,
+    cfg: &GameConfig,
+    body_radius: f32,
+    constraint_hash: u64,
+    is_forbidden: &impl Fn(Vec2) -> bool,
+    allow_retreat_step: &impl Fn(Vec2, Vec2) -> bool,
+    extra_cell_cost: &impl Fn(Vec2) -> u32,
+    astar_budget: Option<&mut usize>,
+) -> (Vec2, Vec2) {
     if pos.distance(goal) <= 0.5 {
         path.waypoints.clear();
         path.goal = None;
         path.stuck_timer = 0.0;
         path.sidestep_timer = 0.0;
+        path.stuck_repath_streak = 0;
         return (pos, Vec2::ZERO);
     }
 
     path.repath_timer = (path.repath_timer - dt).max(0.0);
     path.sidestep_timer = (path.sidestep_timer - dt).max(0.0);
 
-    // Stuck detection: if drone made almost no progress over 0.30s, force repath
+    // Stuck detection: if drone made almost no progress over 0.30s, flag stuck; only trigger
+    // an A* repath once `repath_timer` expires (exponential backoff prevents thrashing).
     path.stuck_timer += dt;
-    let mut force_repath = false;
+    let mut stuck_detected = false;
     if path.stuck_timer >= 0.30 {
         let moved_dist = pos.distance(path.last_check_pos);
         if moved_dist < (speed * 0.14).max(4.0) {
-            force_repath = true;
+            stuck_detected = true;
+        } else {
+            path.stuck_repath_streak = 0;
         }
         path.last_check_pos = pos;
         path.stuck_timer = 0.0;
     }
+    let force_repath = stuck_detected && path.repath_timer <= 0.0;
 
     // Fast path: straight line is clear of buildings, immobile drones, forbidden territory,
-    // and penalized frontline transit zones.
+    // and penalized frontline transit zones (never consumes A* budget).
     if path.sidestep_timer <= 0.0
         && nav.line_of_sight_clear_filtered(pos, goal, body_radius, &|p| {
             is_forbidden(p) || (p.distance_squared(pos) > 28.0 * 28.0 && extra_cell_cost(p) > 0)
@@ -1127,6 +1339,7 @@ pub fn steer_with_nav_weighted(
         path.waypoints.clear();
         path.goal = Some(goal);
         path.constraint_hash = constraint_hash;
+        path.stuck_repath_streak = 0;
         let delta = goal - pos;
         let dist = delta.length();
         let dir = delta / dist;
@@ -1137,24 +1350,46 @@ pub fn steer_with_nav_weighted(
     // Recompute A* path if goal shifted, map changed, hold-line constraint changed, stuck, or empty
     let goal_changed = path.goal.is_none_or(|g| g.distance(goal) > 26.0);
     let constraint_changed = path.constraint_hash != constraint_hash;
-    if force_repath
+    if goal_changed || constraint_changed {
+        path.stuck_repath_streak = 0;
+    }
+    let needs_repath = force_repath
         || goal_changed
         || constraint_changed
         || path.nav_version != nav.version
-        || (path.waypoints.is_empty() && path.repath_timer <= 0.0)
-    {
-        path.waypoints = nav.find_path_weighted(
-            pos,
-            goal,
-            body_radius,
-            is_forbidden,
-            allow_retreat_step,
-            extra_cell_cost,
-        );
-        path.goal = Some(goal);
-        path.nav_version = nav.version;
-        path.constraint_hash = constraint_hash;
-        path.repath_timer = 0.50;
+        || (path.waypoints.is_empty() && path.repath_timer <= 0.0);
+    if needs_repath {
+        let can_run_astar = match astar_budget {
+            Some(rem) => {
+                if *rem > 0 {
+                    *rem -= 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        };
+        if can_run_astar {
+            path.waypoints = nav.find_path_weighted(
+                pos,
+                goal,
+                body_radius,
+                is_forbidden,
+                allow_retreat_step,
+                extra_cell_cost,
+            );
+            path.goal = Some(goal);
+            path.nav_version = nav.version;
+            path.constraint_hash = constraint_hash;
+            if force_repath && !goal_changed && !constraint_changed {
+                path.stuck_repath_streak = (path.stuck_repath_streak + 1).min(4);
+                let backoff = 0.50 * (1u32 << (path.stuck_repath_streak - 1)) as f32;
+                path.repath_timer = backoff.min(2.5);
+            } else {
+                path.repath_timer = 0.50;
+            }
+        }
     }
 
     // Pop reached waypoints without cutting corners back into narrow gaps, hostile territory,
@@ -1195,7 +1430,7 @@ pub fn steer_with_nav_weighted(
 
     // When stuck in open space (blocked by live traffic), pick a clearance-verified sidestep
     // perpendicular to the actual waypoint direction `dir`, never stepping into hostile territory.
-    if force_repath {
+    if stuck_detected {
         let here_clear = nav.exact_clearance(pos);
         if here_clear >= body_radius + 3.0 {
             let right = Vec2::new(dir.y, -dir.x);
@@ -1266,7 +1501,8 @@ pub struct NavPlugin;
 
 impl Plugin for NavPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, init_nav_grid)
+        app.init_resource::<HoldFrontMaskCache>()
+            .add_systems(Startup, init_nav_grid)
             .add_observer(on_match_reset_nav)
             .add_systems(
                 FixedUpdate,
@@ -1300,8 +1536,10 @@ fn on_match_reset_nav(
     _trigger: On<MatchResetWorld>,
     cfg: Res<GameConfig>,
     mut nav: ResMut<NavGrid>,
+    mut hold_masks: ResMut<HoldFrontMaskCache>,
 ) {
     *nav = NavGrid::new(&cfg);
+    hold_masks.clear();
 }
 
 type NavGridDroneQuery<'w, 's> = Query<
@@ -1943,5 +2181,114 @@ mod tests {
             pos.distance(hub_goal) <= cfg.power.hub_service_radius * 0.72,
             "Constructor oscillated instead of routing around rail-snapped transporter to Hub! Final pos={pos:?}"
         );
+    }
+
+    #[test]
+    fn hold_front_mask_matches_exact_predicates_and_budget_staggers_astar_with_backoff() {
+        use crate::battle_groups::{BattleGroup, BattleGroupsState, sector_cell_center};
+
+        let cfg = GameConfig::load_from_disk();
+        let mut nav = NavGrid::new(&cfg);
+        let wall = vec![(Vec2::new(0.0, 0.0), Vec2::new(30.0, 180.0))];
+        nav.rebuild_from_shapes(&[], &wall);
+
+        // 1. HoldFrontMask matches exact FactionHoldFront predicates at cell centers
+        let blue_hub = Vec2::new(-cfg.map.width * 0.4, 0.0);
+        let red_hub = Vec2::new(cfg.map.width * 0.4, 0.0);
+        let mut bgs = BattleGroupsState::new();
+        bgs.blue_groups.push(BattleGroup::new(1, Faction::Blue));
+        assert!(bgs.set_group_hold_line(
+            Faction::Blue,
+            1,
+            vec![(10, 4), (10, 5)],
+            Some(blue_hub),
+            &cfg
+        ));
+        let hold_front = bgs
+            .build_faction_hold_front(Faction::Blue, Some(red_hub), Vec2::X, &cfg)
+            .unwrap();
+        let hash = bgs.faction_hold_constraint_hash(Faction::Blue);
+        let rear_clear = cfg.territory.heavy_offset_behind + 38.0;
+
+        let mut mask = HoldFrontMask::default();
+        mask.sync(&nav, &hold_front, hash, rear_clear);
+
+        let anchor = sector_cell_center((10, 4), &cfg);
+        for dx in [-400.0_f32, -120.0, -40.0, 0.0, 40.0, 200.0] {
+            for dy in [-300.0_f32, 0.0, 300.0] {
+                let (cx, cy) = nav.world_to_cell(anchor + Vec2::new(dx, dy));
+                let p = nav.cell_to_world(cx, cy);
+                assert_eq!(
+                    mask.is_forbidden(p),
+                    hold_front.is_beyond(p),
+                    "HoldFrontMask::is_forbidden mismatch at {p:?}"
+                );
+                if !hold_front.is_beyond(p) {
+                    assert_eq!(
+                        mask.is_transit_band(p),
+                        hold_front.is_in_frontline_transit_band(p, rear_clear),
+                        "HoldFrontMask::is_transit_band mismatch at {p:?}"
+                    );
+                }
+            }
+        }
+
+        // 2. Deterministic A* budget defers search when budget == 0 and runs when budget > 0
+        let start = Vec2::new(-160.0, 0.0);
+        let goal = Vec2::new(160.0, 0.0);
+        let mut path = NavPath::default();
+        let mut zero_budget = 0usize;
+        let _ = steer_with_nav_budget(
+            &nav,
+            &mut path,
+            start,
+            goal,
+            100.0,
+            0.05,
+            &cfg,
+            10.0,
+            Some(&mut zero_budget),
+        );
+        assert!(
+            path.waypoints.is_empty(),
+            "A* search must be deferred when per-tick budget is 0"
+        );
+        let mut one_budget = 1usize;
+        let _ = steer_with_nav_budget(
+            &nav,
+            &mut path,
+            start,
+            goal,
+            100.0,
+            0.05,
+            &cfg,
+            10.0,
+            Some(&mut one_budget),
+        );
+        assert_eq!(one_budget, 0, "A* search must consume 1 unit of budget");
+        assert!(
+            !path.waypoints.is_empty(),
+            "Deferred path must compute waypoints once budget is available"
+        );
+
+        // 3. Repeated stuck repaths apply exponential backoff on repath_timer (0.5s -> 1.0s -> 2.0s)
+        path.last_check_pos = start;
+        path.repath_timer = 0.0;
+        path.stuck_timer = 0.30;
+        let _ = steer_with_nav_budget(&nav, &mut path, start, goal, 100.0, 0.05, &cfg, 10.0, None);
+        assert_eq!(path.stuck_repath_streak, 1);
+        assert!((path.repath_timer - 0.50).abs() < 0.01);
+
+        path.repath_timer = 0.0;
+        path.stuck_timer = 0.30;
+        let _ = steer_with_nav_budget(&nav, &mut path, start, goal, 100.0, 0.05, &cfg, 10.0, None);
+        assert_eq!(path.stuck_repath_streak, 2);
+        assert!((path.repath_timer - 1.00).abs() < 0.01);
+
+        path.repath_timer = 0.0;
+        path.stuck_timer = 0.30;
+        let _ = steer_with_nav_budget(&nav, &mut path, start, goal, 100.0, 0.05, &cfg, 10.0, None);
+        assert_eq!(path.stuck_repath_streak, 3);
+        assert!((path.repath_timer - 2.00).abs() < 0.01);
     }
 }

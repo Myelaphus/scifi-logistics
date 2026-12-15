@@ -695,6 +695,7 @@ pub struct PerfConfig {
     pub log_file: String,
     pub fps_drop_threshold: f32,
     pub spike_frame_ms: f32,
+    pub min_cpu_ms_for_spike: f32,
     pub warmup_secs: f32,
     pub log_cooldown_secs: f32,
     pub rolling_window_frames: usize,
@@ -708,6 +709,7 @@ impl Default for PerfConfig {
             log_file: "logs/perf.log".to_string(),
             fps_drop_threshold: 45.0,
             spike_frame_ms: 33.3,
+            min_cpu_ms_for_spike: 5.0,
             warmup_secs: 3.0,
             log_cooldown_secs: 2.0,
             rolling_window_frames: 60,
@@ -1086,6 +1088,7 @@ mod tests {
         assert!(!cfg.perf.log_file.is_empty());
         assert!(cfg.perf.fps_drop_threshold > 0.0);
         assert!(cfg.perf.spike_frame_ms > 0.0);
+        assert!(cfg.perf.min_cpu_ms_for_spike >= 0.0);
         assert!(cfg.perf.rolling_window_frames >= 5);
     }
 

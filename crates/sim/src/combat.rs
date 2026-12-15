@@ -7,7 +7,9 @@ use crate::config::GameConfig;
 use crate::core::{MatchState, SimRng, SimSet};
 use crate::fog::FogOfWar;
 use crate::map::{MatchEntity, clamp_to_map, roll_drone_wreckage, spawn_wreckage_pile};
-use crate::nav::{NavGrid, NavPath, steer_with_nav, steer_with_nav_weighted};
+use crate::nav::{
+    HoldFrontMaskCache, NavGrid, NavPath, steer_with_nav_budget, steer_with_nav_budgeted,
+};
 use crate::perf::{PerfScope, perf_begin, perf_end};
 use crate::spatial::SpatialIndex;
 use crate::territory::TerritoryState;
@@ -122,6 +124,7 @@ fn move_combat_units(
     cfg: Res<GameConfig>,
     fog: Res<FogOfWar>,
     nav: Res<NavGrid>,
+    mut mask_cache: Option<ResMut<HoldFrontMaskCache>>,
     territory: Option<Res<TerritoryState>>,
     battle_groups: Option<Res<BattleGroupsState>>,
     suppliers_q: ActiveSupplierQuery,
@@ -172,6 +175,20 @@ fn move_combat_units(
     let blue_hold_front = build_front(Faction::Blue);
     let red_hold_front = build_front(Faction::Red);
     let rear_clearance = cfg.territory.heavy_offset_behind + 38.0;
+
+    // Sync O(1) pre-rasterized Hold-front cell masks once per layout change so A* inner loops
+    // avoid per-node segment-distance math.
+    if let Some(cache) = mask_cache.as_deref_mut() {
+        if let Some((ref hf, hash)) = blue_hold_front {
+            cache.blue.sync(&nav, hf, hash, rear_clearance);
+        }
+        if let Some((ref hf, hash)) = red_hold_front {
+            cache.red.sync(&nav, hf, hash, rear_clearance);
+        }
+    }
+    // Deterministic per-tick A* search budget prevents herd-repath frame freezes when an entire
+    // battle group receives new Hold orders or obstacle updates on the same tick.
+    let mut astar_budget: usize = 4;
 
     // Collect Supply & Tanker drones currently servicing a target unit in range so that
     // combat units halt cleanly to receive ammo or Diesel fuel.
@@ -270,7 +287,7 @@ fn move_combat_units(
                 if pos.distance(target) > stop_dist {
                     let stats = drone.kind.stats(&cfg);
                     let speed = stats.speed * health.mobility_multiplier(&cfg.health);
-                    let (next, dir) = steer_with_nav(
+                    let (next, dir) = steer_with_nav_budget(
                         &nav,
                         &mut nav_path,
                         pos,
@@ -279,6 +296,7 @@ fn move_combat_units(
                         dt,
                         &cfg,
                         stats.body_radius,
+                        Some(&mut astar_budget),
                     );
                     tf.translation.x = next.x;
                     tf.translation.y = next.y;
@@ -474,7 +492,11 @@ fn move_combat_units(
                 _ => 40.0,
             };
             let approach_r_sq = approach_r * approach_r;
-            steer_with_nav_weighted(
+            let faction_mask = mask_cache.as_deref().map(|c| match *faction {
+                Faction::Blue => &c.blue,
+                Faction::Red => &c.red,
+            });
+            steer_with_nav_budgeted(
                 &nav,
                 &mut nav_path,
                 pos,
@@ -484,20 +506,29 @@ fn move_combat_units(
                 &cfg,
                 stats.body_radius,
                 *c_hash,
-                &|p| hold_front.is_beyond(p),
+                &|p| {
+                    if let Some(m) = faction_mask {
+                        m.is_forbidden(p)
+                    } else {
+                        hold_front.is_beyond(p)
+                    }
+                },
                 &|cur, nxt| (nxt - cur).dot(hold_front.nearest_normal(cur)) <= 0.1,
                 &|p| {
                     if p.distance_squared(target) <= approach_r_sq {
                         0
+                    } else if let Some(m) = faction_mask {
+                        if m.is_transit_band(p) { 30 } else { 0 }
                     } else if hold_front.is_in_frontline_transit_band(p, rear_clearance) {
-                        40
+                        30
                     } else {
                         0
                     }
                 },
+                Some(&mut astar_budget),
             )
         } else {
-            steer_with_nav(
+            steer_with_nav_budget(
                 &nav,
                 &mut nav_path,
                 pos,
@@ -506,6 +537,7 @@ fn move_combat_units(
                 dt,
                 &cfg,
                 stats.body_radius,
+                Some(&mut astar_budget),
             )
         };
         tf.translation.x = next.x;

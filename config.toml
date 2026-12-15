@@ -1018,6 +1018,8 @@ log_file = "logs/perf.log"
 fps_drop_threshold = 45.0
 # Trigger an instant frame spike log entry when a single frame exceeds this duration (ms)
 spike_frame_ms = 33.3
+# Minimum game CPU time (ms) required to log a single-frame spike (filters external OS/VSync hitches)
+min_cpu_ms_for_spike = 5.0
 # Startup warmup seconds ignored before logging FPS drops (avoids initial load spikes)
 warmup_secs = 3.0
 # Minimum wall-clock seconds between consecutive FPS drop log entries
