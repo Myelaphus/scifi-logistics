@@ -159,6 +159,16 @@ pub struct TerritoryState {
     /// Fog-fair border segments perceived by Blue (strictly derived from `blue_known_owners`).
     pub blue_known_blue_border_segments: Vec<(Vec2, Vec2)>,
     pub blue_known_red_border_segments: Vec<(Vec2, Vec2)>,
+    /// Per-faction border dirty flags so unchanged grids skip `extract_border_segments` entirely.
+    blue_owners_border_dirty: bool,
+    red_owners_border_dirty: bool,
+    blue_known_blue_border_dirty: bool,
+    blue_known_red_border_dirty: bool,
+    /// Reusable scratch buffers for `decay_isolated_pockets` (eliminates per-tick heap allocs).
+    bfs_connected: Vec<bool>,
+    bfs_visited: Vec<bool>,
+    bfs_queue: VecDeque<(usize, usize)>,
+    dimples_scratch: Vec<(usize, Faction)>,
     pub blue_front: FactionFrontline,
     pub red_front: FactionFrontline,
     pub timer: f32,
@@ -190,6 +200,14 @@ impl TerritoryState {
             red_border_segments: Vec::new(),
             blue_known_blue_border_segments: Vec::new(),
             blue_known_red_border_segments: Vec::new(),
+            blue_owners_border_dirty: true,
+            red_owners_border_dirty: true,
+            blue_known_blue_border_dirty: true,
+            blue_known_red_border_dirty: true,
+            bfs_connected: vec![false; total],
+            bfs_visited: vec![false; total],
+            bfs_queue: VecDeque::with_capacity(256),
+            dimples_scratch: Vec::with_capacity(32),
             blue_front,
             red_front,
             timer: 999.0,
@@ -233,6 +251,36 @@ impl TerritoryState {
         self.red_known_owners.clone_from(&self.owners);
         self.blue_enemy_known_version = self.blue_enemy_known_version.wrapping_add(1);
         self.red_enemy_known_version = self.red_enemy_known_version.wrapping_add(1);
+        self.blue_owners_border_dirty = true;
+        self.red_owners_border_dirty = true;
+        self.blue_known_blue_border_dirty = true;
+        self.blue_known_red_border_dirty = true;
+    }
+
+    #[inline]
+    fn mark_owners_dirty(&mut self, prev: Option<Faction>, next: Option<Faction>) {
+        if prev == next {
+            return;
+        }
+        if prev == Some(Faction::Blue) || next == Some(Faction::Blue) {
+            self.blue_owners_border_dirty = true;
+        }
+        if prev == Some(Faction::Red) || next == Some(Faction::Red) {
+            self.red_owners_border_dirty = true;
+        }
+    }
+
+    #[inline]
+    fn mark_blue_known_dirty(&mut self, prev: Option<Faction>, next: Option<Faction>) {
+        if prev == next {
+            return;
+        }
+        if prev == Some(Faction::Blue) || next == Some(Faction::Blue) {
+            self.blue_known_blue_border_dirty = true;
+        }
+        if prev == Some(Faction::Red) || next == Some(Faction::Red) {
+            self.blue_known_red_border_dirty = true;
+        }
     }
 
     fn sector_territory_fractions_in_grid(
@@ -429,10 +477,11 @@ impl TerritoryState {
                 let x0 = (cx as f32 * cell - hw).clamp(-hw, hw);
                 let x1 = (x0 + cell).clamp(-hw, hw);
                 let wx = (x0 + x1) * 0.5;
-                if Vec2::new(wx - hub_pos.x, wy - hub_pos.y).length() < radius {
+                if Vec2::new(wx - hub_pos.x, wy - hub_pos.y).length_squared() < radius * radius {
                     let idx = cy * cols + cx;
                     if self.owners[idx].is_none() {
                         self.owners[idx] = Some(faction);
+                        self.mark_owners_dirty(None, Some(faction));
                     }
                 }
             }
@@ -451,9 +500,16 @@ impl TerritoryState {
         let hh = self.map_height * 0.5;
         let cell = self.cell_size;
 
+        if self.bfs_connected.len() != total {
+            self.bfs_connected.resize(total, false);
+        }
+        if self.bfs_visited.len() != total {
+            self.bfs_visited.resize(total, false);
+        }
+
         for faction in [Faction::Blue, Faction::Red] {
-            let mut connected = vec![false; total];
-            let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+            self.bfs_connected.fill(false);
+            self.bfs_queue.clear();
 
             // Seed 1: faction's deployed Hub cell (if still owned by this faction)
             if let Some(hub_pos) = self.front(faction).hub_pos {
@@ -463,29 +519,34 @@ impl TerritoryState {
                     as usize;
                 let hidx = hcy * cols + hcx;
                 if self.owners[hidx] == Some(faction) {
-                    connected[hidx] = true;
-                    queue.push_back((hcx, hcy));
+                    self.bfs_connected[hidx] = true;
+                    self.bfs_queue.push_back((hcx, hcy));
                 }
             }
 
             // Seed 2: any cell currently defended by active friendly Light Combat drone exertion
-            let exertion = match faction {
-                Faction::Blue => &self.blue_exertion,
-                Faction::Red => &self.red_exertion,
-            };
-            for cy in 0..rows {
-                for cx in 0..cols {
-                    let idx = cy * cols + cx;
-                    if !connected[idx] && self.owners[idx] == Some(faction) && exertion[idx] > 0.18
-                    {
-                        connected[idx] = true;
-                        queue.push_back((cx, cy));
+            {
+                let exertion = match faction {
+                    Faction::Blue => &self.blue_exertion,
+                    Faction::Red => &self.red_exertion,
+                };
+                for cy in 0..rows {
+                    let row_off = cy * cols;
+                    for cx in 0..cols {
+                        let idx = row_off + cx;
+                        if !self.bfs_connected[idx]
+                            && self.owners[idx] == Some(faction)
+                            && exertion[idx] > 0.18
+                        {
+                            self.bfs_connected[idx] = true;
+                            self.bfs_queue.push_back((cx, cy));
+                        }
                     }
                 }
             }
 
             // Flood-fill all cells connected to Hub or active defenders
-            while let Some((cx, cy)) = queue.pop_front() {
+            while let Some((cx, cy)) = self.bfs_queue.pop_front() {
                 for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
                     let nx = cx as isize + dx;
                     let ny = cy as isize + dy;
@@ -494,35 +555,48 @@ impl TerritoryState {
                     }
                     let (ux, uy) = (nx as usize, ny as usize);
                     let nidx = uy * cols + ux;
-                    if !connected[nidx] && self.owners[nidx] == Some(faction) {
-                        connected[nidx] = true;
-                        queue.push_back((ux, uy));
+                    if !self.bfs_connected[nidx] && self.owners[nidx] == Some(faction) {
+                        self.bfs_connected[nidx] = true;
+                        self.bfs_queue.push_back((ux, uy));
                     }
                 }
             }
 
-            // Reset decay timer on all connected/defended cells
+            // Reset decay timer on all connected/defended cells and check whether any
+            // disconnected cells exist at all (fast-path skips the component pass on ~99% of ticks).
+            let mut has_disconnected = false;
             for idx in 0..total {
-                if self.owners[idx] == Some(faction) && connected[idx] {
-                    self.pocket_decay[idx] = 0.0;
+                if self.owners[idx] == Some(faction) {
+                    if self.bfs_connected[idx] {
+                        self.pocket_decay[idx] = 0.0;
+                    } else {
+                        has_disconnected = true;
+                    }
                 }
+            }
+            if !has_disconnected {
+                continue;
             }
 
             // Group disconnected, undefended cells into components and decay them
-            let mut visited = vec![false; total];
+            self.bfs_visited.fill(false);
+            let mut comp: Vec<usize> = Vec::new();
             for sy in 0..rows {
                 for sx in 0..cols {
                     let sidx = sy * cols + sx;
-                    if self.owners[sidx] != Some(faction) || connected[sidx] || visited[sidx] {
+                    if self.owners[sidx] != Some(faction)
+                        || self.bfs_connected[sidx]
+                        || self.bfs_visited[sidx]
+                    {
                         continue;
                     }
-                    let mut comp: Vec<usize> = Vec::new();
+                    comp.clear();
                     let mut touches_enemy = false;
-                    let mut cq: VecDeque<(usize, usize)> = VecDeque::new();
-                    visited[sidx] = true;
-                    cq.push_back((sx, sy));
+                    self.bfs_queue.clear();
+                    self.bfs_visited[sidx] = true;
+                    self.bfs_queue.push_back((sx, sy));
 
-                    while let Some((cx, cy)) = cq.pop_front() {
+                    while let Some((cx, cy)) = self.bfs_queue.pop_front() {
                         let cidx = cy * cols + cx;
                         comp.push(cidx);
                         for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
@@ -536,11 +610,11 @@ impl TerritoryState {
                             if self.owners[nidx] == Some(faction.enemy()) {
                                 touches_enemy = true;
                             } else if self.owners[nidx] == Some(faction)
-                                && !connected[nidx]
-                                && !visited[nidx]
+                                && !self.bfs_connected[nidx]
+                                && !self.bfs_visited[nidx]
                             {
-                                visited[nidx] = true;
-                                cq.push_back((ux, uy));
+                                self.bfs_visited[nidx] = true;
+                                self.bfs_queue.push_back((ux, uy));
                             }
                         }
                     }
@@ -550,11 +624,13 @@ impl TerritoryState {
                     } else {
                         None
                     };
-                    for idx in comp {
+                    for &idx in &comp {
                         self.pocket_decay[idx] += step_dt;
                         if self.pocket_decay[idx] >= decay_time {
+                            let prev = self.owners[idx];
                             self.owners[idx] = collapse_to;
                             self.pocket_decay[idx] = 0.0;
+                            self.mark_owners_dirty(prev, collapse_to);
                         }
                     }
                 }
@@ -562,12 +638,13 @@ impl TerritoryState {
         }
 
         // Clean up decay timers on unclaimed cells and seal stray 1-cell unclaimed dimples
-        // completely enclosed by a single faction (e.g. along map edges).
-        let owners_snap = self.owners.clone();
+        // completely enclosed by a single faction (zero-allocation without cloning `self.owners`).
+        self.dimples_scratch.clear();
         for cy in 0..rows {
+            let row_off = cy * cols;
             for cx in 0..cols {
-                let idx = cy * cols + cx;
-                if owners_snap[idx].is_some() {
+                let idx = row_off + cx;
+                if self.owners[idx].is_some() {
                     continue;
                 }
                 self.pocket_decay[idx] = 0.0;
@@ -579,7 +656,7 @@ impl TerritoryState {
                     if nx < 0 || ny < 0 || nx >= cols as isize || ny >= rows as isize {
                         continue;
                     }
-                    let n_owner = owners_snap[ny as usize * cols + nx as usize];
+                    let n_owner = self.owners[ny as usize * cols + nx as usize];
                     match (enclosing, n_owner) {
                         (_, None) => {
                             all_same = false;
@@ -594,9 +671,15 @@ impl TerritoryState {
                     }
                 }
                 if all_same && let Some(f) = enclosing {
-                    self.owners[idx] = Some(f);
+                    self.dimples_scratch.push((idx, f));
                 }
             }
+        }
+        for i in 0..self.dimples_scratch.len() {
+            let (idx, f) = self.dimples_scratch[i];
+            let prev = self.owners[idx];
+            self.owners[idx] = Some(f);
+            self.mark_owners_dirty(prev, Some(f));
         }
     }
 }
@@ -763,6 +846,12 @@ fn update_territory_and_frontline(
     let hh = territory.map_height * 0.5;
 
     let stamp_circle = |grid: &mut Vec<f32>, center: Vec2, radius: f32, strength: f32| {
+        let radius_sq = radius * radius;
+        let inv_radius_sq = if radius_sq > 0.0 {
+            1.0 / radius_sq
+        } else {
+            0.0
+        };
         let min_cx = (((center.x - radius + hw) / cell).floor() as isize)
             .clamp(0, cols as isize - 1) as usize;
         let max_cx = (((center.x + radius + hw) / cell).ceil() as isize).clamp(0, cols as isize - 1)
@@ -773,12 +862,16 @@ fn update_territory_and_frontline(
             as usize;
         for cy in min_cy..=max_cy {
             let wy = (cy as f32 + 0.5) * cell - hh;
+            let dy = wy - center.y;
+            let dy_sq = dy * dy;
+            let row_off = cy * cols;
             for cx in min_cx..=max_cx {
                 let wx = (cx as f32 + 0.5) * cell - hw;
-                let d = Vec2::new(wx - center.x, wy - center.y).length();
-                if d < radius {
-                    let falloff = (1.0 - d / radius).powf(0.65);
-                    grid[cy * cols + cx] += strength * falloff;
+                let dx = wx - center.x;
+                let d_sq = dx * dx + dy_sq;
+                if d_sq < radius_sq {
+                    let falloff = 1.0 - d_sq * inv_radius_sq;
+                    grid[row_off + cx] += strength * falloff;
                 }
             }
         }
@@ -807,10 +900,17 @@ fn update_territory_and_frontline(
     for idx in 0..(cols * rows) {
         let b = territory.blue_exertion[idx];
         let r = territory.red_exertion[idx];
-        if b > r + 0.08 && b > 0.18 {
-            territory.owners[idx] = Some(Faction::Blue);
+        let next = if b > r + 0.08 && b > 0.18 {
+            Some(Faction::Blue)
         } else if r > b + 0.08 && r > 0.18 {
-            territory.owners[idx] = Some(Faction::Red);
+            Some(Faction::Red)
+        } else {
+            continue;
+        };
+        let prev = territory.owners[idx];
+        if prev != next {
+            territory.owners[idx] = next;
+            territory.mark_owners_dirty(prev, next);
         }
     }
 
@@ -833,41 +933,49 @@ fn update_territory_and_frontline(
 
     // 3b. Update per-faction fog-perceived territory snapshots strictly from live vision
     //     (`FogCellState::Visible`, ignoring `debug_reveal_all` so toggling F never pollutes
-    //     perceived intel). Own-faction interior fills (`owners[idx] == Some(faction)` when
-    //     previously unknown) also sync cleanly without ever leaking enemy actions.
+    //     perceived intel). Skip `FogOfWar::state_at` entirely on already-synced cells (~98% of grid).
     let mut blue_enemy_changed = false;
     let mut red_enemy_changed = false;
+    let fog_ref = fog.as_deref();
     for cy in 0..rows {
         let wy = (cy as f32 + 0.5) * cell - hh;
+        let row_off = cy * cols;
         for cx in 0..cols {
-            let idx = cy * cols + cx;
+            let idx = row_off + cx;
+            let owner = territory.owners[idx];
+            let prev_blue = territory.blue_known_owners[idx];
+            let prev_red = territory.red_known_owners[idx];
+            if prev_blue == owner && prev_red == owner {
+                continue;
+            }
             let wx = (cx as f32 + 0.5) * cell - hw;
             let pos = Vec2::new(wx, wy);
-            let owner = territory.owners[idx];
 
-            let vis_blue = fog
-                .as_deref()
-                .is_none_or(|f| f.state_at(Faction::Blue, pos) == FogCellState::Visible);
-            if vis_blue
-                || (owner == Some(Faction::Blue) && territory.blue_known_owners[idx].is_none())
-            {
-                let prev = territory.blue_known_owners[idx];
-                if (prev == Some(Faction::Red)) != (owner == Some(Faction::Red)) {
-                    blue_enemy_changed = true;
+            if prev_blue != owner {
+                let own_fill = owner == Some(Faction::Blue) && prev_blue.is_none();
+                if own_fill
+                    || fog_ref
+                        .is_none_or(|f| f.state_at(Faction::Blue, pos) == FogCellState::Visible)
+                {
+                    if (prev_blue == Some(Faction::Red)) != (owner == Some(Faction::Red)) {
+                        blue_enemy_changed = true;
+                    }
+                    territory.blue_known_owners[idx] = owner;
+                    territory.mark_blue_known_dirty(prev_blue, owner);
                 }
-                territory.blue_known_owners[idx] = owner;
             }
 
-            let vis_red = fog
-                .as_deref()
-                .is_none_or(|f| f.state_at(Faction::Red, pos) == FogCellState::Visible);
-            if vis_red || (owner == Some(Faction::Red) && territory.red_known_owners[idx].is_none())
-            {
-                let prev = territory.red_known_owners[idx];
-                if (prev == Some(Faction::Blue)) != (owner == Some(Faction::Blue)) {
-                    red_enemy_changed = true;
+            if prev_red != owner {
+                let own_fill = owner == Some(Faction::Red) && prev_red.is_none();
+                if own_fill
+                    || fog_ref
+                        .is_none_or(|f| f.state_at(Faction::Red, pos) == FogCellState::Visible)
+                {
+                    if (prev_red == Some(Faction::Blue)) != (owner == Some(Faction::Blue)) {
+                        red_enemy_changed = true;
+                    }
+                    territory.red_known_owners[idx] = owner;
                 }
-                territory.red_known_owners[idx] = owner;
             }
         }
     }
@@ -878,32 +986,78 @@ fn update_territory_and_frontline(
         territory.red_enemy_known_version = territory.red_enemy_known_version.wrapping_add(1);
     }
 
-    // 4. Extract crisp visual border segments from both ground-truth and Blue-perceived grids
-    territory.blue_border_segments =
-        extract_border_segments(&territory.owners, cols, rows, cell, hw, hh, Faction::Blue);
-    territory.red_border_segments =
-        extract_border_segments(&territory.owners, cols, rows, cell, hw, hh, Faction::Red);
-    territory.blue_known_blue_border_segments = extract_border_segments(
-        &territory.blue_known_owners,
-        cols,
-        rows,
-        cell,
-        hw,
-        hh,
-        Faction::Blue,
-    );
-    territory.blue_known_red_border_segments = extract_border_segments(
-        &territory.blue_known_owners,
-        cols,
-        rows,
-        cell,
-        hw,
-        hh,
-        Faction::Red,
-    );
+    // 4. Dirty-gated, zero-reallocation border extraction: only rebuild each border polyline
+    //    when its corresponding ownership grid actually changed.
+    let TerritoryState {
+        ref owners,
+        ref blue_known_owners,
+        ref mut blue_border_segments,
+        ref mut red_border_segments,
+        ref mut blue_known_blue_border_segments,
+        ref mut blue_known_red_border_segments,
+        ref mut blue_owners_border_dirty,
+        ref mut red_owners_border_dirty,
+        ref mut blue_known_blue_border_dirty,
+        ref mut blue_known_red_border_dirty,
+        ..
+    } = *territory;
+
+    if *blue_owners_border_dirty {
+        extract_border_segments_into(
+            owners,
+            cols,
+            rows,
+            cell,
+            hw,
+            hh,
+            Faction::Blue,
+            blue_border_segments,
+        );
+        *blue_owners_border_dirty = false;
+    }
+    if *red_owners_border_dirty {
+        extract_border_segments_into(
+            owners,
+            cols,
+            rows,
+            cell,
+            hw,
+            hh,
+            Faction::Red,
+            red_border_segments,
+        );
+        *red_owners_border_dirty = false;
+    }
+    if *blue_known_blue_border_dirty {
+        extract_border_segments_into(
+            blue_known_owners,
+            cols,
+            rows,
+            cell,
+            hw,
+            hh,
+            Faction::Blue,
+            blue_known_blue_border_segments,
+        );
+        *blue_known_blue_border_dirty = false;
+    }
+    if *blue_known_red_border_dirty {
+        extract_border_segments_into(
+            blue_known_owners,
+            cols,
+            rows,
+            cell,
+            hw,
+            hh,
+            Faction::Red,
+            blue_known_red_border_segments,
+        );
+        *blue_known_red_border_dirty = false;
+    }
 }
 
-fn extract_border_segments(
+#[allow(clippy::too_many_arguments)]
+fn extract_border_segments_into(
     owners: &[Option<Faction>],
     cols: usize,
     rows: usize,
@@ -911,8 +1065,9 @@ fn extract_border_segments(
     hw: f32,
     hh: f32,
     faction: Faction,
-) -> Vec<(Vec2, Vec2)> {
-    let mut segs = Vec::new();
+    segs: &mut Vec<(Vec2, Vec2)>,
+) {
+    segs.clear();
     let owned = |cx: usize, cy: usize| -> bool { owners[cy * cols + cx] == Some(faction) };
 
     // 1. Merge contiguous horizontal border runs (bottom and top edges per row)
@@ -1016,6 +1171,20 @@ fn extract_border_segments(
             }
         }
     }
+}
+
+#[cfg(test)]
+fn extract_border_segments(
+    owners: &[Option<Faction>],
+    cols: usize,
+    rows: usize,
+    cell: f32,
+    hw: f32,
+    hh: f32,
+    faction: Faction,
+) -> Vec<(Vec2, Vec2)> {
+    let mut segs = Vec::new();
+    extract_border_segments_into(owners, cols, rows, cell, hw, hh, faction, &mut segs);
     segs
 }
 

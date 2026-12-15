@@ -34,3 +34,19 @@ hub requires power; can be powered by power line; otherwise burns it's reserves 
 armor system
 
 tech tree, research
+
+turrets
+radar
+manned watchtowers, unmanned watchtowers
+automerging wall tiles
+victory requires destroying hub and all drone command centers
+
+terrain
+    swamp
+    elevation/platues
+    rivers
+
+weather
+seasons
+
+bridge building drones
