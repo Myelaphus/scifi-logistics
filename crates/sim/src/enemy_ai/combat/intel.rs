@@ -1,0 +1,340 @@
+use bevy::prelude::*;
+use std::collections::{HashMap, HashSet};
+
+use crate::battle_groups::{sector_cell_center, sector_cell_for_pos, sector_grid_dims};
+use crate::config::GameConfig;
+use crate::fog::FogOfWar;
+use crate::territory::TerritoryState;
+use crate::types::*;
+
+/// Per-sector fog-fair tactical intelligence tracked by Red's combat AI.
+#[derive(Clone, Debug, Default)]
+pub struct SectorIntelCell {
+    /// Decaying estimate of Blue combat power observed in this sector (strictly via Red's fog).
+    pub observed_blue_power: f32,
+    /// Snapshot of `observed_blue_power` from a few seconds ago (detects Blue shifting/massing).
+    pub prev_blue_power: f32,
+    /// Decaying heat of recent Red combat drone casualties in this sector (flags hidden killzones).
+    pub attrition_heat: f32,
+    /// Seconds elapsed since Red last directly saw enemy units in this sector.
+    pub staleness_secs: f32,
+}
+
+/// Detected Blue offensive thrust / salient pushing eastward past Red's frontline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlueThrust {
+    pub col: usize,
+    pub row: usize,
+    pub power: f32,
+    pub is_northern_half: bool,
+}
+
+/// Fog-fair battlefield intelligence grid maintained by Red's combat AI.
+/// Updated exclusively from Red's `FogOfWar`, visible Blue units/trenches, territory borders,
+/// and Red's own casualty positions.
+#[derive(Clone, Debug, Default)]
+pub struct SectorIntelGrid {
+    pub cols: usize,
+    pub rows: usize,
+    pub cells: Vec<SectorIntelCell>,
+    /// Last-seen live positions of Red combat entities so deaths stamp `attrition_heat`.
+    tracked_red_units: HashMap<Entity, Vec2>,
+    /// Accumulator for periodic `prev_blue_power` delta snapshots (~4.0s).
+    delta_snapshot_timer: f32,
+    /// Seconds of sustained high frontline attrition without advancing (triggers Feint & Shift).
+    pub stalemate_secs: f32,
+    /// Last recorded `red_front_col` to detect frontline stagnation.
+    last_front_col: Option<usize>,
+}
+
+impl SectorIntelGrid {
+    pub fn ensure_dims(&mut self, cfg: &GameConfig) {
+        let (cols, rows) = sector_grid_dims(cfg);
+        if self.cols != cols || self.rows != rows || self.cells.len() != cols * rows {
+            self.cols = cols;
+            self.rows = rows;
+            self.cells = vec![SectorIntelCell::default(); cols * rows];
+        }
+    }
+
+    #[inline]
+    pub fn cell(&self, c: (usize, usize)) -> Option<&SectorIntelCell> {
+        if c.0 < self.cols && c.1 < self.rows {
+            self.cells.get(c.1 * self.cols + c.0)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn cell_mut(&mut self, c: (usize, usize)) -> Option<&mut SectorIntelCell> {
+        if c.0 < self.cols && c.1 < self.rows {
+            self.cells.get_mut(c.1 * self.cols + c.0)
+        } else {
+            None
+        }
+    }
+
+    /// Combat power weight of a single drone kind for threat estimation.
+    #[inline]
+    pub fn drone_power_weight(kind: DroneKind) -> f32 {
+        match kind {
+            DroneKind::LightCombat => 1.0,
+            DroneKind::HeavyCombat => 3.0,
+            DroneKind::Artillery => 3.5,
+            _ => 0.0,
+        }
+    }
+
+    /// Updates fog-fair enemy observations, decay, Red casualty `attrition_heat`, and stalemate timer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &mut self,
+        dt: f32,
+        cfg: &GameConfig,
+        fog: &FogOfWar,
+        front_col: usize,
+        visible_blue_units: &[(Vec2, f32)],
+        visible_blue_trenches: &[Vec2],
+        live_red_combat: &[(Entity, Vec2)],
+    ) {
+        self.ensure_dims(cfg);
+        if self.cells.is_empty() {
+            return;
+        }
+
+        // 1. Decay existing observations & attrition heat smoothly
+        let blue_decay = (-dt / 40.0).exp();
+        let heat_decay = (-dt / 60.0).exp();
+        for cell in &mut self.cells {
+            cell.observed_blue_power *= blue_decay;
+            if cell.observed_blue_power < 0.05 {
+                cell.observed_blue_power = 0.0;
+            }
+            cell.attrition_heat *= heat_decay;
+            if cell.attrition_heat < 0.05 {
+                cell.attrition_heat = 0.0;
+            }
+            cell.staleness_secs = (cell.staleness_secs + dt).min(120.0);
+        }
+
+        // 2. Tally instantaneous observed Blue power per sector (strictly from Red-visible units)
+        let mut instant_blue = vec![0.0_f32; self.cols * self.rows];
+        for &(pos, weight) in visible_blue_units {
+            let c = sector_cell_for_pos(pos, cfg);
+            if c.0 < self.cols && c.1 < self.rows {
+                instant_blue[c.1 * self.cols + c.0] += weight;
+            }
+        }
+        for &pos in visible_blue_trenches {
+            let c = sector_cell_for_pos(pos, cfg);
+            if c.0 < self.cols && c.1 < self.rows {
+                instant_blue[c.1 * self.cols + c.0] += 1.5;
+            }
+        }
+
+        for r in 0..self.rows {
+            for c in 0..self.cols {
+                let idx = r * self.cols + c;
+                let obs = instant_blue[idx];
+                let center = sector_cell_center((c, r), cfg);
+                if obs > 0.0 {
+                    // Immediate update when enemies are spotted (fast rise, smooth persistence)
+                    self.cells[idx].observed_blue_power =
+                        self.cells[idx].observed_blue_power.max(obs);
+                    self.cells[idx].staleness_secs = 0.0;
+                } else if fog.is_visible(Faction::Red, center) {
+                    // Red actively sees the sector center is clear -> decay old memory faster
+                    self.cells[idx].observed_blue_power *= (-dt / 6.0).exp();
+                    self.cells[idx].staleness_secs = 0.0;
+                }
+            }
+        }
+
+        // 3. Detect Red combat casualties since last tick and stamp `attrition_heat` at loss sector
+        let mut alive_now: HashSet<Entity> = HashSet::with_capacity(live_red_combat.len());
+        for &(e, _) in live_red_combat {
+            alive_now.insert(e);
+        }
+        let mut lost_positions: Vec<Vec2> = Vec::new();
+        self.tracked_red_units.retain(|&e, &mut last_pos| {
+            if alive_now.contains(&e) {
+                true
+            } else {
+                lost_positions.push(last_pos);
+                false
+            }
+        });
+        for &(e, pos) in live_red_combat {
+            self.tracked_red_units.insert(e, pos);
+        }
+        let mut total_recent_heat = 0.0_f32;
+        for pos in lost_positions {
+            let c = sector_cell_for_pos(pos, cfg);
+            if let Some(cell) = self.cell_mut(c) {
+                cell.attrition_heat = (cell.attrition_heat + 2.5).min(30.0);
+                // Taking fire/losses also reveals that enemy firepower covers this sector
+                cell.observed_blue_power = cell.observed_blue_power.max(2.0);
+            }
+        }
+        for cell in &self.cells {
+            total_recent_heat += cell.attrition_heat;
+        }
+
+        // 4. Periodically snapshot `prev_blue_power` (~4s) to measure Blue troop movements/shifts
+        self.delta_snapshot_timer += dt;
+        if self.delta_snapshot_timer >= 4.0 {
+            self.delta_snapshot_timer = 0.0;
+            for cell in &mut self.cells {
+                cell.prev_blue_power = cell.observed_blue_power;
+            }
+        }
+
+        // 5. Track frontline stalemate duration (for triggering Feint & Shift)
+        if self.last_front_col == Some(front_col) {
+            if total_recent_heat >= 5.0 {
+                self.stalemate_secs += dt;
+            } else {
+                self.stalemate_secs = (self.stalemate_secs - dt * 0.5).max(0.0);
+            }
+        } else {
+            self.last_front_col = Some(front_col);
+            self.stalemate_secs = 0.0;
+        }
+    }
+
+    /// Manually injects attrition heat at `cell` (also handy for deterministic tests).
+    #[allow(dead_code)]
+    pub fn record_attrition(&mut self, cell: (usize, usize), amount: f32) {
+        if let Some(c) = self.cell_mut(cell) {
+            c.attrition_heat = (c.attrition_heat + amount).min(30.0);
+        }
+    }
+
+    /// Sums observed Blue combat power across `cells` (plus optional adjacent west/east neighbors
+    /// so flanking enemy forces right behind or in front of a Hold line are counted).
+    pub fn lane_blue_power(&self, cells: &[(usize, usize)], include_adjacent: bool) -> f32 {
+        let mut sum = 0.0_f32;
+        for &(col, row) in cells {
+            if let Some(c) = self.cell((col, row)) {
+                sum += c.observed_blue_power;
+            }
+            if include_adjacent {
+                if col > 0
+                    && let Some(c) = self.cell((col - 1, row))
+                {
+                    sum += c.observed_blue_power * 0.65;
+                }
+                if col + 1 < self.cols
+                    && let Some(c) = self.cell((col + 1, row))
+                {
+                    sum += c.observed_blue_power * 0.50;
+                }
+            }
+        }
+        sum
+    }
+
+    /// Sums recent Red attrition heat across `cells`.
+    pub fn lane_attrition(&self, cells: &[(usize, usize)]) -> f32 {
+        cells
+            .iter()
+            .filter_map(|&c| self.cell(c))
+            .map(|c| c.attrition_heat)
+            .sum()
+    }
+
+    /// Net change in observed Blue power across `cells` since the last snapshot (positive = Blue
+    /// reinforcing/shifting into this area).
+    pub fn half_map_blue_delta(&self, northern_half: bool) -> f32 {
+        let mid = self.rows / 2;
+        let row_range = if northern_half {
+            mid..self.rows
+        } else {
+            0..mid
+        };
+        let mut delta = 0.0_f32;
+        for r in row_range {
+            for c in 0..self.cols {
+                if let Some(cell) = self.cell((c, r)) {
+                    delta += cell.observed_blue_power - cell.prev_blue_power;
+                }
+            }
+        }
+        delta
+    }
+
+    /// Weighted `(avg_col, avg_row, total_power)` centroid of observed Blue strength.
+    pub fn blue_concentration_centroid(&self) -> Option<(f32, f32, f32)> {
+        let mut w_col = 0.0_f32;
+        let mut w_row = 0.0_f32;
+        let mut total = 0.0_f32;
+        for r in 0..self.rows {
+            for c in 0..self.cols {
+                let p = self.cells[r * self.cols + c].observed_blue_power;
+                if p > 0.25 {
+                    w_col += c as f32 * p;
+                    w_row += r as f32 * p;
+                    total += p;
+                }
+            }
+        }
+        if total < 2.0 {
+            None
+        } else {
+            Some((w_col / total, w_row / total, total))
+        }
+    }
+
+    /// Detects a dangerous Blue eastern salient/thrust pushing into or past `front_col`
+    /// (toward Red's Hub at `red_col`) based on observed Blue power AND Blue territory encroachment.
+    pub fn detect_blue_thrust(
+        &self,
+        front_col: usize,
+        red_col: usize,
+        territory: &TerritoryState,
+        cfg: &GameConfig,
+    ) -> Option<BlueThrust> {
+        if self.cols == 0 || self.rows == 0 {
+            return None;
+        }
+        let min_alert_col = front_col.min(red_col);
+        let max_alert_col = red_col.min(self.cols.saturating_sub(1));
+        let mut best: Option<(f32, BlueThrust)> = None;
+
+        for col in min_alert_col..=max_alert_col {
+            for row in 0..self.rows {
+                let obs = self
+                    .cell((col, row))
+                    .map(|c| c.observed_blue_power)
+                    .unwrap_or(0.0);
+                let (blue_frac, _) = territory.sector_territory_fractions((col, row), cfg);
+                // Deeper eastward penetration multiplies urgency; require either visible Blue
+                // combat force or significant Blue territory encroachment past `front_col`.
+                let depth_bonus = (col.saturating_sub(front_col) as f32) * 5.0;
+                let effective_power = obs
+                    + if col > front_col {
+                        blue_frac * 10.0
+                    } else {
+                        0.0
+                    };
+                let is_salient = (col > front_col && effective_power >= 5.0)
+                    || (col == front_col && obs >= 14.0);
+                if !is_salient {
+                    continue;
+                }
+                let urgency = effective_power + depth_bonus;
+                let thrust = BlueThrust {
+                    col,
+                    row,
+                    power: effective_power,
+                    is_northern_half: row >= self.rows / 2,
+                };
+                if best.as_ref().is_none_or(|(bu, _)| urgency > *bu) {
+                    best = Some((urgency, thrust));
+                }
+            }
+        }
+        best.map(|(_, t)| t)
+    }
+}

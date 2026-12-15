@@ -1,0 +1,465 @@
+use bevy::prelude::*;
+use std::collections::HashSet;
+
+use crate::battle_groups::{
+    BattleGroup, BattleGroupsState, SectorLineOrientation, sector_cell_center, sector_cell_size,
+};
+use crate::config::GameConfig;
+use crate::enemy_ai::combat::intel::SectorIntelGrid;
+use crate::nav::NavGrid;
+use crate::territory::TerritoryState;
+use crate::types::*;
+
+pub const ENEMY_THREAT_RADIUS: f32 = 360.0;
+pub const SHATTERED_LIGHT_COUNT: usize = 4;
+pub const SHATTERED_MIN_PEAK: usize = 6;
+
+/// Builds disjoint, contiguous 1-2 row vertical lane bands covering `0..rows`, ordered outward
+/// from `center_row` so Red's battle groups form a cohesive frontline from the center outward.
+pub(crate) fn build_lane_bands(center_row: usize, rows: usize) -> Vec<Vec<usize>> {
+    if rows == 0 {
+        return Vec::new();
+    }
+    if rows == 1 {
+        return vec![vec![0]];
+    }
+    let anchor_lo = center_row.saturating_sub(1).min(rows - 2);
+    let mut bands: Vec<Vec<usize>> = Vec::new();
+    bands.push(vec![anchor_lo, anchor_lo + 1]);
+
+    let mut north = anchor_lo + 2;
+    let mut south = anchor_lo;
+    while north < rows || south > 0 {
+        if north < rows {
+            if north + 1 < rows {
+                bands.push(vec![north, north + 1]);
+                north += 2;
+            } else {
+                bands.push(vec![north]);
+                north += 1;
+            }
+        }
+        if south > 0 {
+            if south >= 2 {
+                bands.push(vec![south - 2, south - 1]);
+                south -= 2;
+            } else {
+                bands.push(vec![0]);
+                south = 0;
+            }
+        }
+    }
+    bands
+}
+
+/// Estimates the fraction of dry, passable ground along the N/S centerline of `cells`.
+pub(crate) fn lane_dry_fraction(cells: &[(usize, usize)], nav: &NavGrid, cfg: &GameConfig) -> f32 {
+    if cells.is_empty() {
+        return 0.0;
+    }
+    let req_clear = cfg.drones.light_combat.body_radius + 2.0;
+    let cell_h = sector_cell_size(cfg).y;
+    let samples_per_cell = 8usize;
+    let mut dry = 0usize;
+    let mut total = 0usize;
+    for &cell in cells {
+        let center = sector_cell_center(cell, cfg);
+        let y0 = center.y - cell_h * 0.45;
+        let y1 = center.y + cell_h * 0.45;
+        for i in 0..samples_per_cell {
+            let t = (i as f32 + 0.5) / samples_per_cell as f32;
+            let p = Vec2::new(center.x, y0 + (y1 - y0) * t);
+            total += 1;
+            if nav.exact_clearance(p) >= req_clear {
+                dry += 1;
+            }
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        dry as f32 / total as f32
+    }
+}
+
+/// Average `(blue_fraction, red_fraction)` territory ownership across `cells`.
+pub(crate) fn lane_territory_fractions(
+    cells: &[(usize, usize)],
+    territory: &TerritoryState,
+    cfg: &GameConfig,
+) -> (f32, f32) {
+    if cells.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut blue_sum = 0.0_f32;
+    let mut red_sum = 0.0_f32;
+    for &c in cells {
+        let (bf, rf) = territory.sector_territory_fractions(c, cfg);
+        blue_sum += bf;
+        red_sum += rf;
+    }
+    let n = cells.len() as f32;
+    (blue_sum / n, red_sum / n)
+}
+
+/// Counts visible Blue combat units within `ENEMY_THREAT_RADIUS` of any cell center in `cells`.
+pub(crate) fn lane_enemy_threat(
+    cells: &[(usize, usize)],
+    blue_units: &[Vec2],
+    cfg: &GameConfig,
+) -> usize {
+    let rad_sq = ENEMY_THREAT_RADIUS * ENEMY_THREAT_RADIUS;
+    blue_units
+        .iter()
+        .filter(|&&bp| {
+            cells
+                .iter()
+                .any(|&c| sector_cell_center(c, cfg).distance_squared(bp) <= rad_sq)
+        })
+        .count()
+}
+
+pub(crate) fn occupied_by_other_red_groups(
+    bgs: &BattleGroupsState,
+    gid: u32,
+) -> HashSet<(usize, usize)> {
+    let mut occupied = HashSet::new();
+    for g in bgs.groups(Faction::Red) {
+        if g.id != gid {
+            for &c in &g.hold_sector_line {
+                occupied.insert(c);
+            }
+            for &c in &g.retreat_sector_line {
+                occupied.insert(c);
+            }
+        }
+    }
+    occupied
+}
+
+/// Returns the easternmost sector column whose vertical Hold centerline lies strictly
+/// between Red's Hub and Blue (at least `40u` West of `red_hub_pos.x`), ensuring Red
+/// battle groups always hold, regroup, and retreat in front of their Hub rather than behind it.
+pub(crate) fn red_hub_shield_col(
+    red_hub_pos: Vec2,
+    red_col: usize,
+    red_row: usize,
+    blue_col: usize,
+    cfg: &GameConfig,
+) -> usize {
+    let mut c = red_col;
+    while c > blue_col && sector_cell_center((c, red_row), cfg).x >= red_hub_pos.x - 40.0 {
+        c -= 1;
+    }
+    c
+}
+
+/// Computes the westernmost column where Red currently holds meaningful territory (`>= 20%` Red
+/// and at least as much Red as Blue in at least one sector), clamped to `<= hub_shield_col` so
+/// Red's frontline anchor always stays in front of its Hub.
+pub(crate) fn red_held_frontline_col(
+    blue_col: usize,
+    hub_shield_col: usize,
+    rows: usize,
+    territory: &TerritoryState,
+    cfg: &GameConfig,
+) -> usize {
+    let min_c = blue_col.min(hub_shield_col);
+    for col in min_c..=hub_shield_col {
+        for r in 0..rows {
+            let (bf, rf) = territory.sector_territory_fractions((col, r), cfg);
+            if rf >= 0.20 && rf >= bf {
+                return col;
+            }
+        }
+    }
+    hub_shield_col.max(min_c)
+}
+
+/// Estimated combat power of a Red battle group.
+#[inline]
+pub(crate) fn bg_combat_power(g: &BattleGroup) -> f32 {
+    g.light_count as f32 * 1.0 + g.heavy_count as f32 * 3.0 + g.artillery_count as f32 * 3.5
+}
+
+/// Phase A — Elastic Defense trigger: returns `true` when a frontline Red BG should switch to
+/// `MovementStance::Retreat` to fall back to its Retreat line BEFORE being wiped out (preserving
+/// Heavies & Artillery when overwhelmed or heavily depleted under fire).
+pub(crate) fn should_elastic_retreat(
+    g: &BattleGroup,
+    intel: &SectorIntelGrid,
+    blue_frac: f32,
+    cfg: &GameConfig,
+) -> bool {
+    if !g.has_hold_sector_line() || g.light_count == 0 {
+        return false;
+    }
+    let my_power = bg_combat_power(g);
+    let local_blue = intel.lane_blue_power(&g.hold_sector_line, true);
+    let local_heat = intel.lane_attrition(&g.hold_sector_line);
+    let max_l = cfg.battle_groups.max_light_combat.max(1);
+    let light_frac = g.light_count as f32 / max_l as f32;
+    let in_contact = local_blue >= 4.0 || local_heat >= 4.0 || blue_frac >= 0.15;
+
+    // Trigger 1: Dropped below ~45% Light strength after fighting from >= 12 peak while still in contact
+    let heavy_losses_in_contact = g.peak_count >= 12 && light_frac <= 0.45 && in_contact;
+    // Trigger 2: Severely outnumbered locally (> 1.55x combat power) and already below 70% Lights
+    let overwhelmed = local_blue > (my_power * 1.55).max(8.0) && light_frac < 0.70;
+
+    heavy_losses_in_contact || overwhelmed
+}
+
+/// Assigns a Red BG's Hold sector line, single-sector orientation, optional E/W facing flip,
+/// and automatically attaches a valid Retreat sector line 1–2 columns behind it (toward Red Hub)
+/// so Elastic Defense can withdraw cleanly before wipeout.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assign_hold_with_retreat(
+    bgs: &mut BattleGroupsState,
+    gid: u32,
+    hold_cells: Vec<(usize, usize)>,
+    orient: SectorLineOrientation,
+    desired_ew_north: Option<bool>,
+    hub_shield_col: usize,
+    cols: usize,
+    red_hub_pos: Vec2,
+    blue_hub_pos: Option<Vec2>,
+    cfg: &GameConfig,
+) -> bool {
+    let changed = bgs.set_group_hold_line(
+        Faction::Red,
+        gid,
+        hold_cells.clone(),
+        Some(red_hub_pos),
+        cfg,
+    );
+    if !changed {
+        return false;
+    }
+    bgs.set_group_hold_orientation(Faction::Red, gid, orient);
+
+    // If an explicit North/South E/W facing was requested (e.g. FlankingHook turning inward or
+    // L-corner blocking a Blue thrust), check resolved normal and flip if pointing away.
+    if let Some(want_north) = desired_ew_north
+        && let Some(res) =
+            bgs.resolve_group_line(Faction::Red, gid, false, blue_hub_pos, -Vec2::X, cfg)
+        && res.has_horizontal
+    {
+        let currently_north = res.ew_normal.y >= 0.0;
+        if currently_north != want_north {
+            bgs.flip_group_hold_facing(Faction::Red, gid);
+        }
+    }
+
+    // Automatically attach a Retreat line 1–2 columns East (closer to Red Hub, but strictly
+    // in front of Red's Hub at `<= hub_shield_col`) whenever valid; if another friendly BG
+    // occupies the exact same rows behind us (e.g. a rebuilding BG), shift rows slightly N/S
+    // within `ret_col`. If already holding the final Hub-shield line (`first_col >= hub_shield_col`),
+    // clear any Retreat line so units stand and defend in front of the Hub instead of falling behind it.
+    let mut attached_retreat = false;
+    if let Some(&(first_col, _)) = hold_cells.first() {
+        let max_c = hub_shield_col.min(cols.saturating_sub(1));
+        let rows_total = crate::battle_groups::sector_grid_dims(cfg).1;
+        let mut base_rows: Vec<usize> = hold_cells.iter().map(|&(_, r)| r).collect();
+        base_rows.sort_unstable();
+        base_rows.dedup();
+        let min_r = base_rows.first().copied().unwrap_or(0);
+        let max_r = base_rows.last().copied().unwrap_or(0);
+
+        'outer: for step_back in [2usize, 1usize] {
+            let ret_col = (first_col + step_back).min(max_c);
+            if ret_col <= first_col {
+                continue;
+            }
+            for shift in [0isize, 1, -1, 2, -2, 3, -3] {
+                if shift < 0 && min_r < (-shift) as usize {
+                    continue;
+                }
+                if shift > 0 && max_r + shift as usize >= rows_total {
+                    continue;
+                }
+                let ret_cells: Vec<(usize, usize)> = base_rows
+                    .iter()
+                    .map(|&r| (ret_col, (r as isize + shift) as usize))
+                    .collect();
+                if bgs.set_group_retreat_line(Faction::Red, gid, ret_cells, Some(red_hub_pos), cfg)
+                {
+                    bgs.set_group_retreat_orientation(
+                        Faction::Red,
+                        gid,
+                        SectorLineOrientation::NorthSouth,
+                    );
+                    attached_retreat = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+    if !attached_retreat {
+        let _ = bgs.set_group_retreat_line(Faction::Red, gid, Vec::new(), Some(red_hub_pos), cfg);
+    }
+    true
+}
+
+/// Picks a safe rear sector (inside Red-controlled or uncontested rear territory, strictly
+/// in front of Red's Hub at `<= hub_shield_col`, free of Blue territory, visible Blue combat
+/// units, and recent killzone heat) for a shattered or under-strength Red battle group to
+/// rebuild safely back to >= 75%.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pick_safe_rebuild_cells(
+    bgs: &BattleGroupsState,
+    gid: u32,
+    start_rear_col: usize,
+    hub_shield_col: usize,
+    cols: usize,
+    bands: &[Vec<usize>],
+    preferred_band_idx: usize,
+    nav: &NavGrid,
+    territory: &TerritoryState,
+    intel: &SectorIntelGrid,
+    visible_blue: &[Vec2],
+    cfg: &GameConfig,
+) -> Option<Vec<(usize, usize)>> {
+    let occupied = occupied_by_other_red_groups(bgs, gid);
+    let max_col = hub_shield_col.min(cols.saturating_sub(1));
+    let min_col = start_rear_col.min(max_col);
+
+    let mut best: Option<(f32, Vec<(usize, usize)>)> = None;
+    for col in min_col..=max_col {
+        for offset in 0..bands.len() {
+            let band = &bands[(preferred_band_idx + offset) % bands.len()];
+            let cells: Vec<(usize, usize)> = band.iter().map(|&r| (col, r)).collect();
+            if cells.iter().any(|c| occupied.contains(c)) {
+                continue;
+            }
+            let dry = lane_dry_fraction(&cells, nav, cfg);
+            let (blue_frac, red_frac) = lane_territory_fractions(&cells, territory, cfg);
+            let threat = lane_enemy_threat(&cells, visible_blue, cfg);
+            let intel_blue = intel.lane_blue_power(&cells, false);
+            let heat = intel.lane_attrition(&cells);
+
+            let mut score = if dry >= 0.40 {
+                80.0
+            } else {
+                -90.0 + dry * 60.0
+            };
+            score += red_frac * 65.0;
+            score -= blue_frac * 260.0;
+            score -= threat as f32 * 95.0;
+            score -= intel_blue * 18.0;
+            score -= heat * 12.0;
+            let dist_from_hub = max_col.saturating_sub(col) as f32;
+            score += (2.5 - (dist_from_hub - 1.0).abs()).max(0.0) * 6.0;
+            score -= offset as f32 * 4.0;
+
+            if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                best = Some((score, cells));
+            }
+        }
+    }
+    best.map(|(_, cells)| cells)
+}
+
+/// Picks the best unoccupied advance/frontline lane at `target_col` for a combat-ready Red
+/// battle group, weighting dry passable ground, Red territory backing, Blue territory resistance,
+/// observed Blue power / killzone `attrition_heat`, and proximity to Blue's Hub lane.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pick_advance_lane_cells(
+    bgs: &BattleGroupsState,
+    gid: u32,
+    target_col: usize,
+    hub_shield_col: usize,
+    blue_col: usize,
+    blue_row: usize,
+    cols: usize,
+    bands: &[Vec<usize>],
+    preferred_band_idx: usize,
+    nav: &NavGrid,
+    territory: &TerritoryState,
+    intel: &SectorIntelGrid,
+    cfg: &GameConfig,
+) -> Option<Vec<(usize, usize)>> {
+    let occupied = occupied_by_other_red_groups(bgs, gid);
+    let max_col = hub_shield_col.min(cols.saturating_sub(1));
+
+    let mut candidate_cols = vec![target_col.min(max_col)];
+    let mut back = target_col + 1;
+    while back <= max_col {
+        candidate_cols.push(back);
+        back += 1;
+    }
+
+    for col in candidate_cols {
+        let mut best_in_col: Option<(f32, Vec<(usize, usize)>)> = None;
+        for offset in 0..bands.len() {
+            let band = &bands[(preferred_band_idx + offset) % bands.len()];
+            let cells: Vec<(usize, usize)> = band.iter().map(|&r| (col, r)).collect();
+            if cells.iter().any(|c| occupied.contains(c)) {
+                continue;
+            }
+            let dry = lane_dry_fraction(&cells, nav, cfg);
+            let (blue_frac, red_frac) = lane_territory_fractions(&cells, territory, cfg);
+            let backing_cells: Vec<(usize, usize)> = band
+                .iter()
+                .map(|&r| ((col + 1).min(cols.saturating_sub(1)), r))
+                .collect();
+            let (_, backing_red_frac) = lane_territory_fractions(&backing_cells, territory, cfg);
+            let heat = intel.lane_attrition(&cells);
+            let blue_pwr = intel.lane_blue_power(&cells, false);
+
+            let mut score = if dry >= 0.40 {
+                100.0
+            } else {
+                -80.0 + dry * 50.0
+            };
+            score += backing_red_frac * 35.0 + red_frac * 25.0;
+            if col == blue_col && band.contains(&blue_row) {
+                score += 75.0;
+            } else {
+                score -= blue_frac * 30.0;
+                // Avoid blindly re-entering high-attrition killzones when cleaner lanes exist
+                score -= heat.min(20.0) * 2.5;
+                score -= blue_pwr.min(25.0) * 1.2;
+            }
+            score -= offset as f32 * 8.0;
+
+            if best_in_col.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                best_in_col = Some((score, cells));
+            }
+        }
+        if let Some((_, best_cells)) = best_in_col {
+            return Some(best_cells);
+        }
+    }
+    None
+}
+
+/// Picks a single high-density 1-sector cell at `(col, row_candidates)` (used for concentrated
+/// `LocalBreakthrough` spearheads and `ContainThrust` L-corner flanking blocks).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pick_single_sector_near(
+    bgs: &BattleGroupsState,
+    gid: u32,
+    col: usize,
+    preferred_rows: &[usize],
+    rows: usize,
+    nav: &NavGrid,
+    cfg: &GameConfig,
+) -> Option<(usize, usize)> {
+    let occupied = occupied_by_other_red_groups(bgs, gid);
+    let mut best: Option<(f32, (usize, usize))> = None;
+    for (rank, &r) in preferred_rows.iter().enumerate() {
+        if r >= rows || occupied.contains(&(col, r)) {
+            continue;
+        }
+        let dry = lane_dry_fraction(&[(col, r)], nav, cfg);
+        let score = if dry >= 0.35 {
+            100.0
+        } else {
+            -50.0 + dry * 40.0
+        } - rank as f32 * 10.0;
+        if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+            best = Some((score, (col, r)));
+        }
+    }
+    best.map(|(_, c)| c)
+}

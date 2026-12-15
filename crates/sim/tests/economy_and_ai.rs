@@ -2587,17 +2587,29 @@ fn red_combat_ai_uses_battle_groups_holds_below_75_and_advances_in_concert() {
     for _ in 0..10 {
         app.update();
     }
-    let bg1_rebuilt_col = app
+    let bg1_rebuilt_group = app
         .world()
         .resource::<BattleGroupsState>()
         .group(Faction::Red, 1)
         .unwrap()
-        .hold_sector_line[0]
-        .0;
+        .clone();
+    let bg1_rebuilt_col = bg1_rebuilt_group.hold_sector_line[0].0;
     assert!(
         bg1_rebuilt_col > bg1_destroyed_col,
         "Wiped-out Red BG 1 must relocate to a safer rear sector (got col {bg1_rebuilt_col}, destroyed at col {bg1_destroyed_col})"
     );
+    for &c in bg1_rebuilt_group
+        .hold_sector_line
+        .iter()
+        .chain(bg1_rebuilt_group.retreat_sector_line.iter())
+    {
+        let cx = sector_cell_center(c, &cfg).x;
+        assert!(
+            cx < red_hub.x - 40.0,
+            "Red regroup/retreat sector {c:?} (x={cx:.1}) must ALWAYS stay strictly in front of Red Hub (x={:.1}), never behind it",
+            red_hub.x
+        );
+    }
     assert!(
         app.world()
             .resource::<EnemyAiState>()
@@ -2605,4 +2617,413 @@ fn red_combat_ai_uses_battle_groups_holds_below_75_and_advances_in_concert() {
             .contains(&1),
         "Wiped-out Red BG 1 should remain marked for safe rear rebuilding until >= 75% strength"
     );
+}
+
+#[test]
+fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
+    use sim::battle_groups::{
+        BattleGroupsState, SectorLineOrientation, sector_cell_center, sector_grid_dims,
+    };
+    use sim::config::{EnemyAiDifficulty, EnemyAiMode};
+    use sim::enemy_ai::EnemyAiState;
+    use sim::enemy_ai::combat::operations::OperationKind;
+    use sim::fog::FogOfWar;
+    use sim::nav::NavGrid;
+    use sim::types::{CombatUnit, MovementStance, UnlimitedSupplies};
+
+    let build_ai_app = || -> (App, GameConfig, Vec2, Vec2) {
+        let mut app = common::build_sim_app_with_step(200);
+        {
+            let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+            cfg.enemy_ai.mode = EnemyAiMode::Spawner;
+            cfg.enemy_ai.difficulty = EnemyAiDifficulty::Hard;
+            cfg.enemy_ai.spawner.hard.grace_period_secs = 9999.0;
+            cfg.enemy_ai.spawner.hard.advance_cooldown_secs = 1.0;
+        }
+        // Run Startup first so NavGrid and map entities exist, then clear water tiles
+        app.update();
+        {
+            let world = app.world_mut();
+            let water_es: Vec<Entity> = world
+                .query_filtered::<Entity, With<sim::types::WaterTile>>()
+                .iter(world)
+                .collect();
+            for e in water_es {
+                world.despawn(e);
+            }
+            world.resource_mut::<NavGrid>().refresh_timer = 999.0;
+        }
+        for _ in 0..4 {
+            app.update();
+        }
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let red_hub = app
+            .world()
+            .resource::<sim::territory::TerritoryState>()
+            .red_front
+            .hub_pos
+            .expect("Red Hub deployed");
+        let blue_hub = app
+            .world()
+            .resource::<sim::territory::TerritoryState>()
+            .blue_front
+            .hub_pos
+            .expect("Blue Hub deployed");
+        (app, cfg, red_hub, blue_hub)
+    };
+
+    let spawn_units = |app: &mut App,
+                       cfg: &GameConfig,
+                       faction: Faction,
+                       kind: DroneKind,
+                       count: usize,
+                       pos: Vec2|
+     -> Vec<Entity> {
+        let mut out = Vec::with_capacity(count);
+        let mut commands = app.world_mut().commands();
+        for i in 0..count {
+            let offset = Vec2::new(0.0, (i as f32 - count as f32 * 0.5) * 8.0);
+            let e = sim::map::spawn_drone(&mut commands, cfg, faction, kind, pos + offset);
+            let mut cu = CombatUnit::new(kind, kind.stats(cfg).storage_capacity);
+            cu.ammo = cu.max_ammo;
+            cu.ready_to_deploy = true;
+            commands.entity(e).try_insert((cu, UnlimitedSupplies));
+            out.push(e);
+        }
+        out
+    };
+
+    // =========================================================================
+    // Phase A: Fog-fair SectorIntelGrid, attrition_heat, automatic Retreat line,
+    //          and pre-emptive Elastic Defense (`Retreat` before wipeout).
+    // =========================================================================
+    {
+        let (mut app, cfg, red_hub, _) = build_ai_app();
+        let (_, rows) = sector_grid_dims(&cfg);
+        let mid_row = rows / 2;
+
+        // Spawn 16 Red Lights (ready BG 1) so Red assigns Hold + automatic Retreat line
+        let red_es = spawn_units(
+            &mut app,
+            &cfg,
+            Faction::Red,
+            DroneKind::LightCombat,
+            16,
+            red_hub + Vec2::new(-160.0, 0.0),
+        );
+        for _ in 0..6 {
+            app.update();
+        }
+        {
+            let bgs = app.world().resource::<BattleGroupsState>();
+            let bg1 = bgs.group(Faction::Red, 1).unwrap();
+            assert!(bg1.has_hold_sector_line(), "Red BG 1 must have a Hold line");
+            assert!(
+                bg1.has_retreat_sector_line(),
+                "Phase A: Red AI must automatically attach a Retreat line behind frontline Hold line (red_hub={red_hub:?}, red_cell={:?}, c17={:?}, valid17={}, hold={:?}, ret={:?})",
+                sim::battle_groups::sector_cell_for_pos(red_hub, &cfg),
+                sector_cell_center((17, 5), &cfg),
+                sim::battle_groups::is_valid_retreat_sector_line(
+                    red_hub,
+                    &bg1.hold_sector_line,
+                    &[(17, 4), (17, 5)],
+                    &cfg
+                ),
+                bg1.hold_sector_line,
+                bg1.retreat_sector_line,
+            );
+        }
+
+        // Hidden Blue units deep in the fog MUST NOT show up in Red's fog-fair SectorIntelGrid!
+        let hidden_cell = (3usize, mid_row);
+        let hidden_pos = sector_cell_center(hidden_cell, &cfg);
+        let _hidden_blue = spawn_units(
+            &mut app,
+            &cfg,
+            Faction::Blue,
+            DroneKind::HeavyCombat,
+            4,
+            hidden_pos,
+        );
+        for _ in 0..4 {
+            app.update();
+        }
+        assert!(
+            app.world()
+                .resource::<EnemyAiState>()
+                .intel
+                .lane_blue_power(&[hidden_cell], false)
+                < 0.1,
+            "Fog-fair SectorIntelGrid must NOT cheat by seeing Blue units hidden in Red's fog"
+        );
+
+        // Reveal battlefield & drop BG 1 from 16 Lights down to 8 Lights (40% <= 45% threshold)
+        // in contact with a strong visible Blue force right on BG 1's current Hold sector!
+        let bg1_hold = app
+            .world()
+            .resource::<BattleGroupsState>()
+            .group(Faction::Red, 1)
+            .unwrap()
+            .hold_sector_line
+            .clone();
+        let hold_center = sector_cell_center(bg1_hold[0], &cfg);
+        app.world_mut().resource_mut::<FogOfWar>().debug_reveal_all = true;
+        // Move surviving Red BG 1 units onto hold_center, then despawn 8 of them to stamp attrition_heat
+        for &e in &red_es {
+            if let Some(mut tf) = app.world_mut().get_mut::<Transform>(e) {
+                tf.translation = hold_center.extend(2.0);
+            }
+        }
+        app.update();
+        for &e in red_es.iter().take(8) {
+            app.world_mut().despawn(e);
+        }
+        // Spawn 6 visible Blue Heavies right on the western edge of BG 1's sector (with 0 ammo
+        // so they exert visible heavy-armor threat without wiping all 8 Red Lights before the
+        // Elastic Retreat check runs).
+        {
+            let mut commands = app.world_mut().commands();
+            for i in 0..6 {
+                let pos = hold_center + Vec2::new(-60.0, (i as f32 - 2.5) * 14.0);
+                let e = sim::map::spawn_drone(
+                    &mut commands,
+                    &cfg,
+                    Faction::Blue,
+                    DroneKind::HeavyCombat,
+                    pos,
+                );
+                let mut cu = CombatUnit::new(
+                    DroneKind::HeavyCombat,
+                    cfg.drones.heavy_combat.storage_capacity,
+                );
+                cu.ammo = 0.0;
+                cu.ready_to_deploy = true;
+                commands.entity(e).try_insert(cu);
+            }
+        }
+        for _ in 0..4 {
+            app.update();
+        }
+
+        let ai_state = app.world().resource::<EnemyAiState>();
+        assert!(
+            ai_state.intel.lane_attrition(&bg1_hold) > 2.0,
+            "Phase A: Red casualties must stamp attrition_heat on their sector"
+        );
+        assert!(
+            ai_state.intel.lane_blue_power(&bg1_hold, true) >= 12.0,
+            "Phase A: Visible Blue Heavies must be recorded in SectorIntelGrid"
+        );
+        let bg1_stance = app
+            .world()
+            .resource::<BattleGroupsState>()
+            .group(Faction::Red, 1)
+            .unwrap()
+            .stance;
+        assert_eq!(
+            bg1_stance,
+            MovementStance::Retreat,
+            "Phase A: Heavily depleted & outnumbered Red BG 1 must switch to Retreat BEFORE wipeout"
+        );
+    }
+
+    // =========================================================================
+    // Phase B: Reactive flank containment (`ContainThrust`) using N/S blocker +
+    //          E/W L-corner sector against an eastern Blue salient.
+    // =========================================================================
+    {
+        let (mut app, cfg, red_hub, _) = build_ai_app();
+        let (_, rows) = sector_grid_dims(&cfg);
+        app.world_mut().resource_mut::<FogOfWar>().debug_reveal_all = true;
+
+        // Spawn 2 combat-ready Red BGs (35 Lights -> BG 1 = 20, BG 2 = 15)
+        let _reds = spawn_units(
+            &mut app,
+            &cfg,
+            Faction::Red,
+            DroneKind::LightCombat,
+            35,
+            red_hub + Vec2::new(-180.0, 0.0),
+        );
+        for _ in 0..6 {
+            app.update();
+        }
+        let front_col = app
+            .world()
+            .resource::<EnemyAiState>()
+            .red_front_col
+            .expect("front_col initialized");
+
+        // Place a heavy Blue salient pushing eastward PAST Red's `front_col` in the north,
+        // spotted by a Red Surveillance drone (genuine Red fog-of-war vision)!
+        let thrust_cell = (front_col + 1, rows.saturating_sub(2));
+        let thrust_pos = sector_cell_center(thrust_cell, &cfg);
+        let _blue_thrust = spawn_units(
+            &mut app,
+            &cfg,
+            Faction::Blue,
+            DroneKind::HeavyCombat,
+            6,
+            thrust_pos,
+        );
+        {
+            let mut commands = app.world_mut().commands();
+            sim::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Red,
+                DroneKind::Surveillance,
+                thrust_pos,
+            );
+        }
+        for _ in 0..6 {
+            app.update();
+        }
+
+        let op_kind = app
+            .world()
+            .resource::<EnemyAiState>()
+            .operation
+            .kind
+            .clone();
+        assert!(
+            matches!(op_kind, OperationKind::ContainThrust { .. }),
+            "Phase B: Blue eastern thrust must trigger ContainThrust, got {op_kind:?}"
+        );
+        let bgs = app.world().resource::<BattleGroupsState>();
+        let bg1 = bgs.group(Faction::Red, 1).unwrap();
+        let bg2 = bgs.group(Faction::Red, 2).unwrap();
+        assert_eq!(
+            bg1.hold_single_orientation,
+            SectorLineOrientation::NorthSouth,
+            "Phase B: Blocker BG 1 should hold N/S east of Blue thrust"
+        );
+        assert_eq!(
+            bg2.hold_single_orientation,
+            SectorLineOrientation::EastWest,
+            "Phase B: Flank BG 2 should form an East-West L-corner sealing Blue's thrust"
+        );
+    }
+
+    // =========================================================================
+    // Phase C: Coordinated FlankingHook (Anvil + North Hook -> Turn Inward E/W)
+    // =========================================================================
+    {
+        let (mut app, cfg, red_hub, blue_hub) = build_ai_app();
+        app.world_mut().resource_mut::<FogOfWar>().debug_reveal_all = true;
+
+        // Spawn 2 combat-ready Red BGs (35 Lights)
+        let _reds = spawn_units(
+            &mut app,
+            &cfg,
+            Faction::Red,
+            DroneKind::LightCombat,
+            35,
+            red_hub + Vec2::new(-180.0, 0.0),
+        );
+        for _ in 0..6 {
+            app.update();
+        }
+        let front_col = app
+            .world()
+            .resource::<EnemyAiState>()
+            .red_front_col
+            .expect("front_col initialized");
+
+        // Concentrate Blue forces purely in the southern half (well west of front_col so it's
+        // NOT an eastern salient, leaving the northern flank wide open for a FlankingHook!),
+        // spotted by a Red Surveillance drone (genuine Red fog-of-war vision).
+        let south_blue_cell = (front_col.saturating_sub(2).max(2), 1usize);
+        let south_pos = sector_cell_center(south_blue_cell, &cfg);
+        let _blue_south = spawn_units(
+            &mut app,
+            &cfg,
+            Faction::Blue,
+            DroneKind::HeavyCombat,
+            5,
+            south_pos,
+        );
+        {
+            let mut commands = app.world_mut().commands();
+            sim::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Red,
+                DroneKind::Surveillance,
+                south_pos,
+            );
+        }
+        for _ in 0..6 {
+            app.update();
+        }
+
+        let op_kind = app
+            .world()
+            .resource::<EnemyAiState>()
+            .operation
+            .kind
+            .clone();
+        assert!(
+            matches!(
+                op_kind,
+                OperationKind::FlankingHook {
+                    hook_north: true,
+                    ..
+                }
+            ),
+            "Phase C: Southern Blue concentration with open north flank must trigger north FlankingHook, got {op_kind:?}"
+        );
+
+        // Snap Hook BG 2 units into its assigned northern hook sector -> must pivot to TurnInward E/W facing South!
+        let hook_target_pos = {
+            let bgs = app.world().resource::<BattleGroupsState>();
+            let c = bgs.group(Faction::Red, 2).unwrap().hold_sector_line[0];
+            sector_cell_center(c, &cfg)
+        };
+        {
+            let world = app.world_mut();
+            let mut q = world.query::<(
+                &Faction,
+                &mut Transform,
+                &mut CombatUnit,
+                Option<&sim::battle_groups::BattleGroupMember>,
+            )>();
+            for (f, mut tf, mut cu, mem) in q.iter_mut(world) {
+                if *f == Faction::Red && mem.is_some_and(|m| m.group_id == 2) {
+                    tf.translation = hook_target_pos.extend(2.0);
+                    cu.on_frontline = true;
+                }
+            }
+        }
+        for _ in 0..6 {
+            app.update();
+        }
+        let op_after = app
+            .world()
+            .resource::<EnemyAiState>()
+            .operation
+            .kind
+            .clone();
+        assert!(
+            matches!(
+                op_after,
+                OperationKind::FlankingHook {
+                    hook_north: true,
+                    turn_inward: true,
+                    ..
+                }
+            ),
+            "Phase C: Arrived Hook BG must transition into turn_inward phase, got {op_after:?}"
+        );
+        let hook_res = app
+            .world()
+            .resource::<BattleGroupsState>()
+            .resolve_group_line(Faction::Red, 2, false, Some(blue_hub), -Vec2::X, &cfg)
+            .expect("Hook BG 2 Hold line should resolve");
+        assert!(
+            hook_res.has_horizontal && hook_res.ew_normal.y < -0.5,
+            "Phase C: Northern FlankingHook turn_inward must form an E/W line facing South (-Y), got {:?}",
+            hook_res.ew_normal
+        );
+    }
 }

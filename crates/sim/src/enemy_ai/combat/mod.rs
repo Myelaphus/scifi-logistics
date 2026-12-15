@@ -1,0 +1,517 @@
+pub mod intel;
+pub mod operations;
+pub mod tactics;
+
+use bevy::prelude::*;
+use std::collections::{HashMap, HashSet};
+
+use crate::battle_groups::{
+    BattleGroupMember, BattleGroupsState, SectorLineOrientation, sector_cell_for_pos,
+    sector_grid_dims,
+};
+use crate::config::{EnemyAiMode, GameConfig};
+use crate::enemy_ai::EnemyAiState;
+use crate::enemy_ai::combat::intel::SectorIntelGrid;
+use crate::enemy_ai::combat::operations::{apply_coordinated_operation, update_operation_plan};
+use crate::enemy_ai::combat::tactics::{
+    SHATTERED_LIGHT_COUNT, SHATTERED_MIN_PEAK, assign_hold_with_retreat, build_lane_bands,
+    lane_enemy_threat, lane_territory_fractions, pick_advance_lane_cells, pick_safe_rebuild_cells,
+    red_held_frontline_col, red_hub_shield_col, should_elastic_retreat,
+};
+use crate::fog::FogOfWar;
+use crate::nav::NavGrid;
+use crate::territory::TerritoryState;
+use crate::types::*;
+
+const COMBAT_AI_DECISION_INTERVAL: f32 = 0.5;
+
+type CombatAiUnitQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Faction,
+        &'static Drone,
+        &'static Transform,
+        &'static Health,
+        &'static CombatUnit,
+        Option<&'static BattleGroupMember>,
+        Has<OverCapDisabled>,
+    ),
+>;
+
+type CombatAiTrenchQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Building,
+        &'static Transform,
+        &'static Health,
+    ),
+    Without<CombatUnit>,
+>;
+
+/// Advanced Battle-Group-driven combat AI for Red:
+/// - **Phase A:** Fog-fair `SectorIntelGrid` (visible Blue concentrations + Red casualty
+///   `attrition_heat`), automatic Retreat lines, pre-emptive Elastic Defense (`Retreat` before
+///   wipeout), and safe rear rebuilding for shattered BGs.
+/// - **Phase B:** Reactive flank containment (`ContainThrust`) using `NorthSouth` blockers +
+///   `EastWest` L-corner sectors against Blue thrusts, plus killzone avoidance.
+/// - **Phase C:** Coordinated multi-BG operational maneuvers (`BroadFront`, `LocalBreakthrough`,
+///   `FlankingHook`, `FeintAndShift`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_red_battle_group_ai(
+    time: Res<Time>,
+    cfg: Res<GameConfig>,
+    nav: Res<NavGrid>,
+    fog: Res<FogOfWar>,
+    territory: Res<TerritoryState>,
+    mut ai: ResMut<EnemyAiState>,
+    mut bgs: ResMut<BattleGroupsState>,
+    combat_q: CombatAiUnitQuery,
+    trenches_q: CombatAiTrenchQuery,
+) {
+    if cfg.enemy_ai.mode == EnemyAiMode::Disabled {
+        return;
+    }
+    let dt = time.delta_secs();
+    if dt <= 0.0 {
+        return;
+    }
+    ai.red_advance_cooldown = (ai.red_advance_cooldown - dt).max(0.0);
+    ai.combat_ai_timer += dt;
+    if ai.combat_ai_timer < COMBAT_AI_DECISION_INTERVAL {
+        return;
+    }
+    let step_dt = ai.combat_ai_timer;
+    ai.combat_ai_timer = 0.0;
+
+    let Some(red_hub_pos) = territory.red_front.hub_pos else {
+        return;
+    };
+    let blue_hub_pos = territory.blue_front.hub_pos;
+    if bgs.groups(Faction::Red).is_empty() {
+        ai.rebuilding_groups.clear();
+        return;
+    }
+
+    let (cols, rows) = sector_grid_dims(&cfg);
+    let (red_col, red_row) = sector_cell_for_pos(red_hub_pos, &cfg);
+    let (blue_col, blue_row) = blue_hub_pos
+        .map(|p| sector_cell_for_pos(p, &cfg))
+        .unwrap_or((1.min(cols.saturating_sub(1)), red_row));
+
+    let center_row = (red_row + blue_row) / 2;
+    let bands = build_lane_bands(center_row, rows);
+    if bands.is_empty() {
+        return;
+    }
+
+    // Easternmost column whose vertical centerline lies strictly West of Red's Hub so Red
+    // battle groups ALWAYS stay between Red's Hub and Blue (never regrouping behind the Hub).
+    let hub_shield_col = red_hub_shield_col(red_hub_pos, red_col, red_row, blue_col, &cfg);
+    let held_front_col = red_held_frontline_col(blue_col, hub_shield_col, rows, &territory, &cfg);
+    let initial_front = hub_shield_col
+        .saturating_sub(1)
+        .max(blue_col)
+        .min(held_front_col);
+    let mut front_col = (*ai.red_front_col.get_or_insert(initial_front)).min(hub_shield_col);
+
+    // 1. Collect fog-fair Blue observations, Blue trenches, and live Red combat rosters
+    let mut group_total_lights: HashMap<u32, usize> = HashMap::new();
+    let mut group_arrived_hold: HashMap<u32, usize> = HashMap::new();
+    let mut group_arrived_retreat: HashMap<u32, usize> = HashMap::new();
+    let mut total_armed_red_lights = 0usize;
+    let mut visible_blue_positions: Vec<Vec2> = Vec::new();
+    let mut visible_blue_weighted: Vec<(Vec2, f32)> = Vec::new();
+    let mut live_red_combat: Vec<(Entity, Vec2)> = Vec::new();
+
+    let group_lines: HashMap<u32, _> = bgs
+        .groups(Faction::Red)
+        .iter()
+        .map(|g| {
+            (
+                g.id,
+                (g.hold_sector_line.clone(), g.retreat_sector_line.clone()),
+            )
+        })
+        .collect();
+
+    for (entity, faction, drone, tf, health, combat, bg_mem, over_cap) in combat_q.iter() {
+        if health.is_destroyed() || health.is_disabled(&cfg.health) || over_cap {
+            continue;
+        }
+        let pos = tf.translation.truncate();
+        if *faction == Faction::Blue {
+            if fog.is_visible(Faction::Red, pos) {
+                visible_blue_positions.push(pos);
+                let w = SectorIntelGrid::drone_power_weight(drone.kind);
+                if w > 0.0 {
+                    visible_blue_weighted.push((pos, w));
+                }
+            }
+            continue;
+        }
+        live_red_combat.push((entity, pos));
+        if drone.kind != DroneKind::LightCombat || !combat.ready_to_deploy {
+            continue;
+        }
+        if combat.ammo >= 1.0 {
+            total_armed_red_lights += 1;
+        }
+        if let Some(m) = bg_mem {
+            *group_total_lights.entry(m.group_id).or_insert(0) += 1;
+            let cell = sector_cell_for_pos(pos, &cfg);
+            if let Some((hold_cells, ret_cells)) = group_lines.get(&m.group_id) {
+                if combat.on_frontline || hold_cells.contains(&cell) {
+                    *group_arrived_hold.entry(m.group_id).or_insert(0) += 1;
+                }
+                if ret_cells.contains(&cell) {
+                    *group_arrived_retreat.entry(m.group_id).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    let mut visible_blue_trenches: Vec<Vec2> = Vec::new();
+    for (faction, bldg, tf, health) in trenches_q.iter() {
+        if *faction == Faction::Blue
+            && bldg.kind == BuildingKind::Trench
+            && !health.is_destroyed()
+            && fog.is_visible(Faction::Red, tf.translation.truncate())
+        {
+            visible_blue_trenches.push(tf.translation.truncate());
+        }
+    }
+
+    // Update fog-fair SectorIntelGrid (Phase A)
+    ai.intel.update(
+        step_dt,
+        &cfg,
+        &fog,
+        front_col,
+        &visible_blue_weighted,
+        &visible_blue_trenches,
+        &live_red_combat,
+    );
+
+    let advance_cooldown = match cfg.enemy_ai.mode {
+        EnemyAiMode::Spawner => {
+            cfg.enemy_ai
+                .spawner
+                .preset(cfg.enemy_ai.difficulty)
+                .advance_cooldown_secs
+        }
+        EnemyAiMode::FullEconomy => {
+            if total_armed_red_lights >= 35 {
+                6.0
+            } else {
+                10.0
+            }
+        }
+        EnemyAiMode::Disabled => return,
+    };
+
+    // Prune rebuilding set for removed groups
+    let alive_ids: HashSet<u32> = bgs.groups(Faction::Red).iter().map(|g| g.id).collect();
+    ai.rebuilding_groups.retain(|id| alive_ids.contains(id));
+
+    // 2. Snapshot group states & evaluate Phase A Elastic Defense / Shattered Rebuild
+    let group_infos: Vec<_> = bgs
+        .groups(Faction::Red)
+        .iter()
+        .enumerate()
+        .map(|(slot_idx, g)| {
+            let ready = !g.is_below_light_threshold(&cfg);
+            let shattered =
+                g.light_count <= SHATTERED_LIGHT_COUNT && g.peak_count >= SHATTERED_MIN_PEAK;
+            let has_hold = g.has_hold_sector_line();
+            let has_retreat = g.has_retreat_sector_line();
+            let hold_col = g.hold_sector_line.first().map(|&(c, _)| c);
+            let (blue_frac, red_frac) =
+                lane_territory_fractions(&g.hold_sector_line, &territory, &cfg);
+            let threat = lane_enemy_threat(&g.hold_sector_line, &visible_blue_positions, &cfg);
+            let elastic_retreat = should_elastic_retreat(g, &ai.intel, blue_frac, &cfg);
+            (
+                g.id,
+                slot_idx,
+                ready,
+                shattered,
+                has_hold,
+                has_retreat,
+                g.stance,
+                hold_col,
+                blue_frac,
+                red_frac,
+                threat,
+                elastic_retreat,
+            )
+        })
+        .collect();
+
+    let mut retreating_groups: HashSet<u32> = HashSet::new();
+    for &(
+        gid,
+        _,
+        ready,
+        shattered,
+        has_hold,
+        has_retreat,
+        cur_stance,
+        _,
+        blue_frac,
+        _,
+        threat,
+        elastic_retreat,
+    ) in &group_infos
+    {
+        if ready && !elastic_retreat {
+            ai.rebuilding_groups.remove(&gid);
+            continue;
+        }
+        if shattered {
+            // Already wiped out/shattered -> move Hold sector straight to safe rear rebuild
+            ai.rebuilding_groups.insert(gid);
+            continue;
+        }
+        if cur_stance == MovementStance::Retreat {
+            let total = group_total_lights.get(&gid).copied().unwrap_or(0);
+            let at_retreat = group_arrived_retreat.get(&gid).copied().unwrap_or(0);
+            let reached_retreat = !has_retreat || total == 0 || (at_retreat * 2 >= total);
+            if reached_retreat {
+                // Withdrawal complete -> switch to safe rear Hold rebuild until >= 75%
+                ai.rebuilding_groups.insert(gid);
+            } else {
+                retreating_groups.insert(gid);
+            }
+            continue;
+        }
+        if elastic_retreat && has_retreat {
+            // Phase A Elastic Defense: withdraw to pre-assigned Retreat line BEFORE wipeout!
+            bgs.set_group_stance(Faction::Red, gid, MovementStance::Retreat);
+            retreating_groups.insert(gid);
+        } else if !ready && has_hold && (blue_frac >= 0.08 || threat > 0) {
+            ai.rebuilding_groups.insert(gid);
+        }
+    }
+
+    // Re-anchor `red_front_col` back to Red's actual held territory if a deep spearhead collapsed
+    // (no ready BG holds `front_col` and it sits 2+ columns ahead of Red's held territory).
+    let any_ready_at_front =
+        group_infos
+            .iter()
+            .any(|&(gid, _, ready, _, _, _, _, hold_col, ..)| {
+                ready && !retreating_groups.contains(&gid) && hold_col == Some(front_col)
+            });
+    if !any_ready_at_front && front_col + 1 < held_front_col {
+        front_col = held_front_col.saturating_sub(1).max(blue_col);
+        ai.red_front_col = Some(front_col);
+    }
+
+    // 3. Relocate under-strength / rebuilding groups strictly behind the frontline into safe Red
+    //    rear sectors — ALWAYS staying in front of Red's Hub (`<= hub_shield_col`), never behind it!
+    let safe_rear_start_col = (held_front_col.max(front_col) + 2).min(hub_shield_col);
+    for &(gid, slot_idx, ready, _, has_hold, _, _, hold_col, blue_frac, red_frac, threat, _) in
+        &group_infos
+    {
+        if ready || retreating_groups.contains(&gid) {
+            continue;
+        }
+        bgs.set_group_stance(Faction::Red, gid, MovementStance::Hold);
+        let is_rebuilding = ai.rebuilding_groups.contains(&gid);
+        let min_safe_col = if is_rebuilding {
+            safe_rear_start_col
+        } else {
+            held_front_col.min(hub_shield_col)
+        };
+        let hold_is_safe = has_hold
+            && blue_frac < 0.05
+            && threat == 0
+            && hold_col.is_some_and(|c| c >= min_safe_col && c <= hub_shield_col)
+            && (red_frac >= 0.10
+                || hold_col.is_some_and(|c| c >= hub_shield_col.saturating_sub(1)));
+
+        if !has_hold || !hold_is_safe {
+            let start_col = if is_rebuilding {
+                safe_rear_start_col
+            } else {
+                (front_col.max(held_front_col) + 1).min(hub_shield_col)
+            };
+            if let Some(cells) = pick_safe_rebuild_cells(
+                &bgs,
+                gid,
+                start_col,
+                hub_shield_col,
+                cols,
+                &bands,
+                slot_idx,
+                &nav,
+                &territory,
+                &ai.intel,
+                &visible_blue_positions,
+                &cfg,
+            ) {
+                assign_hold_with_retreat(
+                    &mut bgs,
+                    gid,
+                    cells,
+                    SectorLineOrientation::NorthSouth,
+                    None,
+                    hub_shield_col,
+                    cols,
+                    red_hub_pos,
+                    blue_hub_pos,
+                    &cfg,
+                );
+            }
+        }
+    }
+
+    // 4. Collect combat-ready, non-retreating Red BGs and compute arrival flags
+    let ready_groups: Vec<(u32, usize)> = group_infos
+        .iter()
+        .filter(|&&(gid, _, ready, ..)| ready && !retreating_groups.contains(&gid))
+        .map(|&(gid, slot_idx, ..)| (gid, slot_idx))
+        .collect();
+
+    let mut group_arrived: HashMap<u32, bool> = HashMap::new();
+    for &(gid, _) in &ready_groups {
+        let total = group_total_lights.get(&gid).copied().unwrap_or(0);
+        let arrived = group_arrived_hold.get(&gid).copied().unwrap_or(0);
+        group_arrived.insert(gid, total > 0 && (arrived as f32 / total as f32) >= 0.50);
+        bgs.set_group_stance(Faction::Red, gid, MovementStance::Hold);
+    }
+
+    // 5. Phase B + Phase C: Update and apply coordinated operational plan
+    let EnemyAiState {
+        ref intel,
+        ref mut operation,
+        ..
+    } = *ai;
+    update_operation_plan(
+        step_dt,
+        operation,
+        front_col,
+        hub_shield_col,
+        blue_col,
+        cols,
+        rows,
+        &ready_groups,
+        &group_arrived,
+        intel,
+        &nav,
+        &territory,
+        &cfg,
+    );
+
+    if ready_groups.is_empty() {
+        return;
+    }
+
+    let handled_by_op = apply_coordinated_operation(
+        operation,
+        &mut bgs,
+        &ready_groups,
+        &mut front_col,
+        hub_shield_col,
+        blue_col,
+        blue_row,
+        cols,
+        rows,
+        &bands,
+        red_hub_pos,
+        blue_hub_pos,
+        &nav,
+        &territory,
+        intel,
+        &cfg,
+    );
+    ai.red_front_col = Some(front_col);
+    if handled_by_op {
+        return;
+    }
+
+    // 6. BroadFront default: align ready BGs on `front_col`, then step forward in concert
+    let mut all_aligned_and_arrived = true;
+    for &(gid, slot_idx) in &ready_groups {
+        let cur_col = bgs
+            .group(Faction::Red, gid)
+            .and_then(|g| g.hold_sector_line.first().map(|&(c, _)| c));
+        if cur_col != Some(front_col) {
+            all_aligned_and_arrived = false;
+            if let Some(cells) = pick_advance_lane_cells(
+                &bgs,
+                gid,
+                front_col,
+                hub_shield_col,
+                blue_col,
+                blue_row,
+                cols,
+                &bands,
+                slot_idx,
+                &nav,
+                &territory,
+                &ai.intel,
+                &cfg,
+            ) {
+                assign_hold_with_retreat(
+                    &mut bgs,
+                    gid,
+                    cells,
+                    SectorLineOrientation::NorthSouth,
+                    None,
+                    hub_shield_col,
+                    cols,
+                    red_hub_pos,
+                    blue_hub_pos,
+                    &cfg,
+                );
+            }
+            continue;
+        }
+        if !group_arrived.get(&gid).copied().unwrap_or(false) {
+            all_aligned_and_arrived = false;
+        }
+    }
+
+    if !all_aligned_and_arrived || ai.red_advance_cooldown > 0.0 {
+        return;
+    }
+
+    if front_col > blue_col {
+        let next_col = front_col - 1;
+        ai.red_front_col = Some(next_col);
+        for &(gid, slot_idx) in &ready_groups {
+            if let Some(cells) = pick_advance_lane_cells(
+                &bgs,
+                gid,
+                next_col,
+                hub_shield_col,
+                blue_col,
+                blue_row,
+                cols,
+                &bands,
+                slot_idx,
+                &nav,
+                &territory,
+                &ai.intel,
+                &cfg,
+            ) {
+                assign_hold_with_retreat(
+                    &mut bgs,
+                    gid,
+                    cells,
+                    SectorLineOrientation::NorthSouth,
+                    None,
+                    hub_shield_col,
+                    cols,
+                    red_hub_pos,
+                    blue_hub_pos,
+                    &cfg,
+                );
+            }
+        }
+        ai.red_advance_cooldown = advance_cooldown;
+    }
+}

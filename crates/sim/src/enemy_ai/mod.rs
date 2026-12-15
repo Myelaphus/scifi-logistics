@@ -1,4 +1,4 @@
-mod combat_ai;
+pub mod combat;
 mod economy;
 mod infra;
 pub mod roles;
@@ -57,6 +57,10 @@ pub struct EnemyAiState {
     pub combat_ai_timer: f32,
     /// Red battle groups currently shattered/rebuilding in a safe rear sector until >= 75% strength.
     pub rebuilding_groups: HashSet<u32>,
+    /// Fog-fair per-sector intelligence grid (enemy power, shift deltas, Red attrition heat).
+    pub intel: combat::intel::SectorIntelGrid,
+    /// Active coordinated multi-battle-group operational maneuver.
+    pub operation: combat::operations::OperationState,
 }
 
 pub struct EnemyAiPlugin;
@@ -70,7 +74,7 @@ impl Plugin for EnemyAiPlugin {
                 (
                     run_enemy_ai,
                     spawner::run_spawner_enemy_ai,
-                    combat_ai::run_red_battle_group_ai,
+                    combat::run_red_battle_group_ai,
                 )
                     .in_set(SimSet::Ai),
             );
