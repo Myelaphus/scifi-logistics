@@ -15,42 +15,125 @@ pub const ENEMY_THREAT_RADIUS: f32 = 360.0;
 pub const SHATTERED_LIGHT_COUNT: usize = 4;
 pub const SHATTERED_MIN_PEAK: usize = 6;
 
-/// Builds disjoint, contiguous 1-2 row vertical lane bands covering `0..rows`, ordered outward
-/// from `center_row` so Red's battle groups form a cohesive frontline from the center outward.
-pub(crate) fn build_lane_bands(center_row: usize, rows: usize) -> Vec<Vec<usize>> {
+/// Match-seeded lane deployment preference so Red varies its opening and BroadFront focus across
+/// matches instead of predictably stacking the center lane every time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LaneDoctrine {
+    #[default]
+    OuterPincer,
+    NorthEdgeFirst,
+    SouthEdgeFirst,
+    BalancedCenter,
+}
+
+impl LaneDoctrine {
+    pub fn from_seed(seed: u64) -> Self {
+        match (seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 62) & 0b11 {
+            0 => Self::OuterPincer,
+            1 => Self::NorthEdgeFirst,
+            2 => Self::SouthEdgeFirst,
+            _ => Self::BalancedCenter,
+        }
+    }
+}
+
+/// Builds disjoint, contiguous 1-2 row vertical lane bands covering `0..rows`, ordered according
+/// to `doctrine` so Red probes and exploits the North/South map edges as well as the center.
+pub(crate) fn build_lane_bands(
+    center_row: usize,
+    rows: usize,
+    doctrine: LaneDoctrine,
+) -> Vec<Vec<usize>> {
     if rows == 0 {
         return Vec::new();
     }
     if rows == 1 {
         return vec![vec![0]];
     }
-    let anchor_lo = center_row.saturating_sub(1).min(rows - 2);
-    let mut bands: Vec<Vec<usize>> = Vec::new();
-    bands.push(vec![anchor_lo, anchor_lo + 1]);
+    // Partition `0..rows` into contiguous 2-row (or 1-row remainder) bands from South (row 0) to
+    // North (row `rows - 1`) so every map edge is directly covered as a first-class flank band.
+    let mut ordered: Vec<Vec<usize>> = Vec::new();
+    let mut r = 0usize;
+    while r < rows {
+        if r + 1 < rows {
+            ordered.push(vec![r, r + 1]);
+            r += 2;
+        } else {
+            ordered.push(vec![r]);
+            r += 1;
+        }
+    }
+    if ordered.len() <= 2 {
+        return ordered;
+    }
 
-    let mut north = anchor_lo + 2;
-    let mut south = anchor_lo;
-    while north < rows || south > 0 {
-        if north < rows {
-            if north + 1 < rows {
-                bands.push(vec![north, north + 1]);
-                north += 2;
-            } else {
-                bands.push(vec![north]);
-                north += 1;
+    let n = ordered.len();
+    let center_idx = ordered
+        .iter()
+        .position(|b| b.contains(&center_row))
+        .unwrap_or(n / 2);
+    let mut result: Vec<Vec<usize>> = Vec::with_capacity(n);
+    let mut used = vec![false; n];
+    let mut push_idx = |idx: usize| {
+        if idx < n && !used[idx] {
+            used[idx] = true;
+            result.push(ordered[idx].clone());
+        }
+    };
+
+    match doctrine {
+        LaneDoctrine::OuterPincer => {
+            // Prioritize both map edges (North & South) first, then center, then remaining bands
+            push_idx(n - 1);
+            push_idx(0);
+            push_idx(center_idx);
+            for step in 1..n {
+                if n > 1 + step {
+                    push_idx(n - 1 - step);
+                }
+                push_idx(step);
             }
         }
-        if south > 0 {
-            if south >= 2 {
-                bands.push(vec![south - 2, south - 1]);
-                south -= 2;
-            } else {
-                bands.push(vec![0]);
-                south = 0;
+        LaneDoctrine::NorthEdgeFirst => {
+            // Sweep from North edge inward, keeping South edge high priority for BG 3
+            push_idx(n - 1);
+            if n >= 3 {
+                push_idx(n - 2);
+            }
+            push_idx(0);
+            push_idx(center_idx);
+            for i in (0..n).rev() {
+                push_idx(i);
+            }
+        }
+        LaneDoctrine::SouthEdgeFirst => {
+            // Sweep from South edge inward, keeping North edge high priority for BG 3
+            push_idx(0);
+            if n >= 3 {
+                push_idx(1);
+            }
+            push_idx(n - 1);
+            push_idx(center_idx);
+            for i in 0..n {
+                push_idx(i);
+            }
+        }
+        LaneDoctrine::BalancedCenter => {
+            // Center anchor first, immediately followed by outer North & South edges (not just mid)
+            push_idx(center_idx);
+            push_idx(n - 1);
+            push_idx(0);
+            for step in 1..n {
+                if center_idx + step < n {
+                    push_idx(center_idx + step);
+                }
+                if center_idx >= step {
+                    push_idx(center_idx - step);
+                }
             }
         }
     }
-    bands
+    result
 }
 
 /// Estimates the fraction of dry, passable ground along the N/S centerline of `cells`.
@@ -434,6 +517,12 @@ pub(crate) fn pick_advance_lane_cells(
             let (_, backing_red_frac) = lane_territory_fractions(&backing_cells, territory, cfg);
             let heat = intel.lane_attrition(&cells);
             let blue_pwr = intel.lane_blue_power(&cells, false);
+            let avg_staleness: f32 = cells
+                .iter()
+                .filter_map(|&c| intel.cell(c))
+                .map(|c| c.staleness_secs)
+                .sum::<f32>()
+                / (cells.len().max(1) as f32);
 
             let mut score = if dry >= 0.40 {
                 100.0
@@ -441,6 +530,12 @@ pub(crate) fn pick_advance_lane_cells(
                 -80.0 + dry * 50.0
             };
             score += backing_red_frac * 35.0 + red_frac * 25.0;
+            // Reward probing dry, uncontested, unexplored/stale lanes (especially map edges)
+            // so Red actively explores and exploits open flanks instead of bunching in the center.
+            if dry >= 0.45 && blue_pwr < 1.0 && blue_frac < 0.10 && heat < 2.0 {
+                let stale_bonus = (avg_staleness / 30.0).clamp(0.25, 1.0);
+                score += (14.0 + a * 12.0) * stale_bonus;
+            }
             if col == blue_col && band.contains(&blue_row) {
                 score += 75.0 + a * 35.0;
             } else {
@@ -457,7 +552,7 @@ pub(crate) fn pick_advance_lane_cells(
                     score += 18.0 * a;
                 }
             }
-            score -= offset as f32 * 8.0;
+            score -= offset as f32 * 5.0;
 
             if best_in_col.as_ref().is_none_or(|(bs, _)| score > *bs) {
                 best_in_col = Some((score, cells));

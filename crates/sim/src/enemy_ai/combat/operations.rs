@@ -58,6 +58,13 @@ pub struct OperationState {
     /// Snapshot of ready BG IDs when `orders_applied` was last set; when new BGs become ready
     /// mid-operation (or active BGs drop out), orders re-apply so no ready BG idles at home.
     pub applied_group_ids: Vec<u32>,
+    /// Cooldown preventing an immediate re-entry into `ContainThrust` right after breaking out
+    /// into a counter-flanking offensive (unless Blue pushes even deeper east).
+    pub contain_cooldown_secs: f32,
+    /// Easternmost `thrust_col` that was last contained.
+    pub last_contained_col: usize,
+    /// Alternates North/South flank preference when Blue is massed symmetrically in the center.
+    pub flank_toggle: bool,
 }
 
 impl OperationState {
@@ -69,6 +76,61 @@ impl OperationState {
             self.applied_group_ids.clear();
         }
     }
+}
+
+/// Evaluates whether the outer North or South map edge at `col` is dry and open enough for a
+/// flanking advance or counter-flank. Returns `Some((score, best_row))` if viable.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_outer_flank(
+    north: bool,
+    col: usize,
+    rows: usize,
+    intel: &SectorIntelGrid,
+    nav: &NavGrid,
+    territory: &TerritoryState,
+    aggressiveness: f32,
+    cfg: &GameConfig,
+) -> Option<(f32, usize)> {
+    if rows == 0 {
+        return None;
+    }
+    let a = aggressiveness.clamp(0.0, 1.0);
+    let max_hook_pwr = lerp(3.5, 7.5, a);
+    let max_hook_bf = lerp(0.28, 0.52, a);
+    let candidate_rows: [usize; 2] = if north {
+        [rows - 1, rows.saturating_sub(2)]
+    } else {
+        [0, 1.min(rows - 1)]
+    };
+
+    let mut best: Option<(f32, usize)> = None;
+    for (rank, &r) in candidate_rows.iter().enumerate() {
+        if rank == 1 && r == candidate_rows[0] {
+            continue;
+        }
+        let cell = (col, r);
+        if crate::battle_groups::is_sector_majority_lake(cell, nav, cfg) {
+            continue;
+        }
+        let dry = lane_dry_fraction(&[cell], nav, cfg);
+        if dry < 0.45 {
+            continue;
+        }
+        let blue_pwr = intel.lane_blue_power(&[cell], false);
+        let (blue_frac, _) = lane_territory_fractions(&[cell], territory, cfg);
+        if blue_pwr >= max_hook_pwr || blue_frac >= max_hook_bf {
+            continue;
+        }
+        let heat = intel.lane_attrition(&[cell]);
+        let stale = intel.cell(cell).map(|c| c.staleness_secs).unwrap_or(0.0);
+        let score = dry * 40.0 - blue_pwr * 6.0 - blue_frac * 25.0 - heat * 2.0
+            + (stale / 30.0).min(1.0) * 10.0
+            - rank as f32 * 4.0;
+        if best.is_none_or(|(bs, _)| score > bs) {
+            best = Some((score, r));
+        }
+    }
+    best
 }
 
 /// Evaluates battlefield intel and selects/updates Red's active `OperationState`.
@@ -94,10 +156,12 @@ pub(crate) fn update_operation_plan(
     let max_op_duration = lerp(55.0, 18.0, a);
     let stalemate_trigger = lerp(45.0, 14.0, a);
     let contain_release_secs = lerp(10.0, 4.0, a);
+    let contain_counter_secs = lerp(26.0, 11.0, a);
     let hook_pivot_timeout = lerp(22.0, 9.0, a);
     let feint_timeout = lerp(15.0, 7.0, a);
 
     op.elapsed_secs += dt;
+    op.contain_cooldown_secs = (op.contain_cooldown_secs - dt).max(0.0);
 
     if ready_groups.is_empty() {
         op.switch_to(OperationKind::BroadFront);
@@ -113,7 +177,8 @@ pub(crate) fn update_operation_plan(
     }
 
     // 1. Phase B high-priority reactive check: if Blue launches an eastern salient/thrust past
-    //    Red's frontline (or surges hard into `front_col`), immediately contain it!
+    //    Red's frontline (or surges hard into `front_col`), contain it — UNLESS we just broke out
+    //    into a counter-flanking offensive and Blue hasn't pushed any deeper east.
     let thrust_opt: Option<BlueThrust> = if front_col > blue_col {
         intel.detect_blue_thrust(front_col, red_col, territory, a, cfg)
     } else {
@@ -121,21 +186,26 @@ pub(crate) fn update_operation_plan(
     };
 
     if let Some(thrust) = thrust_opt {
-        let should_enter = match op.kind {
-            OperationKind::ContainThrust {
-                thrust_col,
-                thrust_row,
-                ..
-            } => thrust.col > thrust_col || thrust.row.abs_diff(thrust_row) >= 2,
-            _ => true,
-        };
-        if should_enter {
-            op.switch_to(OperationKind::ContainThrust {
-                thrust_col: thrust.col,
-                thrust_row: thrust.row,
-                is_northern_half: thrust.is_northern_half,
-            });
-            return;
+        let suppressed_by_counter =
+            op.contain_cooldown_secs > 0.0 && thrust.col <= op.last_contained_col;
+        if !suppressed_by_counter {
+            let should_enter = match op.kind {
+                OperationKind::ContainThrust {
+                    thrust_col,
+                    thrust_row,
+                    ..
+                } => thrust.col > thrust_col || thrust.row.abs_diff(thrust_row) >= 2,
+                _ => true,
+            };
+            if should_enter {
+                op.last_contained_col = thrust.col;
+                op.switch_to(OperationKind::ContainThrust {
+                    thrust_col: thrust.col,
+                    thrust_row: thrust.row,
+                    is_northern_half: thrust.is_northern_half,
+                });
+                return;
+            }
         }
     } else if matches!(op.kind, OperationKind::ContainThrust { .. })
         && op.elapsed_secs >= contain_release_secs
@@ -202,12 +272,12 @@ pub(crate) fn update_operation_plan(
             let hook_arrived = ready_groups
                 .get(1)
                 .is_some_and(|&(id, _)| group_arrived.get(&id).copied().unwrap_or(false));
-            let flank_row = if hook_north {
-                rows.saturating_sub(2)
+            let flank_cells: [(usize, usize); 2] = if hook_north {
+                [(hook_col, rows - 1), (hook_col, rows.saturating_sub(2))]
             } else {
-                1.min(rows.saturating_sub(1))
+                [(hook_col, 0), (hook_col, 1.min(rows.saturating_sub(1)))]
             };
-            let flank_clear = intel.lane_blue_power(&[(hook_col, flank_row)], false) < 3.0;
+            let flank_clear = intel.lane_blue_power(&flank_cells, false) < 3.5;
             if hook_arrived && flank_clear && op.elapsed_secs >= min_op_duration {
                 if hook_col > blue_col {
                     op.kind = OperationKind::FlankingHook {
@@ -239,8 +309,45 @@ pub(crate) fn update_operation_plan(
                 return;
             }
         }
-        OperationKind::ContainThrust { .. } => {
-            // Stay in ContainThrust while thrust remains active
+        OperationKind::ContainThrust {
+            thrust_col,
+            is_northern_half,
+            ..
+        } => {
+            // Never freeze the entire army passively forever: once Blue's thrust has been held in
+            // check for `contain_counter_secs` with enough ready BGs, launch a counter-flanking
+            // `FlankingHook` (keeping BG 0 as the Anvil blocking the salient while surplus BGs
+            // sweep west around Blue's exposed outer flank!).
+            let min_counter_bgs = if a >= 0.60 { 2 } else { 3 };
+            if op.elapsed_secs >= contain_counter_secs && ready_groups.len() >= min_counter_bgs {
+                let counter_col = front_col.saturating_sub(1).max(blue_col);
+                let north_opt =
+                    evaluate_outer_flank(true, counter_col, rows, intel, nav, territory, a, cfg);
+                let south_opt =
+                    evaluate_outer_flank(false, counter_col, rows, intel, nav, territory, a, cfg);
+                let chosen_north = match (north_opt, south_opt) {
+                    (Some(_), None) => Some(true),
+                    (None, Some(_)) => Some(false),
+                    (Some((ns, _)), Some((ss, _))) => {
+                        if (ns - ss).abs() > 8.0 {
+                            Some(ns > ss)
+                        } else {
+                            Some(!is_northern_half)
+                        }
+                    }
+                    (None, None) => None,
+                };
+                if let Some(hook_north) = chosen_north {
+                    op.last_contained_col = thrust_col;
+                    op.contain_cooldown_secs = lerp(10.0, 20.0, a);
+                    op.switch_to(OperationKind::FlankingHook {
+                        hook_north,
+                        hook_col: counter_col,
+                        turn_inward: false,
+                    });
+                    return;
+                }
+            }
             return;
         }
         _ => {}
@@ -282,37 +389,49 @@ pub(crate) fn update_operation_plan(
         return;
     }
 
-    // 3b. Flanking Hook when Blue's main concentration sits in one half of the map and the
-    //     opposite outer flank has open, dry, low-resistance sectors
-    if let Some((_, avg_row, total_pwr)) = intel.blue_concentration_centroid()
-        && total_pwr >= 6.0
-    {
+    // 3b. Flanking Hook: works both when Blue skews to one half AND when Blue forms a fortified
+    //     center wall leaving the North and/or South map edges wide open!
+    let blue_centroid = intel.blue_concentration_centroid();
+    let mid_r = rows / 2;
+    let center_cells: Vec<(usize, usize)> = [mid_r.saturating_sub(1), mid_r]
+        .into_iter()
+        .filter(|&r| r < rows)
+        .map(|r| (next_col, r))
+        .collect();
+    let (center_bf, _) = lane_territory_fractions(&center_cells, territory, cfg);
+    let has_blue_anchor = blue_centroid.is_some_and(|(_, _, pwr)| pwr >= 6.0) || center_bf >= 0.20;
+
+    if has_blue_anchor && next_col + 1 < cols {
+        let north_opt = evaluate_outer_flank(true, next_col, rows, intel, nav, territory, a, cfg);
+        let south_opt = evaluate_outer_flank(false, next_col, rows, intel, nav, territory, a, cfg);
         let mid_row = (rows as f32 - 1.0) * 0.5;
-        if (avg_row - mid_row).abs() >= 1.1 {
-            let hook_north = avg_row < mid_row;
-            let flank_row = if hook_north {
-                rows.saturating_sub(2)
-            } else {
-                1.min(rows.saturating_sub(1))
-            };
-            let flank_cell = (next_col, flank_row);
-            let dry = lane_dry_fraction(&[flank_cell], nav, cfg);
-            let blue_pwr = intel.lane_blue_power(&[flank_cell], false);
-            let (blue_frac, _) = lane_territory_fractions(&[flank_cell], territory, cfg);
-            let max_hook_pwr = lerp(3.0, 6.5, a);
-            let max_hook_bf = lerp(0.25, 0.50, a);
-            if dry >= 0.45
-                && blue_pwr < max_hook_pwr
-                && blue_frac < max_hook_bf
-                && next_col + 1 < cols
-            {
-                op.switch_to(OperationKind::FlankingHook {
-                    hook_north,
-                    hook_col: next_col,
-                    turn_inward: false,
-                });
-                return;
+        let chosen_north = match (north_opt, south_opt) {
+            (Some(_), None) => Some(true),
+            (None, Some(_)) => Some(false),
+            (Some((ns, _)), Some((ss, _))) => {
+                // If Blue is clearly skewed to one half, hook the opposite flank;
+                // if Blue is massed in the center, pick the stronger open edge (breaking ties
+                // with `flank_toggle` so Red exploits both North and South unpredictably).
+                if let Some((_, avg_row, _)) = blue_centroid
+                    && (avg_row - mid_row).abs() >= 0.85
+                {
+                    Some(avg_row < mid_row)
+                } else if (ns - ss).abs() > 8.0 {
+                    Some(ns > ss)
+                } else {
+                    op.flank_toggle = !op.flank_toggle;
+                    Some(op.flank_toggle)
+                }
             }
+            (None, None) => None,
+        };
+        if let Some(hook_north) = chosen_north {
+            op.switch_to(OperationKind::FlankingHook {
+                hook_north,
+                hook_col: next_col,
+                turn_inward: false,
+            });
+            return;
         }
     }
 
@@ -473,9 +592,44 @@ pub(crate) fn apply_coordinated_operation(
                 }
             }
 
-            // Remaining ready BGs hold defensive lanes along `block_col`
-            for &(gid, slot_idx) in ready_groups.iter().skip(2) {
-                if let Some(cells) = pick_advance_lane_cells(
+            // Surplus ready BGs (BG 3+): do NOT park passively on `block_col`! Send them west on
+            // active counter-flanking / exploratory pushes down the open North and South edges.
+            let counter_col = block_col.saturating_sub(1).max(blue_col);
+            for (extra_i, &(gid, slot_idx)) in ready_groups.iter().skip(2).enumerate() {
+                let try_north = (extra_i % 2 == 0) != is_northern_half;
+                let outer_rows: Vec<usize> = if try_north {
+                    (0..rows).rev().collect()
+                } else {
+                    (0..rows).collect()
+                };
+                let flank_viable = evaluate_outer_flank(
+                    try_north,
+                    counter_col,
+                    rows,
+                    intel,
+                    nav,
+                    territory,
+                    aggressiveness,
+                    cfg,
+                )
+                .is_some();
+                if flank_viable
+                    && let Some(cell) =
+                        pick_single_sector_near(bgs, gid, counter_col, &outer_rows, rows, nav, cfg)
+                {
+                    assign_hold_with_retreat(
+                        bgs,
+                        gid,
+                        vec![cell],
+                        SectorLineOrientation::NorthSouth,
+                        None,
+                        red_col,
+                        cols,
+                        red_hub_pos,
+                        blue_hub_pos,
+                        cfg,
+                    );
+                } else if let Some(cells) = pick_advance_lane_cells(
                     bgs,
                     gid,
                     block_col,
@@ -629,19 +783,52 @@ pub(crate) fn apply_coordinated_operation(
                 );
             }
 
-            // Hook BG(s): push down outer flank (`AdvanceFlank`), then swing inward E/W (`TurnInward`)
-            let outer_rows: Vec<usize> = if hook_north {
+            // Hook BG(s): BG 1 drives down the primary outer flank (`hook_north`) and swings inward
+            // E/W when `turn_inward == true`. If a 3rd+ BG is available and the OPPOSITE outer
+            // flank is also dry & open, launch a simultaneous double-envelopment pincer on both
+            // map edges!
+            let primary_rows: Vec<usize> = if hook_north {
                 (0..rows).rev().collect()
             } else {
                 (0..rows).collect()
             };
-            for &(hook_gid, _) in ready_groups.iter().skip(1) {
+            let opposite_rows: Vec<usize> = if hook_north {
+                (0..rows).collect()
+            } else {
+                (0..rows).rev().collect()
+            };
+            let opp_flank_open = evaluate_outer_flank(
+                !hook_north,
+                hook_col,
+                rows,
+                intel,
+                nav,
+                territory,
+                aggressiveness,
+                cfg,
+            )
+            .is_some();
+
+            for (hook_idx, &(hook_gid, _)) in ready_groups.iter().skip(1).enumerate() {
+                // First hook BG takes the primary flank; second hook BG takes the opposite outer
+                // flank if open (double pincer), else reinforces the primary flank.
+                let use_opposite = hook_idx % 2 == 1 && opp_flank_open;
+                let this_north = if use_opposite {
+                    !hook_north
+                } else {
+                    hook_north
+                };
+                let target_rows = if use_opposite {
+                    &opposite_rows
+                } else {
+                    &primary_rows
+                };
                 if turn_inward {
                     if let Some(c0) = pick_single_sector_near(
                         bgs,
                         hook_gid,
                         hook_col,
-                        &outer_rows,
+                        target_rows,
                         rows,
                         nav,
                         cfg,
@@ -662,7 +849,7 @@ pub(crate) fn apply_coordinated_operation(
                             hook_gid,
                             cells,
                             SectorLineOrientation::EastWest,
-                            Some(!hook_north), // North hook faces South (-Y); South hook faces North (+Y)
+                            Some(!this_north), // North hook faces South (-Y); South hook faces North (+Y)
                             red_col,
                             cols,
                             red_hub_pos,
@@ -671,7 +858,7 @@ pub(crate) fn apply_coordinated_operation(
                         );
                     }
                 } else if let Some(c0) =
-                    pick_single_sector_near(bgs, hook_gid, hook_col, &outer_rows, rows, nav, cfg)
+                    pick_single_sector_near(bgs, hook_gid, hook_col, target_rows, rows, nav, cfg)
                 {
                     assign_hold_with_retreat(
                         bgs,

@@ -6,16 +6,18 @@ use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 use crate::battle_groups::{
-    BattleGroupMember, BattleGroupsState, SectorLineOrientation, sector_cell_for_pos,
-    sector_grid_dims,
+    BattleGroupMember, BattleGroupsState, SectorLineOrientation, is_sector_majority_lake,
+    sector_cell_for_pos, sector_grid_dims,
 };
 use crate::config::{EnemyAiMode, GameConfig};
+use crate::core::SimRng;
 use crate::enemy_ai::EnemyAiState;
 use crate::enemy_ai::combat::intel::SectorIntelGrid;
 use crate::enemy_ai::combat::operations::{apply_coordinated_operation, update_operation_plan};
 use crate::enemy_ai::combat::tactics::{
-    SHATTERED_LIGHT_COUNT, SHATTERED_MIN_PEAK, assign_hold_with_retreat, build_lane_bands,
-    lane_enemy_threat, lane_territory_fractions, pick_advance_lane_cells, pick_safe_rebuild_cells,
+    LaneDoctrine, SHATTERED_LIGHT_COUNT, SHATTERED_MIN_PEAK, assign_hold_with_retreat,
+    build_lane_bands, lane_dry_fraction, lane_enemy_threat, lane_territory_fractions,
+    occupied_by_other_red_groups, pick_advance_lane_cells, pick_safe_rebuild_cells,
     red_held_frontline_col, red_hub_shield_col, should_elastic_retreat,
 };
 use crate::fog::FogOfWar;
@@ -67,6 +69,7 @@ pub(crate) fn run_red_battle_group_ai(
     nav: Res<NavGrid>,
     fog: Res<FogOfWar>,
     territory: Res<TerritoryState>,
+    sim_rng: Option<Res<SimRng>>,
     mut ai: ResMut<EnemyAiState>,
     mut bgs: ResMut<BattleGroupsState>,
     combat_q: CombatAiUnitQuery,
@@ -104,7 +107,11 @@ pub(crate) fn run_red_battle_group_ai(
         .unwrap_or((1.min(cols.saturating_sub(1)), red_row));
 
     let center_row = (red_row + blue_row) / 2;
-    let bands = build_lane_bands(center_row, rows);
+    let seed = sim_rng.as_deref().map(|r| r.seed).unwrap_or(0);
+    let doctrine = *ai
+        .lane_doctrine
+        .get_or_insert_with(|| LaneDoctrine::from_seed(seed));
+    let bands = build_lane_bands(center_row, rows, doctrine);
     if bands.is_empty() {
         return;
     }
@@ -459,14 +466,18 @@ pub(crate) fn run_red_battle_group_ai(
         return;
     }
 
-    // 6. BroadFront default: align ready BGs on `front_col`, then step forward once the
-    //    aggressiveness-scaled quorum of ready BGs has arrived on the line.
+    // 6. BroadFront default: align ready BGs on `front_col` (without pulling back BGs that
+    //    already pushed 1-2 columns ahead on an open flank), advance the whole line once the
+    //    quorum arrives, AND allow unopposed flank BGs to probe west independently even when the
+    //    center is pinned!
     let mut aligned_and_arrived = 0usize;
+    let min_probe_col = front_col.saturating_sub(2).max(blue_col);
     for &(gid, slot_idx) in &ready_groups {
         let cur_col = bgs
             .group(Faction::Red, gid)
             .and_then(|g| g.hold_sector_line.first().map(|&(c, _)| c));
-        if cur_col != Some(front_col) {
+        let in_forward_band = cur_col.is_some_and(|c| c <= front_col && c >= min_probe_col);
+        if !in_forward_band {
             if let Some(cells) = pick_advance_lane_cells(
                 &bgs,
                 gid,
@@ -503,11 +514,74 @@ pub(crate) fn run_red_battle_group_ai(
         }
     }
 
+    if ai.red_advance_cooldown > 0.0 {
+        return;
+    }
+
     // Advance quorum scales from 100% (passive) down to 50% (aggressive) so trailing BGs don't
     // stall an entire offensive wave.
     let quorum_frac = 1.0 + (0.50 - 1.0) * aggr;
     let required_arrived = ((ready_groups.len() as f32) * quorum_frac).ceil().max(1.0) as usize;
-    if aligned_and_arrived < required_arrived || ai.red_advance_cooldown > 0.0 {
+    if aligned_and_arrived < required_arrived {
+        // When part of the front is engaged/contested by Blue or stalled for >= 12s (rather than
+        // mid-transit on an uncontested opening march), let any arrived flank BG facing a wide-open,
+        // dry, uncontested sector directly to its west probe 1 column ahead independently!
+        let front_contested = ai.intel.column_blue_power(front_col) >= 2.0
+            || ai.intel.column_blue_power(front_col.saturating_sub(1)) >= 2.0
+            || ai.operation.elapsed_secs >= 12.0;
+        if !front_contested {
+            return;
+        }
+        let mut probed_any = false;
+        for &(gid, _) in &ready_groups {
+            if !group_arrived.get(&gid).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(cur_line) = bgs
+                .group(Faction::Red, gid)
+                .map(|g| g.hold_sector_line.clone())
+            else {
+                continue;
+            };
+            let Some(&(cur_col, _)) = cur_line.first() else {
+                continue;
+            };
+            if cur_col <= min_probe_col || cur_col <= blue_col {
+                continue;
+            }
+            let probe_col = cur_col - 1;
+            let probe_cells: Vec<(usize, usize)> =
+                cur_line.iter().map(|&(_, r)| (probe_col, r)).collect();
+            let occupied = occupied_by_other_red_groups(&bgs, gid);
+            if probe_cells.iter().any(|c| occupied.contains(c))
+                || probe_cells
+                    .iter()
+                    .any(|&c| is_sector_majority_lake(c, &nav, &cfg))
+            {
+                continue;
+            }
+            let dry = lane_dry_fraction(&probe_cells, &nav, &cfg);
+            let blue_pwr = ai.intel.lane_blue_power(&probe_cells, false);
+            let (bf, _) = lane_territory_fractions(&probe_cells, &territory, &cfg);
+            if dry >= 0.45 && blue_pwr < 2.5 && bf < 0.25 {
+                assign_hold_with_retreat(
+                    &mut bgs,
+                    gid,
+                    probe_cells,
+                    SectorLineOrientation::NorthSouth,
+                    None,
+                    hub_shield_col,
+                    cols,
+                    red_hub_pos,
+                    blue_hub_pos,
+                    &cfg,
+                );
+                probed_any = true;
+            }
+        }
+        if probed_any {
+            ai.red_advance_cooldown = advance_cooldown * 0.75;
+        }
         return;
     }
 
@@ -532,6 +606,14 @@ pub(crate) fn run_red_battle_group_ai(
         let next_col = front_col.saturating_sub(step_cols).max(blue_col);
         ai.red_front_col = Some(next_col);
         for &(gid, slot_idx) in &ready_groups {
+            // Preserve a flank BG that is ALREADY further west than `next_col` instead of pulling
+            // it backwards!
+            let cur_col = bgs
+                .group(Faction::Red, gid)
+                .and_then(|g| g.hold_sector_line.first().map(|&(c, _)| c));
+            if cur_col.is_some_and(|c| c < next_col) {
+                continue;
+            }
             if let Some(cells) = pick_advance_lane_cells(
                 &bgs,
                 gid,

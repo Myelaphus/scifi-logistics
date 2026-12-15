@@ -340,8 +340,9 @@ impl SectorIntelGrid {
                     } else {
                         0.0
                     };
-                let is_salient = (col > front_col && effective_power >= penetration_min_power)
-                    || (col == front_col && blue_delta >= 4.0 && obs >= front_surge_min_power);
+                let is_salient =
+                    (col > front_col && obs >= 3.0 && effective_power >= penetration_min_power)
+                        || (col == front_col && blue_delta >= 4.0 && obs >= front_surge_min_power);
                 if !is_salient {
                     continue;
                 }

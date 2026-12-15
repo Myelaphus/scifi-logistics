@@ -66,6 +66,8 @@ pub struct EnemyAiState {
     pub intel: combat::intel::SectorIntelGrid,
     /// Active coordinated multi-battle-group operational maneuver.
     pub operation: combat::operations::OperationState,
+    /// Seeded opening/BroadFront lane doctrine (rotates across seeds so Red doesn't always stack center).
+    pub lane_doctrine: Option<combat::tactics::LaneDoctrine>,
 }
 
 pub struct EnemyAiPlugin;

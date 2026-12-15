@@ -4845,4 +4845,170 @@ mod tests {
                 .is_some()
         );
     }
+
+    #[test]
+    fn red_ai_flanks_center_wall_double_envelops_and_breaks_out_of_contain_thrust() {
+        use crate::battle_groups::{BattleGroup, BattleGroupsState, sector_grid_dims};
+        use crate::enemy_ai::combat::intel::SectorIntelGrid;
+        use crate::enemy_ai::combat::operations::{
+            OperationKind, OperationState, apply_coordinated_operation, update_operation_plan,
+        };
+        use crate::enemy_ai::combat::tactics::{LaneDoctrine, build_lane_bands};
+
+        let cfg = GameConfig::load_from_disk();
+        let nav = NavGrid::new(&cfg);
+        let terr = TerritoryState::new(&cfg);
+        let (cols, rows) = sector_grid_dims(&cfg);
+        assert!(rows >= 6, "Test requires at least 6 sector rows");
+
+        // 1. Seeded LaneDoctrine varies across seeds and OuterPincer prioritizes outer edges first
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0..32u64 {
+            seen.insert(LaneDoctrine::from_seed(seed));
+        }
+        assert_eq!(seen.len(), 4, "Seeds must cover all 4 lane doctrines");
+        let pincer_bands = build_lane_bands(rows / 2, rows, LaneDoctrine::OuterPincer);
+        assert!(
+            pincer_bands[0].contains(&(rows - 1)) && pincer_bands[1].contains(&0),
+            "OuterPincer must prioritize North and South outer map edges first: {pincer_bands:?}"
+        );
+
+        // 2. Centered Blue brick wall (avg_row == mid_row) with open North & South flanks must
+        //    trigger FlankingHook AND launch a double-envelopment pincer on both edges with 3 BGs!
+        let front_col = cols - 3;
+        let red_col = cols - 2;
+        let blue_col = 1;
+        let mut intel = SectorIntelGrid::default();
+        intel.ensure_dims(&cfg);
+        let mid_a = (rows / 2).saturating_sub(1);
+        let mid_b = rows / 2;
+        intel.cells[mid_a * cols + (front_col - 1)].observed_blue_power = 24.0;
+        intel.cells[mid_b * cols + (front_col - 1)].observed_blue_power = 24.0;
+
+        let mut op = OperationState {
+            elapsed_secs: 10.0,
+            ..Default::default()
+        };
+        let ready = vec![(1, 0), (2, 1), (3, 2)];
+        let arrived: std::collections::HashMap<u32, bool> =
+            [(1, true), (2, true), (3, true)].into_iter().collect();
+
+        update_operation_plan(
+            1.0, &mut op, front_col, red_col, blue_col, cols, rows, &ready, &arrived, &intel, &nav,
+            &terr, 0.85, &cfg,
+        );
+        assert!(
+            matches!(op.kind, OperationKind::FlankingHook { .. }),
+            "Centered Blue wall with open outer flanks must trigger FlankingHook, got {:?}",
+            op.kind
+        );
+
+        let mut bgs = BattleGroupsState::new();
+        for id in 1..=3 {
+            let mut g = BattleGroup::new(id, Faction::Red);
+            g.light_count = 16;
+            bgs.red_groups.push(g);
+        }
+        let red_hub = Vec2::new(cfg.map.width * 0.42, 0.0);
+        let blue_hub = Some(Vec2::new(-cfg.map.width * 0.42, 0.0));
+        let mut fc = front_col;
+        let applied = apply_coordinated_operation(
+            &mut op,
+            &mut bgs,
+            &ready,
+            &mut fc,
+            red_col,
+            blue_col,
+            rows / 2,
+            cols,
+            rows,
+            &pincer_bands,
+            red_hub,
+            blue_hub,
+            &nav,
+            &terr,
+            &intel,
+            0.85,
+            &cfg,
+        );
+        assert!(applied);
+        let g2_row = bgs.group(Faction::Red, 2).unwrap().hold_sector_line[0].1;
+        let g3_row = bgs.group(Faction::Red, 3).unwrap().hold_sector_line[0].1;
+        assert!(
+            (g2_row >= rows - 2 && g3_row <= 1) || (g3_row >= rows - 2 && g2_row <= 1),
+            "3-BG FlankingHook against centered wall must double-envelop North & South edges (g2_row={g2_row}, g3_row={g3_row}, rows={rows})"
+        );
+
+        // 3. ContainThrust with 3 ready BGs:
+        //    (a) Surplus BG 3 actively counter-flanks WEST of `block_col` instead of parking on it
+        //    (b) After contain_counter_secs, Red breaks out of ContainThrust into FlankingHook!
+        let thrust_col = front_col + 1;
+        intel.cells[mid_b * cols + thrust_col].observed_blue_power = 20.0;
+        let mut contain_op = OperationState::default();
+        contain_op.switch_to(OperationKind::ContainThrust {
+            thrust_col,
+            thrust_row: mid_b,
+            is_northern_half: true,
+        });
+        let block_col = (thrust_col + 1).min(red_col);
+        let mut bgs2 = BattleGroupsState::new();
+        for id in 1..=3 {
+            let mut g = BattleGroup::new(id, Faction::Red);
+            g.light_count = 16;
+            bgs2.red_groups.push(g);
+        }
+        let mut fc2 = front_col;
+        apply_coordinated_operation(
+            &mut contain_op,
+            &mut bgs2,
+            &ready,
+            &mut fc2,
+            red_col,
+            blue_col,
+            rows / 2,
+            cols,
+            rows,
+            &pincer_bands,
+            red_hub,
+            blue_hub,
+            &nav,
+            &terr,
+            &intel,
+            0.85,
+            &cfg,
+        );
+        let surplus_col = bgs2.group(Faction::Red, 3).unwrap().hold_sector_line[0].0;
+        assert!(
+            surplus_col < block_col,
+            "Surplus BG 3 during ContainThrust must counter-flank west of block_col ({surplus_col} < {block_col})"
+        );
+
+        // Advance ContainThrust elapsed past counter-offensive timeout -> breaks out into FlankingHook
+        contain_op.elapsed_secs = 20.0;
+        update_operation_plan(
+            1.0,
+            &mut contain_op,
+            front_col,
+            red_col,
+            blue_col,
+            cols,
+            rows,
+            &ready,
+            &arrived,
+            &intel,
+            &nav,
+            &terr,
+            0.85,
+            &cfg,
+        );
+        assert!(
+            matches!(contain_op.kind, OperationKind::FlankingHook { .. }),
+            "Stalled ContainThrust with surplus BGs must break out into FlankingHook, got {:?}",
+            contain_op.kind
+        );
+        assert!(
+            contain_op.contain_cooldown_secs > 0.0,
+            "Breaking out of ContainThrust must set contain_cooldown_secs to prevent immediate re-freeze"
+        );
+    }
 }
