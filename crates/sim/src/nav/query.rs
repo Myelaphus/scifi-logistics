@@ -28,6 +28,54 @@ impl NavGrid {
         self.is_water_cell(gx, gy)
     }
 
+    /// True if build-grid cell `(gx, gy)` is an impassable cliff face tile.
+    #[inline]
+    pub fn is_cliff_cell(&self, gx: i32, gy: i32) -> bool {
+        if self.cliff_tile_count == 0 {
+            return false;
+        }
+        let ux = gx + self.water_half_cols;
+        let uy = gy + self.water_half_rows;
+        if ux < 0 || uy < 0 || ux >= self.water_cols as i32 || uy >= self.water_rows as i32 {
+            return false;
+        }
+        self.cliff_cells[uy as usize * self.water_cols + ux as usize]
+    }
+
+    /// True if world position `pos` lies inside an impassable cliff face tile.
+    #[inline]
+    pub fn is_cliff_at(&self, pos: Vec2) -> bool {
+        if self.cliff_tile_count == 0 {
+            return false;
+        }
+        let gx = (pos.x / self.build_grid_size).floor() as i32;
+        let gy = (pos.y / self.build_grid_size).floor() as i32;
+        self.is_cliff_cell(gx, gy)
+    }
+
+    /// True if build-grid cell `(gx, gy)` is impassable terrain (deep water OR cliff face).
+    #[inline]
+    pub fn is_impassable_terrain_cell(&self, gx: i32, gy: i32) -> bool {
+        self.is_water_cell(gx, gy) || self.is_cliff_cell(gx, gy)
+    }
+
+    /// True if world position `pos` lies inside impassable terrain (deep water OR cliff face).
+    #[inline]
+    pub fn is_impassable_terrain_at(&self, pos: Vec2) -> bool {
+        if self.water_tile_count == 0 && self.cliff_tile_count == 0 {
+            return false;
+        }
+        let gx = (pos.x / self.build_grid_size).floor() as i32;
+        let gy = (pos.y / self.build_grid_size).floor() as i32;
+        self.is_impassable_terrain_cell(gx, gy)
+    }
+
+    /// Total count of active impassable terrain tiles (deep water + cliff faces).
+    #[inline]
+    pub fn impassable_terrain_tile_count(&self) -> usize {
+        self.water_tile_count + self.cliff_tile_count
+    }
+
     /// Exact signed distance from `pos` to the nearest active water tile within `search_cells`
     /// build-grid cells (negative inside water).
     #[inline]
@@ -45,6 +93,34 @@ impl NavGrid {
                 let cx = gx + dx;
                 let cy = gy + dy;
                 if self.is_water_cell(cx, cy) {
+                    let center = Vec2::new((cx as f32 + 0.5) * g, (cy as f32 + 0.5) * g);
+                    let c = box_signed_distance(pos, center, half);
+                    if c < min_c {
+                        min_c = c;
+                    }
+                }
+            }
+        }
+        min_c
+    }
+
+    /// Exact signed distance from `pos` to the nearest impassable terrain tile (deep water OR
+    /// cliff face) within `search_cells` build-grid cells (negative inside impassable terrain).
+    #[inline]
+    pub fn terrain_clearance(&self, pos: Vec2, search_cells: i32) -> f32 {
+        if self.water_tile_count == 0 && self.cliff_tile_count == 0 {
+            return 999.0;
+        }
+        let g = self.build_grid_size;
+        let half = Vec2::splat(g * 0.5);
+        let gx = (pos.x / g).floor() as i32;
+        let gy = (pos.y / g).floor() as i32;
+        let mut min_c = 999.0_f32;
+        for dy in -search_cells..=search_cells {
+            for dx in -search_cells..=search_cells {
+                let cx = gx + dx;
+                let cy = gy + dy;
+                if self.is_impassable_terrain_cell(cx, cy) {
                     let center = Vec2::new((cx as f32 + 0.5) * g, (cy as f32 + 0.5) * g);
                     let c = box_signed_distance(pos, center, half);
                     if c < min_c {
@@ -108,10 +184,10 @@ impl NavGrid {
                 min_c = c;
             }
         }
-        if self.water_tile_count > 0 {
-            let wc = self.water_clearance(pos, 2);
-            if wc < min_c {
-                min_c = wc;
+        if self.water_tile_count > 0 || self.cliff_tile_count > 0 {
+            let tc = self.terrain_clearance(pos, 2);
+            if tc < min_c {
+                min_c = tc;
             }
         }
         min_c
@@ -195,14 +271,14 @@ impl NavGrid {
                 }
             }
         }
-        if self.water_tile_count > 0 {
+        if self.water_tile_count > 0 || self.cliff_tile_count > 0 {
             let steps = (ab_len / 14.0).ceil().clamp(2.0, 256.0) as usize;
             let r_cells = ((pad / self.build_grid_size).ceil() as i32).clamp(1, 2);
-            let start_d = self.water_clearance(from, r_cells);
+            let start_d = self.terrain_clearance(from, r_cells);
             for i in 1..=steps {
                 let t = i as f32 / steps as f32;
                 let p = from + ab * t;
-                let d = self.water_clearance(p, r_cells);
+                let d = self.terrain_clearance(p, r_cells);
                 if d < pad {
                     if i == 1 && d > start_d + 0.25 {
                         continue;

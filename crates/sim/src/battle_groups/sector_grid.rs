@@ -138,24 +138,24 @@ pub fn sector_cell_center(cell: (usize, usize), cfg: &GameConfig) -> Vec2 {
 }
 
 /// Samples a uniform 10x10 grid inside strategic sector `cell` and returns the fraction
-/// (`0.0..=1.0`) covered by impassable water (`NavGrid::is_water_at`).
+/// (`0.0..=1.0`) covered by impassable terrain (deep water or cliff faces).
 pub fn sector_water_fraction(cell: (usize, usize), nav: &NavGrid, cfg: &GameConfig) -> f32 {
     let center = sector_cell_center(cell, cfg);
     let sz = sector_cell_size(cfg);
     let x0 = center.x - sz.x * 0.5;
     let y0 = center.y - sz.y * 0.5;
     const STEPS: usize = 10;
-    let mut water = 0usize;
+    let mut blocked = 0usize;
     for iy in 0..STEPS {
         let wy = y0 + ((iy as f32 + 0.5) / STEPS as f32) * sz.y;
         for ix in 0..STEPS {
             let wx = x0 + ((ix as f32 + 0.5) / STEPS as f32) * sz.x;
-            if nav.is_water_at(Vec2::new(wx, wy)) {
-                water += 1;
+            if nav.is_impassable_terrain_at(Vec2::new(wx, wy)) {
+                blocked += 1;
             }
         }
     }
-    water as f32 / (STEPS * STEPS) as f32
+    blocked as f32 / (STEPS * STEPS) as f32
 }
 
 /// Returns `true` if strictly more than half of sector `cell` is covered by lake/water.
@@ -186,7 +186,7 @@ pub fn sector_revealed_water_fraction(
         for ix in 0..STEPS {
             let wx = x0 + ((ix as f32 + 0.5) / STEPS as f32) * sz.x;
             let p = Vec2::new(wx, wy);
-            if fog.is_revealed(faction, p) && nav.is_water_at(p) {
+            if fog.is_revealed(faction, p) && nav.is_impassable_terrain_at(p) {
                 revealed_water += 1;
             }
         }

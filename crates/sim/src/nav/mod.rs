@@ -12,9 +12,11 @@ mod tests;
 use bevy::prelude::*;
 use std::collections::HashMap;
 
+use crate::cliffs::TerrainElevation;
 use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimSet};
-use crate::map::clamp_to_map;
+use crate::fog::{FogCellState, FogOfWar};
+use crate::map::{build_grid_to_world, clamp_to_map};
 use crate::perf::{PerfCollector, PerfScope};
 use crate::types::*;
 
@@ -31,6 +33,54 @@ pub use hpa::CHUNK_CELLS;
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NavGridSet;
 
+/// Per-faction fog-of-war-aware navigation grids.
+///
+/// Unexplored terrain (`FogCellState::Unexplored`) is treated as passable until discovered by a
+/// faction's units or surveillance drones. As soon as new cliff faces, water tiles, or enemy
+/// buildings are revealed, only the newly uncovered HPA* chunks are dirtied and rebuilt
+/// incrementally, causing en-route units to replan around obstacles they actually discover.
+/// Physical collision pushout (`resolve_collisions`) still uses the omniscient `NavGrid`.
+#[derive(Resource)]
+pub struct FactionNavGrids {
+    pub blue: NavGrid,
+    pub red: NavGrid,
+    last_blue_explored: u64,
+    last_red_explored: u64,
+    last_terrain_version: u64,
+    last_global_nav_version: u64,
+    refresh_timer: f32,
+}
+
+impl FactionNavGrids {
+    pub fn new(cfg: &GameConfig) -> Self {
+        Self {
+            blue: NavGrid::new(cfg),
+            red: NavGrid::new(cfg),
+            last_blue_explored: 0,
+            last_red_explored: 0,
+            last_terrain_version: 0,
+            last_global_nav_version: 0,
+            refresh_timer: 999.0,
+        }
+    }
+
+    #[inline]
+    pub fn for_faction(&self, faction: Faction) -> &NavGrid {
+        match faction {
+            Faction::Blue => &self.blue,
+            Faction::Red => &self.red,
+        }
+    }
+
+    #[inline]
+    pub fn for_faction_mut(&mut self, faction: Faction) -> &mut NavGrid {
+        match faction {
+            Faction::Blue => &mut self.blue,
+            Faction::Red => &mut self.red,
+        }
+    }
+}
+
 pub struct NavPlugin;
 
 impl Plugin for NavPlugin {
@@ -42,21 +92,30 @@ impl Plugin for NavPlugin {
                 FixedUpdate,
                 update_nav_grid.in_set(SimSet::Spatial).in_set(NavGridSet),
             )
+            .add_systems(
+                FixedUpdate,
+                update_faction_nav_grids
+                    .in_set(SimSet::Environment)
+                    .after(crate::fog::update_fog_of_war),
+            )
             .add_systems(FixedUpdate, resolve_collisions.in_set(SimSet::Physics));
     }
 }
 
 fn init_nav_grid(mut commands: Commands, cfg: Res<GameConfig>) {
     commands.insert_resource(NavGrid::new(&cfg));
+    commands.insert_resource(FactionNavGrids::new(&cfg));
 }
 
 fn on_match_reset_nav(
     _trigger: On<MatchResetWorld>,
     cfg: Res<GameConfig>,
     mut nav: ResMut<NavGrid>,
+    mut faction_nav: ResMut<FactionNavGrids>,
     mut hold_masks: ResMut<HoldFrontMaskCache>,
 ) {
     *nav = NavGrid::new(&cfg);
+    *faction_nav = FactionNavGrids::new(&cfg);
     hold_masks.clear();
 }
 
@@ -89,11 +148,15 @@ pub(crate) fn update_nav_grid(
     waters_q: Query<&WaterTile>,
     changed_water: Query<(), Changed<WaterTile>>,
     mut removed_water: RemovedComponents<WaterTile>,
+    terrain: Option<Res<TerrainElevation>>,
 ) {
     let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimNavGrid));
     let water_changed = !changed_water.is_empty() || removed_water.read().next().is_some();
+    let terrain_changed = terrain
+        .as_deref()
+        .is_some_and(|t| t.version != nav.last_terrain_version);
     nav.refresh_timer += time.delta_secs();
-    if !water_changed && nav.has_built && nav.refresh_timer < 0.20 {
+    if !water_changed && !terrain_changed && nav.has_built && nav.refresh_timer < 0.20 {
         return;
     }
     nav.refresh_timer = 0.0;
@@ -159,26 +222,231 @@ pub(crate) fn update_nav_grid(
             dynamic_circle_obstacles.push((qp, br.0));
         }
     }
-    if water_changed || !nav.has_built {
-        let water_cells: Vec<(i32, i32)> = waters_q
+    let water_cells_vec: Option<Vec<(i32, i32)>> = if water_changed || !nav.has_built {
+        Some(
+            waters_q
+                .iter()
+                .filter(|w| w.remaining > WATER_DRY_EPS && !w.is_shallow_crossing)
+                .map(|w| w.cell)
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let cliff_slice: Option<&[(i32, i32)]> = if terrain_changed || !nav.has_built {
+        if let Some(t) = terrain.as_deref() {
+            nav.last_terrain_version = t.version;
+            Some(&t.cliff_cells)
+        } else {
+            Some(&[])
+        }
+    } else {
+        None
+    };
+    nav.rebuild_from_shapes_with_dynamic_and_terrain(
+        &static_circle_obstacles,
+        &box_obstacles,
+        &dynamic_circle_obstacles,
+        water_cells_vec.as_deref(),
+        cliff_slice,
+    );
+}
+
+type FactionNavBuildingQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Building,
+        &'static Transform,
+        &'static BodyRadius,
+        Option<&'static BodyHalfExtents>,
+    ),
+>;
+
+type FactionNavDroneQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Transform,
+        &'static BodyRadius,
+        &'static Health,
+        Option<&'static Power>,
+        Option<&'static Fuel>,
+        Option<&'static HubState>,
+        Option<&'static WorkerTask>,
+        Option<&'static AerialFlight>,
+        Option<&'static CarriedBy>,
+        Has<RailSnapped>,
+    ),
+    With<Drone>,
+>;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_faction_nav_grids(
+    time: Res<Time>,
+    cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
+    fog: Res<FogOfWar>,
+    global_nav: Res<NavGrid>,
+    mut faction_nav: ResMut<FactionNavGrids>,
+    bldgs_q: FactionNavBuildingQuery,
+    drones_q: FactionNavDroneQuery,
+    waters_q: Query<&WaterTile>,
+    changed_water: Query<(), Changed<WaterTile>>,
+    mut removed_water: RemovedComponents<WaterTile>,
+    terrain: Option<Res<TerrainElevation>>,
+) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimNavGrid));
+    let water_changed = !changed_water.is_empty() || removed_water.read().next().is_some();
+    let terrain_ver = terrain.as_deref().map_or(0, |t| t.version);
+    let terrain_changed = terrain_ver != faction_nav.last_terrain_version;
+    let global_changed = global_nav.version != faction_nav.last_global_nav_version;
+    let blue_fog_new = fog.blue_explored_version != faction_nav.last_blue_explored;
+    let red_fog_new = fog.red_explored_version != faction_nav.last_red_explored;
+    let unbuilt = !faction_nav.blue.has_built || !faction_nav.red.has_built;
+
+    faction_nav.refresh_timer += time.delta_secs();
+    let timer_due = faction_nav.refresh_timer >= 0.20;
+    if !unbuilt
+        && !water_changed
+        && !terrain_changed
+        && !global_changed
+        && !blue_fog_new
+        && !red_fog_new
+        && !timer_due
+    {
+        return;
+    }
+    if timer_due {
+        faction_nav.refresh_timer = 0.0;
+    }
+    faction_nav.last_terrain_version = terrain_ver;
+    faction_nav.last_global_nav_version = global_nav.version;
+
+    // Pre-collect active non-crossing water cells only when at least one faction needs a terrain scan.
+    let need_blue_terrain = !faction_nav.blue.has_built
+        || blue_fog_new
+        || water_changed
+        || terrain_changed
+        || global_changed;
+    let need_red_terrain = !faction_nav.red.has_built
+        || red_fog_new
+        || water_changed
+        || terrain_changed
+        || global_changed;
+    let all_water: Vec<(i32, i32)> = if need_blue_terrain || need_red_terrain {
+        waters_q
             .iter()
             .filter(|w| w.remaining > WATER_DRY_EPS && !w.is_shallow_crossing)
             .map(|w| w.cell)
-            .collect();
-        nav.rebuild_from_shapes_with_dynamic_circles(
-            &static_circle_obstacles,
-            &box_obstacles,
-            &dynamic_circle_obstacles,
-            Some(&water_cells),
-        );
+            .collect()
     } else {
-        nav.rebuild_from_shapes_with_dynamic_circles(
-            &static_circle_obstacles,
-            &box_obstacles,
-            &dynamic_circle_obstacles,
-            None,
-        );
+        Vec::new()
+    };
+    let all_cliffs: &[(i32, i32)] = terrain.as_deref().map_or(&[], |t| &t.cliff_cells);
+
+    for faction in [Faction::Blue, Faction::Red] {
+        let need_terrain = match faction {
+            Faction::Blue => need_blue_terrain,
+            Faction::Red => need_red_terrain,
+        };
+        let is_known = |pos: Vec2| fog.state_at(faction, pos) != FogCellState::Unexplored;
+        let is_visible_now = |pos: Vec2| fog.state_at(faction, pos) == FogCellState::Visible;
+
+        let mut static_circles: Vec<(Vec2, f32)> = Vec::new();
+        let mut dynamic_circles: Vec<(Vec2, f32)> = Vec::new();
+        let mut boxes: Vec<(Vec2, Vec2)> = Vec::new();
+
+        for (bf, bldg, tf, br, half_opt) in bldgs_q.iter() {
+            let pos = tf.translation.truncate();
+            if *bf != faction && !is_known(pos) {
+                continue;
+            }
+            if bldg.kind == BuildingKind::RecyclingPlant {
+                boxes.push(BuildingKind::recycling_solid_box(pos, &cfg));
+            } else if bldg.kind == BuildingKind::FuelingStation {
+                boxes.push(BuildingKind::fueling_solid_box(pos, &cfg));
+            } else if bldg.kind == BuildingKind::LaunchStation {
+                boxes.push(BuildingKind::launch_station_solid_box(pos, &cfg));
+            } else if !matches!(
+                bldg.kind,
+                BuildingKind::Trench | BuildingKind::TransportLine | BuildingKind::Pipe
+            ) {
+                if let Some(half) = half_opt {
+                    boxes.push((pos, half.0));
+                } else {
+                    static_circles.push((pos, br.0));
+                }
+            }
+        }
+
+        for (df, tf, br, health, power, fuel, hub, worker, aerial, carried, is_rail_snapped) in
+            drones_q.iter()
+        {
+            if carried.is_some()
+                || health.is_destroyed()
+                || aerial.is_some_and(|af| af.is_airborne() || af.parked_on_pad)
+            {
+                continue;
+            }
+            let pos = tf.translation.truncate();
+            let is_building_hub = hub.is_some_and(|h| h.mode == HubMode::Building);
+            let is_immobile_drone = drone_is_offline(power, fuel)
+                || health.is_disabled(&cfg.health)
+                || worker.is_some_and(|w| matches!(w.state, WorkerBehavior::Parked(_)));
+
+            if is_building_hub {
+                if *df == faction || is_known(pos) {
+                    boxes.push((pos, hub_half_extents(&cfg)));
+                }
+            } else if is_rail_snapped {
+                if *df == faction || is_visible_now(pos) {
+                    static_circles.push((pos, br.0));
+                }
+            } else if is_immobile_drone && (*df == faction || is_visible_now(pos)) {
+                let qp = Vec2::new((pos.x / 10.0).round() * 10.0, (pos.y / 10.0).round() * 10.0);
+                dynamic_circles.push((qp, br.0));
+            }
+        }
+
+        let revealed_water: Option<Vec<(i32, i32)>> = if need_terrain {
+            Some(
+                all_water
+                    .iter()
+                    .copied()
+                    .filter(|&(gx, gy)| is_known(build_grid_to_world(gx, gy, &cfg)))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let revealed_cliffs: Option<Vec<(i32, i32)>> = if need_terrain {
+            Some(
+                all_cliffs
+                    .iter()
+                    .copied()
+                    .filter(|&(gx, gy)| is_known(build_grid_to_world(gx, gy, &cfg)))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
+        faction_nav
+            .for_faction_mut(faction)
+            .rebuild_from_shapes_with_dynamic_and_terrain(
+                &static_circles,
+                &boxes,
+                &dynamic_circles,
+                revealed_water.as_deref(),
+                revealed_cliffs.as_deref(),
+            );
     }
+
+    faction_nav.last_blue_explored = fog.blue_explored_version;
+    faction_nav.last_red_explored = fog.red_explored_version;
 }
 
 fn size_weight(size: SizeClass) -> f32 {
@@ -471,7 +739,7 @@ pub(crate) fn resolve_collisions(
                     u.pos = closest + (delta / dist_sq.sqrt()) * min_dist;
                 }
             }
-            if u.is_ground && nav.water_tile_count > 0 {
+            if u.is_ground && nav.impassable_terrain_tile_count() > 0 {
                 let g = nav.build_grid_size;
                 let whalf = Vec2::splat(g * 0.5);
                 let r_cells = (((u.radius + 2.0) / g).ceil() as i32).clamp(1, 2);
@@ -483,7 +751,7 @@ pub(crate) fn resolve_collisions(
                     for dx in -r_cells..=r_cells {
                         let cx = gx + dx;
                         let cy = gy + dy;
-                        if !nav.is_water_cell(cx, cy) {
+                        if !nav.is_impassable_terrain_cell(cx, cy) {
                             continue;
                         }
                         let wpos = Vec2::new((cx as f32 + 0.5) * g, (cy as f32 + 0.5) * g);

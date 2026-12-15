@@ -1,5 +1,6 @@
 pub mod battle_groups;
 pub mod buildings;
+pub mod cliffs;
 pub mod combat;
 pub mod config;
 pub mod core;

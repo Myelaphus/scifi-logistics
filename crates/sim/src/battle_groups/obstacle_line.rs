@@ -291,9 +291,10 @@ pub fn nearest_point_on_spans(p: Vec2, spans: &[PassableSpan]) -> Option<(Vec2, 
     best_pt.map(|pt| (pt, best_sq.sqrt()))
 }
 
-/// Returns `true` if any point strictly between `a` and `b` falls within impassable water clearance.
+/// Returns `true` if any point strictly between `a` and `b` falls within impassable terrain
+/// (deep water or cliff face) clearance.
 fn segment_crosses_water(a: Vec2, b: Vec2, nav: &NavGrid, unit_r: f32) -> bool {
-    if nav.water_tile_count == 0 {
+    if nav.impassable_terrain_tile_count() == 0 {
         return false;
     }
     let dist = a.distance(b);
@@ -304,7 +305,7 @@ fn segment_crosses_water(a: Vec2, b: Vec2, nav: &NavGrid, unit_r: f32) -> bool {
     let steps = (dist / 16.0).ceil().clamp(2.0, 64.0) as usize;
     for s in 1..steps {
         let p = a.lerp(b, s as f32 / steps as f32);
-        if nav.water_clearance(p, 1) < req_clear {
+        if nav.terrain_clearance(p, 1) < req_clear {
             return true;
         }
     }
@@ -323,7 +324,7 @@ pub fn filter_spans_to_single_river_bank(
     unit_r: f32,
     is_hostile: &impl Fn(Vec2) -> bool,
 ) -> Vec<PassableSpan> {
-    if spans.len() <= 1 || nav.water_tile_count == 0 {
+    if spans.len() <= 1 || nav.impassable_terrain_tile_count() == 0 {
         return spans;
     }
 
@@ -418,7 +419,7 @@ pub fn filter_spans_to_anchor_bank(
     unit_r: f32,
     is_hostile: &impl Fn(Vec2) -> bool,
 ) -> Vec<PassableSpan> {
-    if spans.is_empty() || nav.water_tile_count == 0 {
+    if spans.is_empty() || nav.impassable_terrain_tile_count() == 0 {
         return spans;
     }
     spans
@@ -445,34 +446,50 @@ fn extract_near_bank_pullback_spans(
     margin: f32,
     cfg: &GameConfig,
 ) -> Vec<PassableSpan> {
+    extract_near_bank_pullback_spans_with_range(
+        polyline, active_res, nav, unit_r, is_hostile, margin, cfg, 340.0, 96.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_near_bank_pullback_spans_with_range(
+    polyline: &[Vec2],
+    active_res: &ResolvedSectorLine,
+    nav: &NavGrid,
+    unit_r: f32,
+    is_hostile: &impl Fn(Vec2) -> bool,
+    margin: f32,
+    cfg: &GameConfig,
+    max_pullback: f32,
+    max_barrier_search: f32,
+) -> Vec<PassableSpan> {
     let (samples, _) = discretize_polyline(polyline, 16.0);
     if samples.is_empty() {
         return Vec::new();
     }
     let req_clear = unit_r + 2.0;
     let step_back = 16.0_f32;
-    let max_pullback = 340.0_f32;
     let mut spans: Vec<PassableSpan> = Vec::new();
     let mut cur_pts: Vec<Vec2> = Vec::new();
     let mut cur_norms: Vec<Vec2> = Vec::new();
 
     for &p in &samples {
         let n = active_res.nearest_normal(p);
-        // Step back along `-n`: first verify we encounter water within `0..=96px`, then keep
-        // stepping past the water until hitting dry, non-hostile ground on the near bank.
-        let mut saw_water = nav.water_clearance(p, 1) < req_clear;
+        // Step back along `-n`: first verify we encounter water/cliff within `0..=max_barrier_search`,
+        // then keep stepping past the barrier until hitting dry, non-hostile ground on the near side.
+        let mut saw_water = nav.terrain_clearance(p, 1) < req_clear;
         let mut d = step_back;
         let mut hit = None;
         while d <= max_pullback {
             let q = clamp_to_map(p - n * d, cfg, margin);
-            let wc = nav.water_clearance(q, 1);
+            let wc = nav.terrain_clearance(q, 1);
             if wc < req_clear {
                 saw_water = true;
             } else if saw_water && nav.exact_clearance(q) >= req_clear && !is_hostile(q) {
                 hit = Some(q);
                 break;
             }
-            if !saw_water && d > 96.0 {
+            if !saw_water && d > max_barrier_search {
                 break;
             }
             d += step_back;
@@ -528,7 +545,7 @@ fn extract_near_bank_pullback_spans(
 /// Returns the fraction of sampled points along `spans` that have impassable water directly
 /// behind them along `-normal` within `24..=96px` (blocking rear ranks, Heavies, and Artillery).
 fn rear_river_backed_fraction(spans: &[PassableSpan], nav: &NavGrid, unit_r: f32) -> f32 {
-    if spans.is_empty() || nav.water_tile_count == 0 {
+    if spans.is_empty() || nav.impassable_terrain_tile_count() == 0 {
         return 0.0;
     }
     let req_clear = unit_r + 2.0;
@@ -542,7 +559,7 @@ fn rear_river_backed_fraction(spans: &[PassableSpan], nav: &NavGrid, unit_r: f32
             total += 1;
             if [32.0_f32, 60.0, 88.0]
                 .iter()
-                .any(|&off| nav.water_clearance(p - n * off, 1) < req_clear)
+                .any(|&off| nav.terrain_clearance(p - n * off, 1) < req_clear)
             {
                 blocked += 1;
             }
@@ -626,6 +643,49 @@ pub fn resolve_effective_spans(
                         _ => false,
                     };
                     if near_is_closer_bank {
+                        return (near_spans, true);
+                    }
+                }
+            }
+        }
+        // Also check if `direct_spans` sits perched on a plateau whose only ramp lies on the
+        // hostile side of the Hold line (`is_hostile`), making `direct_spans` completely
+        // unreachable from `approach_origin` without crossing the line. Pull back past the
+        // intervening cliff wall onto the reachable friendly side so units form up cleanly
+        // instead of stalling against the cliff base with `unreachable = true`.
+        if let Some(orig) = approach_origin
+            && nav.impassable_terrain_tile_count() > 0
+        {
+            let direct_mid = direct_spans
+                .iter()
+                .max_by(|a, b| a.length.total_cmp(&b.length))
+                .map(|s| s.sample_at(s.length * 0.5).0)
+                .unwrap_or(Vec2::ZERO);
+            if nav
+                .friendly_path_distance(orig, direct_mid, unit_r, is_hostile)
+                .is_none()
+            {
+                let near_raw = extract_near_bank_pullback_spans_with_range(
+                    polyline, active_res, nav, unit_r, is_hostile, margin, cfg, 680.0, 520.0,
+                );
+                let near_spans = filter_spans_to_single_river_bank(
+                    near_raw,
+                    Some(orig),
+                    nav,
+                    unit_r,
+                    is_hostile,
+                );
+                let near_len: f32 = near_spans.iter().map(|s| s.length).sum();
+                if near_len >= 64.0 {
+                    let near_mid = near_spans
+                        .iter()
+                        .max_by(|a, b| a.length.total_cmp(&b.length))
+                        .map(|s| s.sample_at(s.length * 0.5).0)
+                        .unwrap_or(Vec2::ZERO);
+                    if nav
+                        .friendly_path_distance(orig, near_mid, unit_r, is_hostile)
+                        .is_some()
+                    {
                         return (near_spans, true);
                     }
                 }

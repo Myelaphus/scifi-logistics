@@ -8,7 +8,8 @@ use crate::core::{MatchState, SimRng, SimSet};
 use crate::fog::FogOfWar;
 use crate::map::{MatchEntity, clamp_to_map, roll_drone_wreckage, spawn_wreckage_pile};
 use crate::nav::{
-    HoldFrontMaskCache, NavGrid, NavPath, steer_with_nav_budget, steer_with_nav_budgeted,
+    FactionNavGrids, HoldFrontMaskCache, NavGrid, NavPath, steer_with_nav_budget,
+    steer_with_nav_budgeted,
 };
 use crate::perf::{PerfCollector, PerfScope};
 use crate::spatial::SpatialIndex;
@@ -121,6 +122,7 @@ pub(crate) fn move_combat_units(
     perf: Option<Res<PerfCollector>>,
     fog: Res<FogOfWar>,
     nav: Res<NavGrid>,
+    faction_nav: Option<Res<FactionNavGrids>>,
     mut mask_cache: Option<ResMut<HoldFrontMaskCache>>,
     mut last_enemy_terr_ver: Local<(u64, u64)>,
     territory: Option<Res<TerritoryState>>,
@@ -175,21 +177,28 @@ pub(crate) fn move_combat_units(
     let red_hold_front = build_front(Faction::Red);
     let rear_clearance = cfg.territory.heavy_offset_behind + 38.0;
 
+    let blue_nav: &NavGrid = faction_nav.as_deref().map_or(&*nav, |fnv| &fnv.blue);
+    let red_nav: &NavGrid = faction_nav.as_deref().map_or(&*nav, |fnv| &fnv.red);
+
     if let Some(t) = territory.as_deref() {
         let cur_vers = (t.blue_enemy_known_version, t.red_enemy_known_version);
-        if *last_enemy_terr_ver != cur_vers {
-            *last_enemy_terr_ver = cur_vers;
-            nav.clear_corridor_cache();
+        if last_enemy_terr_ver.0 != cur_vers.0 {
+            last_enemy_terr_ver.0 = cur_vers.0;
+            blue_nav.clear_corridor_cache();
+        }
+        if last_enemy_terr_ver.1 != cur_vers.1 {
+            last_enemy_terr_ver.1 = cur_vers.1;
+            red_nav.clear_corridor_cache();
         }
     }
     // Sync O(1) pre-rasterized Hold-front cell masks once per layout change so A* inner loops
     // avoid per-node segment-distance math.
     if let Some(cache) = mask_cache.as_deref_mut() {
         if let Some((ref hf, hash)) = blue_hold_front {
-            cache.blue.sync(&nav, hf, hash, rear_clearance);
+            cache.blue.sync(blue_nav, hf, hash, rear_clearance);
         }
         if let Some((ref hf, hash)) = red_hold_front {
-            cache.red.sync(&nav, hf, hash, rear_clearance);
+            cache.red.sync(red_nav, hf, hash, rear_clearance);
         }
     }
     // Deterministic per-tick total A* expansion budget prevents worst-case herd-repath frame
@@ -293,8 +302,12 @@ pub(crate) fn move_combat_units(
                 if pos.distance(target) > stop_dist {
                     let stats = drone.kind.stats(&cfg);
                     let speed = stats.speed * health.mobility_multiplier(&cfg.health);
+                    let fnav = match *faction {
+                        Faction::Blue => blue_nav,
+                        Faction::Red => red_nav,
+                    };
                     let (next, dir) = steer_with_nav_budget(
-                        &nav,
+                        fnav,
                         &mut nav_path,
                         pos,
                         target,
@@ -518,6 +531,10 @@ pub(crate) fn move_combat_units(
             }
             0
         };
+        let fnav = match *faction {
+            Faction::Blue => blue_nav,
+            Faction::Red => red_nav,
+        };
         let (next, dir) = if let Some((hold_front, c_hash)) = hold_constraint {
             let approach_r = match drone.kind {
                 DroneKind::LightCombat => rear_clearance + 18.0,
@@ -537,7 +554,7 @@ pub(crate) fn move_combat_units(
                 }
             };
             steer_with_nav_budgeted(
-                &nav,
+                fnav,
                 &mut nav_path,
                 pos,
                 target,
@@ -566,7 +583,7 @@ pub(crate) fn move_combat_units(
             )
         } else {
             steer_with_nav_budgeted(
-                &nav,
+                fnav,
                 &mut nav_path,
                 pos,
                 target,

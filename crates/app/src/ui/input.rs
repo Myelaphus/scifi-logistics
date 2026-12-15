@@ -242,6 +242,7 @@ pub(crate) struct InputWorldNodes<'w, 's> {
     pipe_net: Res<'w, PipeNetworkState>,
     fluid_storage_q: Query<'w, 's, &'static FluidStorage, With<Building>>,
     nav: Option<Res<'w, NavGrid>>,
+    terrain: Option<Res<'w, sim::cliffs::TerrainElevation>>,
     perf: Option<Res<'w, PerfCollector>>,
 }
 
@@ -568,12 +569,16 @@ pub(crate) fn handle_world_mouse_input(
 
         let is_cell_blocked = |cell: (i32, i32)| -> bool {
             let pos = build_grid_to_world(cell.0, cell.1, &cfg);
-            overlaps_box_footprint(
-                pos,
-                half,
-                circle_obstacles.iter().copied(),
-                box_obstacles.iter().copied(),
-            )
+            nodes
+                .terrain
+                .as_deref()
+                .is_some_and(|t| t.is_cliff_cell(cell.0, cell.1))
+                || overlaps_box_footprint(
+                    pos,
+                    half,
+                    circle_obstacles.iter().copied(),
+                    box_obstacles.iter().copied(),
+                )
         };
 
         let finalize_line = |points: &[(i32, i32)],
@@ -825,12 +830,17 @@ pub(crate) fn handle_world_mouse_input(
             .collect();
         let is_cell_blocked = |cell: (i32, i32)| -> bool {
             let pos = build_grid_to_world(cell.0, cell.1, &cfg);
-            overlaps_box_footprint(
-                pos,
-                half,
-                circle_obstacles.iter().copied(),
-                box_obstacles.iter().copied(),
-            ) || pipe_preview.cell_conflicts_with(cell, locked_fluid)
+            nodes
+                .terrain
+                .as_deref()
+                .is_some_and(|t| t.is_cliff_cell(cell.0, cell.1))
+                || overlaps_box_footprint(
+                    pos,
+                    half,
+                    circle_obstacles.iter().copied(),
+                    box_obstacles.iter().copied(),
+                )
+                || pipe_preview.cell_conflicts_with(cell, locked_fluid)
         };
         let finalize_pipes = |points: &[(i32, i32)],
                               control: &mut PlayerControl,
@@ -982,12 +992,16 @@ pub(crate) fn handle_world_mouse_input(
         }
         let is_cell_blocked = |cell: (i32, i32)| -> bool {
             let pos = build_grid_to_world(cell.0, cell.1, &cfg);
-            overlaps_box_footprint(
-                pos,
-                half,
-                circle_obstacles.iter().copied(),
-                box_obstacles.iter().copied(),
-            )
+            nodes
+                .terrain
+                .as_deref()
+                .is_some_and(|t| t.is_cliff_cell(cell.0, cell.1))
+                || overlaps_box_footprint(
+                    pos,
+                    half,
+                    circle_obstacles.iter().copied(),
+                    box_obstacles.iter().copied(),
+                )
         };
         let finalize_poles = |points: &[(i32, i32)],
                               control: &mut PlayerControl,
@@ -1244,12 +1258,18 @@ pub(crate) fn handle_world_mouse_input(
 
                 let cells = compute_trench_line(start, snapped, &cfg);
                 for (cpos, rot) in cells {
-                    if !is_trench_cell_blocked(
-                        cpos,
-                        &cfg,
-                        solid_obstacles.iter().copied(),
-                        existing_trenches.iter().copied(),
-                    ) {
+                    let on_cliff = nodes
+                        .terrain
+                        .as_deref()
+                        .is_some_and(|t| t.is_cliff_at(cpos));
+                    if !on_cliff
+                        && !is_trench_cell_blocked(
+                            cpos,
+                            &cfg,
+                            solid_obstacles.iter().copied(),
+                            existing_trenches.iter().copied(),
+                        )
+                    {
                         spawn_construction_site_with_rotation(
                             &mut commands,
                             &cfg,
@@ -1552,7 +1572,11 @@ pub(crate) fn handle_world_mouse_input(
                 let (_, pipe_preview) = build_blue_pipe_preview(&bldgs_q, &sites_q, &nodes, &cfg);
                 let is_blocked = |cell: (i32, i32)| -> bool {
                     let pos = build_grid_to_world(cell.0, cell.1, &cfg);
-                    overlaps_box_footprint(pos, tile_half, [], box_obstacles.iter().copied())
+                    nodes
+                        .terrain
+                        .as_deref()
+                        .is_some_and(|t| t.is_cliff_cell(cell.0, cell.1))
+                        || overlaps_box_footprint(pos, tile_half, [], box_obstacles.iter().copied())
                         || pipe_preview.building_conflicts_with_pipes(&[cell], FluidKind::CrudeOil)
                 };
                 if let Some((well_cell, reservoir_id)) =
@@ -1632,12 +1656,16 @@ pub(crate) fn handle_world_mouse_input(
                     .collect();
                 let is_land_blocked = |cell: (i32, i32)| -> bool {
                     let pos = build_grid_to_world(cell.0, cell.1, &cfg);
-                    overlaps_box_footprint(
-                        pos,
-                        tile_half,
-                        circle_obstacles.iter().copied(),
-                        box_obstacles.iter().copied(),
-                    )
+                    nodes
+                        .terrain
+                        .as_deref()
+                        .is_some_and(|t| t.is_cliff_cell(cell.0, cell.1))
+                        || overlaps_box_footprint(
+                            pos,
+                            tile_half,
+                            circle_obstacles.iter().copied(),
+                            box_obstacles.iter().copied(),
+                        )
                 };
                 let is_water_blocked = |cell: (i32, i32)| -> bool {
                     let pos = build_grid_to_world(cell.0, cell.1, &cfg);
@@ -1729,7 +1757,11 @@ pub(crate) fn handle_world_mouse_input(
                     }
                 }));
             let mut blocked =
-                overlaps_box_footprint(snapped, half, circle_obstacles, box_obstacles);
+                overlaps_box_footprint(snapped, half, circle_obstacles, box_obstacles)
+                    || nodes
+                        .terrain
+                        .as_deref()
+                        .is_some_and(|t| t.overlaps_cliff_or_ramp_footprint(snapped, half));
             if !blocked
                 && matches!(
                     kind,

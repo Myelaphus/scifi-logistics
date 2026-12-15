@@ -2,6 +2,7 @@ use bevy::prelude::*;
 use rand::RngExt;
 use std::collections::HashSet;
 
+use crate::cliffs::{TerrainElevation, generate_procedural_cliffs};
 use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimRng};
 use crate::nav::NavPath;
@@ -17,7 +18,8 @@ pub struct MapPlugin;
 
 impl Plugin for MapPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, setup_match)
+        app.init_resource::<TerrainElevation>()
+            .add_systems(Startup, setup_match)
             .add_observer(on_match_reset_map);
     }
 }
@@ -34,6 +36,7 @@ fn setup_match(
     mut sim_rng: ResMut<SimRng>,
     mut water_bodies: ResMut<WaterBodies>,
     mut oil_reservoirs: ResMut<OilReservoirs>,
+    mut terrain: ResMut<TerrainElevation>,
 ) {
     spawn_initial_match_entities(
         &mut commands,
@@ -41,6 +44,7 @@ fn setup_match(
         &mut sim_rng,
         &mut water_bodies,
         &mut oil_reservoirs,
+        &mut terrain,
     );
 }
 
@@ -51,6 +55,7 @@ fn on_match_reset_map(
     mut sim_rng: ResMut<SimRng>,
     mut water_bodies: ResMut<WaterBodies>,
     mut oil_reservoirs: ResMut<OilReservoirs>,
+    mut terrain: ResMut<TerrainElevation>,
 ) {
     spawn_initial_match_entities(
         &mut commands,
@@ -58,6 +63,7 @@ fn on_match_reset_map(
         &mut sim_rng,
         &mut water_bodies,
         &mut oil_reservoirs,
+        &mut terrain,
     );
 }
 
@@ -67,6 +73,7 @@ pub fn spawn_initial_match_entities(
     sim_rng: &mut SimRng,
     water_bodies: &mut WaterBodies,
     oil_reservoirs: &mut OilReservoirs,
+    terrain: &mut TerrainElevation,
 ) {
     water_bodies.reset();
     oil_reservoirs.reset();
@@ -99,6 +106,8 @@ pub fn spawn_initial_match_entities(
     // Guaranteed starting scrap patch within each Hub's initial vision radius
     let mut patch_centers: Vec<Vec2> = Vec::new();
     let mut occupied_cells: HashSet<(i32, i32)> = HashSet::new();
+    let mut all_water_cells: HashSet<(i32, i32)> = HashSet::new();
+    let mut all_shallow_crossings: HashSet<(i32, i32)> = HashSet::new();
     let mut next_patch_id: u32 = 1;
 
     let hub_clear = cfg.drones.hub.body_radius
@@ -205,6 +214,7 @@ pub fn spawn_initial_match_entities(
         if !cells.is_empty() {
             let anchor_pos = build_grid_to_world(anchor_cell.0, anchor_cell.1, cfg);
             patch_centers.push(anchor_pos);
+            all_water_cells.extend(cells.iter().copied());
             reserve_patch_cells_with_margin(&cells, 1, &mut occupied_cells);
             spawn_water_body(
                 commands,
@@ -363,6 +373,8 @@ pub fn spawn_initial_match_entities(
     }
     let merged_waters = merge_lakes_and_rivers(scattered_lakes, rivers, cfg);
     for feature in merged_waters {
+        all_water_cells.extend(feature.cells.iter().copied());
+        all_shallow_crossings.extend(feature.shallow_crossings.iter().copied());
         spawn_water_body_with_crossings(
             commands,
             cfg,
@@ -371,6 +383,27 @@ pub fn spawn_initial_match_entities(
             &feature.shallow_crossings,
             feature.water_per_tile,
         );
+    }
+
+    // Optional procedural Factorio-style cliffs & plateaus (generated after water/rivers so
+    // rivers naturally carve canyons through plateaus, and before extra resources so cliff faces
+    // and ramps stay clear while flat plateau tops can host strategic ore/scrap/forest/oil).
+    let prev_terrain_version = terrain.version;
+    *terrain = generate_procedural_cliffs(
+        blue_start,
+        red_start,
+        &protected_starting_cells,
+        &all_water_cells,
+        &all_shallow_crossings,
+        cfg,
+        rng,
+    );
+    terrain.version = prev_terrain_version.wrapping_add(1).max(1);
+    for &c in &terrain.cliff_cells {
+        occupied_cells.insert(c);
+    }
+    for &c in &terrain.ramp_cells {
+        occupied_cells.insert(c);
     }
 
     let ore_pairs = cfg.map.extra_ore_deposits / 2;

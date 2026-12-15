@@ -101,6 +101,22 @@ pub struct MapConfig {
     pub river_crossing_length_tiles: usize,
     #[serde(default = "default_river_water_per_tile")]
     pub river_water_per_tile: f32,
+    #[serde(default = "default_cliffs_enabled")]
+    pub cliffs_enabled: bool,
+    #[serde(default = "default_cliff_spawn_chance")]
+    pub cliff_spawn_chance: f32,
+    #[serde(default = "default_cliff_max_tiers")]
+    pub cliff_max_tiers: u8,
+    #[serde(default = "default_cliff_coverage")]
+    pub cliff_coverage: f32,
+    #[serde(default = "default_cliff_ramp_width_tiles")]
+    pub cliff_ramp_width_tiles: usize,
+    #[serde(default = "default_cliff_ramps_per_plateau_min")]
+    pub cliff_ramps_per_plateau_min: usize,
+    #[serde(default = "default_cliff_ramps_per_plateau_max")]
+    pub cliff_ramps_per_plateau_max: usize,
+    #[serde(default = "default_cliff_min_hub_dist")]
+    pub cliff_min_hub_dist: f32,
     pub oil_patches: usize,
     pub oil_min_start_dist: f32,
     pub oil_wells_per_patch_min: usize,
@@ -139,6 +155,30 @@ fn default_river_crossing_length_tiles() -> usize {
 }
 fn default_river_water_per_tile() -> f32 {
     500.0
+}
+fn default_cliffs_enabled() -> bool {
+    true
+}
+fn default_cliff_spawn_chance() -> f32 {
+    0.70
+}
+fn default_cliff_max_tiers() -> u8 {
+    2
+}
+fn default_cliff_coverage() -> f32 {
+    0.17
+}
+fn default_cliff_ramp_width_tiles() -> usize {
+    3
+}
+fn default_cliff_ramps_per_plateau_min() -> usize {
+    2
+}
+fn default_cliff_ramps_per_plateau_max() -> usize {
+    5
+}
+fn default_cliff_min_hub_dist() -> f32 {
+    1100.0
 }
 
 #[derive(Deserialize, Clone, Debug)]

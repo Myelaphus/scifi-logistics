@@ -24,7 +24,7 @@ use crate::enemy_ai::combat::tactics::{
     should_elastic_retreat,
 };
 use crate::fog::FogOfWar;
-use crate::nav::{NavGrid, NavPath};
+use crate::nav::{FactionNavGrids, NavGrid, NavPath};
 use crate::territory::TerritoryState;
 use crate::types::*;
 
@@ -70,7 +70,8 @@ type CombatAiTrenchQuery<'w, 's> = Query<
 pub(crate) fn run_red_battle_group_ai(
     time: Res<Time>,
     cfg: Res<GameConfig>,
-    nav: Res<NavGrid>,
+    global_nav: Res<NavGrid>,
+    faction_nav: Option<Res<FactionNavGrids>>,
     fog: Res<FogOfWar>,
     territory: Res<TerritoryState>,
     sim_rng: Option<Res<SimRng>>,
@@ -79,6 +80,8 @@ pub(crate) fn run_red_battle_group_ai(
     combat_q: CombatAiUnitQuery,
     trenches_q: CombatAiTrenchQuery,
 ) {
+    let nav: &NavGrid = faction_nav.as_deref().map_or(&*global_nav, |fnv| &fnv.red);
+
     if cfg.enemy_ai.mode == EnemyAiMode::Disabled {
         return;
     }
@@ -287,15 +290,15 @@ pub(crate) fn run_red_battle_group_ai(
                     origin,
                     &g.hold_sector_line,
                     g.hold_single_orientation,
-                    &nav,
+                    nav,
                     &cfg,
-                ) || (enroute >= 2 && unreach * 4 >= enroute * 3));
+                ) || (enroute >= 2 && unreach >= 2 && unreach * 2 >= enroute));
             let retreat_bad = g.has_retreat_sector_line()
                 && !is_hold_line_reachable(
                     origin,
                     &g.retreat_sector_line,
                     g.retreat_single_orientation,
-                    &nav,
+                    nav,
                     &cfg,
                 );
             (g.id, hold_bad, retreat_bad, g.stance)
@@ -315,7 +318,7 @@ pub(crate) fn run_red_battle_group_ai(
         }
     }
     while front_col < hub_shield_col
-        && !column_has_reachable_sector(front_col, rows, red_hub_pos, &nav, &cfg)
+        && !column_has_reachable_sector(front_col, rows, red_hub_pos, nav, &cfg)
     {
         front_col += 1;
         ai.red_front_col = Some(front_col);
@@ -460,7 +463,7 @@ pub(crate) fn run_red_battle_group_ai(
     if !any_ready_at_front && front_col + 1 < held_front_col {
         let mut candidate = held_front_col.saturating_sub(1).max(blue_col);
         while candidate < hub_shield_col
-            && !column_has_reachable_sector(candidate, rows, red_hub_pos, &nav, &cfg)
+            && !column_has_reachable_sector(candidate, rows, red_hub_pos, nav, &cfg)
         {
             candidate += 1;
         }
@@ -505,7 +508,7 @@ pub(crate) fn run_red_battle_group_ai(
                 &bands,
                 slot_idx,
                 group_origin(gid),
-                &nav,
+                nav,
                 &territory,
                 &ai.intel,
                 &visible_blue_positions,
@@ -522,7 +525,7 @@ pub(crate) fn run_red_battle_group_ai(
                 cols,
                 red_hub_pos,
                 blue_hub_pos,
-                &nav,
+                nav,
                 &cfg,
             );
         }
@@ -562,7 +565,7 @@ pub(crate) fn run_red_battle_group_ai(
         &group_arrived,
         &hub_threat,
         intel,
-        &nav,
+        nav,
         &territory,
         aggr,
         &cfg,
@@ -587,7 +590,7 @@ pub(crate) fn run_red_battle_group_ai(
         &bands,
         red_hub_pos,
         blue_hub_pos,
-        &nav,
+        nav,
         &territory,
         &hub_threat,
         intel,
@@ -622,7 +625,7 @@ pub(crate) fn run_red_battle_group_ai(
                 &bands,
                 slot_idx,
                 group_origin(gid),
-                &nav,
+                nav,
                 &territory,
                 &ai.intel,
                 aggr,
@@ -638,7 +641,7 @@ pub(crate) fn run_red_battle_group_ai(
                     cols,
                     red_hub_pos,
                     blue_hub_pos,
-                    &nav,
+                    nav,
                     &cfg,
                 );
             }
@@ -692,18 +695,18 @@ pub(crate) fn run_red_battle_group_ai(
             if probe_cells.iter().any(|c| occupied.contains(c))
                 || probe_cells
                     .iter()
-                    .any(|&c| is_sector_majority_lake(c, &nav, &cfg))
+                    .any(|&c| is_sector_majority_lake(c, nav, &cfg))
                 || !is_hold_line_reachable(
                     group_origin(gid),
                     &probe_cells,
                     SectorLineOrientation::NorthSouth,
-                    &nav,
+                    nav,
                     &cfg,
                 )
             {
                 continue;
             }
-            let dry = lane_dry_fraction(&probe_cells, &nav, &cfg);
+            let dry = lane_dry_fraction(&probe_cells, nav, &cfg);
             let blue_pwr = ai.intel.lane_blue_power(&probe_cells, false);
             let (bf, _) = lane_territory_fractions(&probe_cells, &territory, &cfg);
             if dry >= 0.45 && blue_pwr < 2.5 && bf < 0.25 {
@@ -717,7 +720,7 @@ pub(crate) fn run_red_battle_group_ai(
                     cols,
                     red_hub_pos,
                     blue_hub_pos,
-                    &nav,
+                    nav,
                     &cfg,
                 );
                 probed_any = true;
@@ -738,7 +741,7 @@ pub(crate) fn run_red_battle_group_ai(
 
     if front_col > blue_col {
         let next_col = front_col.saturating_sub(1).max(blue_col);
-        if !column_has_reachable_sector(next_col, rows, red_hub_pos, &nav, &cfg) {
+        if !column_has_reachable_sector(next_col, rows, red_hub_pos, nav, &cfg) {
             return;
         }
         ai.red_front_col = Some(next_col);
@@ -762,7 +765,7 @@ pub(crate) fn run_red_battle_group_ai(
                 &bands,
                 slot_idx,
                 group_origin(gid),
-                &nav,
+                nav,
                 &territory,
                 &ai.intel,
                 aggr,
@@ -778,7 +781,7 @@ pub(crate) fn run_red_battle_group_ai(
                     cols,
                     red_hub_pos,
                     blue_hub_pos,
-                    &nav,
+                    nav,
                     &cfg,
                 );
             }

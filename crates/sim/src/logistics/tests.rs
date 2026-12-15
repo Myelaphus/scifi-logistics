@@ -561,6 +561,8 @@ fn assigned_miner_only_mines_its_assigned_ore_deposit() {
         debug_reveal_all: true,
         timer: 0.0,
         version: 1,
+        blue_explored_version: 1,
+        red_explored_version: 1,
         blue_seen_buildings: HashSet::new(),
     };
 

@@ -25,6 +25,11 @@ pub struct FogOfWar {
     pub timer: f32,
     /// Incremented whenever the grid is updated or debug reveal toggles (used by render overlay).
     pub version: u64,
+    /// Monotonic counters incremented ONLY when at least one cell transitions from `Unexplored`
+    /// to `Visible` for that faction (or on `rebuild`), letting per-faction fog-aware NavGrids
+    /// skip terrain re-scanning whenever no new map area was uncovered.
+    pub blue_explored_version: u64,
+    pub red_explored_version: u64,
     /// Enemy buildings ever seen by Blue (stay visible as shrouded silhouettes).
     pub blue_seen_buildings: HashSet<Entity>,
 }
@@ -46,6 +51,8 @@ impl FogOfWar {
             debug_reveal_all: false,
             timer: 999.0,
             version: 1,
+            blue_explored_version: 1,
+            red_explored_version: 1,
             blue_seen_buildings: HashSet::new(),
         }
     }
@@ -81,6 +88,14 @@ impl FogOfWar {
         self.state_at(faction, pos) != FogCellState::Unexplored
     }
 
+    #[inline]
+    pub fn explored_version(&self, faction: Faction) -> u64 {
+        match faction {
+            Faction::Blue => self.blue_explored_version,
+            Faction::Red => self.red_explored_version,
+        }
+    }
+
     pub fn rebuild(&mut self, cfg: &GameConfig) {
         let cell = cfg.fog_of_war.cell_size;
         let cols = (cfg.map.width / cell).ceil() as usize;
@@ -97,6 +112,8 @@ impl FogOfWar {
         self.blue_seen_buildings.clear();
         self.timer = 999.0;
         self.version = self.version.wrapping_add(1);
+        self.blue_explored_version = self.blue_explored_version.wrapping_add(1);
+        self.red_explored_version = self.red_explored_version.wrapping_add(1);
     }
 
     fn grid_mut(&mut self, faction: Faction) -> &mut Vec<FogCellState> {
@@ -193,6 +210,7 @@ pub(crate) fn update_fog_of_war(
         let max_cy = (((pos.y + r + half_h) / cell_size).ceil() as isize)
             .clamp(0, rows as isize - 1) as usize;
 
+        let mut newly_explored = false;
         let grid = fog.grid_mut(*faction);
         for cy in min_cy..=max_cy {
             let wy = (cy as f32 + 0.5) * cell_size - half_h;
@@ -202,7 +220,21 @@ pub(crate) fn update_fog_of_war(
                 let wx = (cx as f32 + 0.5) * cell_size - half_w;
                 let dx = wx - pos.x;
                 if dx * dx + dy2 <= r2 {
-                    grid[cy * cols + cx] = FogCellState::Visible;
+                    let slot = &mut grid[cy * cols + cx];
+                    if *slot == FogCellState::Unexplored {
+                        newly_explored = true;
+                    }
+                    *slot = FogCellState::Visible;
+                }
+            }
+        }
+        if newly_explored {
+            match *faction {
+                Faction::Blue => {
+                    fog.blue_explored_version = fog.blue_explored_version.wrapping_add(1);
+                }
+                Faction::Red => {
+                    fog.red_explored_version = fog.red_explored_version.wrapping_add(1);
                 }
             }
         }

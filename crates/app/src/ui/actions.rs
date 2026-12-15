@@ -2,6 +2,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 use sim::battle_groups::BattleGroupsState;
+use sim::cliffs::TerrainElevation;
 use sim::config::{EnemyAiDifficulty, EnemyAiMode, GameConfig};
 use sim::core::MatchRestartRequest;
 use sim::fog::FogOfWar;
@@ -24,6 +25,7 @@ pub(crate) struct UiWorldState<'w> {
     restart: ResMut<'w, MatchRestartRequest>,
     tracker: ResMut<'w, SelectionUiTracker>,
     menu_tracker: ResMut<'w, RightMenuUiTracker>,
+    terrain: Option<Res<'w, TerrainElevation>>,
 }
 
 type ActionSiteQuery<'w, 's> = Query<
@@ -267,7 +269,10 @@ pub(crate) fn process_pending_ui_actions(
                             hub_half,
                             circle_obstacles,
                             box_obstacles,
-                        );
+                        ) || state
+                            .terrain
+                            .as_deref()
+                            .is_some_and(|t| t.overlaps_cliff_or_ramp_footprint(snapped, hub_half));
                         if !blocked {
                             htf.translation.x = snapped.x;
                             htf.translation.y = snapped.y;

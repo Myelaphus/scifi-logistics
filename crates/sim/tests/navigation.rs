@@ -705,6 +705,10 @@ fn hpa_optimal_corridor_and_enemy_territory_avoidance_route_via_friendly_south_c
     use sim::nav::{HoldFrontMask, NavGrid};
 
     let mut app = common::build_sim_app_with_step(50);
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .map
+        .cliffs_enabled = false;
     app.insert_resource(SimRng::from_seed(1909439474));
     app.update();
     app.update();
@@ -948,6 +952,13 @@ fn procedural_rivers_snake_vary_width_connect_to_lakes_and_allow_shallow_crossin
             );
         }
         *app.world_mut().resource_mut::<WaterBodies>() = wb;
+    }
+    // Mark the dividing river as already scouted/explored by Red so Red's fog-aware NavGrid
+    // knows the river seals the map from North to South.
+    {
+        let mut fog = app.world_mut().resource_mut::<sim::fog::FogOfWar>();
+        fog.red.fill(sim::fog::FogCellState::Shrouded);
+        fog.red_explored_version = fog.red_explored_version.wrapping_add(1);
     }
     app.world_mut().resource_mut::<NavGrid>().refresh_timer = 999.0;
     app.update();
@@ -1198,6 +1209,7 @@ fn enemy_ai_gives_up_on_unreachable_river_sectors_and_resumes_when_bridge_opens(
     {
         let mut cfg = app.world_mut().resource_mut::<GameConfig>();
         cfg.map.rivers_enabled = false;
+        cfg.map.cliffs_enabled = false;
         cfg.enemy_ai.mode = EnemyAiMode::Spawner;
         cfg.enemy_ai.aggressiveness = 0.90;
     }
@@ -1260,6 +1272,13 @@ fn enemy_ai_gives_up_on_unreachable_river_sectors_and_resumes_when_bridge_opens(
             cu.ammo = cu.max_ammo;
             cu.ready_to_deploy = true;
         }
+    }
+    // Mark the dividing river as already scouted/explored by Red so Red's fog-aware NavGrid
+    // knows the river seals the map from North to South.
+    {
+        let mut fog = app.world_mut().resource_mut::<sim::fog::FogOfWar>();
+        fog.red.fill(sim::fog::FogCellState::Shrouded);
+        fog.red_explored_version = fog.red_explored_version.wrapping_add(1);
     }
     app.world_mut().resource_mut::<NavGrid>().refresh_timer = 999.0;
     app.update();
@@ -1910,6 +1929,7 @@ fn seed_1473249534_bg1_lights_and_heavies_cross_southern_ford_with_bg2_holding_w
     {
         let mut cfg = app.world_mut().resource_mut::<GameConfig>();
         cfg.map.rivers_enabled = true;
+        cfg.map.cliffs_enabled = false;
         cfg.enemy_ai.mode = EnemyAiMode::Disabled;
         // Raise combat cap so all 36 spawned Blue combat units stay active (no OverCapDisabled)
         cfg.drone_caps.hub_combat = 80;

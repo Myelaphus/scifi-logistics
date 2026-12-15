@@ -113,7 +113,7 @@ pub fn find_unoccupied_adjacent_tile(
                     continue;
                 }
                 let cell = (ox + dx, oy + dy);
-                if nav.is_water_cell(cell.0, cell.1) {
+                if nav.is_impassable_terrain_cell(cell.0, cell.1) {
                     continue;
                 }
                 let cpos = build_grid_to_world(cell.0, cell.1, cfg);

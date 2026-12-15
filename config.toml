@@ -84,6 +84,21 @@ river_crossings_max = 2
 river_crossing_length_tiles = 3
 # Water volume per tile in procedural rivers
 river_water_per_tile = 500.0
+# Optional procedural Factorio-style cliffs & plateaus (rivers may cut through plateaus to form canyons)
+cliffs_enabled = true
+# Probability (0.0..=1.0) that a map spawns procedural cliffs/plateaus when cliffs_enabled = true
+cliff_spawn_chance = 0.70
+# Maximum plateau elevation tiers above lowland (1 = single plateau tier, 2 = stepped high plateaus)
+cliff_max_tiers = 2
+# Target fraction (0.0..=0.5) of eligible non-hub map area raised into plateaus
+cliff_coverage = 0.17
+# Width of carved passable ramps in build-grid tiles (3 = 120px, wide enough for mixed army traffic)
+cliff_ramp_width_tiles = 3
+# Minimum and maximum passable ramps carved per plateau perimeter
+cliff_ramps_per_plateau_min = 2
+cliff_ramps_per_plateau_max = 5
+# Minimum keep-clear distance from each Hub for cliff/plateau generation
+cliff_min_hub_dist = 1100.0
 # Number of procedurally generated clustered oil well patches scattered across the map (mirrored pairs)
 oil_patches = 2
 # Minimum distance from each player's starting location (Hub) for spawned oil fields

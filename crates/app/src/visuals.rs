@@ -1,7 +1,9 @@
 use bevy::asset::RenderAssetUsages;
+use bevy::image::ImageSampler;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
+use sim::cliffs::{CliffTileKind, TerrainElevation};
 use sim::config::GameConfig;
 use sim::core::MatchResetWorld;
 use sim::fog::{FogCellState, FogOfWar};
@@ -139,6 +141,20 @@ pub struct AerialShadow;
 #[derive(Component)]
 pub struct FogOverlay;
 
+/// Marker for the world-space top-down terrain elevation/cliff/ramp overlay sprite (`z = 0.10`).
+#[derive(Component)]
+pub struct TerrainOverlay;
+
+#[derive(Resource)]
+pub struct TerrainOverlayVisual {
+    pub image: Handle<Image>,
+    pub cols: usize,
+    pub rows: usize,
+    pub last_terrain_version: u64,
+    pub last_fog_version: u64,
+    pub last_reveal_all: bool,
+}
+
 #[derive(Resource)]
 pub struct FogOverlayVisual {
     pub image: Handle<Image>,
@@ -171,7 +187,7 @@ impl Plugin for VisualsPlugin {
         app.init_resource::<PowerWireVisualTracker>()
             .init_resource::<FogVisibilityTracker>()
             .add_systems(PreStartup, init_visual_assets)
-            .add_systems(PostStartup, setup_fog_overlay)
+            .add_systems(PostStartup, (setup_fog_overlay, setup_terrain_overlay))
             .add_observer(on_drone_added)
             .add_observer(on_building_added)
             .add_observer(on_construction_site_added)
@@ -188,6 +204,7 @@ impl Plugin for VisualsPlugin {
                 (
                     toggle_fog_hotkey,
                     sync_fog_overlay_image,
+                    sync_terrain_overlay_image,
                     sync_water_tile_materials,
                     sync_resource_tile_materials,
                     sync_power_wire_visuals,
@@ -768,6 +785,7 @@ fn on_match_reset_visuals(
     cfg: Res<GameConfig>,
     mut control: ResMut<PlayerControl>,
     mut overlay: ResMut<FogOverlayVisual>,
+    mut terrain_overlay: Option<ResMut<TerrainOverlayVisual>>,
     mut wire_tracker: ResMut<PowerWireVisualTracker>,
     mut fog_vis_tracker: ResMut<FogVisibilityTracker>,
     mut images: ResMut<Assets<Image>>,
@@ -788,6 +806,10 @@ fn on_match_reset_visuals(
     control.targeting_surveil = None;
     wire_tracker.last_version = u64::MAX;
     fog_vis_tracker.last_version = u64::MAX;
+    if let Some(ref mut tov) = terrain_overlay {
+        tov.last_terrain_version = u64::MAX;
+        tov.last_fog_version = u64::MAX;
+    }
     for we in wires_q.iter() {
         commands.entity(we).try_despawn();
     }
@@ -854,6 +876,167 @@ fn setup_fog_overlay(
         rows: fog.rows,
         last_version: 0,
     });
+}
+
+fn create_terrain_image(cols: usize, rows: usize, images: &mut Assets<Image>) -> Handle<Image> {
+    let w = cols.max(1);
+    let h = rows.max(1);
+    let data = vec![0u8; w * h * 4];
+    let mut image = Image::new(
+        Extent3d {
+            width: w as u32,
+            height: h as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+    );
+    image.sampler = ImageSampler::nearest();
+    images.add(image)
+}
+
+fn setup_terrain_overlay(
+    mut commands: Commands,
+    terrain: Res<TerrainElevation>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let cols = terrain.cols.max(1);
+    let rows = terrain.rows.max(1);
+    let handle = create_terrain_image(cols, rows, &mut images);
+    let (center, size) = if terrain.cols > 0 && terrain.rows > 0 {
+        terrain.world_bounds_rect()
+    } else {
+        (Vec2::ZERO, Vec2::ONE)
+    };
+
+    commands.spawn((
+        TerrainOverlay,
+        Sprite {
+            image: handle.clone(),
+            custom_size: Some(size),
+            ..default()
+        },
+        Transform::from_xyz(center.x, center.y, 0.10),
+    ));
+
+    commands.insert_resource(TerrainOverlayVisual {
+        image: handle,
+        cols,
+        rows,
+        last_terrain_version: u64::MAX,
+        last_fog_version: u64::MAX,
+        last_reveal_all: false,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_terrain_overlay_image(
+    terrain: Res<TerrainElevation>,
+    fog: Res<FogOfWar>,
+    perf: Option<Res<PerfCollector>>,
+    mut overlay: ResMut<TerrainOverlayVisual>,
+    mut images: ResMut<Assets<Image>>,
+    mut sprite_q: Query<(&mut Sprite, &mut Transform), With<TerrainOverlay>>,
+) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::AppVisuals));
+    if terrain.cols == 0 || terrain.rows == 0 {
+        return;
+    }
+
+    let resized = overlay.cols != terrain.cols || overlay.rows != terrain.rows;
+    if resized {
+        let new_img = create_terrain_image(terrain.cols, terrain.rows, &mut images);
+        overlay.image = new_img.clone();
+        overlay.cols = terrain.cols;
+        overlay.rows = terrain.rows;
+        overlay.last_terrain_version = u64::MAX;
+        let (center, size) = terrain.world_bounds_rect();
+        for (mut sprite, mut tf) in sprite_q.iter_mut() {
+            sprite.image = new_img.clone();
+            sprite.custom_size = Some(size);
+            tf.translation.x = center.x;
+            tf.translation.y = center.y;
+        }
+    }
+
+    if overlay.last_terrain_version == terrain.version
+        && overlay.last_fog_version == fog.version
+        && overlay.last_reveal_all == fog.debug_reveal_all
+    {
+        return;
+    }
+    overlay.last_terrain_version = terrain.version;
+    overlay.last_fog_version = fog.version;
+    overlay.last_reveal_all = fog.debug_reveal_all;
+
+    let (center, size) = terrain.world_bounds_rect();
+    for (mut sprite, mut tf) in sprite_q.iter_mut() {
+        sprite.custom_size = Some(size);
+        tf.translation.x = center.x;
+        tf.translation.y = center.y;
+    }
+
+    let cols = terrain.cols;
+    let rows = terrain.rows;
+    let g = terrain.cell_size;
+    if let Some(mut img) = images.get_mut(&overlay.image)
+        && let Some(data) = img.data.as_mut()
+    {
+        for iy in 0..rows {
+            let gy = terrain.min_gy + iy as i32;
+            let wy = (gy as f32 + 0.5) * g;
+            let img_y = rows - 1 - iy;
+            let row_off = iy * cols;
+            let img_row_off = img_y * cols;
+            for ix in 0..cols {
+                let idx = row_off + ix;
+                let offset = (img_row_off + ix) * 4;
+                let elev = terrain.elevation[idx];
+                let kind = terrain.kind[idx];
+                let rgba: [u8; 4] = if elev == 0 && kind == CliffTileKind::Flat {
+                    [0, 0, 0, 0]
+                } else {
+                    let gx = terrain.min_gx + ix as i32;
+                    let wx = (gx as f32 + 0.5) * g;
+                    if !fog.is_revealed(Faction::Blue, Vec2::new(wx, wy)) {
+                        [0, 0, 0, 0]
+                    } else {
+                        match kind {
+                            CliffTileKind::CliffFace => {
+                                if elev >= 2 {
+                                    [38, 36, 40, 255]
+                                } else {
+                                    [29, 28, 32, 255]
+                                }
+                            }
+                            CliffTileKind::Ramp => {
+                                if elev >= 2 {
+                                    [96, 92, 81, 255]
+                                } else {
+                                    [76, 73, 64, 255]
+                                }
+                            }
+                            CliffTileKind::Flat => {
+                                if elev >= 2 {
+                                    [84, 85, 88, 255]
+                                } else {
+                                    [63, 65, 69, 255]
+                                }
+                            }
+                        }
+                    }
+                };
+                if offset + 3 < data.len() {
+                    data[offset] = rgba[0];
+                    data[offset + 1] = rgba[1];
+                    data[offset + 2] = rgba[2];
+                    data[offset + 3] = rgba[3];
+                }
+            }
+        }
+    }
 }
 
 fn toggle_fog_hotkey(

@@ -13,7 +13,7 @@ use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimSet};
 use crate::fog::{FogCellState, FogOfWar};
 use crate::map::clamp_to_map;
-use crate::nav::NavGrid;
+use crate::nav::{FactionNavGrids, NavGrid};
 use crate::perf::{PerfCollector, PerfScope};
 use crate::types::*;
 
@@ -1268,7 +1268,8 @@ fn assign_combat_positions(
     perf: Option<Res<PerfCollector>>,
     territory: Res<TerritoryState>,
     battle_groups: Option<Res<BattleGroupsState>>,
-    nav: Res<NavGrid>,
+    global_nav: Res<NavGrid>,
+    faction_nav: Option<Res<FactionNavGrids>>,
     mut slot_cache: Local<CombatSlotCache>,
     hubs_q: Query<(&Faction, &Transform, &HubState, &Inventory), Without<CombatUnit>>,
     mut trenches_q: Query<
@@ -1298,6 +1299,9 @@ fn assign_combat_positions(
     }
 
     for faction in [Faction::Blue, Faction::Red] {
+        let nav: &NavGrid = faction_nav
+            .as_deref()
+            .map_or(&*global_nav, |fnv| fnv.for_faction(faction));
         let front = territory.front(faction);
         let enemy_hub_pos = territory.front(faction.enemy()).hub_pos;
         let Some(hub_pos) = front.hub_pos else {
@@ -1702,7 +1706,7 @@ fn assign_combat_positions(
                         &active_res,
                         active_cells,
                         Some(hub_pos),
-                        &nav,
+                        nav,
                         light_r,
                         &is_hostile,
                         24.0,
@@ -1833,7 +1837,7 @@ fn assign_combat_positions(
                                 light_r,
                                 rank_spacing,
                                 true,
-                                &nav,
+                                nav,
                                 &is_hostile,
                                 24.0,
                                 &cfg,
@@ -1996,19 +2000,19 @@ fn assign_combat_positions(
                                     offset_passable_spans(
                                         &cached.light_spans,
                                         eff_heavy_offset,
-                                        &nav,
+                                        nav,
                                         heavy_r,
                                         &is_hostile,
                                         30.0,
                                         &cfg,
                                     ),
                                     Some(light_bank_anchor),
-                                    &nav,
+                                    nav,
                                     heavy_r,
                                     &is_hostile,
                                 ),
                                 light_bank_anchor,
-                                &nav,
+                                nav,
                                 heavy_r,
                                 &is_hostile,
                             );
@@ -2019,7 +2023,7 @@ fn assign_combat_positions(
                                         &cached.active_res,
                                         active_cells,
                                         Some(light_bank_anchor),
-                                        &nav,
+                                        nav,
                                         heavy_r,
                                         &is_hostile,
                                         30.0,
@@ -2027,7 +2031,7 @@ fn assign_combat_positions(
                                     )
                                     .0,
                                     light_bank_anchor,
-                                    &nav,
+                                    nav,
                                     heavy_r,
                                     &is_hostile,
                                 );
@@ -2046,7 +2050,7 @@ fn assign_combat_positions(
                                     &cached.active_res,
                                     active_cells,
                                     Some(light_bank_anchor),
-                                    &nav,
+                                    nav,
                                     heavy_r,
                                     &is_hostile,
                                     30.0,
@@ -2054,7 +2058,7 @@ fn assign_combat_positions(
                                 )
                                 .0,
                                 light_bank_anchor,
-                                &nav,
+                                nav,
                                 heavy_r,
                                 &is_hostile,
                             );
@@ -2123,7 +2127,7 @@ fn assign_combat_positions(
                                 heavy_r,
                                 44.0,
                                 true,
-                                &nav,
+                                nav,
                                 &is_hostile,
                                 30.0,
                                 &cfg,
@@ -2193,19 +2197,19 @@ fn assign_combat_positions(
                                     offset_passable_spans(
                                         &cached.light_spans,
                                         -eff_arty_behind,
-                                        &nav,
+                                        nav,
                                         arty_r,
                                         &is_hostile,
                                         34.0,
                                         &cfg,
                                     ),
                                     Some(light_bank_anchor),
-                                    &nav,
+                                    nav,
                                     arty_r,
                                     &is_hostile,
                                 ),
                                 light_bank_anchor,
-                                &nav,
+                                nav,
                                 arty_r,
                                 &is_hostile,
                             );
@@ -2216,7 +2220,7 @@ fn assign_combat_positions(
                                         &cached.active_res,
                                         active_cells,
                                         Some(light_bank_anchor),
-                                        &nav,
+                                        nav,
                                         arty_r,
                                         &is_hostile,
                                         34.0,
@@ -2224,7 +2228,7 @@ fn assign_combat_positions(
                                     )
                                     .0,
                                     light_bank_anchor,
-                                    &nav,
+                                    nav,
                                     arty_r,
                                     &is_hostile,
                                 );
@@ -2243,7 +2247,7 @@ fn assign_combat_positions(
                                     &cached.active_res,
                                     active_cells,
                                     Some(light_bank_anchor),
-                                    &nav,
+                                    nav,
                                     arty_r,
                                     &is_hostile,
                                     34.0,
@@ -2251,7 +2255,7 @@ fn assign_combat_positions(
                                 )
                                 .0,
                                 light_bank_anchor,
-                                &nav,
+                                nav,
                                 arty_r,
                                 &is_hostile,
                             );
@@ -2324,7 +2328,7 @@ fn assign_combat_positions(
                                 arty_r,
                                 46.0,
                                 false,
-                                &nav,
+                                nav,
                                 &is_hostile,
                                 34.0,
                                 &cfg,

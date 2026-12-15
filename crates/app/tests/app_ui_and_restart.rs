@@ -132,6 +132,9 @@ fn grid_based_building_and_interactive_trench_drawing_work() {
     for e in clear_trench {
         app.world_mut().entity_mut(e).despawn();
     }
+    app.world_mut()
+        .resource_mut::<sim::cliffs::TerrainElevation>()
+        .clear_near(Vec2::new(-720.0, 600.0), 260.0);
     app.update();
 
     app.world_mut().resource_mut::<PlayerControl>().cursor_world = Some(Vec2::new(-800.0, 600.0));
@@ -622,6 +625,11 @@ fn transport_line_multi_waypoint_drawing_cancel_and_exclusive_assignment() {
     ));
     app.update();
     let cfg = app.world().resource::<GameConfig>().clone();
+    // Clear any randomly generated cliffs around the test transport-line cells (-10..=-7, 10..=14)
+    app.world_mut()
+        .resource_mut::<sim::cliffs::TerrainElevation>()
+        .clear_near(build_grid_to_world(-8, 12, &cfg), 360.0);
+    app.update();
 
     let click_world = |app: &mut App, cell: (i32, i32), button: MouseButton| {
         let pos = build_grid_to_world(cell.0, cell.1, &cfg);

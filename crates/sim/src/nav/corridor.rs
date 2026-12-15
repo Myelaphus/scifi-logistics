@@ -705,6 +705,15 @@ pub fn steer_with_nav_budgeted(
         path.unreachable = false;
         goal
     } else {
+        if path.unreachable
+            && !goal_changed
+            && !constraint_changed
+            && path.nav_version == nav.version
+            && pos.distance_squared(path.last_check_pos) <= 24.0 * 24.0
+        {
+            return (pos, Vec2::ZERO);
+        }
+
         let needs_full_repath = force_repath
             || goal_changed
             || constraint_changed
@@ -712,10 +721,6 @@ pub fn steer_with_nav_budgeted(
             || (path.waypoints.is_empty()
                 && path.macro_portals.is_empty()
                 && path.repath_timer <= 0.0);
-
-        if path.unreachable && !needs_full_repath {
-            return (pos, Vec2::ZERO);
-        }
 
         // Incremental windowed refinement: only advance the local horizon when the drone has
         // finished its current local waypoints OR is within 280u of the final local checkpoint.
@@ -759,6 +764,7 @@ pub fn steer_with_nav_budgeted(
                     path.waypoints.clear();
                     path.macro_portals.clear();
                     path.sidestep_timer = 0.0;
+                    path.last_check_pos = pos;
                     path.repath_timer = 1.50;
                     return (pos, Vec2::ZERO);
                 }

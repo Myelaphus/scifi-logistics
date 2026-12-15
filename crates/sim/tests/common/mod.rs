@@ -11,6 +11,7 @@ use std::time::Duration;
 
 /// Builds a pure headless simulation Bevy `App` with deterministic 50ms fixed steps
 /// and zero rendering or UI dependencies.
+#[allow(dead_code)]
 pub fn build_sim_app() -> App {
     build_sim_app_with_step(50)
 }
@@ -71,6 +72,12 @@ pub fn clear_procedural_terrain_near(app: &mut App, center: Vec2, radius: f32) {
     );
     for e in to_despawn {
         app.world_mut().entity_mut(e).despawn();
+    }
+    if let Some(mut terrain) = app
+        .world_mut()
+        .get_resource_mut::<sim::cliffs::TerrainElevation>()
+    {
+        terrain.clear_near(center, radius);
     }
 }
 

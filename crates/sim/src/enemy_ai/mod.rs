@@ -10,6 +10,7 @@ use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 use crate::battle_groups::BattleGroupsState;
+use crate::cliffs::TerrainElevation;
 use crate::config::{EnemyAiMode, GameConfig};
 use crate::core::{MatchResetWorld, SimSet};
 use crate::enemy_ai::economy::{
@@ -38,6 +39,7 @@ pub(crate) struct EnemyAiNodes<'w, 's> {
     pub forest_q: Query<'w, 's, (&'static Transform, &'static ForestTile)>,
     pub water_q: Query<'w, 's, (&'static Transform, &'static WaterTile)>,
     pub oil_well_q: Query<'w, 's, &'static Transform, With<OilWell>>,
+    pub terrain: Option<Res<'w, TerrainElevation>>,
 }
 
 #[derive(Resource, Default)]
@@ -229,7 +231,10 @@ fn run_enemy_ai(
                     .iter()
                     .filter(|(_, w)| w.remaining > WATER_DRY_EPS)
                     .map(|(wtf, _)| (wtf.translation.truncate(), water_half)),
-            );
+            ) || nodes
+                .terrain
+                .as_deref()
+                .is_some_and(|t| t.overlaps_cliff_or_ramp_footprint(pos, hub_half_extents(&cfg)));
             let nearest_node = nodes
                 .scrap_q
                 .iter()
@@ -487,6 +492,15 @@ fn evaluate_red_world(
     for (wtf, w) in nodes.water_q.iter() {
         if w.remaining > WATER_DRY_EPS {
             occupied_boxes.push((wtf.translation.truncate(), water_half));
+        }
+    }
+    if let Some(terrain) = nodes.terrain.as_deref() {
+        let base_range_sq = 2400.0_f32 * 2400.0_f32;
+        for &(gx, gy) in terrain.cliff_cells.iter().chain(terrain.ramp_cells.iter()) {
+            let p = build_grid_to_world(gx, gy, cfg);
+            if p.distance_squared(hub_pos) <= base_range_sq {
+                occupied_boxes.push((p, water_half));
+            }
         }
     }
     let mut occupied_circles = Vec::new();

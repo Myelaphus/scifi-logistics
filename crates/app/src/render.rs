@@ -142,6 +142,7 @@ struct RenderWorldNodes<'w, 's> {
     >,
     bldg_extras_q: RenderBuildingExtrasQuery<'w, 's>,
     pipe_net: Res<'w, PipeNetworkState>,
+    terrain: Option<Res<'w, sim::cliffs::TerrainElevation>>,
     camera_q: Query<'w, 's, (&'static GlobalTransform, &'static Projection), With<Camera2d>>,
     perf: Option<Res<'w, PerfCollector>>,
 }
@@ -360,7 +361,12 @@ fn draw_world_overlays(
             draw_sector_boxes(gizmos, cells, box_col, inset);
             let tick_col = line_col.with_alpha(line_col.alpha() * 0.85);
             let submerged_col = line_col.with_alpha(line_col.alpha() * 0.24);
-            let is_water = |p: Vec2| nav.as_deref().is_some_and(|ng| ng.is_water_at(p));
+            let is_water = |p: Vec2| {
+                fog.is_revealed(Faction::Blue, p)
+                    && nav
+                        .as_deref()
+                        .is_some_and(|ng| ng.is_impassable_terrain_at(p))
+            };
             for (seg, &n) in resolved.points.windows(2).zip(&resolved.segment_normals) {
                 let a = seg[0];
                 let b = seg[1];
@@ -896,6 +902,236 @@ fn draw_world_overlays(
                     Vec2::splat(g - 3.0),
                     Color::srgb(1.0, 0.95, 0.3),
                 );
+            }
+        }
+    }
+
+    // 3b2b. Procedural Cliffs, Plateaus & Carved Ramps (pure top-down topographic contours:
+    // bright uphill ridge lines, dark lower escarpment edges + downhill hachures, graded ramps)
+    if let Some(terrain) = nodes.terrain.as_deref()
+        && (!terrain.cliff_cells.is_empty() || !terrain.ramp_cells.is_empty())
+    {
+        use sim::cliffs::{CliffTileKind, DIR_E, DIR_N, DIR_S, DIR_W};
+        let g = terrain.cell_size;
+        let half = g * 0.5;
+        let ix0 = (((view.min.x / g).floor() as i32) - terrain.min_gx - 1)
+            .clamp(0, terrain.cols as i32 - 1) as usize;
+        let ix1 = (((view.max.x / g).ceil() as i32) - terrain.min_gx + 1)
+            .clamp(0, terrain.cols as i32 - 1) as usize;
+        let iy0 = (((view.min.y / g).floor() as i32) - terrain.min_gy - 1)
+            .clamp(0, terrain.rows as i32 - 1) as usize;
+        let iy1 = (((view.max.y / g).ceil() as i32) - terrain.min_gy + 1)
+            .clamp(0, terrain.rows as i32 - 1) as usize;
+
+        let ridge_t1 = Color::srgba(0.74, 0.73, 0.70, 0.84);
+        let ridge_t2 = Color::srgba(0.86, 0.84, 0.80, 0.88);
+        let foot_col = Color::srgba(0.40, 0.39, 0.37, 0.82);
+        let hachure_col = Color::srgba(0.56, 0.55, 0.52, 0.62);
+        let ramp_cheek_col = Color::srgba(0.72, 0.69, 0.59, 0.80);
+        let ramp_grade_col = Color::srgba(0.84, 0.80, 0.68, 0.65);
+        let draw_hachures = view.scale < 3.6;
+        let draw_ramp_detail = view.scale < 4.5;
+
+        for iy in iy0..=iy1 {
+            let gy = terrain.min_gy + iy as i32;
+            let wy = (gy as f32 + 0.5) * g;
+            let row_off = iy * terrain.cols;
+            for ix in ix0..=ix1 {
+                let idx = row_off + ix;
+                let kind = terrain.kind[idx];
+                if kind == CliffTileKind::Flat {
+                    continue;
+                }
+                let gx = terrain.min_gx + ix as i32;
+                let wx = (gx as f32 + 0.5) * g;
+                let pos = Vec2::new(wx, wy);
+                if !fog.is_revealed(Faction::Blue, pos) {
+                    continue;
+                }
+                let elev = terrain.elevation[idx];
+                let dmask = terrain.downhill_mask[idx];
+
+                match kind {
+                    CliffTileKind::CliffFace => {
+                        let ridge_col = if elev >= 2 { ridge_t2 } else { ridge_t1 };
+                        let n_n = (gx, gy + 1);
+                        let n_s = (gx, gy - 1);
+                        let n_e = (gx + 1, gy);
+                        let n_w = (gx - 1, gy);
+
+                        // Downhill edges (bordering strictly lower elevation -> escarpment foot)
+                        if (dmask & DIR_N) != 0 {
+                            gizmos.line_2d(
+                                pos + Vec2::new(-half, half),
+                                pos + Vec2::new(half, half),
+                                foot_col,
+                            );
+                        }
+                        if (dmask & DIR_S) != 0 {
+                            gizmos.line_2d(
+                                pos + Vec2::new(-half, -half),
+                                pos + Vec2::new(half, -half),
+                                foot_col,
+                            );
+                        }
+                        if (dmask & DIR_E) != 0 {
+                            gizmos.line_2d(
+                                pos + Vec2::new(half, -half),
+                                pos + Vec2::new(half, half),
+                                foot_col,
+                            );
+                        }
+                        if (dmask & DIR_W) != 0 {
+                            gizmos.line_2d(
+                                pos + Vec2::new(-half, -half),
+                                pos + Vec2::new(-half, half),
+                                foot_col,
+                            );
+                        }
+
+                        // Uphill rim edges (bordering same-tier flat plateau top -> bright ridge line)
+                        let is_upper_flat = |cell: (i32, i32)| {
+                            terrain.elevation_at_cell(cell.0, cell.1) >= elev
+                                && terrain.kind_at_cell(cell.0, cell.1) == CliffTileKind::Flat
+                        };
+                        if is_upper_flat(n_n) {
+                            gizmos.line_2d(
+                                pos + Vec2::new(-half, half),
+                                pos + Vec2::new(half, half),
+                                ridge_col,
+                            );
+                        }
+                        if is_upper_flat(n_s) {
+                            gizmos.line_2d(
+                                pos + Vec2::new(-half, -half),
+                                pos + Vec2::new(half, -half),
+                                ridge_col,
+                            );
+                        }
+                        if is_upper_flat(n_e) {
+                            gizmos.line_2d(
+                                pos + Vec2::new(half, -half),
+                                pos + Vec2::new(half, half),
+                                ridge_col,
+                            );
+                        }
+                        if is_upper_flat(n_w) {
+                            gizmos.line_2d(
+                                pos + Vec2::new(-half, -half),
+                                pos + Vec2::new(-half, half),
+                                ridge_col,
+                            );
+                        }
+
+                        // Classic top-down topographic hachure ticks pointing downhill
+                        if draw_hachures && dmask != 0 {
+                            let ticks = [-0.52_f32, 0.0, 0.52];
+                            if (dmask & DIR_N) != 0 {
+                                for &t in &ticks {
+                                    let x = pos.x + t * half;
+                                    gizmos.line_2d(
+                                        Vec2::new(x, pos.y - half * 0.35),
+                                        Vec2::new(x, pos.y + half * 0.72),
+                                        hachure_col,
+                                    );
+                                }
+                            } else if (dmask & DIR_S) != 0 {
+                                for &t in &ticks {
+                                    let x = pos.x + t * half;
+                                    gizmos.line_2d(
+                                        Vec2::new(x, pos.y + half * 0.35),
+                                        Vec2::new(x, pos.y - half * 0.72),
+                                        hachure_col,
+                                    );
+                                }
+                            }
+                            if (dmask & DIR_E) != 0 {
+                                for &t in &ticks {
+                                    let y = pos.y + t * half;
+                                    gizmos.line_2d(
+                                        Vec2::new(pos.x - half * 0.35, y),
+                                        Vec2::new(pos.x + half * 0.72, y),
+                                        hachure_col,
+                                    );
+                                }
+                            } else if (dmask & DIR_W) != 0 {
+                                for &t in &ticks {
+                                    let y = pos.y + t * half;
+                                    gizmos.line_2d(
+                                        Vec2::new(pos.x + half * 0.35, y),
+                                        Vec2::new(pos.x - half * 0.72, y),
+                                        hachure_col,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    CliffTileKind::Ramp => {
+                        // Retaining-wall cheek lines ONLY on sides bordering a CliffFace
+                        if terrain.is_cliff_cell(gx, gy + 1) {
+                            gizmos.line_2d(
+                                pos + Vec2::new(-half, half),
+                                pos + Vec2::new(half, half),
+                                ramp_cheek_col,
+                            );
+                        }
+                        if terrain.is_cliff_cell(gx, gy - 1) {
+                            gizmos.line_2d(
+                                pos + Vec2::new(-half, -half),
+                                pos + Vec2::new(half, -half),
+                                ramp_cheek_col,
+                            );
+                        }
+                        if terrain.is_cliff_cell(gx + 1, gy) {
+                            gizmos.line_2d(
+                                pos + Vec2::new(half, -half),
+                                pos + Vec2::new(half, half),
+                                ramp_cheek_col,
+                            );
+                        }
+                        if terrain.is_cliff_cell(gx - 1, gy) {
+                            gizmos.line_2d(
+                                pos + Vec2::new(-half, -half),
+                                pos + Vec2::new(-half, half),
+                                ramp_cheek_col,
+                            );
+                        }
+
+                        // Parallel contour grade bars + subtle uphill chevron indicating passable ramp
+                        if draw_ramp_detail {
+                            let mut up = Vec2::ZERO;
+                            if (dmask & DIR_N) != 0 {
+                                up.y -= 1.0;
+                            }
+                            if (dmask & DIR_S) != 0 {
+                                up.y += 1.0;
+                            }
+                            if (dmask & DIR_E) != 0 {
+                                up.x -= 1.0;
+                            }
+                            if (dmask & DIR_W) != 0 {
+                                up.x += 1.0;
+                            }
+                            let up_dir = if up.length_squared() > 0.01 {
+                                up.normalize()
+                            } else {
+                                Vec2::Y
+                            };
+                            let side = Vec2::new(-up_dir.y, up_dir.x);
+                            let bar_half = half * 0.62;
+                            for &off in &[-0.42_f32, 0.0, 0.42] {
+                                let mid = pos + up_dir * (off * half);
+                                // Slight chevron bend pointing uphill
+                                let tip = mid + up_dir * (half * 0.18);
+                                let left = mid - side * bar_half;
+                                let right = mid + side * bar_half;
+                                gizmos.line_2d(left, tip, ramp_grade_col);
+                                gizmos.line_2d(tip, right, ramp_grade_col);
+                            }
+                        }
+                    }
+                    CliffTileKind::Flat => {}
+                }
             }
         }
     }
@@ -2598,12 +2834,13 @@ fn draw_world_overlays(
                 );
             }
             for (p, rot) in preview_cells {
-                let blocked = is_trench_cell_blocked(
-                    p,
-                    &cfg,
-                    solid_obstacles.iter().copied(),
-                    existing_trenches.iter().copied(),
-                );
+                let blocked = nodes.terrain.as_deref().is_some_and(|t| t.is_cliff_at(p))
+                    || is_trench_cell_blocked(
+                        p,
+                        &cfg,
+                        solid_obstacles.iter().copied(),
+                        existing_trenches.iter().copied(),
+                    );
                 let col = if blocked {
                     Color::srgba(1.0, 0.25, 0.22, 0.95)
                 } else {
@@ -2686,12 +2923,16 @@ fn draw_world_overlays(
                 .collect();
             let is_blocked = |cell: (i32, i32)| -> bool {
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
-                overlaps_box_footprint(
-                    p,
-                    half,
-                    circle_obstacles.iter().copied(),
-                    box_obstacles.iter().copied(),
-                )
+                nodes
+                    .terrain
+                    .as_deref()
+                    .is_some_and(|t| t.is_cliff_cell(cell.0, cell.1))
+                    || overlaps_box_footprint(
+                        p,
+                        half,
+                        circle_obstacles.iter().copied(),
+                        box_obstacles.iter().copied(),
+                    )
             };
 
             // Collect existing Blue Transport Line endpoints so hovering one highlights it as extendable
@@ -2840,7 +3081,11 @@ fn draw_world_overlays(
             let pipe_preview = build_render_pipe_preview(&bldgs_q, &sites_q, &nodes, &cfg);
             let is_blocked = |cell: (i32, i32)| -> bool {
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
-                overlaps_box_footprint(p, tile_half, [], box_obstacles.iter().copied())
+                nodes
+                    .terrain
+                    .as_deref()
+                    .is_some_and(|t| t.is_cliff_cell(cell.0, cell.1))
+                    || overlaps_box_footprint(p, tile_half, [], box_obstacles.iter().copied())
                     || pipe_preview.building_conflicts_with_pipes(&[cell], FluidKind::CrudeOil)
             };
             if let Some((well_cell, _)) =
@@ -2938,12 +3183,16 @@ fn draw_world_overlays(
                 .collect();
             let is_land_blocked = |cell: (i32, i32)| -> bool {
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
-                overlaps_box_footprint(
-                    p,
-                    tile_half,
-                    circle_obstacles.iter().copied(),
-                    box_obstacles.iter().copied(),
-                )
+                nodes
+                    .terrain
+                    .as_deref()
+                    .is_some_and(|t| t.is_cliff_cell(cell.0, cell.1))
+                    || overlaps_box_footprint(
+                        p,
+                        tile_half,
+                        circle_obstacles.iter().copied(),
+                        box_obstacles.iter().copied(),
+                    )
             };
             let is_water_blocked = |cell: (i32, i32)| -> bool {
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
@@ -3087,12 +3336,17 @@ fn draw_world_overlays(
             };
             let is_blocked = |cell: (i32, i32)| -> bool {
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
-                overlaps_box_footprint(
-                    p,
-                    half,
-                    circle_obstacles.iter().copied(),
-                    box_obstacles.iter().copied(),
-                ) || pipe_preview.cell_conflicts_with(cell, locked_fluid)
+                nodes
+                    .terrain
+                    .as_deref()
+                    .is_some_and(|t| t.is_cliff_cell(cell.0, cell.1))
+                    || overlaps_box_footprint(
+                        p,
+                        half,
+                        circle_obstacles.iter().copied(),
+                        box_obstacles.iter().copied(),
+                    )
+                    || pipe_preview.cell_conflicts_with(cell, locked_fluid)
             };
             let cursor_cell = (cgx, cgy);
             let live_cells = if let Some(&last) = control.pipe_points.last() {
@@ -3243,12 +3497,16 @@ fn draw_world_overlays(
             }
             let is_blocked = |cell: (i32, i32)| -> bool {
                 let p = build_grid_to_world(cell.0, cell.1, &cfg);
-                overlaps_box_footprint(
-                    p,
-                    half,
-                    circle_obstacles.iter().copied(),
-                    box_obstacles.iter().copied(),
-                )
+                nodes
+                    .terrain
+                    .as_deref()
+                    .is_some_and(|t| t.is_cliff_cell(cell.0, cell.1))
+                    || overlaps_box_footprint(
+                        p,
+                        half,
+                        circle_obstacles.iter().copied(),
+                        box_obstacles.iter().copied(),
+                    )
             };
 
             for (idx, &cell) in control.power_pole_points.iter().enumerate() {
@@ -3379,7 +3637,11 @@ fn draw_world_overlays(
                                 .map(|_| (tf.translation.truncate(), hub_half))
                         }),
                 );
-            let mut blocked = overlaps_box_footprint(bpos, half, circle_obstacles, box_obstacles);
+            let mut blocked = overlaps_box_footprint(bpos, half, circle_obstacles, box_obstacles)
+                || nodes
+                    .terrain
+                    .as_deref()
+                    .is_some_and(|t| t.overlaps_cliff_or_ramp_footprint(bpos, half));
             if !blocked
                 && matches!(
                     kind,

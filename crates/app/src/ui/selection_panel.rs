@@ -238,6 +238,7 @@ pub(crate) struct PanelWorldNodes<'w, 's> {
     drone_caps: Res<'w, DroneCapState>,
     bldg_infra_q: PanelBuildingInfraQuery<'w, 's>,
     piles_q: Query<'w, 's, &'static ResourcePile>,
+    terrain: Option<Res<'w, sim::cliffs::TerrainElevation>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -325,6 +326,10 @@ pub(crate) fn sync_selection_panel(
                 }
             }));
         overlaps_box_footprint(snapped, hub_half, circle_obstacles, box_obstacles)
+            || nodes
+                .terrain
+                .as_deref()
+                .is_some_and(|t| t.overlaps_cliff_or_ramp_footprint(snapped, hub_half))
     };
 
     let sig: u64 = match sel {

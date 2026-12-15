@@ -33,7 +33,7 @@ use crate::logistics::snapshot::{
     ScrapSnap, SiteSnap, UnitSnap, WorldSnapshot, apply_in_flight_reservations,
     build_building_snap,
 };
-use crate::nav::NavGrid;
+use crate::nav::{FactionNavGrids, NavGrid};
 use crate::perf::{PerfCollector, PerfScope};
 use crate::territory::TerritoryState;
 use crate::types::*;
@@ -54,6 +54,7 @@ struct LogisticsResources<'w> {
     perf: Option<Res<'w, PerfCollector>>,
     fog: Res<'w, FogOfWar>,
     nav: Res<'w, NavGrid>,
+    faction_nav: Option<Res<'w, FactionNavGrids>>,
     territory: Res<'w, TerritoryState>,
 }
 
@@ -119,7 +120,8 @@ fn run_worker_logistics(
         cfg,
         perf,
         fog,
-        nav,
+        nav: global_nav,
+        faction_nav,
         territory,
     } = res;
     let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimLogistics));
@@ -203,6 +205,9 @@ fn run_worker_logistics(
         (has_rail_snapped, marked_decomm, over_cap),
     ) in workers_q.iter_mut()
     {
+        let nav: &NavGrid = faction_nav
+            .as_deref()
+            .map_or(&*global_nav, |fnv| fnv.for_faction(*faction));
         if carried.is_some()
             || over_cap
             || health.is_disabled(&cfg.health)
@@ -288,7 +293,7 @@ fn run_worker_logistics(
                 let stop_dist = if bay_open { 8.0 } else { 18.0 };
                 if pos.distance(target) > stop_dist {
                     pos = move_toward(
-                        &nav,
+                        nav,
                         &mut nav_path,
                         pos,
                         target,
@@ -429,7 +434,7 @@ fn run_worker_logistics(
                 let bay_pos = BuildingKind::fueling_bay_slots(b.pos, &cfg)[bay_idx];
                 if pos.distance(bay_pos) > 8.0 {
                     pos = move_toward(
-                        &nav,
+                        nav,
                         &mut nav_path,
                         pos,
                         bay_pos,
@@ -458,7 +463,7 @@ fn run_worker_logistics(
                 } else if let Some((spos, shalf, is_box)) = snap.source_pos_and_shape(target) {
                     if !in_source_reach(pos, spos, shalf, is_box, stats.body_radius) {
                         pos = move_toward(
-                            &nav,
+                            nav,
                             &mut nav_path,
                             pos,
                             spos,
@@ -518,7 +523,7 @@ fn run_worker_logistics(
             }
             let (proj_pt, _, _) = project_onto_line(&line.tiles, pos, cfg.map.build_grid_size);
             pos = move_toward(
-                &nav,
+                nav,
                 &mut nav_path,
                 pos,
                 proj_pt,
@@ -590,7 +595,7 @@ fn run_worker_logistics(
                     worker_focus.copied().unwrap_or_default(),
                     &cfg,
                     &fog,
-                    &nav,
+                    nav,
                     &territory,
                     &mut snap,
                 )
@@ -618,7 +623,7 @@ fn run_worker_logistics(
                     speed,
                     dt,
                     &cfg,
-                    &nav,
+                    nav,
                     &snap,
                     &mut pos,
                     &mut task,
@@ -643,7 +648,7 @@ fn run_worker_logistics(
             dt,
             xfer_budget,
             cfg: &cfg,
-            nav: &nav,
+            nav,
             territory: &territory,
             snap: &snap,
             assigned_line,

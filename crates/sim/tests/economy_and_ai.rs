@@ -1864,6 +1864,13 @@ fn copper_wire_recovered_from_scrap_and_required_for_power_lines() {
             DroneKind::Worker,
             wh_pos + Vec2::new(36.0, 0.0),
         );
+        // Focus this worker on logistics/construction so it doesn't wander off to harvest
+        // random map scrap heaps during the 10-tick zero-Copper-Wire assertion below.
+        commands.entity(w).insert(sim::types::WorkerFocus {
+            harvest: false,
+            transport: true,
+            construction: true,
+        });
         let site = sim::map::spawn_power_pole_site(
             &mut commands,
             &cfg,
@@ -2370,6 +2377,7 @@ fn red_combat_ai_uses_battle_groups_holds_below_75_and_advances_in_concert() {
     let mut app = common::build_sim_app_with_step(200);
     {
         let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.map.cliffs_enabled = false;
         cfg.enemy_ai.mode = EnemyAiMode::Spawner;
         cfg.enemy_ai.difficulty = EnemyAiDifficulty::Hard;
         // Disable spawner waves during this controlled BG AI test by setting a huge grace period
@@ -2630,6 +2638,7 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
         let mut app = common::build_sim_app_with_step(200);
         {
             let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+            cfg.map.cliffs_enabled = false;
             cfg.enemy_ai.mode = EnemyAiMode::Spawner;
             cfg.enemy_ai.difficulty = EnemyAiDifficulty::Hard;
             cfg.enemy_ai.spawner.hard.grace_period_secs = 9999.0;

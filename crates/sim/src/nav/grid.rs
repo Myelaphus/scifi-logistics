@@ -88,8 +88,12 @@ pub struct NavGrid {
     pub water_rows: usize,
     pub water_cells: Vec<bool>,
     pub water_tile_count: usize,
+    pub cliff_cells: Vec<bool>,
+    pub cliff_tile_count: usize,
     water_base_clearance: Vec<f32>,
     water_hash: u64,
+    cliff_hash: u64,
+    pub(crate) last_terrain_version: u64,
     obstacles_hash: u64,
     /// Per-chunk obstacle hashes & spatial obstacle buckets for O(1) dirty-chunk rebuilds & lookups.
     /// `chunk_obs_hashes` tracks ALL obstacles (static + small dynamic immobile drones) for local
@@ -153,8 +157,12 @@ impl NavGrid {
             water_rows,
             water_cells: vec![false; water_cols * water_rows],
             water_tile_count: 0,
+            cliff_cells: vec![false; water_cols * water_rows],
+            cliff_tile_count: 0,
             water_base_clearance: base_clear,
             water_hash: 0,
+            cliff_hash: 0,
+            last_terrain_version: 0,
             obstacles_hash: 0,
             chunk_obs_hashes: vec![u64::MAX; num_chunks],
             chunk_macro_hashes: vec![u64::MAX; num_chunks],
@@ -236,6 +244,28 @@ impl NavGrid {
         dynamic_circles: &[(Vec2, f32)],
         water_grid_cells_opt: Option<&[(i32, i32)]>,
     ) {
+        self.rebuild_from_shapes_with_dynamic_and_terrain(
+            static_circles,
+            boxes,
+            dynamic_circles,
+            water_grid_cells_opt,
+            None,
+        );
+    }
+
+    /// Incrementally updates dirty chunks while separating static macro obstacles (`static_circles`,
+    /// `boxes`, `water`, `cliffs`) from small transient immobile drone obstacles (`dynamic_circles`).
+    /// Both stamp into `clearance` and `chunk_circles` for local avoidance, while only static
+    /// macro changes trigger HPA* portal/edge rebuilds and global `nav.version` / `CorridorCache`
+    /// invalidation.
+    pub fn rebuild_from_shapes_with_dynamic_and_terrain(
+        &mut self,
+        static_circles: &[(Vec2, f32)],
+        boxes: &[(Vec2, Vec2)],
+        dynamic_circles: &[(Vec2, f32)],
+        water_grid_cells_opt: Option<&[(i32, i32)]>,
+        cliff_grid_cells_opt: Option<&[(i32, i32)]>,
+    ) {
         let hw = self.map_width * 0.5;
         let hh = self.map_height * 0.5;
         let cols = self.cols;
@@ -270,35 +300,41 @@ impl NavGrid {
                 ^ (boxes.len() as u64),
         );
 
-        let mut water_dirty_chunks = vec![false; num_chunks];
-        let mut water_rebuilt = false;
+        let mut terrain_dirty_chunks = vec![false; num_chunks];
+        let mut terrain_rebuilt = false;
 
-        if let Some(water_grid_cells) = water_grid_cells_opt {
-            let new_wh = hash_water_cells(water_grid_cells);
-            if !self.has_built || new_wh != self.water_hash {
-                water_rebuilt = true;
-                self.water_hash = new_wh;
-                let g = self.build_grid_size;
-                let half_w = Vec2::splat(g * 0.5);
+        let water_needs_update = water_grid_cells_opt
+            .is_some_and(|cells| !self.has_built || hash_water_cells(cells) != self.water_hash);
+        let cliff_needs_update = cliff_grid_cells_opt
+            .is_some_and(|cells| !self.has_built || hash_water_cells(cells) != self.cliff_hash);
 
-                if !self.has_built {
-                    // Initial build: seed map-border clearance, then stamp all water tiles into
-                    // `water_base_clearance` so lakes touching a map edge never leave fake passable
-                    // perimeter corridors that `clamp_to_map` physically blocks.
-                    self.water_cells.fill(false);
-                    self.water_tile_count = 0;
-                    for cy in 0..rows {
-                        let wy = cy as f32 * cell_size - hh;
-                        let dy_edge = (hh - wy.abs()).max(0.0);
-                        let r_off = cy * cols;
-                        for cx in 0..cols {
-                            let wx = cx as f32 * cell_size - hw;
-                            let dx_edge = (hw - wx.abs()).max(0.0);
-                            self.water_base_clearance[r_off + cx] = dx_edge.min(dy_edge).min(999.0);
-                        }
+        if water_needs_update || cliff_needs_update {
+            terrain_rebuilt = true;
+            let g = self.build_grid_size;
+            let half_w = Vec2::splat(g * 0.5);
+
+            if !self.has_built {
+                // Initial build: seed map-border clearance, then stamp all water + cliff tiles into
+                // `water_base_clearance` so terrain touching a map edge never leaves fake passable
+                // perimeter corridors that `clamp_to_map` physically blocks.
+                self.water_cells.fill(false);
+                self.water_tile_count = 0;
+                self.cliff_cells.fill(false);
+                self.cliff_tile_count = 0;
+                for cy in 0..rows {
+                    let wy = cy as f32 * cell_size - hh;
+                    let dy_edge = (hh - wy.abs()).max(0.0);
+                    let r_off = cy * cols;
+                    for cx in 0..cols {
+                        let wx = cx as f32 * cell_size - hw;
+                        let dx_edge = (hw - wx.abs()).max(0.0);
+                        self.water_base_clearance[r_off + cx] = dx_edge.min(dy_edge).min(999.0);
                     }
-                    water_dirty_chunks.fill(true);
-                    let pad = 64.0_f32;
+                }
+                terrain_dirty_chunks.fill(true);
+                let pad = 64.0_f32;
+                if let Some(water_grid_cells) = water_grid_cells_opt {
+                    self.water_hash = hash_water_cells(water_grid_cells);
                     for &(gx, gy) in water_grid_cells {
                         let ux = gx + self.water_half_cols;
                         let uy = gy + self.water_half_rows;
@@ -330,9 +366,47 @@ impl NavGrid {
                             &mut self.water_base_clearance,
                         );
                     }
-                } else {
-                    // Incremental water update (e.g. receding lake): diff old vs new water tiles
-                    // and recompute `water_base_clearance` ONLY for affected chunks!
+                }
+                if let Some(cliff_grid_cells) = cliff_grid_cells_opt {
+                    self.cliff_hash = hash_water_cells(cliff_grid_cells);
+                    for &(gx, gy) in cliff_grid_cells {
+                        let ux = gx + self.water_half_cols;
+                        let uy = gy + self.water_half_rows;
+                        if ux >= 0
+                            && uy >= 0
+                            && ux < self.water_cols as i32
+                            && uy < self.water_rows as i32
+                        {
+                            let idx = uy as usize * self.water_cols + ux as usize;
+                            if !self.cliff_cells[idx] {
+                                self.cliff_cells[idx] = true;
+                                self.cliff_tile_count += 1;
+                            }
+                        }
+                        let center = Vec2::new((gx as f32 + 0.5) * g, (gy as f32 + 0.5) * g);
+                        stamp_box_range(
+                            center,
+                            half_w,
+                            pad,
+                            cols,
+                            rows,
+                            cell_size,
+                            hw,
+                            hh,
+                            0,
+                            cols - 1,
+                            0,
+                            rows - 1,
+                            &mut self.water_base_clearance,
+                        );
+                    }
+                }
+            } else {
+                // Incremental terrain update (e.g. receding lake or blasted cliff): diff old vs new
+                // water/cliff bitmaps and recompute `water_base_clearance` ONLY for affected chunks!
+                let pad = 64.0 + g * 0.5;
+                if water_needs_update && let Some(water_grid_cells) = water_grid_cells_opt {
+                    self.water_hash = hash_water_cells(water_grid_cells);
                     let mut new_bits = vec![false; self.water_cells.len()];
                     let mut new_count = 0usize;
                     for &(gx, gy) in water_grid_cells {
@@ -350,7 +424,6 @@ impl NavGrid {
                             }
                         }
                     }
-                    let pad = 64.0 + g * 0.5;
                     for uy in 0..self.water_rows {
                         let gy = uy as i32 - self.water_half_rows;
                         let row_off = uy * self.water_cols;
@@ -373,7 +446,7 @@ impl NavGrid {
                                     as usize;
                                 for qy in qy0..=qy1 {
                                     for qx in qx0..=qx1 {
-                                        water_dirty_chunks[qy * ccols + qx] = true;
+                                        terrain_dirty_chunks[qy * ccols + qx] = true;
                                     }
                                 }
                             }
@@ -381,26 +454,76 @@ impl NavGrid {
                     }
                     self.water_cells = new_bits;
                     self.water_tile_count = new_count;
-
-                    for qy in 0..crows {
-                        for qx in 0..ccols {
-                            if !water_dirty_chunks[qy * ccols + qx] {
-                                continue;
+                }
+                if cliff_needs_update && let Some(cliff_grid_cells) = cliff_grid_cells_opt {
+                    self.cliff_hash = hash_water_cells(cliff_grid_cells);
+                    let mut new_bits = vec![false; self.cliff_cells.len()];
+                    let mut new_count = 0usize;
+                    for &(gx, gy) in cliff_grid_cells {
+                        let ux = gx + self.water_half_cols;
+                        let uy = gy + self.water_half_rows;
+                        if ux >= 0
+                            && uy >= 0
+                            && ux < self.water_cols as i32
+                            && uy < self.water_rows as i32
+                        {
+                            let idx = uy as usize * self.water_cols + ux as usize;
+                            if !new_bits[idx] {
+                                new_bits[idx] = true;
+                                new_count += 1;
                             }
-                            let cx0 = qx * CHUNK_CELLS;
-                            let cy0 = qy * CHUNK_CELLS;
-                            let cx1 = (cx0 + CHUNK_CELLS).min(cols) - 1;
-                            let cy1 = (cy0 + CHUNK_CELLS).min(rows) - 1;
-                            for cy in cy0..=cy1 {
-                                let wy = cy as f32 * cell_size - hh;
-                                let dy_edge = (hh - wy.abs()).max(0.0);
-                                let r_off = cy * cols;
-                                for cx in cx0..=cx1 {
-                                    let wx = cx as f32 * cell_size - hw;
-                                    let edge_c = (hw - wx.abs()).max(0.0).min(dy_edge);
-                                    self.water_base_clearance[r_off + cx] =
-                                        self.water_clearance(Vec2::new(wx, wy), 2).min(edge_c);
+                        }
+                    }
+                    for uy in 0..self.water_rows {
+                        let gy = uy as i32 - self.water_half_rows;
+                        let row_off = uy * self.water_cols;
+                        for ux in 0..self.water_cols {
+                            if new_bits[row_off + ux] != self.cliff_cells[row_off + ux] {
+                                let gx = ux as i32 - self.water_half_cols;
+                                let center =
+                                    Vec2::new((gx as f32 + 0.5) * g, (gy as f32 + 0.5) * g);
+                                let qx0 = (((center.x - pad + hw) / chunk_world).floor() as isize)
+                                    .clamp(0, ccols as isize - 1)
+                                    as usize;
+                                let qx1 = (((center.x + pad + hw) / chunk_world).floor() as isize)
+                                    .clamp(0, ccols as isize - 1)
+                                    as usize;
+                                let qy0 = (((center.y - pad + hh) / chunk_world).floor() as isize)
+                                    .clamp(0, crows as isize - 1)
+                                    as usize;
+                                let qy1 = (((center.y + pad + hh) / chunk_world).floor() as isize)
+                                    .clamp(0, crows as isize - 1)
+                                    as usize;
+                                for qy in qy0..=qy1 {
+                                    for qx in qx0..=qx1 {
+                                        terrain_dirty_chunks[qy * ccols + qx] = true;
+                                    }
                                 }
+                            }
+                        }
+                    }
+                    self.cliff_cells = new_bits;
+                    self.cliff_tile_count = new_count;
+                }
+
+                for qy in 0..crows {
+                    for qx in 0..ccols {
+                        if !terrain_dirty_chunks[qy * ccols + qx] {
+                            continue;
+                        }
+                        let cx0 = qx * CHUNK_CELLS;
+                        let cy0 = qy * CHUNK_CELLS;
+                        let cx1 = (cx0 + CHUNK_CELLS).min(cols) - 1;
+                        let cy1 = (cy0 + CHUNK_CELLS).min(rows) - 1;
+                        for cy in cy0..=cy1 {
+                            let wy = cy as f32 * cell_size - hh;
+                            let dy_edge = (hh - wy.abs()).max(0.0);
+                            let r_off = cy * cols;
+                            for cx in cx0..=cx1 {
+                                let wx = cx as f32 * cell_size - hw;
+                                let edge_c = (hw - wx.abs()).max(0.0).min(dy_edge);
+                                self.water_base_clearance[r_off + cx] =
+                                    self.terrain_clearance(Vec2::new(wx, wy), 2).min(edge_c);
                             }
                         }
                     }
@@ -408,7 +531,7 @@ impl NavGrid {
             }
         }
 
-        if self.has_built && !water_rebuilt && obs_hash == self.obstacles_hash {
+        if self.has_built && !terrain_rebuilt && obs_hash == self.obstacles_hash {
             self.last_dirty_chunks = 0;
             return;
         }
@@ -519,14 +642,14 @@ impl NavGrid {
                         ^ macro_counts[cidx] as u64,
                 );
                 if !self.has_built
-                    || water_dirty_chunks[cidx]
+                    || terrain_dirty_chunks[cidx]
                     || final_macro_h != self.chunk_macro_hashes[cidx]
                 {
                     self.chunk_macro_hashes[cidx] = final_macro_h;
                     macro_dirty_chunks.push((qx, qy));
                 }
                 if !self.has_built
-                    || water_dirty_chunks[cidx]
+                    || terrain_dirty_chunks[cidx]
                     || final_h != self.chunk_obs_hashes[cidx]
                 {
                     self.chunk_obs_hashes[cidx] = final_h;
