@@ -2,7 +2,7 @@ use bevy::prelude::*;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use crate::battle_groups::{
-    BattleGroupMember, BattleGroupsState, ResolvedSectorLine,
+    BattleGroupMember, BattleGroupsState, PassableSpan, ResolvedSectorLine,
     abandon_revealed_majority_lake_orders, init_battle_groups_resource, nearest_point_on_spans,
     offset_passable_spans, offset_resolved_line, on_match_reset_battle_groups,
     resolve_effective_spans, sample_ranked_slots_from_spans, sector_cell_for_pos,
@@ -12,7 +12,7 @@ use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimSet};
 use crate::map::clamp_to_map;
 use crate::nav::NavGrid;
-use crate::perf::{PerfScope, perf_begin, perf_end};
+use crate::perf::{PerfCollector, PerfScope};
 use crate::types::*;
 
 /// Distance from the active frontline (or support band) within which an en-route combat unit
@@ -547,16 +547,10 @@ impl Plugin for TerritoryPlugin {
         .add_systems(
             FixedUpdate,
             (
-                perf_begin(PerfScope::SimBattleGroups),
                 sync_battle_groups,
                 abandon_revealed_majority_lake_orders,
-                perf_end(PerfScope::SimBattleGroups),
-                perf_begin(PerfScope::SimTerritory),
                 update_territory_and_frontline,
-                perf_end(PerfScope::SimTerritory),
-                perf_begin(PerfScope::SimCombatPositions),
                 assign_combat_positions,
-                perf_end(PerfScope::SimCombatPositions),
             )
                 .chain()
                 .in_set(SimSet::Environment),
@@ -619,10 +613,12 @@ type TerritoryUpdateCombatQuery<'w, 's> = Query<
 fn update_territory_and_frontline(
     time: Res<Time>,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     mut territory: ResMut<TerritoryState>,
     hubs_q: Query<(&Faction, &Transform, &HubState, &Health)>,
     combat_q: TerritoryUpdateCombatQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimTerritory));
     let dt_step = time.delta_secs();
     territory.timer += dt_step;
     if territory.timer < cfg.territory.update_interval {
@@ -784,40 +780,106 @@ fn extract_border_segments(
     faction: Faction,
 ) -> Vec<(Vec2, Vec2)> {
     let mut segs = Vec::new();
-    let owned = |cx: isize, cy: isize| -> bool {
-        if cx < 0 || cy < 0 || cx >= cols as isize || cy >= rows as isize {
-            return false;
-        }
-        owners[cy as usize * cols + cx as usize] == Some(faction)
-    };
+    let owned = |cx: usize, cy: usize| -> bool { owners[cy * cols + cx] == Some(faction) };
 
+    // 1. Merge contiguous horizontal border runs (bottom and top edges per row)
     for cy in 0..rows {
         let y0 = (cy as f32 * cell - hh).clamp(-hh, hh);
         let y1 = (y0 + cell).clamp(-hh, hh);
         if y1 <= y0 + 0.01 {
             continue;
         }
-        for cx in 0..cols {
-            if !owned(cx as isize, cy as isize) {
-                continue;
+        // Bottom edge (skip outer map edge `cy == 0`)
+        if cy > 0 {
+            let mut run_start: Option<f32> = None;
+            let mut run_end = 0.0_f32;
+            for cx in 0..cols {
+                let x0 = (cx as f32 * cell - hw).clamp(-hw, hw);
+                let x1 = (x0 + cell).clamp(-hw, hw);
+                let edge = x1 > x0 + 0.01 && owned(cx, cy) && !owned(cx, cy - 1);
+                if edge {
+                    if run_start.is_none() {
+                        run_start = Some(x0);
+                    }
+                    run_end = x1;
+                } else if let Some(xs) = run_start.take() {
+                    segs.push((Vec2::new(xs, y0), Vec2::new(run_end, y0)));
+                }
             }
-            let x0 = (cx as f32 * cell - hw).clamp(-hw, hw);
-            let x1 = (x0 + cell).clamp(-hw, hw);
-            if x1 <= x0 + 0.01 {
-                continue;
+            if let Some(xs) = run_start {
+                segs.push((Vec2::new(xs, y0), Vec2::new(run_end, y0)));
             }
-            // Only draw interior/active borders (skip outer map edges for clean frontline look)
-            if cx > 0 && !owned(cx as isize - 1, cy as isize) {
-                segs.push((Vec2::new(x0, y0), Vec2::new(x0, y1)));
+        }
+        // Top edge (skip outer map edge `cy + 1 == rows`)
+        if cy + 1 < rows {
+            let mut run_start: Option<f32> = None;
+            let mut run_end = 0.0_f32;
+            for cx in 0..cols {
+                let x0 = (cx as f32 * cell - hw).clamp(-hw, hw);
+                let x1 = (x0 + cell).clamp(-hw, hw);
+                let edge = x1 > x0 + 0.01 && owned(cx, cy) && !owned(cx, cy + 1);
+                if edge {
+                    if run_start.is_none() {
+                        run_start = Some(x0);
+                    }
+                    run_end = x1;
+                } else if let Some(xs) = run_start.take() {
+                    segs.push((Vec2::new(xs, y1), Vec2::new(run_end, y1)));
+                }
             }
-            if cx + 1 < cols && !owned(cx as isize + 1, cy as isize) {
-                segs.push((Vec2::new(x1, y0), Vec2::new(x1, y1)));
+            if let Some(xs) = run_start {
+                segs.push((Vec2::new(xs, y1), Vec2::new(run_end, y1)));
             }
-            if cy > 0 && !owned(cx as isize, cy as isize - 1) {
-                segs.push((Vec2::new(x0, y0), Vec2::new(x1, y0)));
+        }
+    }
+
+    // 2. Merge contiguous vertical border runs (left and right edges per column)
+    for cx in 0..cols {
+        let x0 = (cx as f32 * cell - hw).clamp(-hw, hw);
+        let x1 = (x0 + cell).clamp(-hw, hw);
+        if x1 <= x0 + 0.01 {
+            continue;
+        }
+        // Left edge (skip outer map edge `cx == 0`)
+        if cx > 0 {
+            let mut run_start: Option<f32> = None;
+            let mut run_end = 0.0_f32;
+            for cy in 0..rows {
+                let y0 = (cy as f32 * cell - hh).clamp(-hh, hh);
+                let y1 = (y0 + cell).clamp(-hh, hh);
+                let edge = y1 > y0 + 0.01 && owned(cx, cy) && !owned(cx - 1, cy);
+                if edge {
+                    if run_start.is_none() {
+                        run_start = Some(y0);
+                    }
+                    run_end = y1;
+                } else if let Some(ys) = run_start.take() {
+                    segs.push((Vec2::new(x0, ys), Vec2::new(x0, run_end)));
+                }
             }
-            if cy + 1 < rows && !owned(cx as isize, cy as isize + 1) {
-                segs.push((Vec2::new(x0, y1), Vec2::new(x1, y1)));
+            if let Some(ys) = run_start {
+                segs.push((Vec2::new(x0, ys), Vec2::new(x0, run_end)));
+            }
+        }
+        // Right edge (skip outer map edge `cx + 1 == cols`)
+        if cx + 1 < cols {
+            let mut run_start: Option<f32> = None;
+            let mut run_end = 0.0_f32;
+            for cy in 0..rows {
+                let y0 = (cy as f32 * cell - hh).clamp(-hh, hh);
+                let y1 = (y0 + cell).clamp(-hh, hh);
+                let edge = y1 > y0 + 0.01 && owned(cx, cy) && !owned(cx + 1, cy);
+                if edge {
+                    if run_start.is_none() {
+                        run_start = Some(y0);
+                    }
+                    run_end = y1;
+                } else if let Some(ys) = run_start.take() {
+                    segs.push((Vec2::new(x1, ys), Vec2::new(x1, run_end)));
+                }
+            }
+            if let Some(ys) = run_start {
+                segs.push((Vec2::new(x1, ys), Vec2::new(x1, run_end)));
             }
         }
     }
@@ -860,12 +922,51 @@ type DepotSupplyQuery<'w, 's> = Query<
     Without<CombatUnit>,
 >;
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BgFormationKey {
+    faction: Faction,
+    gid: u32,
+    layout_version: u64,
+    nav_version: u64,
+    stance: MovementStance,
+    has_active_cells: bool,
+    hub_q: (i32, i32),
+    enemy_hub_q: Option<(i32, i32)>,
+}
+
+struct CachedBgFormation {
+    key: BgFormationKey,
+    active_res: ResolvedSectorLine,
+    light_spans: Vec<PassableSpan>,
+    used_pullback: bool,
+    light_ranks_n: usize,
+    light_ranks: Vec<Vec<(Vec2, Vec2)>>,
+    heavy_extra_back_q: i32,
+    heavy_poly: Vec<Vec2>,
+    heavy_spans: Vec<PassableSpan>,
+    heavy_slots_n: usize,
+    heavy_slots: Vec<Vec2>,
+    arty_extra_back_q: i32,
+    arty_poly: Vec<Vec2>,
+    aim_poly: Vec<Vec2>,
+    arty_spans: Vec<PassableSpan>,
+    arty_slots_n: usize,
+    arty_slots: Vec<(Vec2, Vec2)>,
+}
+
+#[derive(Default)]
+struct CombatSlotCache {
+    entries: std::collections::HashMap<(Faction, u32), CachedBgFormation>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assign_combat_positions(
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     territory: Res<TerritoryState>,
     battle_groups: Option<Res<BattleGroupsState>>,
     nav: Res<NavGrid>,
+    mut slot_cache: Local<CombatSlotCache>,
     hubs_q: Query<(&Faction, &Transform, &HubState, &Inventory), Without<CombatUnit>>,
     mut trenches_q: Query<
         (Entity, &Faction, &Building, &Transform, &mut TrenchState),
@@ -874,6 +975,9 @@ fn assign_combat_positions(
     depots_q: DepotSupplyQuery,
     mut combat_q: TerritoryCombatQuery,
 ) {
+    let _perf = perf
+        .as_deref()
+        .map(|p| p.scope(PerfScope::SimCombatPositions));
     // Prune dead/disabled occupants from trenches
     let mut active_combat_set: HashSet<Entity> = HashSet::new();
     for (e, _, _, _, h, _, _, carried, _, (marked_decomm, over_cap, _)) in combat_q.iter() {
@@ -1220,8 +1324,48 @@ fn assign_combat_positions(
                     continue;
                 }
 
-                let (active_res, active_cells): (ResolvedSectorLine, &[(usize, usize)]) =
-                    match (stance, group_opt, battle_groups.as_deref()) {
+                let active_cells: &[(usize, usize)] = match (stance, group_opt) {
+                    (MovementStance::Retreat, Some(g)) if g.has_retreat_sector_line() => {
+                        g.retreat_sector_line.as_slice()
+                    }
+                    (MovementStance::Hold, Some(g)) if g.has_hold_sector_line() => {
+                        g.hold_sector_line.as_slice()
+                    }
+                    _ => &[],
+                };
+
+                let is_hostile = |p: Vec2| {
+                    faction_hold_front
+                        .as_ref()
+                        .is_some_and(|hf| hf.is_beyond(p))
+                };
+                let join_thresh = if active_cells.is_empty() {
+                    FRONTLINE_JOIN_DIST
+                } else {
+                    45.0
+                };
+
+                let fac_layout_ver = battle_groups
+                    .as_deref()
+                    .map(|bgs| bgs.faction_layout_version(faction))
+                    .unwrap_or(0);
+                let geo_key = BgFormationKey {
+                    faction,
+                    gid,
+                    layout_version: fac_layout_ver,
+                    nav_version: nav.version,
+                    stance,
+                    has_active_cells: !active_cells.is_empty(),
+                    hub_q: (hub_pos.x.round() as i32, hub_pos.y.round() as i32),
+                    enemy_hub_q: enemy_hub_pos.map(|p| (p.x.round() as i32, p.y.round() as i32)),
+                };
+
+                let cache_hit = slot_cache
+                    .entries
+                    .get(&(faction, gid))
+                    .is_some_and(|e| e.key == geo_key);
+                if !cache_hit {
+                    let active_res = match (stance, group_opt, battle_groups.as_deref()) {
                         (MovementStance::Retreat, Some(g), Some(bgs))
                             if g.has_retreat_sector_line() =>
                         {
@@ -1235,7 +1379,7 @@ fn assign_combat_positions(
                             ) else {
                                 continue;
                             };
-                            (res, g.retreat_sector_line.as_slice())
+                            res
                         }
                         (MovementStance::Hold, Some(g), Some(bgs)) if g.has_hold_sector_line() => {
                             let Some(res) = bgs.resolve_group_line(
@@ -1248,38 +1392,45 @@ fn assign_combat_positions(
                             ) else {
                                 continue;
                             };
-                            (res, g.hold_sector_line.as_slice())
+                            res
                         }
-                        _ => (
-                            BattleGroupsState::default_hub_defensive_line(hub_pos, fwd, &cfg),
-                            &[],
-                        ),
+                        _ => BattleGroupsState::default_hub_defensive_line(hub_pos, fwd, &cfg),
                     };
+                    let (light_spans, used_pullback) = resolve_effective_spans(
+                        &active_res.points,
+                        &active_res,
+                        active_cells,
+                        &nav,
+                        light_r,
+                        &is_hostile,
+                        24.0,
+                        &cfg,
+                    );
+                    slot_cache.entries.insert(
+                        (faction, gid),
+                        CachedBgFormation {
+                            key: geo_key,
+                            active_res,
+                            light_spans,
+                            used_pullback,
+                            light_ranks_n: 0,
+                            light_ranks: Vec::new(),
+                            heavy_extra_back_q: i32::MIN,
+                            heavy_poly: Vec::new(),
+                            heavy_spans: Vec::new(),
+                            heavy_slots_n: 0,
+                            heavy_slots: Vec::new(),
+                            arty_extra_back_q: i32::MIN,
+                            arty_poly: Vec::new(),
+                            aim_poly: Vec::new(),
+                            arty_spans: Vec::new(),
+                            arty_slots_n: 0,
+                            arty_slots: Vec::new(),
+                        },
+                    );
+                }
 
-                let is_hostile = |p: Vec2| {
-                    faction_hold_front
-                        .as_ref()
-                        .is_some_and(|hf| hf.is_beyond(p))
-                };
-                let join_thresh = if active_cells.is_empty() {
-                    FRONTLINE_JOIN_DIST
-                } else {
-                    45.0
-                };
-
-                // Extract obstacle-trimmed passable dry spans (or friendly shoreline pullback
-                // when >60% of the line sits in a lake) so units spread cleanly across dry ground
-                // instead of clumping at shorelines.
-                let (light_spans, used_pullback) = resolve_effective_spans(
-                    &active_res.points,
-                    &active_res,
-                    active_cells,
-                    &nav,
-                    light_r,
-                    &is_hostile,
-                    24.0,
-                    &cfg,
-                );
+                let cached = slot_cache.entries.get_mut(&(faction, gid)).unwrap();
                 let mut extra_light_rank_back = 0.0_f32;
 
                 // Light Combat: only fold units into the formation once they reach their assigned
@@ -1290,9 +1441,9 @@ fn assign_combat_positions(
                     let mut enroute_lights: Vec<(Entity, Vec2, Option<Entity>)> = Vec::new();
                     for (e, pos, cur_trench, was_on_fl) in grp_lights {
                         let in_sector = active_cells.contains(&sector_cell_for_pos(pos, &cfg));
-                        let (nearest_pt, dist_eff) = nearest_point_on_spans(pos, &light_spans)
-                            .unwrap_or_else(|| {
-                                nearest_point_on_polyline(pos, &active_res.points, false)
+                        let (nearest_pt, dist_eff) =
+                            nearest_point_on_spans(pos, &cached.light_spans).unwrap_or_else(|| {
+                                nearest_point_on_polyline(pos, &cached.active_res.points, false)
                             });
                         if in_sector
                             || dist_eff <= join_thresh
@@ -1301,7 +1452,8 @@ fn assign_combat_positions(
                             arrived_lights.push((e, pos, cur_trench));
                         } else {
                             let clamped = clamp_to_map(nearest_pt, &cfg, 24.0);
-                            let friendly_bias = clamped - active_res.nearest_normal(clamped) * 45.0;
+                            let friendly_bias =
+                                clamped - cached.active_res.nearest_normal(clamped) * 45.0;
                             let clear = clamp_to_map(
                                 nav.nearest_clear_point_filtered(
                                     clamped,
@@ -1331,60 +1483,78 @@ fn assign_combat_positions(
 
                     if !arrived_lights.is_empty() {
                         let rank_spacing = 34.0;
-                        let mut light_ranks = sample_ranked_slots_from_spans(
-                            &light_spans,
-                            arrived_lights.len(),
-                            light_r,
-                            rank_spacing,
-                            true,
-                            &nav,
-                            &is_hostile,
-                            24.0,
-                            &cfg,
-                        );
-                        if light_ranks.is_empty() {
-                            let raw_slots = sample_polyline_centered_slots(
-                                &active_res.points,
+                        if cached.light_ranks_n != arrived_lights.len() {
+                            let mut light_ranks = sample_ranked_slots_from_spans(
+                                &cached.light_spans,
                                 arrived_lights.len(),
+                                light_r,
+                                rank_spacing,
+                                true,
+                                &nav,
+                                &is_hostile,
+                                24.0,
+                                &cfg,
                             );
-                            let min_sep_sq = (light_r * 2.0 + 3.0).powi(2);
-                            let mut chosen_slots: Vec<Vec2> = Vec::with_capacity(raw_slots.len());
-                            let mut fallback_rank = Vec::with_capacity(raw_slots.len());
-                            for raw_pt in raw_slots {
-                                let clamped = clamp_to_map(raw_pt, &cfg, 24.0);
-                                let n = active_res.nearest_normal(clamped);
-                                let friendly_bias = clamped - n * 45.0;
-                                let clear = nav.nearest_clear_point_filtered(
-                                    clamped,
-                                    light_r,
-                                    Some(friendly_bias),
-                                    &|p| {
-                                        is_hostile(p)
-                                            || chosen_slots
-                                                .iter()
-                                                .any(|&s| p.distance_squared(s) < min_sep_sq)
-                                    },
+                            if light_ranks.is_empty() {
+                                let raw_slots = sample_polyline_centered_slots(
+                                    &cached.active_res.points,
+                                    arrived_lights.len(),
                                 );
-                                let pt = clamp_to_map(clear, &cfg, 24.0);
-                                chosen_slots.push(pt);
-                                fallback_rank.push((pt, n));
+                                let min_sep_sq = (light_r * 2.0 + 3.0).powi(2);
+                                let mut chosen_slots: Vec<Vec2> =
+                                    Vec::with_capacity(raw_slots.len());
+                                let mut fallback_rank = Vec::with_capacity(raw_slots.len());
+                                for raw_pt in raw_slots {
+                                    let clamped = clamp_to_map(raw_pt, &cfg, 24.0);
+                                    let n = cached.active_res.nearest_normal(clamped);
+                                    let friendly_bias = clamped - n * 45.0;
+                                    let clear = nav.nearest_clear_point_filtered(
+                                        clamped,
+                                        light_r,
+                                        Some(friendly_bias),
+                                        &|p| {
+                                            is_hostile(p)
+                                                || chosen_slots
+                                                    .iter()
+                                                    .any(|&s| p.distance_squared(s) < min_sep_sq)
+                                        },
+                                    );
+                                    let pt = clamp_to_map(clear, &cfg, 24.0);
+                                    chosen_slots.push(pt);
+                                    fallback_rank.push((pt, n));
+                                }
+                                light_ranks.push(fallback_rank);
                             }
-                            light_ranks.push(fallback_rank);
+                            for rank in &mut light_ranks {
+                                rank.sort_by(|a, b| {
+                                    polyline_arc_param(a.0, &cached.active_res.points).total_cmp(
+                                        &polyline_arc_param(b.0, &cached.active_res.points),
+                                    )
+                                });
+                            }
+                            cached.light_ranks_n = arrived_lights.len();
+                            cached.light_ranks = light_ranks;
                         }
                         extra_light_rank_back =
-                            light_ranks.len().saturating_sub(1) as f32 * rank_spacing;
+                            cached.light_ranks.len().saturating_sub(1) as f32 * rank_spacing;
 
-                        if light_ranks.len() > 1 {
+                        if cached.light_ranks.len() > 1 {
                             arrived_lights.sort_by(|a, b| {
                                 let da = {
-                                    let (np, _) =
-                                        nearest_point_on_polyline(a.1, &active_res.points, false);
-                                    (a.1 - np).dot(active_res.nearest_normal(a.1))
+                                    let (np, _) = nearest_point_on_polyline(
+                                        a.1,
+                                        &cached.active_res.points,
+                                        false,
+                                    );
+                                    (a.1 - np).dot(cached.active_res.nearest_normal(a.1))
                                 };
                                 let db = {
-                                    let (np, _) =
-                                        nearest_point_on_polyline(b.1, &active_res.points, false);
-                                    (b.1 - np).dot(active_res.nearest_normal(b.1))
+                                    let (np, _) = nearest_point_on_polyline(
+                                        b.1,
+                                        &cached.active_res.points,
+                                        false,
+                                    );
+                                    (b.1 - np).dot(cached.active_res.nearest_normal(b.1))
                                 };
                                 db.total_cmp(&da)
                                     .then_with(|| a.0.index().cmp(&b.0.index()))
@@ -1393,23 +1563,17 @@ fn assign_combat_positions(
 
                         let mut remaining_lights = arrived_lights;
                         let mut paired_lights = Vec::with_capacity(remaining_lights.len());
-                        for rank in light_ranks {
+                        for rank in &cached.light_ranks {
                             let take_n = rank.len().min(remaining_lights.len());
                             let mut rank_units: Vec<_> =
                                 remaining_lights.drain(0..take_n).collect();
                             rank_units.sort_by(|a, b| {
-                                polyline_arc_param(a.1, &active_res.points)
-                                    .total_cmp(&polyline_arc_param(b.1, &active_res.points))
+                                polyline_arc_param(a.1, &cached.active_res.points)
+                                    .total_cmp(&polyline_arc_param(b.1, &cached.active_res.points))
                                     .then_with(|| a.0.index().cmp(&b.0.index()))
                             });
-                            let mut rank_slots: Vec<Vec2> =
-                                rank.into_iter().map(|(p, _)| p).collect();
-                            rank_slots.sort_by(|a, b| {
-                                polyline_arc_param(*a, &active_res.points)
-                                    .total_cmp(&polyline_arc_param(*b, &active_res.points))
-                            });
-                            for (u, s) in rank_units.into_iter().zip(rank_slots) {
-                                paired_lights.push((u, s));
+                            for (u, &(slot_pos, _)) in rank_units.into_iter().zip(rank.iter()) {
+                                paired_lights.push((u, slot_pos));
                             }
                         }
 
@@ -1469,25 +1633,43 @@ fn assign_combat_positions(
                     }
                 }
 
+                let extra_back_q = (extra_light_rank_back * 2.0).round() as i32;
+
                 // Heavy Combat: spread cleanly across dry rear spans behind the deepest Light rank
                 if !grp_heavies.is_empty() {
-                    let eff_heavy_offset = heavy_offset - extra_light_rank_back;
-                    let heavy_poly =
-                        offset_resolved_line(&active_res, eff_heavy_offset, &cfg, 30.0);
-                    let heavy_spans = if used_pullback {
-                        let pulled = offset_passable_spans(
-                            &light_spans,
-                            eff_heavy_offset,
-                            &nav,
-                            heavy_r,
-                            &is_hostile,
-                            30.0,
-                            &cfg,
-                        );
-                        if pulled.is_empty() {
+                    if cached.heavy_extra_back_q != extra_back_q {
+                        let eff_heavy_offset = heavy_offset - extra_light_rank_back;
+                        let heavy_poly =
+                            offset_resolved_line(&cached.active_res, eff_heavy_offset, &cfg, 30.0);
+                        let heavy_spans = if cached.used_pullback {
+                            let pulled = offset_passable_spans(
+                                &cached.light_spans,
+                                eff_heavy_offset,
+                                &nav,
+                                heavy_r,
+                                &is_hostile,
+                                30.0,
+                                &cfg,
+                            );
+                            if pulled.is_empty() {
+                                resolve_effective_spans(
+                                    &heavy_poly,
+                                    &cached.active_res,
+                                    active_cells,
+                                    &nav,
+                                    heavy_r,
+                                    &is_hostile,
+                                    30.0,
+                                    &cfg,
+                                )
+                                .0
+                            } else {
+                                pulled
+                            }
+                        } else {
                             resolve_effective_spans(
                                 &heavy_poly,
-                                &active_res,
+                                &cached.active_res,
                                 active_cells,
                                 &nav,
                                 heavy_r,
@@ -1496,29 +1678,22 @@ fn assign_combat_positions(
                                 &cfg,
                             )
                             .0
-                        } else {
-                            pulled
-                        }
-                    } else {
-                        resolve_effective_spans(
-                            &heavy_poly,
-                            &active_res,
-                            active_cells,
-                            &nav,
-                            heavy_r,
-                            &is_hostile,
-                            30.0,
-                            &cfg,
-                        )
-                        .0
-                    };
+                        };
+                        cached.heavy_extra_back_q = extra_back_q;
+                        cached.heavy_poly = heavy_poly;
+                        cached.heavy_spans = heavy_spans;
+                        cached.heavy_slots_n = 0;
+                        cached.heavy_slots.clear();
+                    }
 
                     let mut arrived_heavies: Vec<(Entity, Vec2)> = Vec::new();
                     let mut enroute_heavies: Vec<(Entity, Vec2)> = Vec::new();
                     for (e, pos, was_on_fl) in grp_heavies {
                         let in_sector = active_cells.contains(&sector_cell_for_pos(pos, &cfg));
-                        let (nearest_pt, dist_eff) = nearest_point_on_spans(pos, &heavy_spans)
-                            .unwrap_or_else(|| nearest_point_on_polyline(pos, &heavy_poly, false));
+                        let (nearest_pt, dist_eff) =
+                            nearest_point_on_spans(pos, &cached.heavy_spans).unwrap_or_else(|| {
+                                nearest_point_on_polyline(pos, &cached.heavy_poly, false)
+                            });
                         if in_sector
                             || dist_eff <= join_thresh
                             || (was_on_fl && dist_eff <= FRONTLINE_JOIN_DIST)
@@ -1526,7 +1701,8 @@ fn assign_combat_positions(
                             arrived_heavies.push((e, pos));
                         } else {
                             let clamped = clamp_to_map(nearest_pt, &cfg, 30.0);
-                            let friendly_bias = clamped - active_res.nearest_normal(clamped) * 45.0;
+                            let friendly_bias =
+                                clamped - cached.active_res.nearest_normal(clamped) * 45.0;
                             let clear = clamp_to_map(
                                 nav.nearest_clear_point_filtered(
                                     clamped,
@@ -1549,53 +1725,61 @@ fn assign_combat_positions(
                     }
 
                     if !arrived_heavies.is_empty() {
-                        let heavy_ranks = sample_ranked_slots_from_spans(
-                            &heavy_spans,
-                            arrived_heavies.len(),
-                            heavy_r,
-                            44.0,
-                            true,
-                            &nav,
-                            &is_hostile,
-                            30.0,
-                            &cfg,
-                        );
-                        let mut slots: Vec<Vec2> =
-                            heavy_ranks.into_iter().flatten().map(|(p, _)| p).collect();
-                        if slots.is_empty() {
-                            let raw_slots =
-                                sample_polyline_centered_slots(&heavy_poly, arrived_heavies.len());
-                            let min_sep_sq = (heavy_r * 2.0 + 3.0).powi(2);
-                            for raw_pt in raw_slots {
-                                let clamped = clamp_to_map(raw_pt, &cfg, 30.0);
-                                let friendly_bias =
-                                    clamped - active_res.nearest_normal(clamped) * 45.0;
-                                let clear = nav.nearest_clear_point_filtered(
-                                    clamped,
-                                    heavy_r,
-                                    Some(friendly_bias),
-                                    &|p| {
-                                        is_hostile(p)
-                                            || slots
-                                                .iter()
-                                                .any(|&s| p.distance_squared(s) < min_sep_sq)
-                                    },
+                        if cached.heavy_slots_n != arrived_heavies.len() {
+                            let heavy_ranks = sample_ranked_slots_from_spans(
+                                &cached.heavy_spans,
+                                arrived_heavies.len(),
+                                heavy_r,
+                                44.0,
+                                true,
+                                &nav,
+                                &is_hostile,
+                                30.0,
+                                &cfg,
+                            );
+                            let mut slots: Vec<Vec2> =
+                                heavy_ranks.into_iter().flatten().map(|(p, _)| p).collect();
+                            if slots.is_empty() {
+                                let raw_slots = sample_polyline_centered_slots(
+                                    &cached.heavy_poly,
+                                    arrived_heavies.len(),
                                 );
-                                slots.push(clamp_to_map(clear, &cfg, 30.0));
+                                let min_sep_sq = (heavy_r * 2.0 + 3.0).powi(2);
+                                for raw_pt in raw_slots {
+                                    let clamped = clamp_to_map(raw_pt, &cfg, 30.0);
+                                    let friendly_bias =
+                                        clamped - cached.active_res.nearest_normal(clamped) * 45.0;
+                                    let clear = nav.nearest_clear_point_filtered(
+                                        clamped,
+                                        heavy_r,
+                                        Some(friendly_bias),
+                                        &|p| {
+                                            is_hostile(p)
+                                                || slots
+                                                    .iter()
+                                                    .any(|&s| p.distance_squared(s) < min_sep_sq)
+                                        },
+                                    );
+                                    slots.push(clamp_to_map(clear, &cfg, 30.0));
+                                }
                             }
+                            slots.sort_by(|a, b| {
+                                polyline_arc_param(*a, &cached.heavy_poly)
+                                    .total_cmp(&polyline_arc_param(*b, &cached.heavy_poly))
+                            });
+                            cached.heavy_slots_n = arrived_heavies.len();
+                            cached.heavy_slots = slots;
                         }
 
                         arrived_heavies.sort_by(|a, b| {
-                            polyline_arc_param(a.1, &heavy_poly)
-                                .total_cmp(&polyline_arc_param(b.1, &heavy_poly))
+                            polyline_arc_param(a.1, &cached.heavy_poly)
+                                .total_cmp(&polyline_arc_param(b.1, &cached.heavy_poly))
                                 .then_with(|| a.0.index().cmp(&b.0.index()))
                         });
-                        slots.sort_by(|a, b| {
-                            polyline_arc_param(*a, &heavy_poly)
-                                .total_cmp(&polyline_arc_param(*b, &heavy_poly))
-                        });
 
-                        for ((e, _), slot_pos) in arrived_heavies.into_iter().zip(slots) {
+                        for ((e, _), &slot_pos) in
+                            arrived_heavies.into_iter().zip(cached.heavy_slots.iter())
+                        {
                             if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
                                 c.on_frontline = true;
                                 c.move_target = Some(slot_pos);
@@ -1607,22 +1791,40 @@ fn assign_combat_positions(
                 // Artillery: spread cleanly across dry rear spans behind Heavies, aiming forward
                 if !grp_artys.is_empty() {
                     let eff_arty_behind = desired_behind + extra_light_rank_back;
-                    let arty_poly = offset_resolved_line(&active_res, -eff_arty_behind, &cfg, 34.0);
-                    let aim_poly = offset_resolved_line(&active_res, target_beyond, &cfg, 24.0);
-                    let arty_spans = if used_pullback {
-                        let pulled = offset_passable_spans(
-                            &light_spans,
-                            -eff_arty_behind,
-                            &nav,
-                            arty_r,
-                            &is_hostile,
-                            34.0,
-                            &cfg,
-                        );
-                        if pulled.is_empty() {
+                    if cached.arty_extra_back_q != extra_back_q {
+                        let arty_poly =
+                            offset_resolved_line(&cached.active_res, -eff_arty_behind, &cfg, 34.0);
+                        let aim_poly =
+                            offset_resolved_line(&cached.active_res, target_beyond, &cfg, 24.0);
+                        let arty_spans = if cached.used_pullback {
+                            let pulled = offset_passable_spans(
+                                &cached.light_spans,
+                                -eff_arty_behind,
+                                &nav,
+                                arty_r,
+                                &is_hostile,
+                                34.0,
+                                &cfg,
+                            );
+                            if pulled.is_empty() {
+                                resolve_effective_spans(
+                                    &arty_poly,
+                                    &cached.active_res,
+                                    active_cells,
+                                    &nav,
+                                    arty_r,
+                                    &is_hostile,
+                                    34.0,
+                                    &cfg,
+                                )
+                                .0
+                            } else {
+                                pulled
+                            }
+                        } else {
                             resolve_effective_spans(
                                 &arty_poly,
-                                &active_res,
+                                &cached.active_res,
                                 active_cells,
                                 &nav,
                                 arty_r,
@@ -1631,29 +1833,23 @@ fn assign_combat_positions(
                                 &cfg,
                             )
                             .0
-                        } else {
-                            pulled
-                        }
-                    } else {
-                        resolve_effective_spans(
-                            &arty_poly,
-                            &active_res,
-                            active_cells,
-                            &nav,
-                            arty_r,
-                            &is_hostile,
-                            34.0,
-                            &cfg,
-                        )
-                        .0
-                    };
+                        };
+                        cached.arty_extra_back_q = extra_back_q;
+                        cached.arty_poly = arty_poly;
+                        cached.aim_poly = aim_poly;
+                        cached.arty_spans = arty_spans;
+                        cached.arty_slots_n = 0;
+                        cached.arty_slots.clear();
+                    }
 
                     let mut arrived_artys: Vec<(Entity, Vec2)> = Vec::new();
                     let mut enroute_artys: Vec<(Entity, Vec2, Vec2)> = Vec::new();
                     for (e, pos, was_on_fl) in grp_artys {
                         let in_sector = active_cells.contains(&sector_cell_for_pos(pos, &cfg));
-                        let (nearest_pt, dist_eff) = nearest_point_on_spans(pos, &arty_spans)
-                            .unwrap_or_else(|| nearest_point_on_polyline(pos, &arty_poly, false));
+                        let (nearest_pt, dist_eff) =
+                            nearest_point_on_spans(pos, &cached.arty_spans).unwrap_or_else(|| {
+                                nearest_point_on_polyline(pos, &cached.arty_poly, false)
+                            });
                         if in_sector
                             || dist_eff <= join_thresh
                             || (was_on_fl && dist_eff <= FRONTLINE_JOIN_DIST)
@@ -1661,7 +1857,8 @@ fn assign_combat_positions(
                             arrived_artys.push((e, pos));
                         } else {
                             let clamped = clamp_to_map(nearest_pt, &cfg, 34.0);
-                            let friendly_bias = clamped - active_res.nearest_normal(clamped) * 45.0;
+                            let friendly_bias =
+                                clamped - cached.active_res.nearest_normal(clamped) * 45.0;
                             let clear = clamp_to_map(
                                 nav.nearest_clear_point_filtered(
                                     clamped,
@@ -1672,7 +1869,8 @@ fn assign_combat_positions(
                                 &cfg,
                                 34.0,
                             );
-                            let (aim_pt, _) = nearest_point_on_polyline(clear, &aim_poly, false);
+                            let (aim_pt, _) =
+                                nearest_point_on_polyline(clear, &cached.aim_poly, false);
                             enroute_artys.push((e, clear, clamp_to_map(aim_pt, &cfg, 24.0)));
                         }
                     }
@@ -1686,71 +1884,81 @@ fn assign_combat_positions(
                     }
 
                     if !arrived_artys.is_empty() {
-                        let arty_ranks = sample_ranked_slots_from_spans(
-                            &arty_spans,
-                            arrived_artys.len(),
-                            arty_r,
-                            46.0,
-                            false,
-                            &nav,
-                            &is_hostile,
-                            34.0,
-                            &cfg,
-                        );
-                        let mut slots: Vec<(Vec2, Vec2)> = arty_ranks
-                            .into_iter()
-                            .flatten()
-                            .map(|(p, n)| {
-                                let aim = clamp_to_map(
-                                    p + n * (eff_arty_behind + target_beyond),
-                                    &cfg,
-                                    24.0,
+                        if cached.arty_slots_n != arrived_artys.len() {
+                            let arty_ranks = sample_ranked_slots_from_spans(
+                                &cached.arty_spans,
+                                arrived_artys.len(),
+                                arty_r,
+                                46.0,
+                                false,
+                                &nav,
+                                &is_hostile,
+                                34.0,
+                                &cfg,
+                            );
+                            let mut slots: Vec<(Vec2, Vec2)> = arty_ranks
+                                .into_iter()
+                                .flatten()
+                                .map(|(p, n)| {
+                                    let aim = clamp_to_map(
+                                        p + n * (eff_arty_behind + target_beyond),
+                                        &cfg,
+                                        24.0,
+                                    );
+                                    (p, aim)
+                                })
+                                .collect();
+                            if slots.is_empty() {
+                                let raw_pos = sample_polyline_centered_slots(
+                                    &cached.arty_poly,
+                                    arrived_artys.len(),
                                 );
-                                (p, aim)
-                            })
-                            .collect();
-                        if slots.is_empty() {
-                            let raw_pos =
-                                sample_polyline_centered_slots(&arty_poly, arrived_artys.len());
-                            let raw_aim =
-                                sample_polyline_centered_slots(&aim_poly, arrived_artys.len());
-                            let min_sep_sq = (arty_r * 2.0 + 3.0).powi(2);
-                            let mut chosen_pos: Vec<Vec2> = Vec::with_capacity(raw_pos.len());
-                            for (rp, ra) in raw_pos.into_iter().zip(raw_aim) {
-                                let clamped = clamp_to_map(rp, &cfg, 34.0);
-                                let friendly_bias =
-                                    clamped - active_res.nearest_normal(clamped) * 45.0;
-                                let pos_pt = clamp_to_map(
-                                    nav.nearest_clear_point_filtered(
-                                        clamped,
-                                        arty_r,
-                                        Some(friendly_bias),
-                                        &|p| {
-                                            is_hostile(p)
-                                                || chosen_pos
-                                                    .iter()
-                                                    .any(|&s| p.distance_squared(s) < min_sep_sq)
-                                        },
-                                    ),
-                                    &cfg,
-                                    34.0,
+                                let raw_aim = sample_polyline_centered_slots(
+                                    &cached.aim_poly,
+                                    arrived_artys.len(),
                                 );
-                                chosen_pos.push(pos_pt);
-                                slots.push((pos_pt, clamp_to_map(ra, &cfg, 24.0)));
+                                let min_sep_sq = (arty_r * 2.0 + 3.0).powi(2);
+                                let mut chosen_pos: Vec<Vec2> = Vec::with_capacity(raw_pos.len());
+                                for (rp, ra) in raw_pos.into_iter().zip(raw_aim) {
+                                    let clamped = clamp_to_map(rp, &cfg, 34.0);
+                                    let friendly_bias =
+                                        clamped - cached.active_res.nearest_normal(clamped) * 45.0;
+                                    let pos_pt = clamp_to_map(
+                                        nav.nearest_clear_point_filtered(
+                                            clamped,
+                                            arty_r,
+                                            Some(friendly_bias),
+                                            &|p| {
+                                                is_hostile(p)
+                                                    || chosen_pos.iter().any(|&s| {
+                                                        p.distance_squared(s) < min_sep_sq
+                                                    })
+                                            },
+                                        ),
+                                        &cfg,
+                                        34.0,
+                                    );
+                                    chosen_pos.push(pos_pt);
+                                    slots.push((pos_pt, clamp_to_map(ra, &cfg, 24.0)));
+                                }
                             }
+                            slots.sort_by(|a, b| {
+                                polyline_arc_param(a.0, &cached.arty_poly)
+                                    .total_cmp(&polyline_arc_param(b.0, &cached.arty_poly))
+                            });
+                            cached.arty_slots_n = arrived_artys.len();
+                            cached.arty_slots = slots;
                         }
 
                         arrived_artys.sort_by(|a, b| {
-                            polyline_arc_param(a.1, &arty_poly)
-                                .total_cmp(&polyline_arc_param(b.1, &arty_poly))
+                            polyline_arc_param(a.1, &cached.arty_poly)
+                                .total_cmp(&polyline_arc_param(b.1, &cached.arty_poly))
                                 .then_with(|| a.0.index().cmp(&b.0.index()))
                         });
-                        slots.sort_by(|a, b| {
-                            polyline_arc_param(a.0, &arty_poly)
-                                .total_cmp(&polyline_arc_param(b.0, &arty_poly))
-                        });
 
-                        for ((e, _), (pos_pt, aim_pt)) in arrived_artys.into_iter().zip(slots) {
+                        for ((e, _), &(pos_pt, aim_pt)) in
+                            arrived_artys.into_iter().zip(cached.arty_slots.iter())
+                        {
                             if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
                                 c.on_frontline = true;
                                 c.move_target = Some(pos_pt);

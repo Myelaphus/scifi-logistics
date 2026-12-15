@@ -14,6 +14,7 @@ use crate::config::GameConfig;
 use crate::core::MatchResetWorld;
 use crate::fog::FogOfWar;
 use crate::nav::NavGrid;
+use crate::perf::{PerfCollector, PerfScope};
 use crate::types::*;
 
 /// Component attached to every combat drone indicating which faction battle group it belongs to.
@@ -173,6 +174,10 @@ pub struct BattleGroupsState {
     pub next_red_id: u32,
     /// Monotonic counter bumped whenever any Hold/Retreat line, orientation, or facing changes.
     pub layout_version: u64,
+    /// Per-faction monotonic layout counters so Red AI updates never invalidate Blue's nav mask
+    /// or cached formation slots (and vice versa).
+    pub blue_layout_version: u64,
+    pub red_layout_version: u64,
 }
 
 impl Default for BattleGroupsState {
@@ -189,6 +194,8 @@ impl BattleGroupsState {
             next_blue_id: 1,
             next_red_id: 1,
             layout_version: 1,
+            blue_layout_version: 1,
+            red_layout_version: 1,
         }
     }
 
@@ -218,8 +225,24 @@ impl BattleGroupsState {
         self.groups_mut(faction).iter_mut().find(|g| g.id == id)
     }
 
-    fn bump_layout(&mut self) {
+    #[inline]
+    pub fn faction_layout_version(&self, faction: Faction) -> u64 {
+        match faction {
+            Faction::Blue => self.blue_layout_version,
+            Faction::Red => self.red_layout_version,
+        }
+    }
+
+    fn bump_layout_for(&mut self, faction: Faction) {
         self.layout_version = self.layout_version.wrapping_add(1).max(1);
+        match faction {
+            Faction::Blue => {
+                self.blue_layout_version = self.blue_layout_version.wrapping_add(1).max(1);
+            }
+            Faction::Red => {
+                self.red_layout_version = self.red_layout_version.wrapping_add(1).max(1);
+            }
+        }
     }
 
     /// Assigns a combat drone of `kind` to an appropriate battle group based on per-type unit
@@ -342,7 +365,7 @@ impl BattleGroupsState {
                 g.retreat_ew_face_north = None;
                 g.retreat_flip_facing = false;
             }
-            self.bump_layout();
+            self.bump_layout_for(faction);
             return true;
         }
         let min_len = cfg.battle_groups.min_sectors_per_group.max(1);
@@ -375,7 +398,7 @@ impl BattleGroupsState {
                 g.retreat_flip_facing = false;
             }
         }
-        self.bump_layout();
+        self.bump_layout_for(faction);
         true
     }
 
@@ -403,7 +426,7 @@ impl BattleGroupsState {
                 g.retreat_ew_face_north = None;
                 g.retreat_flip_facing = false;
             }
-            self.bump_layout();
+            self.bump_layout_for(faction);
             return true;
         }
         if hold_snapshot.is_empty() {
@@ -428,7 +451,7 @@ impl BattleGroupsState {
             g.retreat_ew_face_north = None;
             g.retreat_flip_facing = false;
         }
-        self.bump_layout();
+        self.bump_layout_for(faction);
         true
     }
 
@@ -441,7 +464,7 @@ impl BattleGroupsState {
     ) {
         if let Some(g) = self.group_mut(faction, group_id) {
             g.hold_single_orientation = orientation;
-            self.bump_layout();
+            self.bump_layout_for(faction);
         }
     }
 
@@ -449,7 +472,7 @@ impl BattleGroupsState {
     pub fn toggle_group_hold_orientation(&mut self, faction: Faction, group_id: u32) {
         if let Some(g) = self.group_mut(faction, group_id) {
             g.hold_single_orientation = g.hold_single_orientation.toggle();
-            self.bump_layout();
+            self.bump_layout_for(faction);
         }
     }
 
@@ -462,7 +485,7 @@ impl BattleGroupsState {
     ) {
         if let Some(g) = self.group_mut(faction, group_id) {
             g.retreat_single_orientation = orientation;
-            self.bump_layout();
+            self.bump_layout_for(faction);
         }
     }
 
@@ -470,7 +493,7 @@ impl BattleGroupsState {
     pub fn toggle_group_retreat_orientation(&mut self, faction: Faction, group_id: u32) {
         if let Some(g) = self.group_mut(faction, group_id) {
             g.retreat_single_orientation = g.retreat_single_orientation.toggle();
-            self.bump_layout();
+            self.bump_layout_for(faction);
         }
     }
 
@@ -483,7 +506,7 @@ impl BattleGroupsState {
     ) {
         if let Some(g) = self.group_mut(faction, group_id) {
             g.hold_ew_face_north = face_north;
-            self.bump_layout();
+            self.bump_layout_for(faction);
         }
     }
 
@@ -496,23 +519,23 @@ impl BattleGroupsState {
     ) {
         if let Some(g) = self.group_mut(faction, group_id) {
             g.retreat_ew_face_north = face_north;
-            self.bump_layout();
+            self.bump_layout_for(faction);
         }
     }
 
-    /// Flips the North/South enemy-facing normal for a battle group's horizontal Hold segments.
+    /// Flips the enemy-facing normal for a battle group's Hold line.
     pub fn flip_group_hold_facing(&mut self, faction: Faction, group_id: u32) {
         if let Some(g) = self.group_mut(faction, group_id) {
             g.hold_flip_facing = !g.hold_flip_facing;
-            self.bump_layout();
+            self.bump_layout_for(faction);
         }
     }
 
-    /// Flips the North/South enemy-facing normal for a battle group's horizontal Retreat segments.
+    /// Flips the enemy-facing normal for a battle group's Retreat line.
     pub fn flip_group_retreat_facing(&mut self, faction: Faction, group_id: u32) {
         if let Some(g) = self.group_mut(faction, group_id) {
             g.retreat_flip_facing = !g.retreat_flip_facing;
-            self.bump_layout();
+            self.bump_layout_for(faction);
         }
     }
 
@@ -639,7 +662,7 @@ impl BattleGroupsState {
             changed = true;
         }
         if changed {
-            self.bump_layout();
+            self.bump_layout_for(faction);
         }
     }
 
@@ -723,8 +746,9 @@ impl BattleGroupsState {
         if !has_active_hold {
             return 0;
         }
-        let h = ((faction as u64).wrapping_add(1) << 56)
-            ^ self.layout_version.wrapping_mul(0x517C_C1B7_2722_0A95);
+        let fac_ver = self.faction_layout_version(faction);
+        let h =
+            ((faction as u64).wrapping_add(1) << 56) ^ fac_ver.wrapping_mul(0x517C_C1B7_2722_0A95);
         h.max(1)
     }
 }
@@ -759,9 +783,11 @@ type BattleGroupSyncQuery<'w, 's> = Query<
 pub fn sync_battle_groups(
     mut commands: Commands,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     mut bg_state: ResMut<BattleGroupsState>,
     combat_q: BattleGroupSyncQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimBattleGroups));
     for g in &mut bg_state.blue_groups {
         g.light_count = 0;
         g.heavy_count = 0;
@@ -893,11 +919,13 @@ pub fn find_nearest_friendly_unoccupied_sector(
 /// form up in the nearest friendly, unoccupied sector instead of returning to the Hub.
 pub fn abandon_revealed_majority_lake_orders(
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     nav: Option<Res<NavGrid>>,
     fog: Option<Res<FogOfWar>>,
     territory: Option<Res<crate::territory::TerritoryState>>,
     mut bg_state: ResMut<BattleGroupsState>,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimBattleGroups));
     let (Some(nav), Some(fog)) = (nav.as_deref(), fog.as_deref()) else {
         return;
     };

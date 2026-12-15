@@ -34,7 +34,7 @@ use crate::logistics::snapshot::{
     build_building_snap,
 };
 use crate::nav::NavGrid;
-use crate::perf::{PerfScope, perf_begin, perf_end};
+use crate::perf::{PerfCollector, PerfScope};
 use crate::territory::TerritoryState;
 use crate::types::*;
 
@@ -42,18 +42,19 @@ pub struct LogisticsPlugin;
 
 impl Plugin for LogisticsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(
-            FixedUpdate,
-            (
-                perf_begin(PerfScope::SimLogistics),
-                run_worker_logistics,
-                perf_end(PerfScope::SimLogistics),
-            )
-                .chain()
-                .in_set(SimSet::Logistics),
-        )
-        .add_systems(FixedUpdate, sync_carried_units.in_set(SimSet::Physics));
+        app.add_systems(FixedUpdate, run_worker_logistics.in_set(SimSet::Logistics))
+            .add_systems(FixedUpdate, sync_carried_units.in_set(SimSet::Physics));
     }
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct LogisticsResources<'w> {
+    time: Res<'w, Time>,
+    cfg: Res<'w, GameConfig>,
+    perf: Option<Res<'w, PerfCollector>>,
+    fog: Res<'w, FogOfWar>,
+    nav: Res<'w, NavGrid>,
+    territory: Res<'w, TerritoryState>,
 }
 
 type CarriedDroneQuery<'w, 's> = Query<
@@ -101,11 +102,7 @@ fn sync_carried_units(mut commands: Commands, mut drones_q: CarriedDroneQuery) {
 #[allow(clippy::too_many_arguments)]
 fn run_worker_logistics(
     mut commands: Commands,
-    time: Res<Time>,
-    cfg: Res<GameConfig>,
-    fog: Res<FogOfWar>,
-    nav: Res<NavGrid>,
-    territory: Res<TerritoryState>,
+    res: LogisticsResources,
     mut ore_q: OreQuery,
     mut scrap_q: ScrapQuery,
     mut forest_q: ForestQuery,
@@ -117,6 +114,15 @@ fn run_worker_logistics(
     mut workers_q: WorkerQuery,
     mut aerial_q: AerialLogisticsQuery,
 ) {
+    let LogisticsResources {
+        time,
+        cfg,
+        perf,
+        fog,
+        nav,
+        territory,
+    } = res;
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimLogistics));
     let dt = time.delta_secs();
     if dt <= 0.0 {
         return;

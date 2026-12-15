@@ -107,7 +107,7 @@ impl FogOfWar {
     }
 }
 
-use crate::perf::{PerfScope, perf_begin, perf_end};
+use crate::perf::{PerfCollector, PerfScope};
 
 pub struct FogPlugin;
 
@@ -115,16 +115,7 @@ impl Plugin for FogPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, setup_fog_of_war)
             .add_observer(on_match_reset_fog)
-            .add_systems(
-                FixedUpdate,
-                (
-                    perf_begin(PerfScope::SimFog),
-                    update_fog_of_war,
-                    perf_end(PerfScope::SimFog),
-                )
-                    .chain()
-                    .in_set(SimSet::Environment),
-            );
+            .add_systems(FixedUpdate, update_fog_of_war.in_set(SimSet::Environment));
     }
 }
 
@@ -155,9 +146,11 @@ type FogSensorQuery<'w, 's> = Query<
 fn update_fog_of_war(
     time: Res<Time>,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     mut fog: ResMut<FogOfWar>,
     sensors_q: FogSensorQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimFog));
     fog.timer += time.delta_secs();
     if fog.timer < cfg.fog_of_war.update_interval {
         return;

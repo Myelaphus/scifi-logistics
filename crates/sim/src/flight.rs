@@ -5,7 +5,7 @@ use crate::buildings::production::pick_decommission_bay_target;
 use crate::config::GameConfig;
 use crate::core::SimSet;
 use crate::map::clamp_to_map;
-use crate::perf::{PerfScope, perf_begin, perf_end};
+use crate::perf::{PerfCollector, PerfScope};
 use crate::types::*;
 
 pub struct FlightPlugin;
@@ -14,24 +14,9 @@ impl Plugin for FlightPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             FixedUpdate,
-            (
-                perf_begin(PerfScope::SimFlight),
-                maintain_launch_stations_and_assign_aerial_drones,
-                perf_end(PerfScope::SimFlight),
-            )
-                .chain()
-                .in_set(SimSet::Logistics),
+            maintain_launch_stations_and_assign_aerial_drones.in_set(SimSet::Logistics),
         )
-        .add_systems(
-            FixedUpdate,
-            (
-                perf_begin(PerfScope::SimFlight),
-                run_aerial_flight,
-                perf_end(PerfScope::SimFlight),
-            )
-                .chain()
-                .in_set(SimSet::Combat),
-        );
+        .add_systems(FixedUpdate, run_aerial_flight.in_set(SimSet::Combat));
     }
 }
 
@@ -141,9 +126,11 @@ type AerialAssignQuery<'w, 's> = Query<
 /// to the nearest available open pad on a friendly Launch Station.
 fn maintain_launch_stations_and_assign_aerial_drones(
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     mut stations_q: LaunchStationQuery,
     mut aerial_q: AerialAssignQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimFlight));
     // 1. Collect valid alive aerial drones and validate pad occupancy
     let mut alive_aerial: HashMap<Entity, (Faction, bool)> = HashMap::new();
     for (e, f, d, _, h, _, _, (marked_decomm, over_cap), _, _) in aerial_q.iter() {
@@ -307,9 +294,11 @@ type FlightBuildingQuery<'w, 's> = Query<
 fn run_aerial_flight(
     time: Res<Time>,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     stations_q: FlightBuildingQuery,
     mut aerial_q: AerialFlightQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimFlight));
     let dt = time.delta_secs();
     if dt <= 0.0 {
         return;

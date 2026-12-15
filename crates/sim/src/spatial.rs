@@ -2,7 +2,7 @@ use bevy::prelude::*;
 use std::collections::HashMap;
 
 use crate::core::{MatchResetWorld, SimSet};
-use crate::perf::{PerfScope, perf_begin, perf_end};
+use crate::perf::{PerfCollector, PerfScope};
 use crate::types::*;
 
 /// Compact spatial record for a live drone.
@@ -148,16 +148,7 @@ impl Plugin for SpatialPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SpatialIndex>()
             .add_observer(on_match_reset_spatial)
-            .add_systems(
-                FixedUpdate,
-                (
-                    perf_begin(PerfScope::SimSpatial),
-                    rebuild_spatial_index,
-                    perf_end(PerfScope::SimSpatial),
-                )
-                    .chain()
-                    .in_set(SimSet::Spatial),
-            );
+            .add_systems(FixedUpdate, rebuild_spatial_index.in_set(SimSet::Spatial));
     }
 }
 
@@ -196,10 +187,12 @@ type SpatialBuildingQuery<'w, 's> = Query<
 >;
 
 fn rebuild_spatial_index(
+    perf: Option<Res<PerfCollector>>,
     mut index: ResMut<SpatialIndex>,
     drones_q: SpatialDroneQuery,
     bldgs_q: SpatialBuildingQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimSpatial));
     index.clear();
     for (entity, faction, drone, tf, br, health, hub, combat) in drones_q.iter() {
         if health.is_destroyed() {

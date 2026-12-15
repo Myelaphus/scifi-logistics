@@ -130,73 +130,135 @@ impl HoldFrontMask {
         hash: u64,
         rear_clearance: f32,
     ) {
+        // Coarse 32px mask (4x fewer cells than 16px NavGrid) + local AABB transit-band stamping
+        // keeps HoldFrontMask rebuilds < 0.5ms even on wide multi-BG staggered fronts.
+        let mask_cell = (nav.cell_size * 2.0).max(32.0);
+        let cols = (nav.map_width / mask_cell).ceil() as usize;
+        let rows = (nav.map_height / mask_cell).ceil() as usize;
         let rc_q = (rear_clearance * 2.0).round() as i32;
         if self.hash == hash
             && self.rear_clearance_q == rc_q
-            && self.cols == nav.cols
-            && self.rows == nav.rows
+            && self.cols == cols
+            && self.rows == rows
             && !self.cells.is_empty()
         {
             return;
         }
         self.hash = hash;
         self.rear_clearance_q = rc_q;
-        self.cols = nav.cols;
-        self.rows = nav.rows;
-        self.cell_size = nav.cell_size;
+        self.cols = cols;
+        self.rows = rows;
+        self.cell_size = mask_cell;
         self.hw = nav.map_width * 0.5;
         self.hh = nav.map_height * 0.5;
-        self.cells.resize(nav.cols * nav.rows, 0);
+        self.cells.resize(cols * rows, 0);
+        self.cells.fill(0);
 
         let east_front = hold_front.default_front_dir.x >= 0.0;
+        let has_reverse_vert = hold_front
+            .segments
+            .iter()
+            .any(|&(_, _, n)| if east_front { n.x < -0.5 } else { n.x > 0.5 });
+
+        // Pass 1: Stamp frontline transit band (`1u8`) strictly inside each segment's local AABB
+        // instead of evaluating segment distances across the entire map.
+        let pad = rear_clearance + 16.0 + mask_cell;
+        for &(a, b, _) in &hold_front.segments {
+            let min_x = a.x.min(b.x) - pad;
+            let max_x = a.x.max(b.x) + pad;
+            let min_y = a.y.min(b.y) - pad;
+            let max_y = a.y.max(b.y) + pad;
+            let cx0 = (((min_x + self.hw) / mask_cell).floor() as isize).clamp(0, cols as isize - 1)
+                as usize;
+            let cx1 = (((max_x + self.hw) / mask_cell).ceil() as isize).clamp(0, cols as isize - 1)
+                as usize;
+            let cy0 = (((min_y + self.hh) / mask_cell).floor() as isize).clamp(0, rows as isize - 1)
+                as usize;
+            let cy1 = (((max_y + self.hh) / mask_cell).ceil() as isize).clamp(0, rows as isize - 1)
+                as usize;
+            for cy in cy0..=cy1 {
+                let wy = (cy as f32 + 0.5) * mask_cell - self.hh;
+                let row_off = cy * cols;
+                for cx in cx0..=cx1 {
+                    let idx = row_off + cx;
+                    if self.cells[idx] != 0 {
+                        continue;
+                    }
+                    let wx = (cx as f32 + 0.5) * mask_cell - self.hw;
+                    if hold_front.is_in_frontline_transit_band(Vec2::new(wx, wy), rear_clearance) {
+                        self.cells[idx] = 1;
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Mark hostile cells (`2u8`) with fast column-band slicing when no reverse-facing
+        // encirclement line exists.
         let far_forbid_x = if east_front {
             hold_front.max_x + 36.0
         } else {
             hold_front.min_x - 36.0
         };
         let safe_open_x = if east_front {
-            hold_front.min_x - 36.0 - rear_clearance - 20.0
+            hold_front.min_x - 36.0
         } else {
-            hold_front.max_x + 36.0 + rear_clearance + 20.0
+            hold_front.max_x + 36.0
         };
 
-        for cy in 0..nav.rows {
-            let wy = (cy as f32 + 0.5) * nav.cell_size - self.hh;
-            let row_off = cy * nav.cols;
-            for cx in 0..nav.cols {
-                let wx = (cx as f32 + 0.5) * nav.cell_size - self.hw;
-                let state = if east_front {
-                    if wx > far_forbid_x {
-                        2u8
-                    } else if wx < safe_open_x {
-                        0u8
-                    } else {
-                        let p = Vec2::new(wx, wy);
-                        if hold_front.is_beyond(p) {
-                            2u8
-                        } else if hold_front.is_in_frontline_transit_band(p, rear_clearance) {
-                            1u8
-                        } else {
-                            0u8
-                        }
-                    }
-                } else if wx < far_forbid_x {
-                    2u8
-                } else if wx > safe_open_x {
-                    0u8
-                } else {
-                    let p = Vec2::new(wx, wy);
-                    if hold_front.is_beyond(p) {
-                        2u8
-                    } else if hold_front.is_in_frontline_transit_band(p, rear_clearance) {
-                        1u8
-                    } else {
-                        0u8
-                    }
-                };
-                self.cells[row_off + cx] = state;
+        let (eval_cx0, eval_cx1, fill_cx0, fill_cx1) = if has_reverse_vert {
+            (0usize, cols, 0usize, 0usize)
+        } else if east_front {
+            let open_end = (((safe_open_x + self.hw) / mask_cell).floor() as isize)
+                .clamp(0, cols as isize) as usize;
+            let forbid_start = (((far_forbid_x + self.hw) / mask_cell).ceil() as isize)
+                .clamp(0, cols as isize) as usize;
+            (
+                open_end,
+                forbid_start.min(cols),
+                forbid_start.min(cols),
+                cols,
+            )
+        } else {
+            let forbid_end = (((far_forbid_x + self.hw) / mask_cell).floor() as isize)
+                .clamp(0, cols as isize) as usize;
+            let open_start = (((safe_open_x + self.hw) / mask_cell).ceil() as isize)
+                .clamp(0, cols as isize) as usize;
+            (
+                forbid_end.min(cols),
+                open_start.min(cols),
+                0usize,
+                forbid_end.min(cols),
+            )
+        };
+
+        for cy in 0..rows {
+            let wy = (cy as f32 + 0.5) * mask_cell - self.hh;
+            let row_off = cy * cols;
+            if fill_cx0 < fill_cx1 {
+                self.cells[row_off + fill_cx0..row_off + fill_cx1].fill(2);
+            }
+            for cx in eval_cx0..eval_cx1 {
+                let wx = (cx as f32 + 0.5) * mask_cell - self.hw;
+                if hold_front.is_beyond(Vec2::new(wx, wy)) {
+                    self.cells[row_off + cx] = 2;
+                }
             }
         }
+    }
+
+    #[inline]
+    pub fn cell_center_for(&self, pos: Vec2) -> Vec2 {
+        if self.cols == 0 || self.rows == 0 || self.cell_size <= 0.0 {
+            return pos;
+        }
+        let cx = (((pos.x + self.hw) / self.cell_size).floor() as isize)
+            .clamp(0, self.cols as isize - 1) as usize;
+        let cy = (((pos.y + self.hh) / self.cell_size).floor() as isize)
+            .clamp(0, self.rows as isize - 1) as usize;
+        Vec2::new(
+            (cx as f32 + 0.5) * self.cell_size - self.hw,
+            (cy as f32 + 0.5) * self.cell_size - self.hh,
+        )
     }
 
     #[inline]
@@ -933,13 +995,36 @@ impl NavGrid {
         allow_retreat_step: &impl Fn(Vec2, Vec2) -> bool,
         extra_cell_cost: &impl Fn(Vec2) -> u32,
     ) -> VecDeque<Vec2> {
+        self.find_path_weighted_budgeted(
+            start_world,
+            goal_world,
+            body_radius,
+            is_forbidden,
+            allow_retreat_step,
+            extra_cell_cost,
+            5_000,
+        )
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_path_weighted_budgeted(
+        &self,
+        start_world: Vec2,
+        goal_world: Vec2,
+        body_radius: f32,
+        is_forbidden: &impl Fn(Vec2) -> bool,
+        allow_retreat_step: &impl Fn(Vec2, Vec2) -> bool,
+        extra_cell_cost: &impl Fn(Vec2) -> u32,
+        max_expansions: usize,
+    ) -> (VecDeque<Vec2>, usize) {
         let mut result = VecDeque::new();
         if self.line_of_sight_clear_filtered(start_world, goal_world, body_radius, &|p| {
             is_forbidden(p)
                 || (p.distance_squared(start_world) > 28.0 * 28.0 && extra_cell_cost(p) > 0)
         }) {
             result.push_back(goal_world);
-            return result;
+            return (result, 0);
         }
 
         let (scx, scy) = self.world_to_cell(start_world);
@@ -947,18 +1032,18 @@ impl NavGrid {
 
         let Some(start) = self.nearest_reachable_start_cell(start_world, body_radius) else {
             result.push_back(goal_world);
-            return result;
+            return (result, 0);
         };
         let Some(goal) =
             self.nearest_free_cell_filtered(gcx, gcy, body_radius, Some(start_world), is_forbidden)
         else {
             result.push_back(goal_world);
-            return result;
+            return (result, 0);
         };
 
         if start == goal {
             result.push_back(self.cell_to_world(goal.0, goal.1));
-            return result;
+            return (result, 0);
         }
 
         let cols = self.cols;
@@ -1005,7 +1090,7 @@ impl NavGrid {
         ];
 
         let mut expanded = 0usize;
-        let max_expansions = 12_000;
+        let max_expansions = max_expansions.max(1);
         let mut found = false;
         let mut best_idx = start_idx;
         let mut best_h = heuristic(start.0, start.1);
@@ -1102,7 +1187,7 @@ impl NavGrid {
             best_idx
         } else {
             result.push_back(self.cell_to_world(goal.0, goal.1));
-            return result;
+            return (result, expanded);
         };
 
         // Reconstruct raw cell path (include escaped `start` cell when starting in a pinch)
@@ -1124,7 +1209,7 @@ impl NavGrid {
             for p in raw {
                 result.push_back(p);
             }
-            return result;
+            return (result, expanded);
         }
 
         let mut anchor = start_world;
@@ -1154,7 +1239,7 @@ impl NavGrid {
             i = farthest + 1;
         }
 
-        result
+        (result, expanded)
     }
 }
 
@@ -1370,26 +1455,25 @@ pub fn steer_with_nav_budgeted(
             || path.nav_version != nav.version
             || (path.waypoints.is_empty() && path.repath_timer <= 0.0);
         if needs_repath {
-            let can_run_astar = match astar_budget {
-                Some(rem) => {
-                    if *rem > 0 {
-                        *rem -= 1;
-                        true
-                    } else {
-                        false
-                    }
-                }
-                None => true,
+            let search_limit = match astar_budget.as_deref() {
+                Some(&0) => 0,
+                Some(&rem) => rem.min(4_500),
+                None => 5_000,
             };
-            if can_run_astar {
-                path.waypoints = nav.find_path_weighted(
+            if search_limit > 0 {
+                let (waypoints, expanded) = nav.find_path_weighted_budgeted(
                     pos,
                     goal,
                     body_radius,
                     is_forbidden,
                     allow_retreat_step,
                     extra_cell_cost,
+                    search_limit,
                 );
+                if let Some(rem) = astar_budget {
+                    *rem = rem.saturating_sub(expanded.max(1));
+                }
+                path.waypoints = waypoints;
                 path.goal = Some(goal);
                 path.nav_version = nav.version;
                 path.constraint_hash = constraint_hash;
@@ -1505,7 +1589,7 @@ pub fn steer_with_nav_budgeted(
     (next_pos, dir)
 }
 
-use crate::perf::{PerfScope, perf_begin, perf_end};
+use crate::perf::{PerfCollector, PerfScope};
 
 /// SystemSet grouping `update_nav_grid` and its perf wrappers so `WaterPlugin` can order strictly
 /// before navigation grid refresh without overlapping timers.
@@ -1521,25 +1605,9 @@ impl Plugin for NavPlugin {
             .add_observer(on_match_reset_nav)
             .add_systems(
                 FixedUpdate,
-                (
-                    perf_begin(PerfScope::SimNavGrid),
-                    update_nav_grid,
-                    perf_end(PerfScope::SimNavGrid),
-                )
-                    .chain()
-                    .in_set(SimSet::Spatial)
-                    .in_set(NavGridSet),
+                update_nav_grid.in_set(SimSet::Spatial).in_set(NavGridSet),
             )
-            .add_systems(
-                FixedUpdate,
-                (
-                    perf_begin(PerfScope::SimCollisions),
-                    resolve_collisions,
-                    perf_end(PerfScope::SimCollisions),
-                )
-                    .chain()
-                    .in_set(SimSet::Physics),
-            );
+            .add_systems(FixedUpdate, resolve_collisions.in_set(SimSet::Physics));
     }
 }
 
@@ -1579,6 +1647,7 @@ type NavGridDroneQuery<'w, 's> = Query<
 pub(crate) fn update_nav_grid(
     time: Res<Time>,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     mut nav: ResMut<NavGrid>,
     bldgs_q: Query<(&Building, &Transform, &BodyRadius, Option<&BodyHalfExtents>)>,
     drones_q: NavGridDroneQuery,
@@ -1586,6 +1655,7 @@ pub(crate) fn update_nav_grid(
     changed_water: Query<(), Changed<WaterTile>>,
     mut removed_water: RemovedComponents<WaterTile>,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimNavGrid));
     let water_changed = !changed_water.is_empty() || removed_water.read().next().is_some();
     nav.refresh_timer += time.delta_secs();
     if !water_changed && nav.has_built && nav.refresh_timer < 0.20 {
@@ -1711,11 +1781,13 @@ type CollisionDroneQuery<'w, 's> = Query<
 /// drive through buildings, other units, or impassable bodies of water.
 fn resolve_collisions(
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     nav: Res<NavGrid>,
     mut buckets: Local<HashMap<(i32, i32), Vec<usize>>>,
     bldgs_q: CollisionBuildingQuery,
     mut drones_q: CollisionDroneQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimCollisions));
     // Collect solid buildings (axis-aligned boxes) + deployed Hubs (circles)
     let mut solid_circles: Vec<(Vec2, f32)> = Vec::new();
     let mut solid_boxes: Vec<(Vec2, Vec2)> = Vec::new();
@@ -2302,8 +2374,7 @@ mod tests {
         let anchor = sector_cell_center((10, 4), &cfg);
         for dx in [-400.0_f32, -120.0, -40.0, 0.0, 40.0, 200.0] {
             for dy in [-300.0_f32, 0.0, 300.0] {
-                let (cx, cy) = nav.world_to_cell(anchor + Vec2::new(dx, dy));
-                let p = nav.cell_to_world(cx, cy);
+                let p = mask.cell_center_for(anchor + Vec2::new(dx, dy));
                 assert_eq!(
                     mask.is_forbidden(p),
                     hold_front.is_beyond(p),
@@ -2319,7 +2390,8 @@ mod tests {
             }
         }
 
-        // 2. Deterministic A* budget defers search when budget == 0 and runs when budget > 0
+        // 2. Deterministic A* expansion budget defers search when budget == 0 and deducts actual
+        //    expanded nodes when budget > 0
         let start = Vec2::new(-160.0, 0.0);
         let goal = Vec2::new(160.0, 0.0);
         let mut path = NavPath::default();
@@ -2337,9 +2409,9 @@ mod tests {
         );
         assert!(
             path.waypoints.is_empty(),
-            "A* search must be deferred when per-tick budget is 0"
+            "A* search must be deferred when per-tick expansion budget is 0"
         );
-        let mut one_budget = 1usize;
+        let mut exp_budget = 6_000usize;
         let _ = steer_with_nav_budget(
             &nav,
             &mut path,
@@ -2349,9 +2421,12 @@ mod tests {
             0.05,
             &cfg,
             10.0,
-            Some(&mut one_budget),
+            Some(&mut exp_budget),
         );
-        assert_eq!(one_budget, 0, "A* search must consume 1 unit of budget");
+        assert!(
+            exp_budget < 6_000,
+            "A* search must deduct expanded nodes from the tick budget"
+        );
         assert!(
             !path.waypoints.is_empty(),
             "Deferred path must compute waypoints once budget is available"

@@ -6,7 +6,7 @@ use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimSet};
 use crate::map::{MatchEntity, build_grid_to_world, world_to_build_grid};
 use crate::nav::{NavGrid, NavGridSet};
-use crate::perf::{PerfScope, perf_begin, perf_end};
+use crate::perf::{PerfCollector, PerfScope};
 use crate::types::{
     BodyHalfExtents, BodyRadius, Building, BuildingKind, DamageTier, DemolitionOrder, Faction,
     FluidKind, FluidStorage, Health, Inventory, PipeNetworkState, PipeTile, PowerPlantState,
@@ -23,14 +23,7 @@ impl Plugin for WaterPlugin {
             .add_observer(on_match_reset_water)
             .add_systems(
                 FixedUpdate,
-                (
-                    perf_begin(PerfScope::SimWater),
-                    sync_water_bodies,
-                    perf_end(PerfScope::SimWater),
-                )
-                    .chain()
-                    .in_set(SimSet::Spatial)
-                    .before(NavGridSet),
+                sync_water_bodies.in_set(SimSet::Spatial).before(NavGridSet),
             );
     }
 }
@@ -623,10 +616,12 @@ pub fn spawn_water_body(
 /// so newly exposed dry land becomes passable on the same tick.
 pub fn sync_water_bodies(
     mut commands: Commands,
+    perf: Option<Res<PerfCollector>>,
     mut water_bodies: ResMut<WaterBodies>,
     mut nav: ResMut<NavGrid>,
     mut tiles_q: Query<(Entity, &mut WaterTile)>,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimWater));
     let dirty_ids: HashSet<u32> = water_bodies
         .bodies
         .values()

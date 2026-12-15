@@ -10,7 +10,7 @@ use crate::map::{MatchEntity, clamp_to_map, roll_drone_wreckage, spawn_wreckage_
 use crate::nav::{
     HoldFrontMaskCache, NavGrid, NavPath, steer_with_nav_budget, steer_with_nav_budgeted,
 };
-use crate::perf::{PerfScope, perf_begin, perf_end};
+use crate::perf::{PerfCollector, PerfScope};
 use crate::spatial::SpatialIndex;
 use crate::territory::TerritoryState;
 use crate::types::*;
@@ -22,13 +22,9 @@ impl Plugin for CombatPlugin {
         app.add_systems(
             FixedUpdate,
             (
-                perf_begin(PerfScope::SimCombatMove),
                 move_combat_units,
-                perf_end(PerfScope::SimCombatMove),
-                perf_begin(PerfScope::SimCombatFire),
                 run_combat_firing,
                 update_projectiles_and_explosions,
-                perf_end(PerfScope::SimCombatFire),
             )
                 .chain()
                 .in_set(SimSet::Combat),
@@ -122,6 +118,7 @@ type SupplyHubQuery<'w, 's> = Query<
 fn move_combat_units(
     time: Res<Time>,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     fog: Res<FogOfWar>,
     nav: Res<NavGrid>,
     mut mask_cache: Option<ResMut<HoldFrontMaskCache>>,
@@ -133,6 +130,7 @@ fn move_combat_units(
     hubs_q: SupplyHubQuery,
     mut q: CombatMoveQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimCombatMove));
     let dt = time.delta_secs();
 
     // Snapshot active (non-disabled, non-structure) drones for Light Combat engagement halts,
@@ -186,9 +184,9 @@ fn move_combat_units(
             cache.red.sync(&nav, hf, hash, rear_clearance);
         }
     }
-    // Deterministic per-tick A* search budget prevents herd-repath frame freezes when an entire
-    // battle group receives new Hold orders or obstacle updates on the same tick.
-    let mut astar_budget: usize = 4;
+    // Deterministic per-tick total A* expansion budget prevents worst-case herd-repath frame
+    // freezes while still letting dozens of short paths repath in a single tick.
+    let mut astar_budget: usize = 6_000;
 
     // Collect Supply & Tanker drones currently servicing a target unit in range so that
     // combat units halt cleanly to receive ammo or Diesel fuel.
@@ -627,6 +625,7 @@ fn run_combat_firing(
     mut commands: Commands,
     time: Res<Time>,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     fog: Res<FogOfWar>,
     mut sim_rng: ResMut<SimRng>,
     bldg_targets_q: CombatBldgTargetQuery,
@@ -634,6 +633,7 @@ fn run_combat_firing(
     other_drones_q: CombatOtherDroneQuery,
     mut shooters_q: CombatShooterQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimCombatFire));
     let dt = time.delta_secs();
     let rng = &mut sim_rng.rng;
 
@@ -852,12 +852,14 @@ fn update_projectiles_and_explosions(
     mut commands: Commands,
     time: Res<Time>,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     spatial: Res<SpatialIndex>,
     mut proj_q: Query<(Entity, &mut Transform, &mut Projectile)>,
     mut fx_q: Query<(Entity, &mut ExplosionFx)>,
     mut drones_q: Query<&mut Health, (With<Drone>, Without<Projectile>)>,
     mut bldgs_q: ProjBldgHealthQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimCombatFire));
     let dt = time.delta_secs();
 
     // Update explosion visual timers
