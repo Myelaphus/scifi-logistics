@@ -3032,7 +3032,8 @@ fn perf_profiler_instruments_modules_detects_fps_drops_and_writes_log_file() {
         std::process::id(),
         scifi_logistics::fresh_random_seed()
     ));
-    let _ = std::fs::remove_file(&log_path);
+    // Pre-populate stale content to verify perf.log is truncated/replaced on game start
+    std::fs::write(&log_path, "STALE_PREVIOUS_SESSION_LINE\n").unwrap();
 
     let mut cfg = GameConfig::load_from_disk();
     cfg.perf.enabled = true;
@@ -3143,12 +3144,20 @@ fn perf_profiler_instruments_modules_detects_fps_drops_and_writes_log_file() {
     let _ = std::fs::remove_file(&log_path);
 
     assert!(
+        !log_contents.contains("STALE_PREVIOUS_SESSION_LINE"),
+        "Perf log file must be truncated/replaced on every game start:\n{log_contents}"
+    );
+    assert!(
         log_contents.contains("PERF SESSION START"),
         "Log file must contain startup header:\n{log_contents}"
     );
     assert!(
         log_contents.contains("SPIKE"),
         "Log file must record frame spike:\n{log_contents}"
+    );
+    assert!(
+        log_contents.contains("cpu="),
+        "Log file must report exclusive CPU ms alongside frame ms:\n{log_contents}"
     );
     assert!(
         log_contents.contains("SimLogistics"),
@@ -3161,6 +3170,14 @@ fn perf_profiler_instruments_modules_detects_fps_drops_and_writes_log_file() {
     assert!(
         log_contents.contains("RECOVERED"),
         "Log file must record FPS recovery:\n{log_contents}"
+    );
+    // Verify no orphaned RECOVERED lines (recovery count must not exceed logged sustained drops)
+    let recovered_count = log_contents.matches("RECOVERED").count();
+    let sustained_count =
+        log_contents.matches("SUSTAINED").count() + log_contents.matches("SPIKE+LOW").count();
+    assert!(
+        recovered_count <= sustained_count,
+        "Must not emit orphaned RECOVERED lines (recovered={recovered_count}, sustained={sustained_count}):\n{log_contents}"
     );
     assert!(
         log_contents.contains("MATCH RESTART"),

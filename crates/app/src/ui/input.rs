@@ -18,6 +18,7 @@ use sim::map::{
     spawn_water_pump_site, world_to_build_grid,
 };
 use sim::nav::NavGrid;
+use sim::perf::{PerfCollector, PerfScope};
 use sim::territory::TerritoryState;
 use sim::types::*;
 use sim::water::{footprint_grid_cells, resolve_water_pump_placement};
@@ -29,9 +30,11 @@ use crate::{
 
 pub(crate) fn handle_hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
+    perf: Option<Res<PerfCollector>>,
     mut control: ResMut<PlayerControl>,
     mut sim: ResMut<SimSpeed>,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::AppUiInput));
     if keys.just_pressed(KeyCode::Escape) {
         if control.placing.is_some()
             || control.trench_start.is_some()
@@ -233,6 +236,7 @@ pub(crate) struct InputWorldNodes<'w, 's> {
     pipe_net: Res<'w, PipeNetworkState>,
     fluid_storage_q: Query<'w, 's, &'static FluidStorage, With<Building>>,
     nav: Option<Res<'w, NavGrid>>,
+    perf: Option<Res<'w, PerfCollector>>,
 }
 
 fn build_blue_pipe_preview(
@@ -304,6 +308,10 @@ pub(crate) fn handle_world_mouse_input(
     mut drones_q: InputDroneQuery,
     nodes: InputWorldNodes,
 ) {
+    let _perf = nodes
+        .perf
+        .as_deref()
+        .map(|p| p.scope(PerfScope::AppUiInput));
     // Interactive click-and-drag contiguous (no-diagonal) 1..=3 sector Hold / Retreat drawing
     // for a specific Blue Battle Group:
     // - Hold LMB and drag across up to `max_sectors_per_group` (default 3) 4-connected sectors

@@ -4,7 +4,7 @@ use bevy::prelude::*;
 use sim::config::GameConfig;
 use sim::core::MatchResetWorld;
 use sim::map::effective_start_x_offset;
-use sim::perf::{PerfScope, perf_begin, perf_end};
+use sim::perf::{PerfCollector, PerfScope};
 
 use crate::PlayerControl;
 
@@ -24,16 +24,7 @@ impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, setup_camera_and_ground)
             .add_observer(on_match_reset_camera)
-            .add_systems(
-                Update,
-                (
-                    perf_begin(PerfScope::AppCamera),
-                    camera_pan_and_zoom,
-                    update_cursor_world,
-                    perf_end(PerfScope::AppCamera),
-                )
-                    .chain(),
-            );
+            .add_systems(Update, (camera_pan_and_zoom, update_cursor_world));
     }
 }
 
@@ -90,6 +81,7 @@ fn setup_camera_and_ground(
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn camera_pan_and_zoom(
     time: Res<Time<Real>>,
     cfg: Res<GameConfig>,
@@ -97,8 +89,10 @@ fn camera_pan_and_zoom(
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut wheel: MessageReader<MouseWheel>,
     mut motion: MessageReader<MouseMotion>,
+    perf: Option<Res<PerfCollector>>,
     mut cam_q: Query<(&mut Transform, &mut Projection, &mut CameraZoomTarget), With<Camera2d>>,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::AppCamera));
     let Ok((mut tf, mut proj, mut zoom_target)) = cam_q.single_mut() else {
         return;
     };
@@ -167,8 +161,10 @@ fn camera_pan_and_zoom(
 fn update_cursor_world(
     window_q: Query<&Window>,
     cam_q: Query<(&Camera, &GlobalTransform), With<Camera2d>>,
+    perf: Option<Res<PerfCollector>>,
     mut control: ResMut<PlayerControl>,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::AppCamera));
     let Ok(window) = window_q.single() else {
         return;
     };

@@ -255,7 +255,11 @@ pub(crate) fn sync_selection_panel(
     bldg_q: PanelBuildingQuery,
     site_q: PanelSiteQuery,
     drone_q: PanelDroneQuery,
+    perf: Option<Res<sim::perf::PerfCollector>>,
 ) {
+    let _perf = perf
+        .as_deref()
+        .map(|p| p.scope(sim::perf::PerfScope::AppUiPanels));
     let Ok(mut header) = header_q.single_mut() else {
         return;
     };

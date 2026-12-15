@@ -16,7 +16,7 @@ use sim::map::{
     snap_to_build_grid, world_to_build_grid,
 };
 use sim::nav::NavGrid;
-use sim::perf::{PerfScope, perf_begin, perf_end};
+use sim::perf::{PerfCollector, PerfScope};
 use sim::territory::TerritoryState;
 use sim::types::*;
 use sim::water::{footprint_grid_cells, resolve_water_pump_placement};
@@ -32,13 +32,7 @@ impl Plugin for RenderOverlayPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             Update,
-            (
-                perf_begin(PerfScope::AppRenderOverlays),
-                draw_world_overlays,
-                draw_aerial_flight_and_surveil_overlays,
-                perf_end(PerfScope::AppRenderOverlays),
-            )
-                .chain(),
+            (draw_world_overlays, draw_aerial_flight_and_surveil_overlays),
         );
     }
 }
@@ -143,6 +137,56 @@ struct RenderWorldNodes<'w, 's> {
     >,
     bldg_extras_q: RenderBuildingExtrasQuery<'w, 's>,
     pipe_net: Res<'w, PipeNetworkState>,
+    camera_q: Query<'w, 's, (&'static GlobalTransform, &'static Projection), With<Camera2d>>,
+    perf: Option<Res<'w, PerfCollector>>,
+}
+
+/// World-space 2D camera AABB used to frustum-cull offscreen gizmo overlays.
+#[derive(Clone, Copy)]
+struct ViewBounds {
+    min: Vec2,
+    max: Vec2,
+}
+
+impl ViewBounds {
+    fn from_camera(
+        camera_q: &Query<(&GlobalTransform, &Projection), With<Camera2d>>,
+        cfg: &GameConfig,
+    ) -> Self {
+        let pad = 160.0;
+        if let Some((cam_tf, Projection::Orthographic(ortho))) = camera_q.iter().next()
+            && ortho.area.width() > 1.0
+            && ortho.area.height() > 1.0
+        {
+            let center = cam_tf.translation().truncate();
+            return Self {
+                min: center + ortho.area.min - Vec2::splat(pad),
+                max: center + ortho.area.max + Vec2::splat(pad),
+            };
+        }
+        let hw = cfg.map.width * 0.5 + pad;
+        let hh = cfg.map.height * 0.5 + pad;
+        Self {
+            min: Vec2::new(-hw, -hh),
+            max: Vec2::new(hw, hh),
+        }
+    }
+
+    #[inline]
+    fn contains(&self, p: Vec2, margin: f32) -> bool {
+        p.x + margin >= self.min.x
+            && p.x - margin <= self.max.x
+            && p.y + margin >= self.min.y
+            && p.y - margin <= self.max.y
+    }
+
+    #[inline]
+    fn intersects_segment(&self, a: Vec2, b: Vec2, margin: f32) -> bool {
+        a.x.max(b.x) + margin >= self.min.x
+            && a.x.min(b.x) - margin <= self.max.x
+            && a.y.max(b.y) + margin >= self.min.y
+            && a.y.min(b.y) - margin <= self.max.y
+    }
 }
 
 fn build_render_pipe_preview(
@@ -211,6 +255,12 @@ fn draw_world_overlays(
     proj_q: Query<(&Transform, &Projectile)>,
     fx_q: Query<(&Transform, &ExplosionFx)>,
 ) {
+    let _perf = nodes
+        .perf
+        .as_deref()
+        .map(|p| p.scope(PerfScope::AppRenderOverlays));
+    let view = ViewBounds::from_camera(&nodes.camera_q, &cfg);
+
     // 1. Map boundary outline
     gizmos.rect_2d(
         Isometry2d::IDENTITY,
@@ -504,10 +554,12 @@ fn draw_world_overlays(
 
     // 2. Dynamic Territory / Frontline Borders (design.txt L143)
     for &(a, b) in &territory.blue_border_segments {
-        gizmos.line_2d(a, b, Color::srgba(0.25, 0.62, 1.0, 0.85));
+        if view.intersects_segment(a, b, 24.0) {
+            gizmos.line_2d(a, b, Color::srgba(0.25, 0.62, 1.0, 0.85));
+        }
     }
     for &(a, b) in &territory.red_border_segments {
-        if fog.is_revealed(Faction::Blue, (a + b) * 0.5) {
+        if view.intersects_segment(a, b, 24.0) && fog.is_revealed(Faction::Blue, (a + b) * 0.5) {
             gizmos.line_2d(a, b, Color::srgba(1.0, 0.28, 0.25, 0.85));
         }
     }
@@ -520,10 +572,13 @@ fn draw_world_overlays(
         let mut selected_patch_id: Option<u32> = None;
         for (entity, tf, ore) in nodes.ores_q.iter() {
             if ore.remaining > 0.05 {
-                let cell = world_to_build_grid(tf.translation.truncate(), &cfg);
-                active_ore_cells.insert(cell);
+                let pos = tf.translation.truncate();
                 if control.selected == Some(entity) && ore.patch_id != 0 {
                     selected_patch_id = Some(ore.patch_id);
+                }
+                if view.contains(pos, g * 2.5) {
+                    let cell = world_to_build_grid(pos, &cfg);
+                    active_ore_cells.insert(cell);
                 }
             }
         }
@@ -531,7 +586,7 @@ fn draw_world_overlays(
         let sel_patch_col = Color::srgba(1.0, 0.95, 0.35, 0.92);
         for (entity, tf, ore) in nodes.ores_q.iter() {
             let pos = tf.translation.truncate();
-            if !fog.is_revealed(Faction::Blue, pos) {
+            if !view.contains(pos, g * 1.5) || !fog.is_revealed(Faction::Blue, pos) {
                 continue;
             }
             let frac = (ore.remaining / ore.max_ore.max(1.0)).clamp(0.0, 1.0);
@@ -602,10 +657,13 @@ fn draw_world_overlays(
         let mut selected_patch_id: Option<u32> = None;
         for (entity, tf, scrap) in nodes.scraps_q.iter() {
             if scrap.remaining > 0.05 {
-                let cell = world_to_build_grid(tf.translation.truncate(), &cfg);
-                active_scrap_cells.insert(cell);
+                let pos = tf.translation.truncate();
                 if control.selected == Some(entity) && scrap.patch_id != 0 {
                     selected_patch_id = Some(scrap.patch_id);
+                }
+                if view.contains(pos, g * 2.5) {
+                    let cell = world_to_build_grid(pos, &cfg);
+                    active_scrap_cells.insert(cell);
                 }
             }
         }
@@ -613,7 +671,7 @@ fn draw_world_overlays(
         let sel_patch_col = Color::srgba(1.0, 0.95, 0.35, 0.92);
         for (entity, tf, scrap) in nodes.scraps_q.iter() {
             let pos = tf.translation.truncate();
-            if !fog.is_revealed(Faction::Blue, pos) {
+            if !view.contains(pos, g * 1.5) || !fog.is_revealed(Faction::Blue, pos) {
                 continue;
             }
             let frac = (scrap.remaining / scrap.max_scrap.max(1.0)).clamp(0.0, 1.0);
@@ -680,10 +738,13 @@ fn draw_world_overlays(
         let mut selected_patch_id: Option<u32> = None;
         for (entity, tf, forest) in nodes.forests_q.iter() {
             if forest.remaining > 0.05 {
-                let cell = world_to_build_grid(tf.translation.truncate(), &cfg);
-                active_forest_cells.insert(cell);
+                let pos = tf.translation.truncate();
                 if control.selected == Some(entity) && forest.patch_id != 0 {
                     selected_patch_id = Some(forest.patch_id);
+                }
+                if view.contains(pos, g * 2.5) {
+                    let cell = world_to_build_grid(pos, &cfg);
+                    active_forest_cells.insert(cell);
                 }
             }
         }
@@ -691,7 +752,7 @@ fn draw_world_overlays(
         let sel_patch_col = Color::srgba(1.0, 0.95, 0.35, 0.92);
         for (entity, tf, forest) in nodes.forests_q.iter() {
             let pos = tf.translation.truncate();
-            if !fog.is_revealed(Faction::Blue, pos) {
+            if !view.contains(pos, g * 1.5) || !fog.is_revealed(Faction::Blue, pos) {
                 continue;
             }
             let frac = (forest.remaining / forest.max_wood.max(1.0)).clamp(0.0, 1.0);
@@ -768,11 +829,13 @@ fn draw_world_overlays(
         let half = g * 0.5;
         let mut active_water_cells: HashSet<(i32, i32)> = HashSet::new();
         let mut selected_body_id: Option<u32> = None;
-        for (entity, _, w) in nodes.waters_q.iter() {
+        for (entity, tf, w) in nodes.waters_q.iter() {
             if w.remaining > WATER_DRY_EPS {
-                active_water_cells.insert(w.cell);
                 if control.selected == Some(entity) {
                     selected_body_id = Some(w.body_id);
+                }
+                if view.contains(tf.translation.truncate(), g * 2.5) {
+                    active_water_cells.insert(w.cell);
                 }
             }
         }
@@ -783,7 +846,7 @@ fn draw_world_overlays(
                 continue;
             }
             let pos = tf.translation.truncate();
-            if !fog.is_revealed(Faction::Blue, pos) {
+            if !view.contains(pos, g * 1.5) || !fog.is_revealed(Faction::Blue, pos) {
                 continue;
             }
             let is_body_selected = selected_body_id == Some(w.body_id);
@@ -840,7 +903,7 @@ fn draw_world_overlays(
         });
         for (entity, tf, well) in nodes.oil_wells_q.iter() {
             let pos = tf.translation.truncate();
-            if !fog.is_revealed(Faction::Blue, pos) {
+            if !view.contains(pos, g * 1.5) || !fog.is_revealed(Faction::Blue, pos) {
                 continue;
             }
             let frac = nodes
@@ -889,7 +952,7 @@ fn draw_world_overlays(
     // 3c. Loose jettisoned resource piles (color-coded crate outline + inner diamond/stack icon)
     for (entity, tf, br, pile) in nodes.piles_q.iter() {
         let pos = tf.translation.truncate();
-        if !fog.is_revealed(Faction::Blue, pos) {
+        if !view.contains(pos, br.0 + 24.0) || !fog.is_revealed(Faction::Blue, pos) {
             continue;
         }
         let col = if pile.is_wreckage {
@@ -950,6 +1013,9 @@ fn draw_world_overlays(
         let half = half_opt
             .map(|h| h.0)
             .unwrap_or_else(|| site.kind.half_extents(&cfg));
+        if control.selected != Some(entity) && !view.contains(pos, half.x.max(half.y) + 80.0) {
+            continue;
+        }
         let size = (half * 2.0 - Vec2::splat(2.0)).max(Vec2::splat(8.0));
         gizmos.rect_2d(
             Isometry2d::from_translation(pos),
@@ -1085,6 +1151,9 @@ fn draw_world_overlays(
             if selected && *faction == Faction::Blue {
                 selected_line_id = Some(lt.line_id);
             }
+        }
+        if !selected && !placing_power_pole && !view.contains(pos, half.x.max(half.y) + 80.0) {
+            continue;
         }
 
         // Crisp border matching the exact grid footprint occupied by this building
@@ -2000,6 +2069,9 @@ fn draw_world_overlays(
         }
         let r = br.0;
         let selected = control.selected == Some(entity);
+        if !selected && !view.contains(pos, r + 80.0) {
+            continue;
+        }
 
         // Hub visuals (tile-aligned square/rectangular structure with distinctive inner core emblem)
         if let Some(hs) = hub {
@@ -2230,7 +2302,7 @@ fn draw_world_overlays(
     // 7. Projectiles & Explosions
     for (tf, proj) in proj_q.iter() {
         let pos = tf.translation.truncate();
-        if !fog.is_visible(Faction::Blue, pos) {
+        if !view.contains(pos, 40.0) || !fog.is_visible(Faction::Blue, pos) {
             continue;
         }
         let col = if proj.is_indirect {
@@ -2247,7 +2319,7 @@ fn draw_world_overlays(
 
     for (tf, fx) in fx_q.iter() {
         let pos = tf.translation.truncate();
-        if !fog.is_visible(Faction::Blue, pos) {
+        if !view.contains(pos, fx.radius + 20.0) || !fog.is_visible(Faction::Blue, pos) {
             continue;
         }
         let t = 1.0 - (fx.timer / fx.max_time.max(0.01)).clamp(0.0, 1.0);
@@ -3410,14 +3482,19 @@ type RenderAerialDroneQuery<'w, 's> = Query<
 
 /// Shared aerial flight overlays (airborne lift/rotor ring vs. landed frame, active flight
 /// tracks, and the live cursor range/reveal-radius preview when targeting a `Surveil` mission).
+#[allow(clippy::too_many_arguments)]
 fn draw_aerial_flight_and_surveil_overlays(
     mut gizmos: Gizmos,
     cfg: Res<GameConfig>,
     fog: Res<FogOfWar>,
     control: Res<PlayerControl>,
+    perf: Option<Res<PerfCollector>>,
     stations_q: Query<(&Building, &Transform, &Health), Without<Drone>>,
     aerial_q: RenderAerialDroneQuery,
 ) {
+    let _perf = perf
+        .as_deref()
+        .map(|p| p.scope(PerfScope::AppRenderOverlays));
     let station_pos = |ls_e: Entity| -> Option<Vec2> {
         stations_q
             .get(ls_e)

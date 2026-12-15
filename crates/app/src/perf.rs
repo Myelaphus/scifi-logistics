@@ -2,9 +2,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
 use sim::config::GameConfig;
 use sim::core::{MatchClock, MatchResetWorld, SimRng};
 use sim::perf::{
@@ -12,13 +12,18 @@ use sim::perf::{
 };
 use sim::types::{Building, ConstructionSite, Drone, Projectile, ResourcePile, SimSpeed};
 
+/// Number of consecutive frames below `fps_drop_threshold` required before logging `SUSTAINED`.
+const SUSTAINED_CONSECUTIVE_FRAMES: u32 = 5;
+
 /// Runtime state for the client performance monitor, FPS drop detector, and log writer.
 #[derive(Resource)]
 pub struct PerfMonitorState {
     pub uptime_secs: f64,
     pub warmup_until_secs: f64,
     pub last_log_uptime: f64,
-    pub in_sustained_drop: bool,
+    pub was_unfocused: bool,
+    pub consecutive_low_frames: u32,
+    pub logged_sustained_drop: bool,
     pub suppressed_drops: u32,
     pub worst_suppressed_ms: f32,
     pub log_path: Option<PathBuf>,
@@ -31,7 +36,9 @@ impl Default for PerfMonitorState {
             uptime_secs: 0.0,
             warmup_until_secs: 3.0,
             last_log_uptime: -1e9,
-            in_sustained_drop: false,
+            was_unfocused: false,
+            consecutive_low_frames: 0,
+            logged_sustained_drop: false,
             suppressed_drops: 0,
             worst_suppressed_ms: 0.0,
             log_path: None,
@@ -53,7 +60,12 @@ impl PerfMonitorState {
             );
             return;
         }
-        match OpenOptions::new().create(true).append(true).open(&path) {
+        match OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+        {
             Ok(file) => {
                 self.log_path = Some(path);
                 self.log_writer = Some(BufWriter::new(file));
@@ -181,9 +193,19 @@ fn on_match_reset_perf(
     );
     monitor.write_line(&line);
     monitor.warmup_until_secs = monitor.uptime_secs + 1.0;
-    monitor.in_sustained_drop = false;
+    monitor.consecutive_low_frames = 0;
+    monitor.logged_sustained_drop = false;
     monitor.suppressed_drops = 0;
     monitor.worst_suppressed_ms = 0.0;
+}
+
+fn app_cpu_ms(sample: &PerfFrameSample) -> f32 {
+    sample.ms(PerfScope::AppCamera)
+        + sample.ms(PerfScope::AppFogOverlay)
+        + sample.ms(PerfScope::AppVisuals)
+        + sample.ms(PerfScope::AppRenderOverlays)
+        + sample.ms(PerfScope::AppUiInput)
+        + sample.ms(PerfScope::AppUiPanels)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -192,7 +214,7 @@ fn evaluate_frame_perf_and_log(
     real_time: Res<Time<Real>>,
     clock: Res<MatchClock>,
     sim_speed: Res<SimSpeed>,
-    diagnostics: Option<Res<DiagnosticsStore>>,
+    primary_window_q: Query<&Window, With<PrimaryWindow>>,
     collector: Res<PerfCollector>,
     mut stats: ResMut<PerfRollingStats>,
     mut monitor: ResMut<PerfMonitorState>,
@@ -203,6 +225,23 @@ fn evaluate_frame_perf_and_log(
     }
 
     let mut sample: PerfFrameSample = collector.drain_frame();
+
+    // Ignore frames while the game window is unfocused/occluded (OS/macOS throttles swapchain
+    // presentation when unfocused, causing false 20-30fps "drops" while CPU work is <1ms).
+    if primary_window_q.iter().next().is_some_and(|w| !w.focused) {
+        monitor.was_unfocused = true;
+        monitor.consecutive_low_frames = 0;
+        monitor.logged_sustained_drop = false;
+        monitor.suppressed_drops = 0;
+        monitor.worst_suppressed_ms = 0.0;
+        return;
+    }
+    if monitor.was_unfocused {
+        monitor.was_unfocused = false;
+        monitor.warmup_until_secs = monitor.uptime_secs + 0.5;
+        return;
+    }
+
     let real_dt_ms = real_time.delta_secs() * 1000.0;
     let measured_ms = sample.ms(PerfScope::FrameTotal);
     let frame_ms = real_dt_ms.max(measured_ms);
@@ -219,16 +258,19 @@ fn evaluate_frame_perf_and_log(
     }
 
     let instant_fps = 1000.0 / frame_ms.max(0.1);
-    let smoothed_fps = diagnostics
-        .as_deref()
-        .and_then(|d| d.get(&FrameTimeDiagnosticsPlugin::FPS))
-        .and_then(|d| d.smoothed())
-        .map(|v| v as f32)
-        .filter(|&v| v > 0.0)
-        .unwrap_or_else(|| stats.avg_fps());
+    let rolling_fps = stats.avg_fps();
+
+    if instant_fps < cfg.perf.fps_drop_threshold {
+        monitor.consecutive_low_frames = monitor.consecutive_low_frames.saturating_add(1);
+    } else {
+        monitor.consecutive_low_frames = 0;
+    }
 
     let is_spike = frame_ms >= cfg.perf.spike_frame_ms;
-    let is_sustained = stats.window_len() >= 10 && smoothed_fps < cfg.perf.fps_drop_threshold;
+    let is_sustained = stats.window_len() >= 10
+        && monitor.consecutive_low_frames >= SUSTAINED_CONSECUTIVE_FRAMES
+        && rolling_fps > 0.0
+        && rolling_fps < cfg.perf.fps_drop_threshold;
 
     if is_spike || is_sustained {
         stats.drop_events += 1;
@@ -244,9 +286,6 @@ fn evaluate_frame_perf_and_log(
         if !cooldown_ok {
             monitor.suppressed_drops += 1;
             monitor.worst_suppressed_ms = monitor.worst_suppressed_ms.max(frame_ms);
-            if is_sustained {
-                monitor.in_sustained_drop = true;
-            }
             return;
         }
 
@@ -262,6 +301,7 @@ fn evaluate_frame_perf_and_log(
             format!("{:.0}x", sim_speed.multiplier)
         };
         let sim_ms = sample.ms(PerfScope::SimTotal);
+        let cpu_ms = sim_ms + app_cpu_ms(&sample);
         let frame_top = format_scope_list(&sample.top_scopes(0.05, 6));
         let avg_top = format_avg_list(&stats.top_avg_scopes(0.05, 5));
         let ent_str = entities.summary();
@@ -275,14 +315,15 @@ fn evaluate_frame_perf_and_log(
         };
 
         let line = format!(
-            "[t=+{:.1}s match={} {}] {} | fps={:.1} (avg={:.1}) frame={:.1}ms (sim={:.2}ms ticks={}) | {} | frame_top=[{}] | avg_top=[{}]{}",
+            "[t=+{:.1}s match={} {}] {} | fps={:.1} (avg={:.1}) frame={:.1}ms cpu={:.2}ms (sim={:.2}ms ticks={}) | {} | frame_top=[{}] | avg_top=[{}]{}",
             monitor.uptime_secs,
             clock.formatted(),
             speed_tag,
             tag,
             instant_fps,
-            smoothed_fps,
+            rolling_fps,
             frame_ms,
+            cpu_ms,
             sim_ms,
             sample.fixed_ticks,
             ent_str,
@@ -293,10 +334,12 @@ fn evaluate_frame_perf_and_log(
         monitor.write_line(&line);
 
         monitor.last_log_uptime = monitor.uptime_secs;
-        monitor.in_sustained_drop = is_sustained;
+        if is_sustained {
+            monitor.logged_sustained_drop = true;
+        }
         monitor.suppressed_drops = 0;
         monitor.worst_suppressed_ms = 0.0;
-    } else if monitor.in_sustained_drop && smoothed_fps >= cfg.perf.fps_drop_threshold + 5.0 {
+    } else if monitor.logged_sustained_drop && rolling_fps >= cfg.perf.fps_drop_threshold + 5.0 {
         let suppressed_str = if monitor.suppressed_drops > 0 {
             format!(
                 " (suppressed={} worst={:.1}ms)",
@@ -310,12 +353,12 @@ fn evaluate_frame_perf_and_log(
             monitor.uptime_secs,
             clock.formatted(),
             instant_fps,
-            smoothed_fps,
+            rolling_fps,
             frame_ms,
             suppressed_str,
         );
         monitor.write_line(&line);
-        monitor.in_sustained_drop = false;
+        monitor.logged_sustained_drop = false;
         monitor.suppressed_drops = 0;
         monitor.worst_suppressed_ms = 0.0;
     }

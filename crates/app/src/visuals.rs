@@ -6,7 +6,7 @@ use sim::config::GameConfig;
 use sim::core::MatchResetWorld;
 use sim::fog::{FogCellState, FogOfWar};
 use sim::map::MatchEntity;
-use sim::perf::{PerfScope, perf_begin, perf_end};
+use sim::perf::{PerfCollector, PerfScope};
 use sim::types::*;
 
 use crate::PlayerControl;
@@ -146,11 +146,29 @@ pub struct FogOverlayVisual {
     pub last_version: u64,
 }
 
+/// Tracks the last `FogOfWar` version applied to static world tiles so `apply_fog_visibility`
+/// skips re-scanning thousands of unchanged static tiles every frame.
+#[derive(Resource)]
+struct FogVisibilityTracker {
+    last_version: u64,
+    last_reveal_all: bool,
+}
+
+impl Default for FogVisibilityTracker {
+    fn default() -> Self {
+        Self {
+            last_version: u64::MAX,
+            last_reveal_all: false,
+        }
+    }
+}
+
 pub struct VisualsPlugin;
 
 impl Plugin for VisualsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PowerWireVisualTracker>()
+            .init_resource::<FogVisibilityTracker>()
             .add_systems(PreStartup, init_visual_assets)
             .add_systems(PostStartup, setup_fog_overlay)
             .add_observer(on_drone_added)
@@ -168,16 +186,12 @@ impl Plugin for VisualsPlugin {
                 Update,
                 (
                     toggle_fog_hotkey,
-                    perf_begin(PerfScope::AppFogOverlay),
                     sync_fog_overlay_image,
-                    perf_end(PerfScope::AppFogOverlay),
-                    perf_begin(PerfScope::AppVisuals),
                     sync_water_tile_materials,
                     sync_resource_tile_materials,
                     sync_power_wire_visuals,
                     sync_aerial_flight_visuals,
                     apply_fog_visibility,
-                    perf_end(PerfScope::AppVisuals),
                 )
                     .chain(),
             );
@@ -545,10 +559,12 @@ type ForestMatSyncQuery<'w, 's> = Query<
 
 fn sync_resource_tile_materials(
     assets: Res<VisualAssets>,
+    perf: Option<Res<PerfCollector>>,
     mut ores_q: OreMatSyncQuery,
     mut scraps_q: ScrapMatSyncQuery,
     mut forests_q: ForestMatSyncQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::AppVisuals));
     for (ore, mut mat) in ores_q.iter_mut() {
         let frac = (ore.remaining / ore.max_ore.max(1.0)).clamp(0.0, 1.0);
         let desired = resource_density_material(
@@ -634,8 +650,10 @@ fn on_oil_well_added(
 
 fn sync_water_tile_materials(
     assets: Res<VisualAssets>,
+    perf: Option<Res<PerfCollector>>,
     mut q: Query<(&WaterTile, &mut MeshMaterial2d<ColorMaterial>), Changed<WaterTile>>,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::AppVisuals));
     for (tile, mut mat) in q.iter_mut() {
         let desired = water_material_for_depth(&assets, tile.depth_fraction);
         if mat.0 != desired {
@@ -649,9 +667,11 @@ fn sync_power_wire_visuals(
     assets: Res<VisualAssets>,
     fog: Res<FogOfWar>,
     wire_graph: Res<PowerWireGraph>,
+    perf: Option<Res<PerfCollector>>,
     mut tracker: ResMut<PowerWireVisualTracker>,
     mut existing_q: Query<(Entity, &PowerWireVisual, &mut Visibility)>,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::AppVisuals));
     if tracker.last_version != wire_graph.version {
         tracker.last_version = wire_graph.version;
         for (e, _, _) in existing_q.iter() {
@@ -745,6 +765,7 @@ fn on_match_reset_visuals(
     mut control: ResMut<PlayerControl>,
     mut overlay: ResMut<FogOverlayVisual>,
     mut wire_tracker: ResMut<PowerWireVisualTracker>,
+    mut fog_vis_tracker: ResMut<FogVisibilityTracker>,
     mut images: ResMut<Assets<Image>>,
     mut fog_overlay_q: Query<&mut Sprite, With<FogOverlay>>,
     wires_q: Query<Entity, With<PowerWireVisual>>,
@@ -762,6 +783,7 @@ fn on_match_reset_visuals(
     control.assigning_recycling = None;
     control.targeting_surveil = None;
     wire_tracker.last_version = u64::MAX;
+    fog_vis_tracker.last_version = u64::MAX;
     for we in wires_q.iter() {
         commands.entity(we).try_despawn();
     }
@@ -844,10 +866,12 @@ fn toggle_fog_hotkey(
 
 fn sync_fog_overlay_image(
     fog: Res<FogOfWar>,
+    perf: Option<Res<PerfCollector>>,
     mut overlay: ResMut<FogOverlayVisual>,
     mut images: ResMut<Assets<Image>>,
     mut sprite_q: Query<&mut Sprite, With<FogOverlay>>,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::AppFogOverlay));
     if overlay.cols != fog.cols || overlay.rows != fog.rows {
         let new_img = create_fog_image(fog.cols, fog.rows, &mut images);
         overlay.image = new_img.clone();
@@ -1048,6 +1072,8 @@ type FogSiteQuery<'w, 's> = Query<
 fn apply_fog_visibility(
     mut fog: ResMut<FogOfWar>,
     assets: Res<VisualAssets>,
+    perf: Option<Res<PerfCollector>>,
+    mut fog_tracker: ResMut<FogVisibilityTracker>,
     mut ore_q: FogOreQuery,
     mut scrap_q: FogScrapQuery,
     mut forest_q: FogForestQuery,
@@ -1058,107 +1084,124 @@ fn apply_fog_visibility(
     mut bldg_q: FogBuildingQuery,
     mut site_q: FogSiteQuery,
 ) {
-    // Ore deposits, Scrap heaps, Forest tiles, Water tiles, Oil wells, and loose Resource piles: hidden until revealed by Blue
-    for (tf, mut vis) in ore_q.iter_mut() {
-        let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
-        *vis = if revealed {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        };
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::AppVisuals));
+    let fog_dirty = fog_tracker.last_version != fog.version
+        || fog_tracker.last_reveal_all != fog.debug_reveal_all;
+    fog_tracker.last_version = fog.version;
+    fog_tracker.last_reveal_all = fog.debug_reveal_all;
+
+    // Static world tiles (Ore, Scrap, Forest, Water, Oil Wells): only re-scan when fog actually
+    // changed, and only write `Visibility` on actual transitions to avoid dirtying thousands of
+    // static mesh entities every frame.
+    if fog_dirty {
+        for (tf, mut vis) in ore_q.iter_mut() {
+            let desired = if fog.is_revealed(Faction::Blue, tf.translation.truncate()) {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            vis.set_if_neq(desired);
+        }
+        for (tf, mut vis) in scrap_q.iter_mut() {
+            let desired = if fog.is_revealed(Faction::Blue, tf.translation.truncate()) {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            vis.set_if_neq(desired);
+        }
+        for (tf, mut vis) in forest_q.iter_mut() {
+            let desired = if fog.is_revealed(Faction::Blue, tf.translation.truncate()) {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            vis.set_if_neq(desired);
+        }
+        for (tf, mut vis) in water_q.iter_mut() {
+            let desired = if fog.is_revealed(Faction::Blue, tf.translation.truncate()) {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            vis.set_if_neq(desired);
+        }
+        for (tf, mut vis) in oil_well_q.iter_mut() {
+            let desired = if fog.is_revealed(Faction::Blue, tf.translation.truncate()) {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            vis.set_if_neq(desired);
+        }
     }
-    for (tf, mut vis) in scrap_q.iter_mut() {
-        let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
-        *vis = if revealed {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        };
-    }
-    for (tf, mut vis) in forest_q.iter_mut() {
-        let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
-        *vis = if revealed {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        };
-    }
-    for (tf, mut vis) in water_q.iter_mut() {
-        let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
-        *vis = if revealed {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        };
-    }
-    for (tf, mut vis) in oil_well_q.iter_mut() {
-        let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
-        *vis = if revealed {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        };
-    }
+
     for (tf, mut vis) in pile_q.iter_mut() {
-        let revealed = fog.is_revealed(Faction::Blue, tf.translation.truncate());
-        *vis = if revealed {
+        let desired = if fog.is_revealed(Faction::Blue, tf.translation.truncate()) {
             Visibility::Visible
         } else {
             Visibility::Hidden
         };
+        vis.set_if_neq(desired);
     }
 
     // Enemy drones (including Hub in vehicle mode; deployed Hub acts as structure)
     for (entity, faction, tf, _drone, hub_state, mut vis) in drone_q.iter_mut() {
         if *faction == Faction::Blue {
-            *vis = Visibility::Visible;
+            vis.set_if_neq(Visibility::Visible);
             continue;
         }
         let pos = tf.translation.truncate();
         let is_building_hub = hub_state.is_some_and(|h| h.mode == HubMode::Building);
-        if fog.is_visible(Faction::Blue, pos) {
-            *vis = Visibility::Visible;
+        let desired = if fog.is_visible(Faction::Blue, pos) {
             if is_building_hub {
                 fog.blue_seen_buildings.insert(entity);
             }
+            Visibility::Visible
         } else if is_building_hub && fog.blue_seen_buildings.contains(&entity) {
-            *vis = Visibility::Visible;
+            Visibility::Visible
         } else {
-            *vis = Visibility::Hidden;
-        }
+            Visibility::Hidden
+        };
+        vis.set_if_neq(desired);
     }
 
     // Enemy buildings: stay on map shrouded once ever seen
     for (entity, faction, tf, building, mut vis, mut mat) in bldg_q.iter_mut() {
         if *faction == Faction::Blue {
-            *vis = Visibility::Visible;
+            vis.set_if_neq(Visibility::Visible);
             continue;
         }
         let pos = tf.translation.truncate();
         if fog.is_visible(Faction::Blue, pos) {
             fog.blue_seen_buildings.insert(entity);
-            *vis = Visibility::Visible;
+            vis.set_if_neq(Visibility::Visible);
             let (_, normal_mat) = building_mesh_and_mat(&assets, *faction, building.kind);
-            mat.0 = normal_mat;
+            if mat.0 != normal_mat {
+                mat.0 = normal_mat;
+            }
         } else if fog.blue_seen_buildings.contains(&entity) {
-            *vis = Visibility::Visible;
-            mat.0 = assets.shrouded_red_mat.clone();
+            vis.set_if_neq(Visibility::Visible);
+            if mat.0 != assets.shrouded_red_mat {
+                mat.0 = assets.shrouded_red_mat.clone();
+            }
         } else {
-            *vis = Visibility::Hidden;
+            vis.set_if_neq(Visibility::Hidden);
         }
     }
 
     // Enemy construction sites: hidden unless visible
     for (faction, tf, mut vis) in site_q.iter_mut() {
         if *faction == Faction::Blue {
-            *vis = Visibility::Visible;
+            vis.set_if_neq(Visibility::Visible);
             continue;
         }
-        *vis = if fog.is_visible(Faction::Blue, tf.translation.truncate()) {
+        let desired = if fog.is_visible(Faction::Blue, tf.translation.truncate()) {
             Visibility::Visible
         } else {
             Visibility::Hidden
         };
+        vis.set_if_neq(desired);
     }
 }
 
@@ -1166,12 +1209,14 @@ fn apply_fog_visibility(
 /// positions/shows a world-aligned ground shadow underneath every flying aerial drone.
 fn sync_aerial_flight_visuals(
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     mut aerial_q: Query<
         (&Drone, &AerialFlight, &mut Transform, Option<&Children>),
         Without<AerialShadow>,
     >,
     mut shadow_q: Query<(&mut Transform, &mut Visibility), With<AerialShadow>>,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::AppVisuals));
     for (drone, flight, mut tf, children_opt) in aerial_q.iter_mut() {
         if !drone.kind.is_aerial() {
             continue;

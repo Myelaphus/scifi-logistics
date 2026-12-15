@@ -2,6 +2,7 @@ use bevy::prelude::*;
 
 use sim::battle_groups::BattleGroupsState;
 use sim::config::GameConfig;
+use sim::perf::{PerfCollector, PerfScope};
 use sim::territory::TerritoryState;
 use sim::types::*;
 
@@ -37,7 +38,9 @@ pub(crate) fn sync_right_menu_panel(
         &mut BackgroundColor,
     )>,
     drones_q: Query<(&Faction, &Drone, &Health, Option<&CombatUnit>)>,
+    perf: Option<Res<PerfCollector>>,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::AppUiPanels));
     let Ok(mut panel_node) = panel_q.single_mut() else {
         return;
     };

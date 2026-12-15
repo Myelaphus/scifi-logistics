@@ -6,6 +6,7 @@ use sim::config::{EnemyAiDifficulty, EnemyAiMode, GameConfig};
 use sim::core::MatchRestartRequest;
 use sim::fog::FogOfWar;
 use sim::map::{overlaps_box_footprint, snap_hub_to_grid};
+use sim::perf::{PerfCollector, PerfScope};
 use sim::types::*;
 
 use crate::ui::{
@@ -106,9 +107,11 @@ pub(crate) struct UiEntityQueries<'w, 's> {
 pub(crate) fn process_pending_ui_actions(
     mut commands: Commands,
     mut pending: ResMut<PendingUiActions>,
+    perf: Option<Res<PerfCollector>>,
     mut state: UiWorldState,
     mut queries: UiEntityQueries,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::AppUiInput));
     if pending.queue.is_empty() {
         return;
     }

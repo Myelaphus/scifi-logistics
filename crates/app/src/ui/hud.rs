@@ -5,6 +5,7 @@ use bevy::prelude::*;
 use sim::config::{EnemyAiMode, GameConfig};
 use sim::core::{MatchClock, SimRng};
 use sim::fog::FogOfWar;
+use sim::perf::{PerfCollector, PerfScope};
 use sim::power::PowerSummary;
 use sim::types::*;
 
@@ -367,10 +368,12 @@ pub(crate) fn update_top_hud_text(
     caps: Res<DroneCapState>,
     control: Res<PlayerControl>,
     diagnostics: Option<Res<DiagnosticsStore>>,
+    perf: Option<Res<PerfCollector>>,
     mut text_q: Query<&mut Text, (With<TopHudText>, Without<AiModeButtonText>)>,
     mut ai_btn_q: Query<&mut Text, (With<AiModeButtonText>, Without<TopHudText>)>,
     inv_q: Query<(&Faction, &Inventory)>,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::AppUiPanels));
     if let Ok(mut ai_txt) = ai_btn_q.single_mut() {
         let lbl = match cfg.enemy_ai.mode {
             EnemyAiMode::Disabled => "AI: Off".to_string(),

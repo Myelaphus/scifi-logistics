@@ -121,9 +121,70 @@ pub struct NavGrid {
     pub water_rows: usize,
     pub water_cells: Vec<bool>,
     pub water_tile_count: usize,
+    water_base_clearance: Vec<f32>,
+    scratch_clearance: Vec<f32>,
+    water_hash: u64,
+    obstacles_hash: u64,
+    pub(crate) has_built: bool,
     pub version: u64,
     pub refresh_timer: f32,
     scratch: Mutex<AStarScratch>,
+}
+
+#[inline]
+fn mix_u64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn hash_obstacles(circles: &[(Vec2, f32)], boxes: &[(Vec2, Vec2)]) -> u64 {
+    let mut xor_acc = 0u64;
+    let mut sum_acc = 0u64;
+    for &(c, r) in circles {
+        let qx = (c.x * 2.0).round() as i64 as u64;
+        let qy = (c.y * 2.0).round() as i64 as u64;
+        let qr = (r * 2.0).round() as i64 as u64;
+        let h = mix_u64(
+            qx.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ qy.rotate_left(21)
+                ^ qr.rotate_left(43)
+                ^ 0x1111_2222_3333_4444,
+        );
+        xor_acc ^= h;
+        sum_acc = sum_acc.wrapping_add(h);
+    }
+    for &(c, half) in boxes {
+        let qx = (c.x * 2.0).round() as i64 as u64;
+        let qy = (c.y * 2.0).round() as i64 as u64;
+        let hx = (half.x * 2.0).round() as i64 as u64;
+        let hy = (half.y * 2.0).round() as i64 as u64;
+        let h = mix_u64(
+            qx.wrapping_mul(0x517c_c1b7_2722_0a95)
+                ^ qy.rotate_left(17)
+                ^ hx.rotate_left(33)
+                ^ hy.rotate_left(49)
+                ^ 0xaaaa_bbbb_cccc_dddd,
+        );
+        xor_acc ^= h;
+        sum_acc = sum_acc.wrapping_add(h);
+    }
+    mix_u64(
+        xor_acc ^ sum_acc.rotate_left(19) ^ ((circles.len() as u64) << 32) ^ (boxes.len() as u64),
+    )
+}
+
+fn hash_water_cells(cells: &[(i32, i32)]) -> u64 {
+    let mut xor_acc = 0u64;
+    let mut sum_acc = 0u64;
+    for &(gx, gy) in cells {
+        let h = mix_u64(((gx as u32 as u64) << 32) | (gy as u32 as u64));
+        xor_acc ^= h;
+        sum_acc = sum_acc.wrapping_add(h);
+    }
+    mix_u64(xor_acc ^ sum_acc.rotate_left(23) ^ (cells.len() as u64))
 }
 
 impl NavGrid {
@@ -153,6 +214,11 @@ impl NavGrid {
             water_rows,
             water_cells: vec![false; water_cols * water_rows],
             water_tile_count: 0,
+            water_base_clearance: vec![999.0; total],
+            scratch_clearance: vec![999.0; total],
+            water_hash: 0,
+            obstacles_hash: 0,
+            has_built: false,
             version: 1,
             refresh_timer: 999.0,
             scratch: Mutex::new(AStarScratch::new(total)),
@@ -252,96 +318,142 @@ impl NavGrid {
         boxes: &[(Vec2, Vec2)],
         water_grid_cells: &[(i32, i32)],
     ) {
-        let mut next = vec![999.0_f32; self.cols * self.rows];
-        let mut next_water = vec![false; self.water_cols * self.water_rows];
+        self.rebuild_from_shapes_and_optional_water(circles, boxes, Some(water_grid_cells));
+    }
+
+    /// Rebuilds the navigation clearance field while caching the static water clearance layer and
+    /// skipping redundant full-grid rasterizations when neither water nor solid obstacles changed.
+    pub fn rebuild_from_shapes_and_optional_water(
+        &mut self,
+        circles: &[(Vec2, f32)],
+        boxes: &[(Vec2, Vec2)],
+        water_grid_cells_opt: Option<&[(i32, i32)]>,
+    ) {
         let hw = self.map_width * 0.5;
         let hh = self.map_height * 0.5;
         // Max drone body radius (~40 for Hub) + margin
         let max_influence = 44.0;
+        let cols = self.cols;
+        let rows = self.rows;
+        let cell_size = self.cell_size;
 
-        for &(center, radius) in circles {
-            let reach = radius + max_influence;
-            let min_cx = (((center.x - reach + hw) / self.cell_size).floor() as isize)
-                .clamp(0, self.cols as isize - 1) as usize;
-            let max_cx = (((center.x + reach + hw) / self.cell_size).ceil() as isize)
-                .clamp(0, self.cols as isize - 1) as usize;
-            let min_cy = (((center.y - reach + hh) / self.cell_size).floor() as isize)
-                .clamp(0, self.rows as isize - 1) as usize;
-            let max_cy = (((center.y + reach + hh) / self.cell_size).ceil() as isize)
-                .clamp(0, self.rows as isize - 1) as usize;
-
-            for cy in min_cy..=max_cy {
-                let wy = (cy as f32 + 0.5) * self.cell_size - hh;
-                let dy = wy - center.y;
-                let dy2 = dy * dy;
-                for cx in min_cx..=max_cx {
-                    let wx = (cx as f32 + 0.5) * self.cell_size - hw;
-                    let dx = wx - center.x;
-                    let dist = (dx * dx + dy2).sqrt() - radius;
-                    let idx = cy * self.cols + cx;
-                    if dist < next[idx] {
-                        next[idx] = dist;
-                    }
-                }
-            }
-        }
-
-        let stamp_box = |center: Vec2, half: Vec2, next: &mut [f32]| {
+        let stamp_box = |center: Vec2, half: Vec2, grid: &mut [f32]| {
             let reach_x = half.x + max_influence;
             let reach_y = half.y + max_influence;
-            let min_cx = (((center.x - reach_x + hw) / self.cell_size).floor() as isize)
-                .clamp(0, self.cols as isize - 1) as usize;
-            let max_cx = (((center.x + reach_x + hw) / self.cell_size).ceil() as isize)
-                .clamp(0, self.cols as isize - 1) as usize;
-            let min_cy = (((center.y - reach_y + hh) / self.cell_size).floor() as isize)
-                .clamp(0, self.rows as isize - 1) as usize;
-            let max_cy = (((center.y + reach_y + hh) / self.cell_size).ceil() as isize)
-                .clamp(0, self.rows as isize - 1) as usize;
+            let min_cx = (((center.x - reach_x + hw) / cell_size).floor() as isize)
+                .clamp(0, cols as isize - 1) as usize;
+            let max_cx = (((center.x + reach_x + hw) / cell_size).ceil() as isize)
+                .clamp(0, cols as isize - 1) as usize;
+            let min_cy = (((center.y - reach_y + hh) / cell_size).floor() as isize)
+                .clamp(0, rows as isize - 1) as usize;
+            let max_cy = (((center.y + reach_y + hh) / cell_size).ceil() as isize)
+                .clamp(0, rows as isize - 1) as usize;
 
             for cy in min_cy..=max_cy {
-                let wy = (cy as f32 + 0.5) * self.cell_size - hh;
+                let wy = (cy as f32 + 0.5) * cell_size - hh;
                 for cx in min_cx..=max_cx {
-                    let wx = (cx as f32 + 0.5) * self.cell_size - hw;
+                    let wx = (cx as f32 + 0.5) * cell_size - hw;
                     let dist = box_signed_distance(Vec2::new(wx, wy), center, half);
-                    let idx = cy * self.cols + cx;
-                    if dist < next[idx] {
-                        next[idx] = dist;
+                    let idx = cy * cols + cx;
+                    if dist < grid[idx] {
+                        grid[idx] = dist;
                     }
                 }
             }
         };
 
-        for &(center, half) in boxes {
-            stamp_box(center, half, &mut next);
-        }
-
-        let g = self.build_grid_size;
-        let water_half = Vec2::splat(g * 0.5);
-        for &(gx, gy) in water_grid_cells {
-            let ux = gx + self.water_half_cols;
-            let uy = gy + self.water_half_rows;
-            if ux >= 0 && uy >= 0 && ux < self.water_cols as i32 && uy < self.water_rows as i32 {
-                next_water[uy as usize * self.water_cols + ux as usize] = true;
+        let mut water_rebuilt = false;
+        if let Some(water_grid_cells) = water_grid_cells_opt {
+            let w_hash = hash_water_cells(water_grid_cells);
+            if !self.has_built
+                || w_hash != self.water_hash
+                || water_grid_cells.len() != self.water_tile_count
+            {
+                self.water_cells.fill(false);
+                self.water_base_clearance.fill(999.0);
+                let g = self.build_grid_size;
+                let water_half = Vec2::splat(g * 0.5);
+                for &(gx, gy) in water_grid_cells {
+                    let ux = gx + self.water_half_cols;
+                    let uy = gy + self.water_half_rows;
+                    if ux >= 0
+                        && uy >= 0
+                        && ux < self.water_cols as i32
+                        && uy < self.water_rows as i32
+                    {
+                        self.water_cells[uy as usize * self.water_cols + ux as usize] = true;
+                    }
+                    let center = Vec2::new((gx as f32 + 0.5) * g, (gy as f32 + 0.5) * g);
+                    stamp_box(center, water_half, &mut self.water_base_clearance);
+                }
+                self.water_hash = w_hash;
+                self.water_tile_count = water_grid_cells.len();
+                water_rebuilt = true;
             }
-            let center = Vec2::new((gx as f32 + 0.5) * g, (gy as f32 + 0.5) * g);
-            stamp_box(center, water_half, &mut next);
         }
 
-        // Detect meaningful occupancy change to bump version
-        let changed = self.obstacles.len() != circles.len()
+        let obs_hash = hash_obstacles(circles, boxes);
+        if self.has_built
+            && !water_rebuilt
+            && obs_hash == self.obstacles_hash
+            && self.obstacles.len() == circles.len()
+            && self.box_obstacles.len() == boxes.len()
+        {
+            return;
+        }
+
+        // Start from cached static water clearance layer (single fast memcpy, zero heap alloc)
+        self.scratch_clearance
+            .copy_from_slice(&self.water_base_clearance);
+
+        for &(center, radius) in circles {
+            let reach = radius + max_influence;
+            let min_cx = (((center.x - reach + hw) / cell_size).floor() as isize)
+                .clamp(0, cols as isize - 1) as usize;
+            let max_cx = (((center.x + reach + hw) / cell_size).ceil() as isize)
+                .clamp(0, cols as isize - 1) as usize;
+            let min_cy = (((center.y - reach + hh) / cell_size).floor() as isize)
+                .clamp(0, rows as isize - 1) as usize;
+            let max_cy = (((center.y + reach + hh) / cell_size).ceil() as isize)
+                .clamp(0, rows as isize - 1) as usize;
+
+            for cy in min_cy..=max_cy {
+                let wy = (cy as f32 + 0.5) * cell_size - hh;
+                let dy = wy - center.y;
+                let dy2 = dy * dy;
+                for cx in min_cx..=max_cx {
+                    let wx = (cx as f32 + 0.5) * cell_size - hw;
+                    let dx = wx - center.x;
+                    let dist = (dx * dx + dy2).sqrt() - radius;
+                    let idx = cy * cols + cx;
+                    if dist < self.scratch_clearance[idx] {
+                        self.scratch_clearance[idx] = dist;
+                    }
+                }
+            }
+        }
+
+        for &(center, half) in boxes {
+            stamp_box(center, half, &mut self.scratch_clearance);
+        }
+
+        let changed = !self.has_built
+            || water_rebuilt
+            || self.obstacles.len() != circles.len()
             || self.box_obstacles.len() != boxes.len()
-            || self.water_tile_count != water_grid_cells.len()
-            || self.water_cells != next_water
-            || next
+            || self
+                .scratch_clearance
                 .iter()
                 .zip(self.clearance.iter())
                 .any(|(a, b)| (*a - *b).abs() > 3.0);
-        self.obstacles = circles.to_vec();
-        self.box_obstacles = boxes.to_vec();
-        self.water_cells = next_water;
-        self.water_tile_count = water_grid_cells.len();
+        self.obstacles.clear();
+        self.obstacles.extend_from_slice(circles);
+        self.box_obstacles.clear();
+        self.box_obstacles.extend_from_slice(boxes);
+        self.obstacles_hash = obs_hash;
+        self.has_built = true;
         if changed {
-            self.clearance = next;
+            std::mem::swap(&mut self.clearance, &mut self.scratch_clearance);
             self.version = self.version.wrapping_add(1);
         }
     }
@@ -1218,12 +1330,12 @@ pub(crate) fn update_nav_grid(
     bldgs_q: Query<(&Building, &Transform, &BodyRadius, Option<&BodyHalfExtents>)>,
     drones_q: NavGridDroneQuery,
     waters_q: Query<&WaterTile>,
-    added_water: Query<(), Added<WaterTile>>,
+    changed_water: Query<(), Changed<WaterTile>>,
     mut removed_water: RemovedComponents<WaterTile>,
 ) {
-    let water_changed = !added_water.is_empty() || removed_water.read().next().is_some();
+    let water_changed = !changed_water.is_empty() || removed_water.read().next().is_some();
     nav.refresh_timer += time.delta_secs();
-    if !water_changed && nav.refresh_timer < 0.20 {
+    if !water_changed && nav.has_built && nav.refresh_timer < 0.20 {
         return;
     }
     nav.refresh_timer = 0.0;
@@ -1284,12 +1396,20 @@ pub(crate) fn update_nav_grid(
             circle_obstacles.push((tf.translation.truncate(), br.0));
         }
     }
-    let water_cells: Vec<(i32, i32)> = waters_q
-        .iter()
-        .filter(|w| w.remaining > WATER_DRY_EPS)
-        .map(|w| w.cell)
-        .collect();
-    nav.rebuild_from_shapes_and_water(&circle_obstacles, &box_obstacles, &water_cells);
+    if water_changed || !nav.has_built {
+        let water_cells: Vec<(i32, i32)> = waters_q
+            .iter()
+            .filter(|w| w.remaining > WATER_DRY_EPS)
+            .map(|w| w.cell)
+            .collect();
+        nav.rebuild_from_shapes_and_optional_water(
+            &circle_obstacles,
+            &box_obstacles,
+            Some(&water_cells),
+        );
+    } else {
+        nav.rebuild_from_shapes_and_optional_water(&circle_obstacles, &box_obstacles, None);
+    }
 }
 
 fn size_weight(size: SizeClass) -> f32 {
