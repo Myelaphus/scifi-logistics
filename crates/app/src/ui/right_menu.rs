@@ -117,11 +117,15 @@ pub(crate) fn sync_right_menu_panel(
                     .wrapping_mul(31)
                     .wrapping_add(g.hold_single_orientation as u64)
                     .wrapping_mul(31)
+                    .wrapping_add(g.hold_ew_face_north.map(|b| b as u64 + 1).unwrap_or(0))
+                    .wrapping_mul(31)
                     .wrapping_add(g.hold_flip_facing as u64)
                     .wrapping_mul(31)
                     .wrapping_add(g.retreat_sector_line.len() as u64)
                     .wrapping_mul(31)
                     .wrapping_add(g.retreat_single_orientation as u64)
+                    .wrapping_mul(31)
+                    .wrapping_add(g.retreat_ew_face_north.map(|b| b as u64 + 1).unwrap_or(0))
                     .wrapping_mul(31)
                     .wrapping_add(g.retreat_flip_facing as u64);
                 for &(c, r) in &g.hold_sector_line {

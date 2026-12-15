@@ -825,8 +825,12 @@ fn setup_fog_overlay(
     });
 }
 
-fn toggle_fog_hotkey(keys: Res<ButtonInput<KeyCode>>, mut fog: ResMut<FogOfWar>) {
-    if keys.just_pressed(KeyCode::KeyF) {
+fn toggle_fog_hotkey(
+    keys: Res<ButtonInput<KeyCode>>,
+    control: Option<Res<crate::PlayerControl>>,
+    mut fog: ResMut<FogOfWar>,
+) {
+    if keys.just_pressed(KeyCode::KeyF) && control.is_none_or(|c| c.assigning_sector.is_none()) {
         fog.debug_reveal_all = !fog.debug_reveal_all;
         fog.timer = 999.0;
         fog.version = fog.version.wrapping_add(1);

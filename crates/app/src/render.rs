@@ -3,9 +3,8 @@ use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 use sim::battle_groups::{
-    BattleGroupsState, ResolvedSectorLine, SectorLineOrientation, is_valid_retreat_sector,
-    sector_cell_center, sector_cell_for_pos, sector_cell_size, sector_grid_dims,
-    sector_line_polyline,
+    BattleGroupsState, ResolvedSectorLine, is_valid_retreat_sector, sector_cell_center,
+    sector_cell_for_pos, sector_cell_size, sector_grid_dims,
 };
 use sim::config::GameConfig;
 use sim::flight::resolve_aerial_return_pos;
@@ -325,27 +324,6 @@ fn draw_world_overlays(
             }
         };
 
-        let draw_draft_line = |gizmos: &mut Gizmos,
-                               cells: &[(usize, usize)],
-                               single_orient: SectorLineOrientation,
-                               box_col: Color,
-                               line_col: Color,
-                               inset: f32| {
-            if cells.is_empty() {
-                return;
-            }
-            draw_sector_boxes(gizmos, cells, box_col, inset);
-            let poly = sector_line_polyline(
-                cells,
-                single_orient,
-                territory.blue_front.normalized_front_dir(),
-                &cfg,
-            );
-            for seg in poly.windows(2) {
-                gizmos.line_2d(seg[0], seg[1], line_col);
-            }
-        };
-
         // Draw every Blue battle group's Hold (cyan) and Retreat (amber) sector lines using
         // neighbor-aware resolved geometry so adjacent corners connect in seamless L-shapes.
         let blue_fwd = territory.blue_front.normalized_front_dir();
@@ -397,16 +375,38 @@ fn draw_world_overlays(
             }
         }
 
-        // Active click-and-drag draft line (bright green)
-        if control.assigning_sector.is_some() && !control.sector_line_draft.is_empty() {
-            draw_draft_line(
-                &mut gizmos,
+        // Active click-and-drag draft line (bright green, with exact L-corners and facing arrows)
+        if let Some((gid, mode)) = control.assigning_sector
+            && !control.sector_line_draft.is_empty()
+        {
+            let is_retreat = mode == SectorAssignMode::Retreat;
+            let auto_north = territory.suggest_ew_facing_north(
+                Faction::Blue,
+                &control.sector_line_draft,
+                enemy_hub,
+                &cfg,
+            );
+            if let Some(draft_res) = battle_groups.preview_group_line(
+                Faction::Blue,
+                gid,
+                is_retreat,
                 &control.sector_line_draft,
                 control.single_sector_orientation,
-                Color::srgba(0.32, 1.0, 0.55, 0.92),
-                Color::srgba(0.55, 1.0, 0.68, 0.98),
-                12.0,
-            );
+                Some(auto_north),
+                control.sector_flip_facing,
+                enemy_hub,
+                blue_fwd,
+                &cfg,
+            ) {
+                draw_resolved_line(
+                    &mut gizmos,
+                    &control.sector_line_draft,
+                    &draft_res,
+                    Color::srgba(0.32, 1.0, 0.55, 0.92),
+                    Color::srgba(0.55, 1.0, 0.68, 0.98),
+                    12.0,
+                );
+            }
         }
 
         // Hovered sector preview while assigning Hold or Retreat for a battle group
@@ -441,30 +441,49 @@ fn draw_world_overlays(
             } else {
                 Color::srgba(1.0, 0.25, 0.22, 0.92)
             };
-            gizmos.rect_2d(Isometry2d::from_translation(center), box_sz, preview_col);
             if valid && control.sector_line_draft.is_empty() {
-                // Preview the single-sector N/S or E/W line orientation under the cursor before clicking
-                let preview_poly = sector_line_polyline(
+                // Preview exact resolved orientation, neighbor L-corner, and facing arrows before clicking
+                let is_retreat = mode == SectorAssignMode::Retreat;
+                let auto_north =
+                    territory.suggest_ew_facing_north(Faction::Blue, &[hovered], enemy_hub, &cfg);
+                if let Some(preview_res) = battle_groups.preview_group_line(
+                    Faction::Blue,
+                    gid,
+                    is_retreat,
                     &[hovered],
                     control.single_sector_orientation,
-                    territory.blue_front.normalized_front_dir(),
+                    Some(auto_north),
+                    control.sector_flip_facing,
+                    enemy_hub,
+                    blue_fwd,
                     &cfg,
-                );
-                for seg in preview_poly.windows(2) {
-                    gizmos.line_2d(seg[0], seg[1], preview_col);
+                ) {
+                    draw_resolved_line(
+                        &mut gizmos,
+                        &[hovered],
+                        &preview_res,
+                        preview_col,
+                        Color::srgba(0.55, 1.0, 0.68, 0.98),
+                        10.0,
+                    );
+                } else {
+                    gizmos.rect_2d(Isometry2d::from_translation(center), box_sz, preview_col);
                 }
-            } else if !valid {
-                let half = box_sz * 0.35;
-                gizmos.line_2d(
-                    center + Vec2::new(-half.x, -half.y),
-                    center + Vec2::new(half.x, half.y),
-                    preview_col,
-                );
-                gizmos.line_2d(
-                    center + Vec2::new(-half.x, half.y),
-                    center + Vec2::new(half.x, -half.y),
-                    preview_col,
-                );
+            } else {
+                gizmos.rect_2d(Isometry2d::from_translation(center), box_sz, preview_col);
+                if !valid {
+                    let half = box_sz * 0.35;
+                    gizmos.line_2d(
+                        center + Vec2::new(-half.x, -half.y),
+                        center + Vec2::new(half.x, half.y),
+                        preview_col,
+                    );
+                    gizmos.line_2d(
+                        center + Vec2::new(-half.x, half.y),
+                        center + Vec2::new(half.x, -half.y),
+                        preview_col,
+                    );
+                }
             }
         }
     }

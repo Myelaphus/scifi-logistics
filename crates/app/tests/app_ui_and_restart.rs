@@ -2920,7 +2920,61 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
     );
     assert!(button_labels(&mut app).contains(&"Hold: N/S".to_string()));
 
-    // 6. Switching back to BG 1 and clicking Clear Hold also clears BG 1 Retreat
+    // 6. Pressing [F] while assigning a sector flips E/W facing on commit without toggling Fog
+    let fog_before = app
+        .world()
+        .resource::<sim::fog::FogOfWar>()
+        .debug_reveal_all;
+    click_button(&mut app, "Set Hold Location");
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyR);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyF);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .clear_just_pressed(KeyCode::KeyR);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .clear_just_pressed(KeyCode::KeyF);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .release(KeyCode::KeyR);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .release(KeyCode::KeyF);
+    assert!(
+        app.world().resource::<PlayerControl>().sector_flip_facing,
+        "Pressing [F] during sector assignment must toggle sector_flip_facing"
+    );
+    assert_eq!(
+        app.world()
+            .resource::<sim::fog::FogOfWar>()
+            .debug_reveal_all,
+        fog_before,
+        "Pressing [F] during sector assignment must not toggle debug Fog of War"
+    );
+    drag_sectors(&mut app, &bg2_hold_drag);
+    {
+        let g2 = app
+            .world()
+            .resource::<BattleGroupsState>()
+            .group(Faction::Blue, 2)
+            .unwrap();
+        assert!(
+            g2.hold_ew_face_north.is_some(),
+            "Committing Hold line must snapshot territory-aware hold_ew_face_north"
+        );
+        assert!(
+            g2.hold_flip_facing,
+            "Pressing [F] before committing Hold line must persist hold_flip_facing = true"
+        );
+        assert!(!app.world().resource::<PlayerControl>().sector_flip_facing);
+    }
+
+    // 7. Switching back to BG 1 and clicking Clear Hold also clears BG 1 Retreat
     click_button(&mut app, &bg1_btn);
     click_button(&mut app, "Clear Hold");
     {

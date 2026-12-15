@@ -54,6 +54,9 @@ pub struct OperationState {
     pub kind: OperationKind,
     pub elapsed_secs: f32,
     pub orders_applied: bool,
+    /// Snapshot of ready BG IDs when `orders_applied` was last set; when new BGs become ready
+    /// mid-operation (or active BGs drop out), orders re-apply so no ready BG idles at home.
+    pub applied_group_ids: Vec<u32>,
 }
 
 impl OperationState {
@@ -62,6 +65,7 @@ impl OperationState {
             self.kind = kind;
             self.elapsed_secs = 0.0;
             self.orders_applied = false;
+            self.applied_group_ids.clear();
         }
     }
 }
@@ -88,6 +92,14 @@ pub(crate) fn update_operation_plan(
     if ready_groups.is_empty() {
         op.switch_to(OperationKind::BroadFront);
         return;
+    }
+
+    // If the roster of ready BGs changed mid-operation (e.g. a newly built or rebuilt BG reached
+    // readiness), re-apply operation orders so the new BG immediately joins the fight instead of
+    // idling at its staging sector until the operation expires.
+    let cur_ready_ids: Vec<u32> = ready_groups.iter().map(|&(id, _)| id).collect();
+    if op.orders_applied && op.applied_group_ids != cur_ready_ids {
+        op.orders_applied = false;
     }
 
     // 1. Phase B high-priority reactive check: if Blue launches a salient/thrust into or past
@@ -170,7 +182,10 @@ pub(crate) fn update_operation_plan(
         _ => op.elapsed_secs >= MAX_OP_DURATION_SECS,
     };
     if !can_replan || ready_groups.len() < 2 || front_col <= blue_col {
-        if ready_groups.len() < 2 && op.kind != OperationKind::BroadFront {
+        if (ready_groups.len() < 2
+            || (front_col <= blue_col && op.elapsed_secs >= MAX_OP_DURATION_SECS))
+            && op.kind != OperationKind::BroadFront
+        {
             op.switch_to(OperationKind::BroadFront);
         }
         return;
@@ -399,6 +414,7 @@ pub(crate) fn apply_coordinated_operation(
                 }
             }
             op.orders_applied = true;
+            op.applied_group_ids = ready_groups.iter().map(|&(id, _)| id).collect();
             true
         }
 
@@ -476,6 +492,7 @@ pub(crate) fn apply_coordinated_operation(
             }
             *front_col = (*front_col).min(target_col);
             op.orders_applied = true;
+            op.applied_group_ids = ready_groups.iter().map(|&(id, _)| id).collect();
             true
         }
 
@@ -567,6 +584,7 @@ pub(crate) fn apply_coordinated_operation(
                 }
             }
             op.orders_applied = true;
+            op.applied_group_ids = ready_groups.iter().map(|&(id, _)| id).collect();
             true
         }
 
@@ -647,6 +665,7 @@ pub(crate) fn apply_coordinated_operation(
                 *front_col = next_col;
             }
             op.orders_applied = true;
+            op.applied_group_ids = ready_groups.iter().map(|&(id, _)| id).collect();
             true
         }
     }

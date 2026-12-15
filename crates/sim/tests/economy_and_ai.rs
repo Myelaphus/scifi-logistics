@@ -3027,3 +3027,246 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
         );
     }
 }
+
+#[test]
+fn red_ai_stays_committed_after_minor_losses_regroups_near_front_and_tasks_new_bgs() {
+    use sim::battle_groups::{BattleGroupsState, sector_cell_center, sector_cell_size};
+    use sim::config::{EnemyAiDifficulty, EnemyAiMode};
+    use sim::enemy_ai::EnemyAiState;
+    use sim::enemy_ai::combat::operations::OperationKind;
+    use sim::fog::FogOfWar;
+    use sim::nav::NavGrid;
+    use sim::types::{CombatUnit, MovementStance, UnlimitedSupplies};
+
+    let mut app = common::build_sim_app_with_step(200);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Spawner;
+        cfg.enemy_ai.difficulty = EnemyAiDifficulty::Hard;
+        cfg.enemy_ai.spawner.hard.grace_period_secs = 9999.0;
+        cfg.enemy_ai.spawner.hard.advance_cooldown_secs = 1.0;
+    }
+    app.update();
+    {
+        let world = app.world_mut();
+        let water_es: Vec<Entity> = world
+            .query_filtered::<Entity, With<sim::types::WaterTile>>()
+            .iter(world)
+            .collect();
+        for e in water_es {
+            world.despawn(e);
+        }
+        world.resource_mut::<NavGrid>().refresh_timer = 999.0;
+        world.resource_mut::<FogOfWar>().debug_reveal_all = true;
+    }
+    for _ in 0..4 {
+        app.update();
+    }
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let red_hub = app
+        .world()
+        .resource::<sim::territory::TerritoryState>()
+        .red_front
+        .hub_pos
+        .expect("Red Hub deployed");
+
+    let spawn_lights = |app: &mut App, faction: Faction, count: usize, pos: Vec2| -> Vec<Entity> {
+        let mut out = Vec::with_capacity(count);
+        let mut commands = app.world_mut().commands();
+        for i in 0..count {
+            let offset = Vec2::new(0.0, (i as f32 - count as f32 * 0.5) * 10.0);
+            let e = sim::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                faction,
+                DroneKind::LightCombat,
+                pos + offset,
+            );
+            let mut cu = CombatUnit::new(
+                DroneKind::LightCombat,
+                cfg.drones.light_combat.storage_capacity,
+            );
+            cu.ammo = if faction == Faction::Red {
+                cu.max_ammo
+            } else {
+                0.0
+            };
+            cu.ready_to_deploy = true;
+            commands.entity(e).try_insert((cu, UnlimitedSupplies));
+            out.push(e);
+        }
+        out
+    };
+
+    // 1. Deploy BG 1 at exact 75% threshold (15 Lights) on a forward Red corridor at col 6..=17
+    {
+        let mut terr = app
+            .world_mut()
+            .resource_mut::<sim::territory::TerritoryState>();
+        let hw = terr.map_width * 0.5;
+        let hh = terr.map_height * 0.5;
+        let cell_sz = terr.cell_size;
+        let sec_sz = sector_cell_size(&cfg);
+        let cols_t = terr.cols;
+        let rows_t = terr.rows;
+        for c in 6usize..=17 {
+            for r in 3usize..=6 {
+                let center = sector_cell_center((c, r), &cfg);
+                for cy in 0..rows_t {
+                    let wy = (cy as f32 + 0.5) * cell_sz - hh;
+                    if (wy - center.y).abs() > sec_sz.y * 0.5 {
+                        continue;
+                    }
+                    for cx in 0..cols_t {
+                        let wx = (cx as f32 + 0.5) * cell_sz - hw;
+                        if (wx - center.x).abs() <= sec_sz.x * 0.5 {
+                            terr.owners[cy * cols_t + cx] = Some(Faction::Red);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    app.world_mut().resource_mut::<EnemyAiState>().red_front_col = Some(6);
+    let red1 = spawn_lights(&mut app, Faction::Red, 15, sector_cell_center((6, 4), &cfg));
+    for _ in 0..6 {
+        app.update();
+    }
+    let bg1_hold_col = app
+        .world()
+        .resource::<BattleGroupsState>()
+        .group(Faction::Red, 1)
+        .unwrap()
+        .hold_sector_line[0]
+        .0;
+    assert!(
+        bg1_hold_col <= 6,
+        "BG 1 should hold forward col <= 6 (got {bg1_hold_col})"
+    );
+    assert!(
+        app.world()
+            .resource::<EnemyAiState>()
+            .committed_groups
+            .contains(&1),
+        "BG 1 at 15 Lights must be committed"
+    );
+
+    // Put a small Blue force right in contact on BG 1's hold sector and inflict 2 casualties on
+    // BG 1 (15 -> 13): BG 1 MUST stay committed and keep holding instead of fleeing!
+    let bg1_contact_cell = app
+        .world()
+        .resource::<BattleGroupsState>()
+        .group(Faction::Red, 1)
+        .unwrap()
+        .hold_sector_line[0];
+    let _blue_contact = spawn_lights(
+        &mut app,
+        Faction::Blue,
+        4,
+        sector_cell_center(bg1_contact_cell, &cfg) + Vec2::new(-80.0, 0.0),
+    );
+    for &e in red1.iter().take(2) {
+        app.world_mut().despawn(e);
+    }
+    for _ in 0..10 {
+        app.update();
+    }
+    {
+        let ai = app.world().resource::<EnemyAiState>();
+        let bg1 = app
+            .world()
+            .resource::<BattleGroupsState>()
+            .group(Faction::Red, 1)
+            .unwrap();
+        assert!(
+            ai.committed_groups.contains(&1) && !ai.rebuilding_groups.contains(&1),
+            "Committed BG 1 losing 2 Lights (15 -> 13) must stay committed and NOT flee to rebuild"
+        );
+        assert_eq!(bg1.stance, MovementStance::Hold);
+        assert!(
+            bg1.hold_sector_line[0].0 <= bg1_hold_col,
+            "Committed BG 1 must stay on the frontline (got col {}, was {bg1_hold_col})",
+            bg1.hold_sector_line[0].0
+        );
+    }
+
+    // 2. Now shatter BG 1 (drop to 3 Lights <= SHATTERED_LIGHT_COUNT):
+    //    BG 1 must regroup 2-3 sectors behind the frontline (around col 8-10), NOT all the way
+    //    back at Red's Hub (col 16/17)!
+    for &e in red1.iter().skip(2).take(10) {
+        app.world_mut().despawn(e);
+    }
+    for _ in 0..10 {
+        app.update();
+    }
+    {
+        let ai = app.world().resource::<EnemyAiState>();
+        let bg1 = app
+            .world()
+            .resource::<BattleGroupsState>()
+            .group(Faction::Red, 1)
+            .unwrap();
+        let rebuild_col = bg1.hold_sector_line[0].0;
+        assert!(
+            ai.rebuilding_groups.contains(&1),
+            "Shattered BG 1 (3 Lights) must enter rebuilding_groups"
+        );
+        assert!(
+            (7..=11).contains(&rebuild_col),
+            "Shattered BG 1 should regroup safely near the frontline (cols 7..=11), not walk all the way back to Red's Hub (got col {rebuild_col})"
+        );
+    }
+
+    // 3. During an active operation (FlankingHook with orders_applied == true), newly ready BG 3
+    //    must immediately be tasked onto the operation's forward column instead of idling at home!
+    {
+        let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+        bgs.red_groups.clear();
+        bgs.next_red_id = 1;
+        let world = app.world_mut();
+        let to_despawn: Vec<Entity> = world
+            .query_filtered::<Entity, With<CombatUnit>>()
+            .iter(world)
+            .collect();
+        for e in to_despawn {
+            world.despawn(e);
+        }
+        let mut ai = world.resource_mut::<EnemyAiState>();
+        ai.rebuilding_groups.clear();
+        ai.committed_groups.clear();
+        ai.red_front_col = Some(10);
+        ai.operation.switch_to(OperationKind::FlankingHook {
+            hook_north: true,
+            hook_col: 9,
+            turn_inward: false,
+        });
+    }
+    // Spawn 2 ready BGs (35 Lights -> BG 1 = 20, BG 2 = 15) so FlankingHook applies orders
+    let _op_bgs = spawn_lights(&mut app, Faction::Red, 35, red_hub + Vec2::new(-180.0, 0.0));
+    for _ in 0..6 {
+        app.update();
+    }
+    assert!(
+        app.world()
+            .resource::<EnemyAiState>()
+            .operation
+            .orders_applied,
+        "FlankingHook should have applied initial orders for BG 1 & BG 2"
+    );
+    // Now spawn 15 more Red Lights to form a newly ready BG 3 mid-operation
+    let _bg3_lights = spawn_lights(&mut app, Faction::Red, 15, red_hub + Vec2::new(-180.0, 0.0));
+    for _ in 0..8 {
+        app.update();
+    }
+    let bg3_col = app
+        .world()
+        .resource::<BattleGroupsState>()
+        .group(Faction::Red, 3)
+        .expect("BG 3 created")
+        .hold_sector_line[0]
+        .0;
+    assert!(
+        bg3_col <= 10,
+        "Newly ready BG 3 must immediately be tasked into the active forward operation (col <= 10), not parked near Red Hub (got col {bg3_col})"
+    );
+}

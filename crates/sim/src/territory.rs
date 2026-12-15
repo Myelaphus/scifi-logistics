@@ -221,6 +221,106 @@ impl TerritoryState {
         }
     }
 
+    /// Suggests whether a horizontal (E/W) sector line placed across `cells` should face North
+    /// (`true`, `+Y`) or South (`false`, `-Y`) by sampling territory ownership immediately North
+    /// and South of the sector centerlines.
+    ///
+    /// Prefers facing toward enemy-owned (or unclaimed) territory and away from friendly territory;
+    /// falls back to facing toward `enemy_hub_pos.y` when both sides are tied.
+    pub fn suggest_ew_facing_north(
+        &self,
+        faction: Faction,
+        cells: &[(usize, usize)],
+        enemy_hub_pos: Option<Vec2>,
+        cfg: &GameConfig,
+    ) -> bool {
+        if cells.is_empty() {
+            return true;
+        }
+        let sz = crate::battle_groups::sector_cell_size(cfg);
+        let hw = self.map_width * 0.5;
+        let hh = self.map_height * 0.5;
+        let enemy = faction.enemy();
+
+        let sample_band = |x0: f32, x1: f32, y0: f32, y1: f32| -> (usize, usize, usize) {
+            let cy0 = y0.max(-hh);
+            let cy1 = y1.min(hh);
+            let cx0 = x0.max(-hw);
+            let cx1 = x1.min(hw);
+            if cy1 <= cy0 + 1.0 || cx1 <= cx0 + 1.0 {
+                return (0, 0, 0);
+            }
+            let min_cx = (((cx0 + hw) / self.cell_size).floor() as isize)
+                .clamp(0, self.cols as isize - 1) as usize;
+            let max_cx = (((cx1 + hw) / self.cell_size).ceil() as isize - 1)
+                .clamp(min_cx as isize, self.cols as isize - 1) as usize;
+            let min_cy = (((cy0 + hh) / self.cell_size).floor() as isize)
+                .clamp(0, self.rows as isize - 1) as usize;
+            let max_cy = (((cy1 + hh) / self.cell_size).ceil() as isize - 1)
+                .clamp(min_cy as isize, self.rows as isize - 1) as usize;
+            let mut total = 0usize;
+            let mut friendly = 0usize;
+            let mut hostile = 0usize;
+            for cy in min_cy..=max_cy {
+                for cx in min_cx..=max_cx {
+                    total += 1;
+                    match self.owners[cy * self.cols + cx] {
+                        Some(f) if f == faction => friendly += 1,
+                        Some(f) if f == enemy => hostile += 1,
+                        _ => {}
+                    }
+                }
+            }
+            (total, friendly, hostile)
+        };
+
+        let mut north_total = 0usize;
+        let mut north_friendly = 0usize;
+        let mut north_enemy = 0usize;
+        let mut south_total = 0usize;
+        let mut south_friendly = 0usize;
+        let mut south_enemy = 0usize;
+
+        for &cell in cells {
+            let center = crate::battle_groups::sector_cell_center(cell, cfg);
+            let x0 = center.x - sz.x * 0.5;
+            let x1 = center.x + sz.x * 0.5;
+            let (nt, nf, ne) = sample_band(x0, x1, center.y + sz.y * 0.05, center.y + sz.y);
+            north_total += nt;
+            north_friendly += nf;
+            north_enemy += ne;
+            let (st, sf, se) = sample_band(x0, x1, center.y - sz.y, center.y - sz.y * 0.05);
+            south_total += st;
+            south_friendly += sf;
+            south_enemy += se;
+        }
+
+        let north_score = if north_total > 0 {
+            let t = north_total as f32;
+            1.5 * (north_enemy as f32 / t) - (north_friendly as f32 / t)
+        } else {
+            -2.0
+        };
+        let south_score = if south_total > 0 {
+            let t = south_total as f32;
+            1.5 * (south_enemy as f32 / t) - (south_friendly as f32 / t)
+        } else {
+            -2.0
+        };
+
+        if (north_score - south_score).abs() > 0.05 {
+            north_score > south_score
+        } else {
+            let mean_y = cells
+                .iter()
+                .map(|&c| crate::battle_groups::sector_cell_center(c, cfg).y)
+                .sum::<f32>()
+                / cells.len() as f32;
+            let ref_y = enemy_hub_pos.map(|p| p.y).unwrap_or(0.0);
+            mean_y <= ref_y
+        }
+    }
+
     pub fn front(&self, faction: Faction) -> &FactionFrontline {
         match faction {
             Faction::Blue => &self.blue_front,
@@ -3969,6 +4069,139 @@ mod tests {
         assert!(
             y_span > 220.0,
             "Red drones behind flooded sector must spread along dry shore instead of clumping (y_span={y_span:.1})"
+        );
+    }
+
+    #[test]
+    fn ew_facing_flip_no_double_negation_and_territory_snapshot_facing() {
+        use crate::battle_groups::{
+            BattleGroup, BattleGroupsState, SectorLineOrientation, sector_cell_center,
+            sector_cell_size, sector_grid_dims,
+        };
+
+        let cfg = GameConfig::load_from_disk();
+        let (cols, rows) = sector_grid_dims(&cfg);
+        let c = cols / 2;
+        // Upper half of the map (above enemy_hub.y == 0) where naive fallback faces South (-Y)
+        let r = (rows * 3 / 4).min(rows - 2);
+        let blue_hub = Vec2::new(-cfg.map.width * 0.4, 0.0);
+        let red_hub = Vec2::new(cfg.map.width * 0.4, 0.0);
+
+        // 1. Screenshot layout: BG 1 (1s N/S left) + BG 2 (1s E/W right) in upper half of map
+        let mut bgs = BattleGroupsState::new();
+        bgs.blue_groups.push(BattleGroup::new(1, Faction::Blue));
+        bgs.blue_groups.push(BattleGroup::new(2, Faction::Blue));
+        bgs.next_blue_id = 3;
+
+        assert!(bgs.set_group_hold_line(Faction::Blue, 1, vec![(c, r)], Some(blue_hub), &cfg));
+        assert!(bgs.set_group_hold_line(Faction::Blue, 2, vec![(c + 1, r)], Some(blue_hub), &cfg));
+        bgs.set_group_hold_orientation(Faction::Blue, 2, SectorLineOrientation::EastWest);
+
+        let r1_init = bgs
+            .resolve_group_line(Faction::Blue, 1, false, Some(red_hub), Vec2::X, &cfg)
+            .unwrap();
+        let r2_init = bgs
+            .resolve_group_line(Faction::Blue, 2, false, Some(red_hub), Vec2::X, &cfg)
+            .unwrap();
+        assert!(r1_init.is_auto_corner && !r1_init.is_locked_corner);
+        assert!(
+            r2_init.ew_normal.y < -0.9,
+            "Without territory snapshot, upper-half defaults South"
+        );
+        assert!(r1_init.ew_normal.y < -0.9);
+
+        // Flipping BG 2 (1s E/W) must flip BOTH BG 2 and its open 1s auto-corner neighbor BG 1
+        // to North (+Y) without double-negating BG 2 back to South.
+        bgs.flip_group_hold_facing(Faction::Blue, 2);
+        let r1_flip = bgs
+            .resolve_group_line(Faction::Blue, 1, false, Some(red_hub), Vec2::X, &cfg)
+            .unwrap();
+        let r2_flip = bgs
+            .resolve_group_line(Faction::Blue, 2, false, Some(red_hub), Vec2::X, &cfg)
+            .unwrap();
+        let c1 = sector_cell_center((c, r), &cfg);
+        assert!(
+            r2_flip.ew_normal.y > 0.9,
+            "Flipping 1s E/W BG next to open 1s auto-corner must face North (+Y), got {:?}",
+            r2_flip.ew_normal
+        );
+        assert!(
+            r1_flip.ew_normal.y > 0.9,
+            "Open 1s auto-corner must swing to match flipped E/W neighbor (+Y), got {:?}",
+            r1_flip.ew_normal
+        );
+        assert!(
+            r1_flip.points[2].y > c1.y + 100.0,
+            "Flipped auto-corner vertical leg must extend North into L-shape, got {:?}",
+            r1_flip.points[2]
+        );
+
+        // Preview parity: previewing BG 2 with flip=true must match committed resolution
+        let prev2 = bgs
+            .preview_group_line(
+                Faction::Blue,
+                2,
+                false,
+                &[(c + 1, r)],
+                SectorLineOrientation::EastWest,
+                None,
+                true,
+                Some(red_hub),
+                Vec2::X,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(prev2.ew_normal, r2_flip.ew_normal);
+        assert_eq!(prev2.points, r2_flip.points);
+
+        // 2. Territory-aware facing: Blue owns South of (c+1, r), Red owns North of (c+1, r).
+        //    Even in the upper half of the map, suggest_ew_facing_north must choose North (+Y).
+        let mut territory = TerritoryState::new(&cfg);
+        let center_r = sector_cell_center((c + 1, r), &cfg);
+        let sz = sector_cell_size(&cfg);
+        let hw = territory.map_width * 0.5;
+        let hh = territory.map_height * 0.5;
+        for cy in 0..territory.rows {
+            let wy = (cy as f32 + 0.5) * territory.cell_size - hh;
+            for cx in 0..territory.cols {
+                let wx = (cx as f32 + 0.5) * territory.cell_size - hw;
+                if (wx - center_r.x).abs() <= sz.x * 0.6 {
+                    if wy < center_r.y && wy >= center_r.y - sz.y {
+                        territory.owners[cy * territory.cols + cx] = Some(Faction::Blue);
+                    } else if wy > center_r.y && wy <= center_r.y + sz.y {
+                        territory.owners[cy * territory.cols + cx] = Some(Faction::Red);
+                    }
+                }
+            }
+        }
+        assert!(
+            territory.suggest_ew_facing_north(Faction::Blue, &[(c + 1, r)], Some(red_hub), &cfg),
+            "With Blue South and Red North, territory-aware facing must suggest North (+Y)"
+        );
+
+        // Snapshot that facing onto BG 2 (without manual flip): both BG 2 and BG 1 must face North
+        bgs.flip_group_hold_facing(Faction::Blue, 2); // reset manual flip back to false
+        bgs.set_group_hold_ew_face_north(Faction::Blue, 2, Some(true));
+        let r1_snap = bgs
+            .resolve_group_line(Faction::Blue, 1, false, Some(red_hub), Vec2::X, &cfg)
+            .unwrap();
+        let r2_snap = bgs
+            .resolve_group_line(Faction::Blue, 2, false, Some(red_hub), Vec2::X, &cfg)
+            .unwrap();
+        assert!(r2_snap.ew_normal.y > 0.9);
+        assert!(r1_snap.ew_normal.y > 0.9);
+        assert!(r1_snap.points[2].y > c1.y + 100.0);
+
+        // Neutral tie falls back to enemy Hub Y (upper half -> South)
+        let empty_territory = TerritoryState::new(&cfg);
+        assert!(
+            !empty_territory.suggest_ew_facing_north(
+                Faction::Blue,
+                &[(c + 1, r)],
+                Some(red_hub),
+                &cfg
+            ),
+            "Neutral tie in upper half of map must fall back to facing South toward enemy Hub Y"
         );
     }
 }

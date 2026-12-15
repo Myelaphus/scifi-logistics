@@ -57,6 +57,10 @@ pub struct EnemyAiState {
     pub combat_ai_timer: f32,
     /// Red battle groups currently shattered/rebuilding in a safe rear sector until >= 75% strength.
     pub rebuilding_groups: HashSet<u32>,
+    /// Red battle groups that have reached >= 75% strength and are committed to frontline combat.
+    /// Hysteresis: once committed, a BG stays in the fight even if it drops slightly below 75%,
+    /// only withdrawing when Elastic Defense triggers or the BG becomes shattered.
+    pub committed_groups: HashSet<u32>,
     /// Fog-fair per-sector intelligence grid (enemy power, shift deltas, Red attrition heat).
     pub intel: combat::intel::SectorIntelGrid,
     /// Active coordinated multi-battle-group operational maneuver.

@@ -126,6 +126,8 @@ pub struct PlayerControl {
     pub sector_line_draft: Vec<(usize, usize)>,
     /// Active single-sector line orientation (`N/S` or `E/W`) toggled via `[R]` while drawing.
     pub single_sector_orientation: SectorLineOrientation,
+    /// Active E/W facing flip toggled via `[F]` while drawing a Hold/Retreat sector line.
+    pub sector_flip_facing: bool,
     pub cursor_world: Option<Vec2>,
     pub pointer_over_ui: bool,
 }

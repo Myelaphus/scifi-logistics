@@ -64,12 +64,19 @@ pub struct BattleGroup {
     pub hold_sector_line: Vec<(usize, usize)>,
     /// Orientation used when `hold_sector_line` consists of a single sector (N/S or E/W).
     pub hold_single_orientation: SectorLineOrientation,
+    /// Snapshotted default North (`Some(true)`) / South (`Some(false)`) facing for horizontal
+    /// (E/W) Hold segments (sampled from territory ownership at placement). `None` falls back to
+    /// facing toward the enemy Hub's Y coordinate.
+    pub hold_ew_face_north: Option<bool>,
     /// Flips the automatic North/South enemy-facing side on horizontal (E/W) Hold segments.
     pub hold_flip_facing: bool,
     /// Contiguous (non-diagonal) Retreat sector line assigned to this battle group.
     pub retreat_sector_line: Vec<(usize, usize)>,
     /// Orientation used when `retreat_sector_line` consists of a single sector (N/S or E/W).
     pub retreat_single_orientation: SectorLineOrientation,
+    /// Snapshotted default North (`Some(true)`) / South (`Some(false)`) facing for horizontal
+    /// (E/W) Retreat segments.
+    pub retreat_ew_face_north: Option<bool>,
     /// Flips the automatic North/South enemy-facing side on horizontal (E/W) Retreat segments.
     pub retreat_flip_facing: bool,
 }
@@ -86,9 +93,11 @@ impl BattleGroup {
             stance: MovementStance::Hold,
             hold_sector_line: Vec::new(),
             hold_single_orientation: SectorLineOrientation::NorthSouth,
+            hold_ew_face_north: None,
             hold_flip_facing: false,
             retreat_sector_line: Vec::new(),
             retreat_single_orientation: SectorLineOrientation::NorthSouth,
+            retreat_ew_face_north: None,
             retreat_flip_facing: false,
         }
     }
@@ -325,8 +334,10 @@ impl BattleGroupsState {
         if cells.is_empty() {
             if let Some(g) = self.group_mut(faction, group_id) {
                 g.hold_sector_line.clear();
+                g.hold_ew_face_north = None;
                 g.hold_flip_facing = false;
                 g.retreat_sector_line.clear();
+                g.retreat_ew_face_north = None;
                 g.retreat_flip_facing = false;
             }
             self.bump_layout();
@@ -345,6 +356,7 @@ impl BattleGroupsState {
         }
         if let Some(g) = self.group_mut(faction, group_id) {
             g.hold_sector_line = cells;
+            g.hold_ew_face_north = None;
             g.hold_flip_facing = false;
             if !g.retreat_sector_line.is_empty()
                 && hub_pos.is_none_or(|h| {
@@ -357,6 +369,7 @@ impl BattleGroupsState {
                 })
             {
                 g.retreat_sector_line.clear();
+                g.retreat_ew_face_north = None;
                 g.retreat_flip_facing = false;
             }
         }
@@ -385,6 +398,7 @@ impl BattleGroupsState {
         if cells.is_empty() {
             if let Some(g) = self.group_mut(faction, group_id) {
                 g.retreat_sector_line.clear();
+                g.retreat_ew_face_north = None;
                 g.retreat_flip_facing = false;
             }
             self.bump_layout();
@@ -409,6 +423,7 @@ impl BattleGroupsState {
         }
         if let Some(g) = self.group_mut(faction, group_id) {
             g.retreat_sector_line = cells;
+            g.retreat_ew_face_north = None;
             g.retreat_flip_facing = false;
         }
         self.bump_layout();
@@ -457,6 +472,32 @@ impl BattleGroupsState {
         }
     }
 
+    /// Sets the snapshotted default North/South E/W facing for battle group `group_id`'s Hold line.
+    pub fn set_group_hold_ew_face_north(
+        &mut self,
+        faction: Faction,
+        group_id: u32,
+        face_north: Option<bool>,
+    ) {
+        if let Some(g) = self.group_mut(faction, group_id) {
+            g.hold_ew_face_north = face_north;
+            self.bump_layout();
+        }
+    }
+
+    /// Sets the snapshotted default North/South E/W facing for battle group `group_id`'s Retreat line.
+    pub fn set_group_retreat_ew_face_north(
+        &mut self,
+        faction: Faction,
+        group_id: u32,
+        face_north: Option<bool>,
+    ) {
+        if let Some(g) = self.group_mut(faction, group_id) {
+            g.retreat_ew_face_north = face_north;
+            self.bump_layout();
+        }
+    }
+
     /// Flips the North/South enemy-facing normal for a battle group's horizontal Hold segments.
     pub fn flip_group_hold_facing(&mut self, faction: Faction, group_id: u32) {
         if let Some(g) = self.group_mut(faction, group_id) {
@@ -490,16 +531,18 @@ impl BattleGroupsState {
         let lines: Vec<GroupLineRef<'_>> = groups
             .iter()
             .filter_map(|g| {
-                let (cells, orient, flip) = if is_retreat {
+                let (cells, orient, ew_face_north, flip) = if is_retreat {
                     (
                         g.retreat_sector_line.as_slice(),
                         g.retreat_single_orientation,
+                        g.retreat_ew_face_north,
                         g.retreat_flip_facing,
                     )
                 } else {
                     (
                         g.hold_sector_line.as_slice(),
                         g.hold_single_orientation,
+                        g.hold_ew_face_north,
                         g.hold_flip_facing,
                     )
                 };
@@ -510,11 +553,77 @@ impl BattleGroupsState {
                         id: g.id,
                         cells,
                         single_orient: orient,
+                        ew_face_north,
                         flip_facing: flip,
                     })
                 }
             })
             .collect();
+        resolve_line_in_faction(&lines, group_id, enemy_hub_pos, default_front_dir, cfg)
+    }
+
+    /// Resolves what `group_id`'s Hold (`is_retreat = false`) or Retreat (`is_retreat = true`)
+    /// line will look like if committed with `draft_cells`, `single_orient`, `ew_face_north`, and
+    /// `flip_facing`, including neighbor L-corners and exact enemy-facing normals.
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_group_line(
+        &self,
+        faction: Faction,
+        group_id: u32,
+        is_retreat: bool,
+        draft_cells: &[(usize, usize)],
+        single_orient: SectorLineOrientation,
+        ew_face_north: Option<bool>,
+        flip_facing: bool,
+        enemy_hub_pos: Option<Vec2>,
+        default_front_dir: Vec2,
+        cfg: &GameConfig,
+    ) -> Option<ResolvedSectorLine> {
+        if draft_cells.is_empty() {
+            return None;
+        }
+        let groups = self.groups(faction);
+        let mut lines: Vec<GroupLineRef<'_>> = groups
+            .iter()
+            .filter_map(|g| {
+                if g.id == group_id {
+                    return None;
+                }
+                let (cells, orient, ew_north, flip) = if is_retreat {
+                    (
+                        g.retreat_sector_line.as_slice(),
+                        g.retreat_single_orientation,
+                        g.retreat_ew_face_north,
+                        g.retreat_flip_facing,
+                    )
+                } else {
+                    (
+                        g.hold_sector_line.as_slice(),
+                        g.hold_single_orientation,
+                        g.hold_ew_face_north,
+                        g.hold_flip_facing,
+                    )
+                };
+                if cells.is_empty() {
+                    None
+                } else {
+                    Some(GroupLineRef {
+                        id: g.id,
+                        cells,
+                        single_orient: orient,
+                        ew_face_north: ew_north,
+                        flip_facing: flip,
+                    })
+                }
+            })
+            .collect();
+        lines.push(GroupLineRef {
+            id: group_id,
+            cells: draft_cells,
+            single_orient,
+            ew_face_north,
+            flip_facing,
+        });
         resolve_line_in_faction(&lines, group_id, enemy_hub_pos, default_front_dir, cfg)
     }
 
@@ -584,6 +693,7 @@ impl BattleGroupsState {
                         id: g.id,
                         cells: g.hold_sector_line.as_slice(),
                         single_orient: g.hold_single_orientation,
+                        ew_face_north: g.hold_ew_face_north,
                         flip_facing: g.hold_flip_facing,
                     })
                 }

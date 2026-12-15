@@ -203,8 +203,8 @@ pub(crate) fn should_elastic_retreat(
 
     // Trigger 1: Dropped below ~45% Light strength after fighting from >= 12 peak while still in contact
     let heavy_losses_in_contact = g.peak_count >= 12 && light_frac <= 0.45 && in_contact;
-    // Trigger 2: Severely outnumbered locally (> 1.55x combat power) and already below 70% Lights
-    let overwhelmed = local_blue > (my_power * 1.55).max(8.0) && light_frac < 0.70;
+    // Trigger 2: Severely outnumbered locally (> 1.65x combat power) and already below 60% Lights
+    let overwhelmed = local_blue > (my_power * 1.65).max(10.0) && light_frac < 0.60;
 
     heavy_losses_in_contact || overwhelmed
 }
@@ -347,8 +347,11 @@ pub(crate) fn pick_safe_rebuild_cells(
             score -= threat as f32 * 95.0;
             score -= intel_blue * 18.0;
             score -= heat * 12.0;
-            let dist_from_hub = max_col.saturating_sub(col) as f32;
-            score += (2.5 - (dist_from_hub - 1.0).abs()).max(0.0) * 6.0;
+            // Prefer regrouping 2-3 sectors behind the frontline (near `min_col`) rather than
+            // marching all the way back to Red's Hub, while still falling back deeper if the near
+            // rear is contested or flooded.
+            let depth_behind_start = col.saturating_sub(min_col) as f32;
+            score -= depth_behind_start * 4.5;
             score -= offset as f32 * 4.0;
 
             if best.as_ref().is_none_or(|(bs, _)| score > *bs) {

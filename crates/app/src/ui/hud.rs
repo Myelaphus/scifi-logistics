@@ -439,10 +439,10 @@ pub(crate) fn update_top_hud_text(
         let orient = control.single_sector_orientation.label();
         match sm {
             SectorAssignMode::Hold => format!(
-                " | BG {group_id} HOLD LINE: Click & drag 1-{max_s} sectors | [R] 1-sector: {orient} (Esc/RMB cancel)"
+                " | BG {group_id} HOLD LINE: Click & drag 1-{max_s} sectors | [R] 1-sector: {orient} | [F] Flip facing (Esc/RMB cancel)"
             ),
             SectorAssignMode::Retreat => format!(
-                " | BG {group_id} RETREAT LINE: Click & drag 1-{max_s} sectors between Hub & Hold | [R] 1-sector: {orient} (Esc/RMB cancel)"
+                " | BG {group_id} RETREAT LINE: Click & drag 1-{max_s} sectors between Hub & Hold | [R] 1-sector: {orient} | [F] Flip facing (Esc/RMB cancel)"
             ),
         }
     } else if control.placing == Some(BuildingKind::Trench) {

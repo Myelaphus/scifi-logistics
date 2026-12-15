@@ -58,6 +58,7 @@ pub(crate) fn handle_hotkeys(
             control.targeting_surveil = None;
             control.assigning_sector = None;
             control.sector_line_draft.clear();
+            control.sector_flip_facing = false;
         } else {
             control.open_menu = None;
             control.selected = None;
@@ -71,11 +72,13 @@ pub(crate) fn handle_hotkeys(
         };
         control.assigning_sector = None;
         control.sector_line_draft.clear();
+        control.sector_flip_facing = false;
     }
     if keys.just_pressed(KeyCode::KeyG) {
         control.open_menu = if control.open_menu == Some(RightMenu::Army) {
             control.assigning_sector = None;
             control.sector_line_draft.clear();
+            control.sector_flip_facing = false;
             None
         } else {
             Some(RightMenu::Army)
@@ -83,6 +86,9 @@ pub(crate) fn handle_hotkeys(
     }
     if keys.just_pressed(KeyCode::KeyR) && control.assigning_sector.is_some() {
         control.single_sector_orientation = control.single_sector_orientation.toggle();
+    }
+    if keys.just_pressed(KeyCode::KeyF) && control.assigning_sector.is_some() {
+        control.sector_flip_facing = !control.sector_flip_facing;
     }
     if keys.just_pressed(KeyCode::Space) {
         sim.paused = !sim.paused;
@@ -135,6 +141,7 @@ pub(crate) fn handle_hotkeys(
             control.targeting_surveil = None;
             control.assigning_sector = None;
             control.sector_line_draft.clear();
+            control.sector_flip_facing = false;
         }
     }
 }
@@ -305,6 +312,7 @@ pub(crate) fn handle_world_mouse_input(
     if let Some((group_id, sector_mode)) = control.assigning_sector {
         if mouse.just_pressed(MouseButton::Right) {
             control.sector_line_draft.clear();
+            control.sector_flip_facing = false;
             control.assigning_sector = None;
             return;
         }
@@ -314,6 +322,7 @@ pub(crate) fn handle_world_mouse_input(
             .map(|g| g.hold_sector_line.clone())
         else {
             control.sector_line_draft.clear();
+            control.sector_flip_facing = false;
             control.assigning_sector = None;
             return;
         };
@@ -357,6 +366,10 @@ pub(crate) fn handle_world_mouse_input(
             } else {
                 let draft = std::mem::take(&mut control.sector_line_draft);
                 let orient = control.single_sector_orientation;
+                let flip = control.sector_flip_facing;
+                let enemy_hub = territory.red_front.hub_pos;
+                let auto_north =
+                    territory.suggest_ew_facing_north(Faction::Blue, &draft, enemy_hub, &cfg);
                 let committed = match sector_mode {
                     SectorAssignMode::Hold => {
                         let ok = battle_groups.set_group_hold_line(
@@ -372,6 +385,14 @@ pub(crate) fn handle_world_mouse_input(
                                 group_id,
                                 orient,
                             );
+                            battle_groups.set_group_hold_ew_face_north(
+                                Faction::Blue,
+                                group_id,
+                                Some(auto_north),
+                            );
+                            if flip {
+                                battle_groups.flip_group_hold_facing(Faction::Blue, group_id);
+                            }
                         }
                         ok
                     }
@@ -389,12 +410,21 @@ pub(crate) fn handle_world_mouse_input(
                                 group_id,
                                 orient,
                             );
+                            battle_groups.set_group_retreat_ew_face_north(
+                                Faction::Blue,
+                                group_id,
+                                Some(auto_north),
+                            );
+                            if flip {
+                                battle_groups.flip_group_retreat_facing(Faction::Blue, group_id);
+                            }
                         }
                         ok
                     }
                 };
                 if committed {
                     control.assigning_sector = None;
+                    control.sector_flip_facing = false;
                 }
             }
             return;
@@ -1240,6 +1270,7 @@ pub(crate) fn handle_world_mouse_input(
             control.targeting_surveil = None;
             control.assigning_sector = None;
             control.sector_line_draft.clear();
+            control.sector_flip_facing = false;
             return;
         }
         if let Some(sel) = control.selected

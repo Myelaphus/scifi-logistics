@@ -93,6 +93,7 @@ pub(crate) fn run_red_battle_group_ai(
     let blue_hub_pos = territory.blue_front.hub_pos;
     if bgs.groups(Faction::Red).is_empty() {
         ai.rebuilding_groups.clear();
+        ai.committed_groups.clear();
         return;
     }
 
@@ -213,17 +214,23 @@ pub(crate) fn run_red_battle_group_ai(
         EnemyAiMode::Disabled => return,
     };
 
-    // Prune rebuilding set for removed groups
+    // Prune rebuilding & committed sets for removed groups
     let alive_ids: HashSet<u32> = bgs.groups(Faction::Red).iter().map(|g| g.id).collect();
     ai.rebuilding_groups.retain(|id| alive_ids.contains(id));
+    ai.committed_groups.retain(|id| alive_ids.contains(id));
 
     // 2. Snapshot group states & evaluate Phase A Elastic Defense / Shattered Rebuild
+    //    Deploy-vs-withdraw hysteresis:
+    //    - A fresh or rebuilding BG must reach >= 75% Light strength (`at_deploy_threshold`) to
+    //      become `committed`.
+    //    - Once committed, it stays on the frontline even if it drops below 75% (e.g. losing
+    //      1-5 Lights), only pulling off the line when Elastic Defense triggers or it shatters.
     let group_infos: Vec<_> = bgs
         .groups(Faction::Red)
         .iter()
         .enumerate()
         .map(|(slot_idx, g)| {
-            let ready = !g.is_below_light_threshold(&cfg);
+            let at_deploy_threshold = !g.is_below_light_threshold(&cfg);
             let shattered =
                 g.light_count <= SHATTERED_LIGHT_COUNT && g.peak_count >= SHATTERED_MIN_PEAK;
             let has_hold = g.has_hold_sector_line();
@@ -236,7 +243,7 @@ pub(crate) fn run_red_battle_group_ai(
             (
                 g.id,
                 slot_idx,
-                ready,
+                at_deploy_threshold,
                 shattered,
                 has_hold,
                 has_retreat,
@@ -254,24 +261,26 @@ pub(crate) fn run_red_battle_group_ai(
     for &(
         gid,
         _,
-        ready,
+        at_deploy_threshold,
         shattered,
-        has_hold,
+        _has_hold,
         has_retreat,
         cur_stance,
         _,
-        blue_frac,
+        _blue_frac,
         _,
-        threat,
+        _threat,
         elastic_retreat,
     ) in &group_infos
     {
-        if ready && !elastic_retreat {
+        if at_deploy_threshold && !elastic_retreat {
             ai.rebuilding_groups.remove(&gid);
+            ai.committed_groups.insert(gid);
             continue;
         }
         if shattered {
-            // Already wiped out/shattered -> move Hold sector straight to safe rear rebuild
+            // Already wiped out/shattered -> pull off the front into safe rear rebuild
+            ai.committed_groups.remove(&gid);
             ai.rebuilding_groups.insert(gid);
             continue;
         }
@@ -281,6 +290,7 @@ pub(crate) fn run_red_battle_group_ai(
             let reached_retreat = !has_retreat || total == 0 || (at_retreat * 2 >= total);
             if reached_retreat {
                 // Withdrawal complete -> switch to safe rear Hold rebuild until >= 75%
+                ai.committed_groups.remove(&gid);
                 ai.rebuilding_groups.insert(gid);
             } else {
                 retreating_groups.insert(gid);
@@ -289,56 +299,64 @@ pub(crate) fn run_red_battle_group_ai(
         }
         if elastic_retreat && has_retreat {
             // Phase A Elastic Defense: withdraw to pre-assigned Retreat line BEFORE wipeout!
+            ai.committed_groups.remove(&gid);
             bgs.set_group_stance(Faction::Red, gid, MovementStance::Retreat);
             retreating_groups.insert(gid);
-        } else if !ready && has_hold && (blue_frac >= 0.08 || threat > 0) {
-            ai.rebuilding_groups.insert(gid);
         }
+        // Otherwise: if already in `committed_groups` (e.g. dropped from 15 -> 13 Lights),
+        // STAY committed and keep fighting! If not yet committed, remain staging safely behind
+        // the front until reaching >= 75%.
     }
 
+    let is_group_ready = |gid: u32, ai: &EnemyAiState, retreating: &HashSet<u32>| -> bool {
+        ai.committed_groups.contains(&gid)
+            && !ai.rebuilding_groups.contains(&gid)
+            && !retreating.contains(&gid)
+    };
+
     // Re-anchor `red_front_col` back to Red's actual held territory if a deep spearhead collapsed
-    // (no ready BG holds `front_col` and it sits 2+ columns ahead of Red's held territory).
-    let any_ready_at_front =
-        group_infos
-            .iter()
-            .any(|&(gid, _, ready, _, _, _, _, hold_col, ..)| {
-                ready && !retreating_groups.contains(&gid) && hold_col == Some(front_col)
-            });
+    // (no committed BG holds `front_col` and it sits 2+ columns ahead of Red's held territory).
+    let any_ready_at_front = group_infos
+        .iter()
+        .any(|&(gid, _, _, _, _, _, _, hold_col, ..)| {
+            is_group_ready(gid, &ai, &retreating_groups) && hold_col == Some(front_col)
+        });
     if !any_ready_at_front && front_col + 1 < held_front_col {
         front_col = held_front_col.saturating_sub(1).max(blue_col);
         ai.red_front_col = Some(front_col);
     }
 
-    // 3. Relocate under-strength / rebuilding groups strictly behind the frontline into safe Red
-    //    rear sectors — ALWAYS staying in front of Red's Hub (`<= hub_shield_col`), never behind it!
+    // 3. Relocate under-strength / rebuilding groups behind the frontline into safe Red rear
+    //    sectors (2-3 columns behind the active front, strictly in front of Red's Hub).
     let safe_rear_start_col = (held_front_col.max(front_col) + 2).min(hub_shield_col);
-    for &(gid, slot_idx, ready, _, has_hold, _, _, hold_col, blue_frac, red_frac, threat, _) in
+    for &(gid, slot_idx, _, _, has_hold, _, _, hold_col, blue_frac, red_frac, threat, _) in
         &group_infos
     {
-        if ready || retreating_groups.contains(&gid) {
+        if is_group_ready(gid, &ai, &retreating_groups) || retreating_groups.contains(&gid) {
             continue;
         }
         bgs.set_group_stance(Faction::Red, gid, MovementStance::Hold);
         let is_rebuilding = ai.rebuilding_groups.contains(&gid);
+        let start_col = if is_rebuilding {
+            safe_rear_start_col
+        } else {
+            (front_col.max(held_front_col) + 1).min(hub_shield_col)
+        };
         let min_safe_col = if is_rebuilding {
             safe_rear_start_col
         } else {
             held_front_col.min(hub_shield_col)
         };
+        let max_staging_col = (start_col + 3).min(hub_shield_col);
         let hold_is_safe = has_hold
             && blue_frac < 0.05
             && threat == 0
-            && hold_col.is_some_and(|c| c >= min_safe_col && c <= hub_shield_col)
+            && hold_col.is_some_and(|c| c >= min_safe_col && c <= max_staging_col)
             && (red_frac >= 0.10
                 || hold_col.is_some_and(|c| c >= hub_shield_col.saturating_sub(1)));
 
-        if !has_hold || !hold_is_safe {
-            let start_col = if is_rebuilding {
-                safe_rear_start_col
-            } else {
-                (front_col.max(held_front_col) + 1).min(hub_shield_col)
-            };
-            if let Some(cells) = pick_safe_rebuild_cells(
+        if (!has_hold || !hold_is_safe)
+            && let Some(cells) = pick_safe_rebuild_cells(
                 &bgs,
                 gid,
                 start_col,
@@ -351,27 +369,27 @@ pub(crate) fn run_red_battle_group_ai(
                 &ai.intel,
                 &visible_blue_positions,
                 &cfg,
-            ) {
-                assign_hold_with_retreat(
-                    &mut bgs,
-                    gid,
-                    cells,
-                    SectorLineOrientation::NorthSouth,
-                    None,
-                    hub_shield_col,
-                    cols,
-                    red_hub_pos,
-                    blue_hub_pos,
-                    &cfg,
-                );
-            }
+            )
+        {
+            assign_hold_with_retreat(
+                &mut bgs,
+                gid,
+                cells,
+                SectorLineOrientation::NorthSouth,
+                None,
+                hub_shield_col,
+                cols,
+                red_hub_pos,
+                blue_hub_pos,
+                &cfg,
+            );
         }
     }
 
-    // 4. Collect combat-ready, non-retreating Red BGs and compute arrival flags
+    // 4. Collect combat-ready (committed, non-retreating) Red BGs and compute arrival flags
     let ready_groups: Vec<(u32, usize)> = group_infos
         .iter()
-        .filter(|&&(gid, _, ready, ..)| ready && !retreating_groups.contains(&gid))
+        .filter(|&&(gid, ..)| is_group_ready(gid, &ai, &retreating_groups))
         .map(|&(gid, slot_idx, ..)| (gid, slot_idx))
         .collect();
 

@@ -14,6 +14,7 @@ pub(super) struct GroupLineRef<'a> {
     pub id: u32,
     pub cells: &'a [(usize, usize)],
     pub single_orient: SectorLineOrientation,
+    pub ew_face_north: Option<bool>,
     pub flip_facing: bool,
 }
 
@@ -186,10 +187,11 @@ fn intrinsic_bend_of_line(
 }
 
 /// Infers the continuous E/W normal (`+Y` North or `-Y` South) from a connected neighboring line
-/// chain (via non-recursive BFS over intrinsic bends and collinear links), falling back to the
-/// enemy Hub lane Y coordinate.
+/// chain (via non-recursive BFS over intrinsic bends and collinear links), preferring snapshotted
+/// `ew_face_north` before falling back to the enemy Hub lane Y coordinate.
 fn infer_neighbor_ew_normal(
     anchor: &GroupLineRef<'_>,
+    self_fallback_ew_north: Option<bool>,
     all_lines: &[GroupLineRef<'_>],
     enemy_hub_pos: Option<Vec2>,
     default_front_dir: Vec2,
@@ -235,6 +237,9 @@ fn infer_neighbor_ew_normal(
     }
 
     let base = found_bend.unwrap_or_else(|| {
+        if let Some(face_north) = anchor.ew_face_north.or(self_fallback_ew_north) {
+            return if face_north { Vec2::Y } else { -Vec2::Y };
+        }
         let mean_y = anchor
             .cells
             .iter()
@@ -316,6 +321,7 @@ fn resolve_single_sector_exits(
             {
                 let mut ew_norm = infer_neighbor_ew_normal(
                     nb_line,
+                    line.ew_face_north,
                     all_lines,
                     enemy_hub_pos,
                     default_front_dir,
@@ -351,6 +357,7 @@ fn resolve_single_sector_exits(
             {
                 let mut ew_norm = infer_neighbor_ew_normal(
                     nb_line,
+                    line.ew_face_north,
                     all_lines,
                     enemy_hub_pos,
                     default_front_dir,
@@ -721,9 +728,17 @@ pub(super) fn resolve_line_in_faction(
                 continue;
             };
             if cur_id != target.id {
-                let (cur_pts, _, _) =
+                let (cur_pts, cur_auto_corner, cur_locked_corner) =
                     build_connected_points(cur_line, all_lines, enemy_hub_pos, fwd, cfg);
-                if let Some((v_in, h_out)) = find_bend_in_points(&cur_pts) {
+                // Never inherit a bend normal from an open 1-sector auto-corner: its bend
+                // direction was derived from its straight neighbor (possibly `target` itself,
+                // including `target.flip_facing`), so inheriting it back would create a circular
+                // dependency and double-negate `target.flip_facing`.
+                let cur_is_open_single_corner =
+                    cur_line.cells.len() == 1 && cur_auto_corner && !cur_locked_corner;
+                if !cur_is_open_single_corner
+                    && let Some((v_in, h_out)) = find_bend_in_points(&cur_pts)
+                {
                     base_ew_normal = Some(continuous_ew_normal_from_bend(v_in, h_out, fwd));
                     break;
                 }
@@ -751,6 +766,9 @@ pub(super) fn resolve_line_in_faction(
     }
 
     let default_ew = base_ew_normal.unwrap_or_else(|| {
+        if let Some(face_north) = target.ew_face_north {
+            return if face_north { Vec2::Y } else { -Vec2::Y };
+        }
         let mean_y = points.iter().map(|p| p.y).sum::<f32>() / points.len() as f32;
         let ref_y = enemy_hub_pos.map(|p| p.y).unwrap_or(0.0);
         if mean_y <= ref_y { Vec2::Y } else { -Vec2::Y }

@@ -135,6 +135,7 @@ pub(crate) fn process_pending_ui_actions(
                 state.control.open_menu = None;
                 state.control.assigning_sector = None;
                 state.control.sector_line_draft.clear();
+                state.control.sector_flip_facing = false;
             }
             UiAction::SelectBuild(kind) => {
                 state.control.assigning_transport = None;
@@ -143,6 +144,7 @@ pub(crate) fn process_pending_ui_actions(
                 state.control.targeting_surveil = None;
                 state.control.assigning_sector = None;
                 state.control.sector_line_draft.clear();
+                state.control.sector_flip_facing = false;
                 state.control.trench_start = None;
                 state.control.transport_line_points.clear();
                 state.control.extending_transport_line = None;
@@ -165,6 +167,7 @@ pub(crate) fn process_pending_ui_actions(
                 state.control.targeting_surveil = None;
                 state.control.assigning_sector = None;
                 state.control.sector_line_draft.clear();
+                state.control.sector_flip_facing = false;
             }
             UiAction::TogglePause => {
                 state.sim.paused = !state.sim.paused;
@@ -304,6 +307,7 @@ pub(crate) fn process_pending_ui_actions(
             UiAction::SelectBattleGroup(group_id) => {
                 state.control.assigning_sector = None;
                 state.control.sector_line_draft.clear();
+                state.control.sector_flip_facing = false;
                 state.control.selected_battle_group =
                     if state.control.selected_battle_group == Some(group_id) {
                         None
@@ -327,6 +331,7 @@ pub(crate) fn process_pending_ui_actions(
                     state.control.assigning_recycling = None;
                     state.control.targeting_surveil = None;
                     state.control.sector_line_draft.clear();
+                    state.control.sector_flip_facing = false;
                     state.control.assigning_sector = if state.control.assigning_sector
                         == Some((group_id, SectorAssignMode::Hold))
                     {
@@ -354,6 +359,7 @@ pub(crate) fn process_pending_ui_actions(
                     state.control.assigning_recycling = None;
                     state.control.targeting_surveil = None;
                     state.control.sector_line_draft.clear();
+                    state.control.sector_flip_facing = false;
                     state.control.assigning_sector = if state.control.assigning_sector
                         == Some((group_id, SectorAssignMode::Retreat))
                     {
