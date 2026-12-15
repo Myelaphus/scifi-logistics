@@ -3,6 +3,7 @@ mod economy;
 mod infra;
 pub mod roles;
 mod spawner;
+pub mod surveillance;
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
@@ -50,6 +51,16 @@ pub struct EnemyAiState {
     pub blue_light_spawn_timer: f32,
     pub blue_heavy_spawn_timer: f32,
     pub blue_artillery_spawn_timer: f32,
+    /// True once Red has been granted its auto-spawner Launch Station + 6 Surveillance drones.
+    pub red_spawner_launch_granted: bool,
+    /// True once Blue has been granted its auto-spawner Launch Station + 6 Surveillance drones.
+    pub blue_spawner_launch_granted: bool,
+    /// Decision tick accumulator for Red's Surveillance AI controller.
+    pub surveillance_timer: f32,
+    /// Launch stagger cooldown between consecutive Red Surveillance drone sorties.
+    pub surveillance_launch_cooldown: f32,
+    /// Recently dispatched Red Surveillance targets `(world_pos, remaining_ttl_secs)` for spread.
+    pub recent_surveil_targets: Vec<(Vec2, f32)>,
     pub factory_roles: HashMap<Entity, AiFactoryRole>,
     pub ammo_depot_roles: HashMap<Entity, ResourceKind>,
     pub warehouse_roles: HashMap<Entity, AiWarehouseRole>,
@@ -85,6 +96,7 @@ impl Plugin for EnemyAiPlugin {
                     perf_end(PerfScope::SimEnemyAi),
                     perf_begin(PerfScope::SimEnemyCombatAi),
                     combat::run_red_battle_group_ai,
+                    surveillance::run_red_surveillance_ai,
                     perf_end(PerfScope::SimEnemyCombatAi),
                 )
                     .chain()

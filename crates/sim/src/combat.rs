@@ -115,7 +115,7 @@ type SupplyHubQuery<'w, 's> = Query<
 >;
 
 #[allow(clippy::too_many_arguments)]
-fn move_combat_units(
+pub(crate) fn move_combat_units(
     time: Res<Time>,
     cfg: Res<GameConfig>,
     perf: Option<Res<PerfCollector>>,
@@ -466,13 +466,18 @@ fn move_combat_units(
             continue;
         }
         // If we are already holding right beside our assigned slot and another friendly combat
-        // drone sits closer on top of that spot, settle calmly instead of shoving or orbiting.
-        if dist <= stats.body_radius * 2.6 {
+        // drone sits closer on top of that spot (or ties symmetrically with a lower entity index),
+        // settle calmly instead of shoving or spinning in a binary-star orbit.
+        if dist <= stats.body_radius * 3.0 {
             let slot_occupied = combat_positions.iter().any(|&(e2, f2, p2, r2)| {
-                e2 != entity
-                    && f2 == *faction
-                    && p2.distance(target) < stats.body_radius + r2 + 2.0
-                    && p2.distance(target) + 2.0 < dist
+                if e2 == entity || f2 != *faction {
+                    return false;
+                }
+                let d2 = p2.distance(target);
+                let closer_or_tie =
+                    d2 + 2.0 < dist || ((d2 - dist).abs() <= 2.0 && e2.index() < entity.index());
+                d2 < stats.body_radius + r2 + 2.0
+                    && closer_or_tie
                     && pos.distance(p2) <= stats.body_radius + r2 + 8.0
             });
             if slot_occupied {
@@ -506,7 +511,7 @@ fn move_combat_units(
                 *c_hash,
                 &|p| {
                     if let Some(m) = faction_mask {
-                        m.is_forbidden(p)
+                        m.is_forbidden_exact(p, hold_front)
                     } else {
                         hold_front.is_beyond(p)
                     }

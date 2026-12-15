@@ -1439,7 +1439,7 @@ fn assign_combat_positions(
                     let mut enroute_lights: Vec<(Entity, Vec2, Option<Entity>)> = Vec::new();
                     for (e, pos, cur_trench, was_on_fl) in grp_lights {
                         let in_sector = active_cells.contains(&sector_cell_for_pos(pos, &cfg));
-                        let (nearest_pt, dist_eff) =
+                        let (_nearest_pt, dist_eff) =
                             nearest_point_on_spans(pos, &cached.light_spans).unwrap_or_else(|| {
                                 nearest_point_on_polyline(pos, &cached.active_res.points, false)
                             });
@@ -1449,7 +1449,53 @@ fn assign_combat_positions(
                         {
                             arrived_lights.push((e, pos, cur_trench));
                         } else {
-                            let clamped = clamp_to_map(nearest_pt, &cfg, 24.0);
+                            enroute_lights.push((e, pos, cur_trench));
+                        }
+                    }
+
+                    // Spread en-route Lights across distinct evenly-spaced dry entry targets along
+                    // the line (rather than funneling every incoming drone into a single endpoint
+                    // pixel where they collide and spin against each other).
+                    if !enroute_lights.is_empty() {
+                        enroute_lights.sort_by(|a, b| {
+                            polyline_arc_param(a.1, &cached.active_res.points)
+                                .total_cmp(&polyline_arc_param(b.1, &cached.active_res.points))
+                                .then_with(|| a.0.index().cmp(&b.0.index()))
+                        });
+                        let total_span_len: f32 = cached.light_spans.iter().map(|s| s.length).sum();
+                        let n_enroute = enroute_lights.len();
+                        for (idx, (e, pos, cur_trench)) in enroute_lights.into_iter().enumerate() {
+                            if let Some(old_te) = cur_trench
+                                && let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(old_te)
+                            {
+                                ts.occupants.retain(|&u| u != e);
+                            }
+                            let desired_pt = if total_span_len > 1.0 && n_enroute > 1 {
+                                let target_s =
+                                    ((idx as f32 + 0.5) / n_enroute as f32) * total_span_len;
+                                let mut acc = 0.0_f32;
+                                let mut picked = cached.light_spans[0].sample_at(0.0).0;
+                                for span in &cached.light_spans {
+                                    if target_s <= acc + span.length {
+                                        picked = span.sample_at(target_s - acc).0;
+                                        break;
+                                    }
+                                    acc += span.length;
+                                    picked = span.sample_at(span.length).0;
+                                }
+                                picked
+                            } else {
+                                nearest_point_on_spans(pos, &cached.light_spans)
+                                    .unwrap_or_else(|| {
+                                        nearest_point_on_polyline(
+                                            pos,
+                                            &cached.active_res.points,
+                                            false,
+                                        )
+                                    })
+                                    .0
+                            };
+                            let clamped = clamp_to_map(desired_pt, &cfg, 24.0);
                             let friendly_bias =
                                 clamped - cached.active_res.nearest_normal(clamped) * 45.0;
                             let clear = clamp_to_map(
@@ -1462,20 +1508,11 @@ fn assign_combat_positions(
                                 &cfg,
                                 24.0,
                             );
-                            enroute_lights.push((e, clear, cur_trench));
-                        }
-                    }
-
-                    for (e, approach_pos, cur_trench) in enroute_lights {
-                        if let Some(old_te) = cur_trench
-                            && let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(old_te)
-                        {
-                            ts.occupants.retain(|&u| u != e);
-                        }
-                        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
-                            c.on_frontline = false;
-                            c.trench = None;
-                            c.move_target = Some(approach_pos);
+                            if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
+                                c.on_frontline = false;
+                                c.trench = None;
+                                c.move_target = Some(clear);
+                            }
                         }
                     }
 
@@ -5009,6 +5046,130 @@ mod tests {
         assert!(
             contain_op.contain_cooldown_secs > 0.0,
             "Breaking out of ContainThrust must set contain_cooldown_secs to prevent immediate re-freeze"
+        );
+    }
+
+    #[test]
+    fn reassigned_bg_retreating_from_hostile_side_spreads_cleanly_without_spinning_pairs() {
+        use crate::battle_groups::{
+            BattleGroup, BattleGroupMember, BattleGroupsState, SectorLineOrientation,
+            sector_cell_center,
+        };
+        use crate::combat::move_combat_units;
+        use crate::fog::FogOfWar;
+        use crate::nav::{HoldFrontMaskCache, resolve_collisions};
+
+        let cfg = GameConfig::load_from_disk();
+        let mut app = App::new();
+        app.insert_resource(cfg.clone());
+        let mut time: Time = Time::default();
+        time.advance_by(std::time::Duration::from_millis(50));
+        app.insert_resource(time);
+
+        let mut nav = NavGrid::new(&cfg);
+        nav.rebuild_from_shapes_and_water(&[], &[], &[]);
+        app.insert_resource(nav);
+        app.insert_resource(FogOfWar::new(&cfg));
+        app.insert_resource(HoldFrontMaskCache::default());
+
+        let blue_hub = Vec2::new(-cfg.map.width * 0.40, 0.0);
+        let red_hub = Vec2::new(cfg.map.width * 0.40, 0.0);
+        let mut terr = TerritoryState::new(&cfg);
+        terr.blue_front.hub_pos = Some(blue_hub);
+        terr.red_front.hub_pos = Some(red_hub);
+        app.insert_resource(terr);
+
+        // Exact screenshot layout:
+        // - BG 1 reassigned to `1s (E/W, S)` at (5, 3)
+        // - BG 2 holding adjacent L-shape at (6, 3) (which places northeast drones strictly in
+        //   hostile territory `pos.x > max_x + 36`!)
+        let mut bgs = BattleGroupsState::new();
+        bgs.blue_groups.push(BattleGroup::new(1, Faction::Blue));
+        bgs.blue_groups.push(BattleGroup::new(2, Faction::Blue));
+        assert!(bgs.set_group_hold_line(Faction::Blue, 1, vec![(5, 3)], Some(blue_hub), &cfg));
+        bgs.set_group_hold_orientation(Faction::Blue, 1, SectorLineOrientation::EastWest);
+        assert!(bgs.set_group_hold_line(Faction::Blue, 2, vec![(6, 3)], Some(blue_hub), &cfg));
+        app.insert_resource(bgs);
+
+        app.add_systems(
+            Update,
+            (
+                assign_combat_positions,
+                move_combat_units,
+                resolve_collisions,
+            )
+                .chain(),
+        );
+
+        let bg1_center = sector_cell_center((5, 3), &cfg);
+        let ne_base = sector_cell_center((7, 4), &cfg);
+
+        // Spawn 6 BG 1 drones far to the northeast (in 3 close pairs, deep in `is_forbidden == true`!)
+        // plus 6 BG 1 drones clustered near BG 1's E/W line.
+        let mut bg1_drones = Vec::new();
+        let mut spawn_positions = Vec::new();
+        for pair in 0..3 {
+            for side in [-1.0_f32, 1.0_f32] {
+                spawn_positions.push(ne_base + Vec2::new(pair as f32 * 95.0 + side * 12.0, 0.0));
+            }
+        }
+        for i in 0..6 {
+            spawn_positions.push(bg1_center + Vec2::new((i as f32 - 2.5) * 24.0, 10.0));
+        }
+        {
+            let mut cmds = app.world_mut().commands();
+            for p in spawn_positions {
+                let e = crate::map::spawn_drone(
+                    &mut cmds,
+                    &cfg,
+                    Faction::Blue,
+                    DroneKind::LightCombat,
+                    p,
+                );
+                cmds.entity(e)
+                    .insert((BattleGroupMember { group_id: 1 }, UnlimitedSupplies));
+                bg1_drones.push(e);
+            }
+        }
+        app.world_mut().flush();
+        for &e in &bg1_drones {
+            let mut entity_mut = app.world_mut().entity_mut(e);
+            let mut cu = entity_mut.get_mut::<CombatUnit>().unwrap();
+            cu.ammo = 20.0;
+            cu.ready_to_deploy = true;
+        }
+
+        // Simulate 25 seconds (500 ticks * 50ms)
+        for _ in 0..500 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(50));
+            app.update();
+        }
+
+        // 1. All 6 NE drones must have exited hostile territory and reached BG 1's sector (not stuck spinning!)
+        // 2. All 12 BG 1 drones must spread horizontally across BG 1's E/W Hold line (> 300u span)
+        let mut xs = Vec::new();
+        for &e in &bg1_drones {
+            let p = app
+                .world()
+                .entity(e)
+                .get::<Transform>()
+                .unwrap()
+                .translation
+                .truncate();
+            assert!(
+                p.distance(bg1_center) < 460.0,
+                "BG 1 drone got stuck/spun far from assigned sector (5, 3)! pos={p:?}, center={bg1_center:?}"
+            );
+            xs.push(p.x);
+        }
+        let min_x = xs.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_x = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_x - min_x > 300.0,
+            "BG 1 drones should spread cleanly across the E/W Hold line instead of bunching! span={:.1}",
+            max_x - min_x
         );
     }
 }

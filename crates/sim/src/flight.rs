@@ -41,7 +41,63 @@ pub fn resolve_aerial_return_pos(
     }
 }
 
-/// Validates battery power and dispatches a `Surveillance` mission to `target` if affordable.
+/// Effective battery charge used for calculating Surveillance mission traversable distance.
+/// Drones with `UnlimitedSupplies` do not consume batteries, yet still calculate their allowable
+/// flight distance as if operating on a full battery (`max_power`).
+#[inline]
+pub fn effective_surveil_power(
+    stats: &crate::config::DroneStats,
+    power: Option<&Power>,
+    unlimited: bool,
+) -> f32 {
+    if unlimited {
+        power.map(|p| p.max).unwrap_or(stats.max_power)
+    } else {
+        power.map(|p| p.current).unwrap_or(0.0)
+    }
+}
+
+/// Returns `true` if a Surveillance drone can reach `target`, complete one orbit, and return to
+/// `return_pos` within its battery range. Even when `unlimited == true` (no battery consumed),
+/// traversable distance is still enforced as if powered by a single full battery.
+#[allow(clippy::too_many_arguments)]
+pub fn can_reach_surveil_target(
+    current_pos: Vec2,
+    target: Vec2,
+    return_pos: Vec2,
+    orbit_radius: f32,
+    stats: &crate::config::DroneStats,
+    power: Option<&Power>,
+    unlimited: bool,
+    is_airborne: bool,
+) -> bool {
+    let eff_power = effective_surveil_power(stats, power, unlimited);
+    if !AerialFlight::can_afford_surveil(
+        current_pos,
+        target,
+        return_pos,
+        orbit_radius,
+        stats,
+        eff_power,
+    ) {
+        return false;
+    }
+    // Prevent an unlimited-battery drone from chaining mid-flight orders beyond one battery's
+    // round-trip range from its home pad / return point.
+    if unlimited && is_airborne {
+        return AerialFlight::can_afford_surveil(
+            return_pos,
+            target,
+            return_pos,
+            orbit_radius,
+            stats,
+            eff_power,
+        );
+    }
+    true
+}
+
+/// Validates battery power and dispatches a `Surveillance` mission to `target` if within range.
 /// Returns `true` if the mission was accepted, `false` if out of battery range or disabled/offline.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_surveillance_mission(
@@ -63,18 +119,17 @@ pub fn dispatch_surveillance_mission(
     let orbit_radius = stats.surveil_orbit_radius.max(30.0);
     let clamped_target = clamp_to_map(target, cfg, orbit_radius.min(60.0) + 16.0);
 
-    if !unlimited {
-        let cur_power = power.map(|p| p.current).unwrap_or(0.0);
-        if !AerialFlight::can_afford_surveil(
-            current_pos,
-            clamped_target,
-            return_pos,
-            orbit_radius,
-            stats,
-            cur_power,
-        ) {
-            return false;
-        }
+    if !can_reach_surveil_target(
+        current_pos,
+        clamped_target,
+        return_pos,
+        orbit_radius,
+        stats,
+        power,
+        unlimited,
+        flight.is_airborne(),
+    ) {
+        return false;
     }
 
     if flight.home_pad.is_none() && !flight.is_airborne() {

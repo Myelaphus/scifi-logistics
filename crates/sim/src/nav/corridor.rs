@@ -509,6 +509,7 @@ pub fn steer_with_nav_budgeted(
         return (clamp_to_map(pos + dir * step, cfg, body_radius + 4.0), dir);
     }
 
+    let pos_in_forb = is_forbidden(pos);
     let target = if direct_los_clear {
         path.waypoints.clear();
         path.macro_portals.clear();
@@ -602,14 +603,16 @@ pub fn steer_with_nav_budgeted(
         }
 
         // Pop reached waypoints without cutting corners back into narrow gaps, hostile territory,
-        // or penalized frontline troop bands.
+        // or penalized frontline troop bands. Ensure intermediate waypoints also pop cleanly when
+        // retreating out of forbidden territory or when two drones pass the same checkpoint so
+        // pairs can never get trapped spinning around a shared waypoint!
         while let Some(&wp) = path.waypoints.front() {
             let d_wp = pos.distance(wp);
             if path.waypoints.len() == 1 {
                 let reach_r = if !path.macro_portals.is_empty() {
-                    (body_radius * 1.4).max(24.0)
+                    (body_radius * 1.6).max(24.0)
                 } else {
-                    (body_radius * 0.65).max(8.0)
+                    (body_radius * 1.1).max(12.0)
                 };
                 if d_wp <= reach_r {
                     path.waypoints.pop_front();
@@ -618,9 +621,20 @@ pub fn steer_with_nav_budgeted(
                 }
             } else {
                 let next_wp = path.waypoints[1];
-                let reach_r = (body_radius * 0.9).max(14.0);
+                let reach_r = (body_radius * 1.5).max(18.0);
                 let avoid_transit = extra_cell_cost(pos) == 0 && extra_cell_cost(next_wp) == 0;
+                let passed_along_leg =
+                    d_wp <= (body_radius * 2.2).max(24.0) && (pos - wp).dot(next_wp - wp) >= 0.0;
                 let can_pop = d_wp <= 6.0
+                    || (pos_in_forb && d_wp <= reach_r)
+                    || (passed_along_leg
+                        && (pos_in_forb
+                            || nav.line_of_sight_clear_filtered(
+                                pos,
+                                next_wp,
+                                body_radius,
+                                &|p| is_forbidden(p) || (avoid_transit && extra_cell_cost(p) > 0),
+                            )))
                     || (d_wp <= reach_r
                         && nav.line_of_sight_clear_filtered(pos, next_wp, body_radius, &|p| {
                             is_forbidden(p) || (avoid_transit && extra_cell_cost(p) > 0)
@@ -662,7 +676,9 @@ pub fn steer_with_nav_budgeted(
             let side_clearance = |side_dir: Vec2| -> f32 {
                 let mid = pos + side_dir * mid_probe;
                 let far = pos + side_dir * probe;
-                if is_forbidden(mid) || is_forbidden(far) {
+                let mid_ok = !is_forbidden(mid) || (pos_in_forb && allow_retreat_step(pos, mid));
+                let far_ok = !is_forbidden(far) || (pos_in_forb && allow_retreat_step(pos, far));
+                if !mid_ok || !far_ok {
                     return -999.0;
                 }
                 nav.exact_clearance(mid).min(nav.exact_clearance(far))
@@ -693,7 +709,8 @@ pub fn steer_with_nav_budgeted(
     if path.sidestep_timer > 0.0 {
         let right = Vec2::new(dir.y, -dir.x) * path.sidestep_sign;
         let probe = pos + right * (body_radius + 10.0);
-        if !is_forbidden(probe) && nav.exact_clearance(probe) >= body_radius + 1.5 {
+        let probe_forb_ok = !is_forbidden(probe) || (pos_in_forb && allow_retreat_step(pos, probe));
+        if probe_forb_ok && nav.exact_clearance(probe) >= body_radius + 1.5 {
             dir = (dir * 0.50 + right * 0.86).normalize_or_zero();
         } else {
             path.sidestep_timer = 0.0;

@@ -94,11 +94,6 @@ pub(crate) fn run_red_battle_group_ai(
         return;
     };
     let blue_hub_pos = territory.blue_front.hub_pos;
-    if bgs.groups(Faction::Red).is_empty() {
-        ai.rebuilding_groups.clear();
-        ai.committed_groups.clear();
-        return;
-    }
 
     let (cols, rows) = sector_grid_dims(&cfg);
     let (red_col, red_row) = sector_cell_for_pos(red_hub_pos, &cfg);
@@ -193,7 +188,8 @@ pub(crate) fn run_red_battle_group_ai(
         }
     }
 
-    // Update fog-fair SectorIntelGrid (Phase A)
+    // Update fog-fair SectorIntelGrid (Phase A) — runs even before Red's first BG forms so early
+    // Surveillance sorties immediately feed spotted Blue movements into Red's tactical intel.
     ai.intel.update(
         step_dt,
         &cfg,
@@ -203,6 +199,12 @@ pub(crate) fn run_red_battle_group_ai(
         &visible_blue_trenches,
         &live_red_combat,
     );
+
+    if bgs.groups(Faction::Red).is_empty() {
+        ai.rebuilding_groups.clear();
+        ai.committed_groups.clear();
+        return;
+    }
 
     let advance_cooldown = match cfg.enemy_ai.mode {
         EnemyAiMode::Spawner => {

@@ -271,6 +271,9 @@ pub fn pick_next_building(
     if eval.count_b(BuildingKind::ParkingStation) == 0 && eval.lights >= 7 {
         return Some(BuildingKind::ParkingStation);
     }
+    if eval.count_b(BuildingKind::LaunchStation) == 0 && eval.lights >= 7 {
+        return Some(BuildingKind::LaunchStation);
+    }
 
     // Heavy Combat branch: ArmorPlate Factory -> LightShell Depot -> LightShell Factory -> HeavyCombat Factory
     if eval.lights >= 6 {

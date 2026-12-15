@@ -159,9 +159,13 @@ impl NavGrid {
             result.push_back(goal_world);
             return (result, 0, false);
         };
-        let Some(goal) =
+        let retreating_through_forb = is_forbidden(start_world) && is_forbidden(goal_world);
+        let goal_opt = if retreating_through_forb {
+            self.nearest_free_cell_filtered(gcx, gcy, body_radius, Some(start_world), &|_| false)
+        } else {
             self.nearest_free_cell_filtered(gcx, gcy, body_radius, Some(start_world), is_forbidden)
-        else {
+        };
+        let Some(goal) = goal_opt else {
             result.push_back(goal_world);
             return (result, 0, false);
         };

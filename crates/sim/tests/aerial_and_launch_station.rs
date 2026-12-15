@@ -17,6 +17,7 @@ fn launch_station_is_passive_with_six_pads_and_factory_builds_surveillance_drone
     {
         let mut cfg = app.world_mut().resource_mut::<GameConfig>();
         cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
     }
     app.update();
 
@@ -234,6 +235,7 @@ fn surveillance_drone_ignores_obstacles_orbits_target_reveals_fog_and_returns() 
     {
         let mut cfg = app.world_mut().resource_mut::<GameConfig>();
         cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
     }
     app.update();
 
@@ -456,6 +458,7 @@ fn aerial_drones_are_only_targetable_by_anti_air_units() {
     {
         let mut cfg = app.world_mut().resource_mut::<GameConfig>();
         cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
     }
     app.update();
 
@@ -589,4 +592,409 @@ fn aerial_drones_are_only_targetable_by_anti_air_units() {
         surv_alive_or_damaged,
         "Unit with AntiAir flag should target and damage aerial drones"
     );
+}
+
+#[test]
+fn spawner_grants_launch_station_and_six_surveillance_drones_with_battery_range_without_drain() {
+    let mut app = common::build_sim_app_with_step(50);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Spawner;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+    }
+    for _ in 0..3 {
+        app.update();
+    }
+
+    let count_ls = |world: &mut World, faction: Faction| -> usize {
+        world
+            .query::<(&Faction, &Building)>()
+            .iter(world)
+            .filter(|(f, b)| **f == faction && b.kind == BuildingKind::LaunchStation)
+            .count()
+    };
+    let count_surv = |world: &mut World, faction: Faction| -> (usize, usize) {
+        let mut total = 0usize;
+        let mut unlimited = 0usize;
+        for (f, d, unlim) in world
+            .query::<(&Faction, &Drone, Has<UnlimitedSupplies>)>()
+            .iter(world)
+        {
+            if *f == faction && d.kind == DroneKind::Surveillance {
+                total += 1;
+                if unlim {
+                    unlimited += 1;
+                }
+            }
+        }
+        (total, unlimited)
+    };
+
+    // 1. With Red Spawner ON and Blue Spawner OFF: Red gets 1 Launch Station + 6 UnlimitedSupplies
+    //    Surveillance drones immediately; Blue gets 0.
+    assert_eq!(
+        count_ls(app.world_mut(), Faction::Red),
+        1,
+        "Red auto-spawner should grant 1 Launch Station"
+    );
+    assert_eq!(
+        count_surv(app.world_mut(), Faction::Red),
+        (6, 6),
+        "Red auto-spawner should grant 6 UnlimitedSupplies Surveillance drones"
+    );
+    assert_eq!(
+        count_ls(app.world_mut(), Faction::Blue),
+        0,
+        "Blue should not receive a spawner Launch Station while blue_spawner_enabled is false"
+    );
+    assert_eq!(count_surv(app.world_mut(), Faction::Blue), (0, 0));
+
+    // 2. Enabling Blue Spawner mid-match grants Blue 1 Launch Station + 6 UnlimitedSupplies
+    //    Surveillance drones (and does NOT duplicate Red's).
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = true;
+    for _ in 0..3 {
+        app.update();
+    }
+    assert_eq!(count_ls(app.world_mut(), Faction::Red), 1);
+    assert_eq!(count_ls(app.world_mut(), Faction::Blue), 1);
+    assert_eq!(count_surv(app.world_mut(), Faction::Blue), (6, 6));
+
+    // Verify all 6 Blue Surveillance drones are docked on the Launch Station's 6 pads
+    let (blue_ls_e, blue_ls_pos, pads) = app
+        .world_mut()
+        .query::<(Entity, &Faction, &Building, &Transform, &LaunchStationState)>()
+        .iter(app.world())
+        .find(|(_, f, b, ..)| **f == Faction::Blue && b.kind == BuildingKind::LaunchStation)
+        .map(|(e, _, _, tf, ls)| (e, tf.translation.truncate(), ls.pads))
+        .expect("Blue spawner Launch Station must exist");
+    assert_eq!(
+        pads.iter().filter(|p| p.is_some()).count(),
+        6,
+        "All 6 Launch Station pads should hold the 6 granted Surveillance drones"
+    );
+
+    // 3. Battery-equivalent range check WITHOUT battery consumption:
+    //    - Beyond one battery's round-trip range must be rejected even with UnlimitedSupplies.
+    //    - Within range must succeed, fly full Outbound -> Orbit -> Return, and never lose battery.
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let drone_e = pads[0].unwrap();
+    let stats = DroneKind::Surveillance.stats(&cfg);
+    let max_r = AerialFlight::max_surveil_radius(stats, stats.max_power);
+    let pad0_pos = app
+        .world()
+        .entity(drone_e)
+        .get::<Transform>()
+        .unwrap()
+        .translation
+        .truncate();
+
+    let too_far = pad0_pos + Vec2::new(max_r + 500.0, 0.0);
+    let accepted_far = {
+        let mut em = app.world_mut().entity_mut(drone_e);
+        let health = em.get::<Health>().unwrap().clone();
+        let power = em.get::<Power>().unwrap().clone();
+        let mut flight = em.get::<AerialFlight>().unwrap().clone();
+        let mut task = em.get::<AerialTask>().unwrap().clone();
+        let ret = resolve_aerial_return_pos(&flight, pad0_pos, &cfg, |e| {
+            (e == blue_ls_e).then_some(blue_ls_pos)
+        });
+        let ok = dispatch_surveillance_mission(
+            DroneKind::Surveillance,
+            pad0_pos,
+            ret,
+            too_far,
+            &health,
+            Some(&power),
+            true,
+            &mut flight,
+            &mut task,
+            &cfg,
+        );
+        em.insert((flight, task));
+        ok
+    };
+    assert!(
+        !accepted_far,
+        "UnlimitedSupplies Surveillance drone must still reject targets outside battery range"
+    );
+
+    let in_range = pad0_pos + Vec2::new(max_r * 0.45, 0.0);
+    let accepted_near = {
+        let mut em = app.world_mut().entity_mut(drone_e);
+        let health = em.get::<Health>().unwrap().clone();
+        let power = em.get::<Power>().unwrap().clone();
+        let mut flight = em.get::<AerialFlight>().unwrap().clone();
+        let mut task = em.get::<AerialTask>().unwrap().clone();
+        let ret = resolve_aerial_return_pos(&flight, pad0_pos, &cfg, |e| {
+            (e == blue_ls_e).then_some(blue_ls_pos)
+        });
+        let ok = dispatch_surveillance_mission(
+            DroneKind::Surveillance,
+            pad0_pos,
+            ret,
+            in_range,
+            &health,
+            Some(&power),
+            true,
+            &mut flight,
+            &mut task,
+            &cfg,
+        );
+        em.insert((flight, task));
+        ok
+    };
+    assert!(
+        accepted_near,
+        "UnlimitedSupplies Surveillance drone should accept targets inside battery range"
+    );
+
+    let mut saw_midflight_far_reject = false;
+    let mut returned_home = false;
+    for _ in 0..450 {
+        app.update();
+        let power = app.world().entity(drone_e).get::<Power>().unwrap();
+        assert!(
+            (power.current - power.max).abs() < 0.01,
+            "Spawner Surveillance drone must not consume battery ({:.2}/{:.2})",
+            power.current,
+            power.max
+        );
+        let flight = app
+            .world()
+            .entity(drone_e)
+            .get::<AerialFlight>()
+            .unwrap()
+            .clone();
+        let task = app
+            .world()
+            .entity(drone_e)
+            .get::<AerialTask>()
+            .unwrap()
+            .clone();
+        let cur_pos = app
+            .world()
+            .entity(drone_e)
+            .get::<Transform>()
+            .unwrap()
+            .translation
+            .truncate();
+        if !saw_midflight_far_reject && flight.is_airborne() && cur_pos.distance(pad0_pos) > 400.0 {
+            let ret = resolve_aerial_return_pos(&flight, cur_pos, &cfg, |e| {
+                (e == blue_ls_e).then_some(blue_ls_pos)
+            });
+            let can_chain_far = sim::flight::can_reach_surveil_target(
+                cur_pos,
+                pad0_pos + Vec2::new(max_r + 300.0, 0.0),
+                ret,
+                stats.surveil_orbit_radius,
+                stats,
+                Some(power),
+                true,
+                flight.is_airborne(),
+            );
+            assert!(
+                !can_chain_far,
+                "Mid-flight retargeting must not let UnlimitedSupplies drone leapfrog past battery radius"
+            );
+            saw_midflight_far_reject = true;
+        }
+        if matches!(task.state, AerialBehavior::IdleGround) && flight.parked_on_pad {
+            returned_home = true;
+            break;
+        }
+    }
+    assert!(
+        saw_midflight_far_reject,
+        "Drone should fly far out during mission"
+    );
+    assert!(
+        returned_home,
+        "UnlimitedSupplies Surveillance drone should complete orbit and return to pad"
+    );
+}
+
+#[test]
+fn red_ai_uses_surveillance_drones_to_scout_oil_and_enemy_movements() {
+    use sim::battle_groups::{sector_cell_center, sector_cell_for_pos};
+    use sim::enemy_ai::EnemyAiState;
+    use sim::fog::FogCellState;
+
+    // 1. Spawner Mode: Red automatically receives Launch Station + 6 Surveillance drones and
+    //    dispatches staggered sorties within range to scout shrouded enemy movement sectors,
+    //    revealing Blue forces in Red's FogOfWar and populating SectorIntelGrid.
+    {
+        let mut app = common::build_sim_app_with_step(100);
+        {
+            let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+            cfg.enemy_ai.mode = EnemyAiMode::Spawner;
+            cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+        }
+        for _ in 0..3 {
+            app.update();
+        }
+
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let red_ls_pos = app
+            .world_mut()
+            .query::<(&Faction, &Building, &Transform)>()
+            .iter(app.world())
+            .find(|(f, b, _)| **f == Faction::Red && b.kind == BuildingKind::LaunchStation)
+            .map(|(_, _, tf)| tf.translation.truncate())
+            .expect("Red should have spawner Launch Station");
+
+        // Place a hidden Blue strike force inside a reachable sector west of Red's Launch Station
+        // and seed a stale sighting in Red's intel so Red dispatches a Surveillance drone to check it.
+        let target_sector = sector_cell_for_pos(red_ls_pos + Vec2::new(-1600.0, 400.0), &cfg);
+        let scout_pos = sector_cell_center(target_sector, &cfg);
+        {
+            let mut commands = app.world_mut().commands();
+            for i in 0..4 {
+                let p = scout_pos + Vec2::new((i as f32 - 1.5) * 30.0, 0.0);
+                spawn_drone(
+                    &mut commands,
+                    &cfg,
+                    Faction::Blue,
+                    DroneKind::HeavyCombat,
+                    p,
+                );
+            }
+        }
+        app.world_mut().flush();
+        {
+            let mut ai = app.world_mut().resource_mut::<EnemyAiState>();
+            ai.intel.ensure_dims(&cfg);
+            let cols = ai.intel.cols;
+            let idx = target_sector.1 * cols + target_sector.0;
+            ai.intel.cells[idx].observed_blue_power = 12.0;
+            ai.intel.cells[idx].staleness_secs = 25.0;
+            ai.intel.cells[idx].attrition_heat = 6.0;
+        }
+
+        let stats = DroneKind::Surveillance.stats(&cfg);
+        let max_r = AerialFlight::max_surveil_radius(stats, stats.max_power);
+        let mut launched_targets: Vec<Vec2> = Vec::new();
+        let mut spotted_blue_at_sector = false;
+
+        for _ in 0..160 {
+            app.update();
+            for (f, d, task) in app
+                .world_mut()
+                .query::<(&Faction, &Drone, &AerialTask)>()
+                .iter(app.world())
+            {
+                if *f == Faction::Red
+                    && d.kind == DroneKind::Surveillance
+                    && let AerialBehavior::Surveilling { target, .. } = task.state
+                {
+                    assert!(
+                        target.distance(red_ls_pos) <= max_r + 120.0,
+                        "Red AI must only dispatch Surveillance targets within battery range (d={:.0}, max_r={:.0})",
+                        target.distance(red_ls_pos),
+                        max_r
+                    );
+                    if !launched_targets.iter().any(|t| t.distance(target) < 5.0) {
+                        launched_targets.push(target);
+                    }
+                }
+            }
+            if app
+                .world()
+                .resource::<FogOfWar>()
+                .is_visible(Faction::Red, scout_pos)
+            {
+                spotted_blue_at_sector = true;
+            }
+        }
+
+        assert!(
+            launched_targets.len() >= 2,
+            "Red AI should launch multiple staggered Surveillance sorties to cover distinct targets (got {})",
+            launched_targets.len()
+        );
+        assert!(
+            spotted_blue_at_sector,
+            "Red AI Surveillance drone should fly out and reveal the contested enemy movement sector"
+        );
+    }
+
+    // 2. FullEconomy Mode: When Red has not yet discovered any Oil Wells in its FogOfWar, Red AI
+    //    dispatches Surveillance drones into unexplored terrain in the `oil_min_start_dist` ring.
+    {
+        let mut app = common::build_sim_app_with_step(100);
+        {
+            let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+            cfg.enemy_ai.mode = EnemyAiMode::FullEconomy;
+            cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+        }
+        app.update();
+
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let red_hub = app
+            .world_mut()
+            .query::<(&Faction, &Drone, &Transform)>()
+            .iter(app.world())
+            .find(|(f, d, _)| **f == Faction::Red && d.kind == DroneKind::Hub)
+            .map(|(_, _, tf)| tf.translation.truncate())
+            .expect("Red Hub must exist");
+
+        let ls_pos = red_hub + Vec2::new(-180.0, 120.0);
+        let pad0 = BuildingKind::launch_pad_slots(ls_pos, &cfg)[0];
+        let drone_e = {
+            let mut commands = app.world_mut().commands();
+            let ls_e = spawn_completed_building(
+                &mut commands,
+                &cfg,
+                Faction::Red,
+                BuildingKind::LaunchStation,
+                ls_pos,
+            );
+            let d_e = spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Red,
+                DroneKind::Surveillance,
+                pad0,
+            );
+            let mut fl = AerialFlight::new(pad0);
+            fl.home_pad = Some((ls_e, 0));
+            fl.parked_on_pad = true;
+            commands.entity(d_e).insert(fl);
+            let mut ls_state = LaunchStationState::default();
+            ls_state.pads[0] = Some(d_e);
+            commands.entity(ls_e).insert(ls_state);
+            d_e
+        };
+        app.world_mut().flush();
+
+        // Confirm Red's fog at the oil ring starts Unexplored
+        let mut chosen_oil_search_target: Option<Vec2> = None;
+        for _ in 0..35 {
+            app.update();
+            let task = app.world().entity(drone_e).get::<AerialTask>().unwrap();
+            if let AerialBehavior::Surveilling { target, .. } = task.state {
+                chosen_oil_search_target = Some(target);
+                break;
+            }
+        }
+        let target = chosen_oil_search_target.expect(
+            "FullEconomy Red AI should launch Surveillance drone to scout unexplored oil ring",
+        );
+        let reveal_r = AerialFlight::surveil_reveal_radius(DroneKind::Surveillance.stats(&cfg));
+        assert!(
+            target.distance(red_hub) >= cfg.map.oil_min_start_dist - reveal_r * 0.5,
+            "Without revealed Oil Wells, FullEconomy Red AI should prioritize scouting the oil_min_start_dist ring (dist={:.0}, min={:.0})",
+            target.distance(red_hub),
+            cfg.map.oil_min_start_dist
+        );
+        // Also verify target wasn't already visible before launch
+        let fog_state = app
+            .world()
+            .resource::<FogOfWar>()
+            .state_at(Faction::Red, target);
+        assert_ne!(fog_state, FogCellState::Visible);
+    }
 }

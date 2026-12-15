@@ -10,6 +10,12 @@ use sim::types::{
 #[test]
 fn all_plugins_initialize_and_tick_without_ecs_conflicts() {
     let mut app = common::build_sim_app();
+    // Ensure Blue auto-spawner is OFF so we specifically verify the Hub doesn't auto-build drones
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
 
     // First update runs Startup + first Update tick (catches all B0001 / B0002 / missing-resource panics)
     app.update();

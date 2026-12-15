@@ -3,11 +3,12 @@ use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 use sim::battle_groups::{
-    BattleGroupsState, ResolvedSectorLine, is_sector_known_majority_lake, is_valid_retreat_sector,
-    sector_cell_center, sector_cell_for_pos, sector_cell_size, sector_grid_dims,
+    BattleGroupMember, BattleGroupsState, ResolvedSectorLine, is_sector_known_majority_lake,
+    is_valid_retreat_sector, sector_cell_center, sector_cell_for_pos, sector_cell_size,
+    sector_grid_dims,
 };
 use sim::config::GameConfig;
-use sim::flight::resolve_aerial_return_pos;
+use sim::flight::{can_reach_surveil_target, effective_surveil_power, resolve_aerial_return_pos};
 use sim::fluids::{NetFluid, PipeFluidPreview, fixed_building_fluid, resolve_pumpjack_placement};
 use sim::fog::FogOfWar;
 use sim::map::{
@@ -90,7 +91,11 @@ type RenderDroneQuery<'w, 's> = Query<
         Option<&'static TransportAssignment>,
         Option<&'static MinerAssignment>,
         Option<&'static RecyclingAssignment>,
-        (Option<&'static FluidStorage>, Has<OverCapDisabled>),
+        (
+            Option<&'static FluidStorage>,
+            Has<OverCapDisabled>,
+            Option<&'static BattleGroupMember>,
+        ),
     ),
 >;
 
@@ -391,52 +396,81 @@ fn draw_world_overlays(
 
         // Draw every Blue battle group's Hold (cyan) and Retreat (amber) sector lines using
         // neighbor-aware resolved geometry so adjacent corners connect in seamless L-shapes.
+        // The selected BG (in the Army menu) is drawn last in yellow/gold (`1.0, 0.95, 0.3`)
+        // matching all other selected entities so both its Hold and Retreat sectors stand out.
         let blue_fwd = territory.blue_front.normalized_front_dir();
         let enemy_hub = territory.red_front.hub_pos;
         let active_gid = control
             .assigning_sector
             .map(|(gid, _)| gid)
             .or(control.selected_battle_group);
-        for g in &battle_groups.blue_groups {
-            let is_active = active_gid == Some(g.id);
-            let alpha_mult = if is_active || active_gid.is_none() {
-                1.0
-            } else {
-                0.42
-            };
-            if let Some(hold_res) = battle_groups.resolve_group_line(
-                Faction::Blue,
-                g.id,
-                false,
-                enemy_hub,
-                blue_fwd,
-                &cfg,
-            ) {
-                draw_resolved_line(
-                    &mut gizmos,
-                    &g.hold_sector_line,
-                    &hold_res,
-                    Color::srgba(0.25, 0.88, 1.0, 0.85 * alpha_mult),
-                    Color::srgba(0.35, 0.95, 1.0, 0.95 * alpha_mult),
-                    6.0,
-                );
-            }
-            if let Some(ret_res) = battle_groups.resolve_group_line(
-                Faction::Blue,
-                g.id,
-                true,
-                enemy_hub,
-                blue_fwd,
-                &cfg,
-            ) {
-                draw_resolved_line(
-                    &mut gizmos,
-                    &g.retreat_sector_line,
-                    &ret_res,
-                    Color::srgba(1.0, 0.62, 0.18, 0.88 * alpha_mult),
-                    Color::srgba(1.0, 0.72, 0.25, 0.95 * alpha_mult),
-                    6.0,
-                );
+        for draw_selected_pass in [false, true] {
+            for g in &battle_groups.blue_groups {
+                let is_active = active_gid == Some(g.id);
+                if is_active != draw_selected_pass {
+                    continue;
+                }
+                let alpha_mult = if is_active || active_gid.is_none() {
+                    1.0
+                } else {
+                    0.42
+                };
+                if let Some(hold_res) = battle_groups.resolve_group_line(
+                    Faction::Blue,
+                    g.id,
+                    false,
+                    enemy_hub,
+                    blue_fwd,
+                    &cfg,
+                ) {
+                    let (box_col, line_col) = if is_active {
+                        (
+                            Color::srgba(1.0, 0.95, 0.3, 0.95),
+                            Color::srgba(1.0, 0.95, 0.3, 1.0),
+                        )
+                    } else {
+                        (
+                            Color::srgba(0.25, 0.88, 1.0, 0.85 * alpha_mult),
+                            Color::srgba(0.35, 0.95, 1.0, 0.95 * alpha_mult),
+                        )
+                    };
+                    draw_resolved_line(
+                        &mut gizmos,
+                        &g.hold_sector_line,
+                        &hold_res,
+                        box_col,
+                        line_col,
+                        6.0,
+                    );
+                }
+                if let Some(ret_res) = battle_groups.resolve_group_line(
+                    Faction::Blue,
+                    g.id,
+                    true,
+                    enemy_hub,
+                    blue_fwd,
+                    &cfg,
+                ) {
+                    let (box_col, line_col) = if is_active {
+                        (
+                            Color::srgba(1.0, 0.95, 0.3, 0.88),
+                            Color::srgba(1.0, 0.90, 0.25, 0.95),
+                        )
+                    } else {
+                        (
+                            Color::srgba(1.0, 0.62, 0.18, 0.88 * alpha_mult),
+                            Color::srgba(1.0, 0.72, 0.25, 0.95 * alpha_mult),
+                        )
+                    };
+                    draw_resolved_line(
+                        &mut gizmos,
+                        &g.retreat_sector_line,
+                        &ret_res,
+                        box_col,
+                        line_col,
+                        6.0,
+                    );
+                }
             }
         }
 
@@ -2084,6 +2118,15 @@ fn draw_world_overlays(
         }
     }
 
+    let selected_army_bg: Option<u32> = (control.open_menu == Some(RightMenu::Army))
+        .then(|| {
+            control
+                .assigning_sector
+                .map(|(gid, _)| gid)
+                .or(control.selected_battle_group)
+        })
+        .flatten();
+
     // 6. Drones: bars, status rings, Hub mode/move lines, Artillery sector targets, Transport links
     for (
         entity,
@@ -2100,7 +2143,7 @@ fn draw_world_overlays(
         assign,
         miner_assign,
         recycling_assign,
-        (fluid_opt, over_cap),
+        (fluid_opt, over_cap, bg_member),
     ) in drones_q.iter()
     {
         let pos = tf.translation.truncate();
@@ -2278,6 +2321,19 @@ fn draw_world_overlays(
                     Color::srgb(1.0, 0.95, 0.3),
                 );
             }
+        } else if *faction == Faction::Blue
+            && let Some(sel_gid) = selected_army_bg
+            && bg_member.is_some_and(|m| m.group_id == sel_gid)
+        {
+            gizmos
+                .circle_2d(
+                    Isometry2d::from_translation(pos),
+                    r + 6.0,
+                    Color::srgb(1.0, 0.95, 0.3),
+                )
+                .resolution(16);
+        }
+        if selected {
             if let Some(asgn) = assign {
                 let nearest_tile = bldgs_q
                     .iter()
@@ -3675,16 +3731,17 @@ fn draw_aerial_flight_and_surveil_overlays(
     let return_pos = resolve_aerial_return_pos(flight, drone_pos, &cfg, station_pos);
     let orbit_radius = stats.surveil_orbit_radius.max(30.0);
     let reveal_radius = AerialFlight::surveil_reveal_radius(stats);
-    let cur_power = power_opt.map(|p| p.current).unwrap_or(0.0);
-    let viable = unlimited
-        || AerialFlight::can_afford_surveil(
-            drone_pos,
-            cursor,
-            return_pos,
-            orbit_radius,
-            stats,
-            cur_power,
-        );
+    let eff_power = effective_surveil_power(stats, power_opt, unlimited);
+    let viable = can_reach_surveil_target(
+        drone_pos,
+        cursor,
+        return_pos,
+        orbit_radius,
+        stats,
+        power_opt,
+        unlimited,
+        flight.is_airborne(),
+    );
 
     let (main_col, soft_col) = if viable {
         (
@@ -3726,8 +3783,8 @@ fn draw_aerial_flight_and_surveil_overlays(
     );
 
     // Subtle max-range ring centered on the drone when landed (helps gauge battery reach)
-    if !unlimited && !flight.is_airborne() {
-        let max_r = AerialFlight::max_surveil_radius(stats, cur_power);
+    if !flight.is_airborne() {
+        let max_r = AerialFlight::max_surveil_radius(stats, eff_power);
         if max_r > 20.0 {
             gizmos.circle_2d(
                 Isometry2d::from_translation(drone_pos),

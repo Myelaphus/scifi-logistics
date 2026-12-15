@@ -244,13 +244,19 @@ fn hold_front_mask_matches_exact_predicates_and_budget_staggers_astar_with_backo
     mask.sync(&nav, &hold_front, hash, rear_clear);
 
     let anchor = sector_cell_center((10, 4), &cfg);
-    for dx in [-400.0_f32, -120.0, -40.0, 0.0, 40.0, 200.0] {
+    for dx in [-400.0_f32, -120.0, -40.0, -2.0, 0.0, 2.0, 40.0, 200.0] {
         for dy in [-300.0_f32, 0.0, 300.0] {
-            let p = mask.cell_center_for(anchor + Vec2::new(dx, dy));
+            let exact_p = anchor + Vec2::new(dx, dy);
             assert_eq!(
-                mask.is_forbidden(p),
+                mask.is_forbidden_exact(exact_p, &hold_front),
+                hold_front.is_beyond(exact_p),
+                "HoldFrontMask::is_forbidden_exact must match exact is_beyond even right on the Hold line at {exact_p:?}"
+            );
+            let p = mask.cell_center_for(exact_p);
+            assert_eq!(
+                mask.is_forbidden_exact(p, &hold_front),
                 hold_front.is_beyond(p),
-                "HoldFrontMask::is_forbidden mismatch at {p:?}"
+                "HoldFrontMask::is_forbidden_exact mismatch at {p:?}"
             );
             if !hold_front.is_beyond(p) {
                 assert_eq!(

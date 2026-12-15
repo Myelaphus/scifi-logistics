@@ -225,7 +225,7 @@ type CollisionDroneQuery<'w, 's> = Query<
 
 /// Resolves unit-vs-unit, unit-vs-building, and ground-unit-vs-water collisions so units never
 /// drive through buildings, other units, or impassable bodies of water.
-fn resolve_collisions(
+pub(crate) fn resolve_collisions(
     cfg: Res<GameConfig>,
     perf: Option<Res<PerfCollector>>,
     nav: Res<NavGrid>,

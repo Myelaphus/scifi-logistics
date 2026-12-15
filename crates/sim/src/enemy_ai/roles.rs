@@ -226,6 +226,12 @@ fn desired_support_drone(eval: &AiWorldEval, cfg: &GameConfig) -> Option<DroneKi
     if has_ammo_drop && eval.count_d(DroneKind::Supply) < 1 {
         return Some(DroneKind::Supply);
     }
+    if eval.count_b(BuildingKind::LaunchStation) > 0
+        && eval.count_d(DroneKind::Surveillance) < 2
+        && eval.lights >= 8
+    {
+        return Some(DroneKind::Surveillance);
+    }
     if eval.lights < 20 {
         return None;
     }

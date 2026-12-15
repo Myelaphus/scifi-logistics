@@ -3,8 +3,15 @@ use bevy::prelude::*;
 use crate::battle_groups::FactionHoldFront;
 use crate::nav::grid::NavGrid;
 
-/// Pre-rasterized O(1) cell mask of a faction's `FactionHoldFront` (`0 = open`, `1 = transit_band`,
-/// `2 = forbidden`), rebuilt only when `constraint_hash` or grid dimensions change.
+const MASK_TRANSIT: u8 = 1 << 0;
+const MASK_FORBIDDEN: u8 = 1 << 1;
+const MASK_BOUNDARY: u8 = 1 << 2;
+
+/// Pre-rasterized O(1) cell mask of a faction's `FactionHoldFront` using per-cell bitflags:
+/// - `MASK_TRANSIT`: frontline rear transit penalty band
+/// - `MASK_FORBIDDEN`: entire cell lies strictly beyond the Hold line
+/// - `MASK_BOUNDARY`: cell straddles the exact Hold line; `is_forbidden_exact` falls back to
+///   `hold_front.is_beyond(pos)` so coarse quantization NEVER bleeds onto Hold slots!
 #[derive(Clone, Debug, Default)]
 pub struct HoldFrontMask {
     hash: u64,
@@ -60,7 +67,7 @@ impl HoldFrontMask {
             .iter()
             .any(|&(_, _, n)| if east_front { n.x < -0.5 } else { n.x > 0.5 });
 
-        // Pass 1: Stamp frontline transit band (`1u8`) strictly inside each segment's local AABB.
+        // Pass 1: Stamp frontline transit band (`MASK_TRANSIT`) strictly inside each segment's local AABB.
         let pad = rear_clearance + 16.0 + mask_cell;
         for &(a, b, _) in &hold_front.segments {
             let min_x = a.x.min(b.x) - pad;
@@ -80,28 +87,29 @@ impl HoldFrontMask {
                 let row_off = cy * cols;
                 for cx in cx0..=cx1 {
                     let idx = row_off + cx;
-                    if self.cells[idx] != 0 {
+                    if (self.cells[idx] & MASK_TRANSIT) != 0 {
                         continue;
                     }
                     let wx = (cx as f32 + 0.5) * mask_cell - self.hw;
                     if hold_front.is_in_frontline_transit_band(Vec2::new(wx, wy), rear_clearance) {
-                        self.cells[idx] = 1;
+                        self.cells[idx] |= MASK_TRANSIT;
                     }
                 }
             }
         }
 
-        // Pass 2: Mark hostile cells (`2u8`) with fast column-band slicing when no reverse-facing
-        // encirclement line exists.
+        // Pass 2: Mark strictly hostile cells (`MASK_FORBIDDEN`) and straddling boundary cells
+        // (`MASK_BOUNDARY`) with fast column-band slicing when no reverse-facing line exists.
+        let half_c = mask_cell * 0.5;
         let far_forbid_x = if east_front {
-            hold_front.max_x + 36.0
+            hold_front.max_x + 36.0 + mask_cell
         } else {
-            hold_front.min_x - 36.0
+            hold_front.min_x - 36.0 - mask_cell
         };
         let safe_open_x = if east_front {
-            hold_front.min_x - 36.0
+            hold_front.min_x - 36.0 - mask_cell
         } else {
-            hold_front.max_x + 36.0
+            hold_front.max_x + 36.0 + mask_cell
         };
 
         let (eval_cx0, eval_cx1, fill_cx0, fill_cx1) = if has_reverse_vert {
@@ -134,12 +142,18 @@ impl HoldFrontMask {
             let wy = (cy as f32 + 0.5) * mask_cell - self.hh;
             let row_off = cy * cols;
             if fill_cx0 < fill_cx1 {
-                self.cells[row_off + fill_cx0..row_off + fill_cx1].fill(2);
+                self.cells[row_off + fill_cx0..row_off + fill_cx1].fill(MASK_FORBIDDEN);
             }
             for cx in eval_cx0..eval_cx1 {
                 let wx = (cx as f32 + 0.5) * mask_cell - self.hw;
-                if hold_front.is_beyond(Vec2::new(wx, wy)) {
-                    self.cells[row_off + cx] = 2;
+                let c0 = hold_front.is_beyond(Vec2::new(wx - half_c, wy - half_c));
+                let c1 = hold_front.is_beyond(Vec2::new(wx + half_c, wy - half_c));
+                let c2 = hold_front.is_beyond(Vec2::new(wx - half_c, wy + half_c));
+                let c3 = hold_front.is_beyond(Vec2::new(wx + half_c, wy + half_c));
+                if c0 && c1 && c2 && c3 {
+                    self.cells[row_off + cx] = MASK_FORBIDDEN;
+                } else if c0 || c1 || c2 || c3 {
+                    self.cells[row_off + cx] |= MASK_BOUNDARY;
                 }
             }
         }
@@ -174,12 +188,27 @@ impl HoldFrontMask {
 
     #[inline]
     pub fn is_forbidden(&self, pos: Vec2) -> bool {
-        self.state_at(pos) == 2
+        (self.state_at(pos) & MASK_FORBIDDEN) != 0
+    }
+
+    /// Exact forbidden check backed by the O(1) raster mask: resolves strictly open/forbidden
+    /// cells in O(1) and falls back to exact `hold_front.is_beyond(pos)` ONLY on the thin
+    /// 1-cell boundary strip straddling the Hold line (eliminating coarse-grid bleed onto slots).
+    #[inline]
+    pub fn is_forbidden_exact(&self, pos: Vec2, hold_front: &FactionHoldFront) -> bool {
+        let s = self.state_at(pos);
+        if (s & MASK_FORBIDDEN) != 0 {
+            true
+        } else if (s & MASK_BOUNDARY) != 0 {
+            hold_front.is_beyond(pos)
+        } else {
+            false
+        }
     }
 
     #[inline]
     pub fn is_transit_band(&self, pos: Vec2) -> bool {
-        self.state_at(pos) == 1
+        (self.state_at(pos) & MASK_TRANSIT) != 0
     }
 }
 
