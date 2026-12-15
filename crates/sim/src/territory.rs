@@ -4614,12 +4614,12 @@ mod tests {
         let mut water_cells = Vec::new();
         for (center, x_frac, y_frac) in [
             (lake_center, 0.45_f32, 0.45_f32),    // 90% x 90% = ~81% water
-            (partial_center, 0.25_f32, 0.25_f32), // 50% x 50% = ~25% water
+            (partial_center, 0.20_f32, 0.20_f32), // ~40% x ~40% (rounded to 40u tiles) = ~25% water
         ] {
             let gx_min = ((center.x - sz.x * x_frac) / grid).floor() as i32;
-            let gx_max = ((center.x + sz.x * x_frac) / grid).ceil() as i32;
+            let gx_max = ((center.x + sz.x * x_frac) / grid).floor() as i32;
             let gy_min = ((center.y - sz.y * y_frac) / grid).floor() as i32;
-            let gy_max = ((center.y + sz.y * y_frac) / grid).ceil() as i32;
+            let gy_max = ((center.y + sz.y * y_frac) / grid).floor() as i32;
             for gy in gy_min..=gy_max {
                 for gx in gx_min..=gx_max {
                     water_cells.push((gx, gy));
@@ -4815,18 +4815,19 @@ mod tests {
         let mut intel = SectorIntelGrid::default();
         intel.ensure_dims(&cfg);
 
-        // Static Blue defender sitting on `front_col` (prev == observed -> delta == 0) must NOT
-        // trigger defensive ContainThrust pullback!
+        // Static Blue defender sitting on `front_col` on Blue's/mid side (`prev == observed -> delta == 0`)
+        // must NOT trigger defensive ContainThrust pullback!
+        let blue_col = 2usize;
         let front_col = 8usize;
-        let red_col = 14usize;
+        let red_col = 18usize;
         let idx = 4 * intel.cols + front_col;
         intel.cells[idx].observed_blue_power = 22.0;
         intel.cells[idx].prev_blue_power = 22.0;
         assert!(
             intel
-                .detect_blue_thrust(front_col, red_col, &terr, 0.55, &cfg)
+                .detect_blue_thrust(front_col, red_col, blue_col, &terr, 0.55, &cfg)
                 .is_none(),
-            "Static Blue defender on front_col must not trigger ContainThrust pullback"
+            "Static Blue defender on mid-map front_col must not trigger ContainThrust pullback"
         );
 
         // Active eastern penetration (`col > front_col`) MUST still trigger ContainThrust
@@ -4835,7 +4836,7 @@ mod tests {
         intel.cells[pen_idx].prev_blue_power = 0.0;
         assert!(
             intel
-                .detect_blue_thrust(front_col, red_col, &terr, 0.85, &cfg)
+                .detect_blue_thrust(front_col, red_col, blue_col, &terr, 0.85, &cfg)
                 .is_some(),
             "Eastern Blue penetration past front_col must trigger ContainThrust"
         );
@@ -4848,12 +4849,16 @@ mod tests {
         bg.light_count = 7; // 35% of 20 Lights
         bg.heavy_count = 3; // my_power = 16.0 vs local_blue = 28.0 (1.75x odds)
         assert!(
-            should_elastic_retreat(&bg, &intel, 0.30, 0.25, &cfg),
+            should_elastic_retreat(&bg, &intel, 0.30, 0.25, false, &cfg),
             "Low-aggressiveness AI should elastically retreat at 35% Lights / 1.75x odds"
         );
         assert!(
-            !should_elastic_retreat(&bg, &intel, 0.30, 0.85, &cfg),
+            !should_elastic_retreat(&bg, &intel, 0.30, 0.85, false, &cfg),
             "High-aggressiveness AI should stay committed and fight at 35% Lights / 1.75x odds"
+        );
+        assert!(
+            !should_elastic_retreat(&bg, &intel, 0.30, 0.25, true, &cfg),
+            "Even low-aggressiveness AI must NOT elastically retreat when defending Red's Hub doorstep"
         );
     }
 
@@ -5045,17 +5050,20 @@ mod tests {
             "OuterPincer must prioritize North and South outer map edges first: {pincer_bands:?}"
         );
 
-        // 2. Centered Blue brick wall (avg_row == mid_row) with open North & South flanks must
-        //    trigger FlankingHook AND launch a double-envelopment pincer on both edges with 3 BGs!
-        let front_col = cols - 3;
-        let red_col = cols - 2;
-        let blue_col = 1;
+        // 2. Centered mid-map Blue brick wall (avg_row == mid_row) with open North & South flanks
+        //    must trigger FlankingHook AND launch a double-envelopment pincer on both edges with 3 BGs!
+        let front_col = cols / 2;
+        let red_col = cols - 3;
+        let hub_shield_col = red_col - 1;
+        let red_row = rows / 2;
+        let blue_col = 2;
         let mut intel = SectorIntelGrid::default();
         intel.ensure_dims(&cfg);
         let mid_a = (rows / 2).saturating_sub(1);
         let mid_b = rows / 2;
         intel.cells[mid_a * cols + (front_col - 1)].observed_blue_power = 24.0;
         intel.cells[mid_b * cols + (front_col - 1)].observed_blue_power = 24.0;
+        let no_hub_threat = intel.assess_hub_threat(red_col, red_row, blue_col, &terr, &cfg);
 
         let mut op = OperationState {
             elapsed_secs: 10.0,
@@ -5066,12 +5074,25 @@ mod tests {
             [(1, true), (2, true), (3, true)].into_iter().collect();
 
         update_operation_plan(
-            1.0, &mut op, front_col, red_col, blue_col, cols, rows, &ready, &arrived, &intel, &nav,
-            &terr, 0.85, &cfg,
+            1.0,
+            &mut op,
+            front_col,
+            red_col,
+            blue_col,
+            cols,
+            rows,
+            &ready,
+            &arrived,
+            &no_hub_threat,
+            &intel,
+            &nav,
+            &terr,
+            0.85,
+            &cfg,
         );
         assert!(
             matches!(op.kind, OperationKind::FlankingHook { .. }),
-            "Centered Blue wall with open outer flanks must trigger FlankingHook, got {:?}",
+            "Centered mid-map Blue wall with open outer flanks must trigger FlankingHook, got {:?}",
             op.kind
         );
 
@@ -5081,8 +5102,8 @@ mod tests {
             g.light_count = 16;
             bgs.red_groups.push(g);
         }
-        let red_hub = Vec2::new(cfg.map.width * 0.42, 0.0);
-        let blue_hub = Some(Vec2::new(-cfg.map.width * 0.42, 0.0));
+        let red_hub = Vec2::new(cfg.map.start_x_offset, 0.0);
+        let blue_hub = Some(Vec2::new(-cfg.map.start_x_offset, 0.0));
         let mut fc = front_col;
         let applied = apply_coordinated_operation(
             &mut op,
@@ -5090,6 +5111,8 @@ mod tests {
             &ready,
             &mut fc,
             red_col,
+            red_row,
+            hub_shield_col,
             blue_col,
             rows / 2,
             cols,
@@ -5099,6 +5122,7 @@ mod tests {
             blue_hub,
             &nav,
             &terr,
+            &no_hub_threat,
             &intel,
             0.85,
             &cfg,
@@ -5111,18 +5135,19 @@ mod tests {
             "3-BG FlankingHook against centered wall must double-envelop North & South edges (g2_row={g2_row}, g3_row={g3_row}, rows={rows})"
         );
 
-        // 3. ContainThrust with 3 ready BGs:
+        // 3. Mid-map ContainThrust with 3 ready BGs:
         //    (a) Surplus BG 3 actively counter-flanks WEST of `block_col` instead of parking on it
         //    (b) After contain_counter_secs, Red breaks out of ContainThrust into FlankingHook!
         let thrust_col = front_col + 1;
         intel.cells[mid_b * cols + thrust_col].observed_blue_power = 20.0;
+        let mid_threat = intel.assess_hub_threat(red_col, red_row, blue_col, &terr, &cfg);
         let mut contain_op = OperationState::default();
         contain_op.switch_to(OperationKind::ContainThrust {
             thrust_col,
             thrust_row: mid_b,
             is_northern_half: true,
         });
-        let block_col = (thrust_col + 1).min(red_col);
+        let block_col = (thrust_col + 1).min(hub_shield_col);
         let mut bgs2 = BattleGroupsState::new();
         for id in 1..=3 {
             let mut g = BattleGroup::new(id, Faction::Red);
@@ -5136,6 +5161,8 @@ mod tests {
             &ready,
             &mut fc2,
             red_col,
+            red_row,
+            hub_shield_col,
             blue_col,
             rows / 2,
             cols,
@@ -5145,6 +5172,7 @@ mod tests {
             blue_hub,
             &nav,
             &terr,
+            &mid_threat,
             &intel,
             0.85,
             &cfg,
@@ -5167,6 +5195,7 @@ mod tests {
             rows,
             &ready,
             &arrived,
+            &mid_threat,
             &intel,
             &nav,
             &terr,
@@ -5175,12 +5204,242 @@ mod tests {
         );
         assert!(
             matches!(contain_op.kind, OperationKind::FlankingHook { .. }),
-            "Stalled ContainThrust with surplus BGs must break out into FlankingHook, got {:?}",
+            "Stalled mid-map ContainThrust with surplus BGs must break out into FlankingHook, got {:?}",
             contain_op.kind
         );
         assert!(
             contain_op.contain_cooldown_secs > 0.0,
             "Breaking out of ContainThrust must set contain_cooldown_secs to prevent immediate re-freeze"
+        );
+    }
+
+    #[test]
+    fn hub_proximity_prioritizes_defend_hub_and_counterattack_over_northern_flanking_lanes() {
+        use crate::battle_groups::{
+            BattleGroup, BattleGroupsState, SectorLineOrientation, sector_cell_for_pos,
+            sector_grid_dims,
+        };
+        use crate::enemy_ai::combat::intel::{HubThreatLevel, SectorIntelGrid};
+        use crate::enemy_ai::combat::operations::{
+            OperationKind, OperationState, apply_coordinated_operation, update_operation_plan,
+        };
+        use crate::enemy_ai::combat::tactics::{
+            LaneDoctrine, build_lane_bands, red_hub_shield_col,
+        };
+
+        let cfg = GameConfig::load_from_disk();
+        let (cols, rows) = sector_grid_dims(&cfg);
+        let nav = NavGrid::new(&cfg);
+        let terr = TerritoryState::new(&cfg);
+        let sx = crate::map::effective_start_x_offset(&cfg);
+        let red_hub = crate::map::snap_hub_to_grid(Vec2::new(sx, 0.0), &cfg);
+        let blue_hub = crate::map::snap_hub_to_grid(Vec2::new(-sx, 0.0), &cfg);
+        let (red_col, red_row) = sector_cell_for_pos(red_hub, &cfg);
+        let (blue_col, blue_row) = sector_cell_for_pos(blue_hub, &cfg);
+        let hub_shield_col = red_hub_shield_col(red_hub, red_col, red_row, blue_col, &cfg);
+        let north_bands = build_lane_bands(red_row, rows, LaneDoctrine::NorthEdgeFirst);
+
+        // 1. Reproduce the screenshot failure: Blue parks TWO stationary BGs right next to / on
+        //    Red's Hub (`(red_col - 1, red_row)` and `(red_col, red_row)`), while Red was
+        //    previously running a North-edge FlankingHook with contain_cooldown active!
+        let mut intel = SectorIntelGrid::default();
+        intel.ensure_dims(&cfg);
+        let bg1_cell = (red_col - 1, red_row);
+        let bg2_cell = (red_col, red_row);
+        for &c in &[bg1_cell, bg2_cell] {
+            let idx = c.1 * cols + c.0;
+            intel.cells[idx].observed_blue_power = 22.0;
+            intel.cells[idx].prev_blue_power = 22.0; // stationary!
+        }
+
+        let threat = intel.assess_hub_threat(red_col, red_row, blue_col, &terr, &cfg);
+        assert_eq!(
+            threat.level,
+            HubThreatLevel::Critical,
+            "Blue forces on & adjacent to Red's Hub must trigger Critical Hub threat even when stationary"
+        );
+        assert_eq!(
+            (threat.primary_col, threat.primary_row),
+            bg2_cell,
+            "The Blue force directly inside Red's Hub sector must be ranked highest urgency"
+        );
+
+        let mut op = OperationState {
+            kind: OperationKind::FlankingHook {
+                hook_north: true,
+                hook_col: red_col - 5,
+                turn_inward: false,
+            },
+            elapsed_secs: 25.0,
+            contain_cooldown_secs: 15.0, // even with cooldown active, Hub defense must override!
+            last_contained_col: red_col,
+            ..Default::default()
+        };
+        let ready = vec![(1, 0), (2, 1)];
+        let arrived: std::collections::HashMap<u32, bool> =
+            [(1, true), (2, true)].into_iter().collect();
+
+        update_operation_plan(
+            1.0,
+            &mut op,
+            hub_shield_col.saturating_sub(4),
+            red_col,
+            blue_col,
+            cols,
+            rows,
+            &ready,
+            &arrived,
+            &threat,
+            &intel,
+            &nav,
+            &terr,
+            0.85,
+            &cfg,
+        );
+        assert!(
+            matches!(
+                op.kind,
+                OperationKind::DefendHub {
+                    level: HubThreatLevel::Critical,
+                    ..
+                }
+            ),
+            "Critical Hub threat must immediately override northern FlankingHook, got {:?}",
+            op.kind
+        );
+
+        let mut bgs = BattleGroupsState::new();
+        for id in 1..=2 {
+            let mut g = BattleGroup::new(id, Faction::Red);
+            g.light_count = 18;
+            g.heavy_count = 4;
+            bgs.red_groups.push(g);
+        }
+        let mut fc = hub_shield_col.saturating_sub(4);
+        assert!(apply_coordinated_operation(
+            &mut op,
+            &mut bgs,
+            &ready,
+            &mut fc,
+            red_col,
+            red_row,
+            hub_shield_col,
+            blue_col,
+            blue_row,
+            cols,
+            rows,
+            &north_bands,
+            red_hub,
+            Some(blue_hub),
+            &nav,
+            &terr,
+            &threat,
+            &intel,
+            0.85,
+            &cfg,
+        ));
+        let g1_cell = bgs.group(Faction::Red, 1).unwrap().hold_sector_line[0];
+        let g2_cell = bgs.group(Faction::Red, 2).unwrap().hold_sector_line[0];
+        assert!(
+            g1_cell.0 >= red_col - 2 && g1_cell.1.abs_diff(red_row) <= 1,
+            "Red BG 1 must directly counterattack Blue near Red's Hub (not wander north), got {g1_cell:?}"
+        );
+        assert!(
+            g2_cell.0 >= red_col - 2 && g2_cell.1.abs_diff(red_row) <= 1,
+            "Red BG 2 must directly counterattack Blue near Red's Hub (not wander north), got {g2_cell:?}"
+        );
+        assert!(
+            g1_cell == bg2_cell || g2_cell == bg2_cell,
+            "At least one Red BG must counterattack directly into the besieged Hub sector {bg2_cell:?} (got {g1_cell:?}, {g2_cell:?})"
+        );
+
+        // 2. Blue sneaking behind (East of) Red's Hub must trigger Critical DefendHub facing East!
+        let mut intel_rear = SectorIntelGrid::default();
+        intel_rear.ensure_dims(&cfg);
+        let rear_cell = (red_col + 1, red_row);
+        intel_rear.cells[rear_cell.1 * cols + rear_cell.0].observed_blue_power = 18.0;
+        let rear_threat = intel_rear.assess_hub_threat(red_col, red_row, blue_col, &terr, &cfg);
+        assert_eq!(rear_threat.level, HubThreatLevel::Critical);
+        let mut op_rear = OperationState::default();
+        let ready_one = vec![(1, 0)];
+        update_operation_plan(
+            1.0,
+            &mut op_rear,
+            hub_shield_col,
+            red_col,
+            blue_col,
+            cols,
+            rows,
+            &ready_one,
+            &arrived,
+            &rear_threat,
+            &intel_rear,
+            &nav,
+            &terr,
+            0.70,
+            &cfg,
+        );
+        let mut bgs_rear = BattleGroupsState::new();
+        let mut g1 = BattleGroup::new(1, Faction::Red);
+        g1.light_count = 18;
+        bgs_rear.red_groups.push(g1);
+        let mut fc_r = hub_shield_col;
+        apply_coordinated_operation(
+            &mut op_rear,
+            &mut bgs_rear,
+            &ready_one,
+            &mut fc_r,
+            red_col,
+            red_row,
+            hub_shield_col,
+            blue_col,
+            blue_row,
+            cols,
+            rows,
+            &north_bands,
+            red_hub,
+            Some(blue_hub),
+            &nav,
+            &terr,
+            &rear_threat,
+            &intel_rear,
+            0.70,
+            &cfg,
+        );
+        let resolved_rear = bgs_rear
+            .resolve_group_line(Faction::Red, 1, false, Some(blue_hub), -Vec2::X, &cfg)
+            .expect("Rear defense line should resolve");
+        assert_eq!(
+            bgs_rear
+                .group(Faction::Red, 1)
+                .unwrap()
+                .hold_single_orientation,
+            SectorLineOrientation::NorthSouth
+        );
+        assert!(
+            resolved_rear.ns_normal.x > 0.5,
+            "Red BG counterattacking Blue behind Red's Hub must face East (+X), got {:?}",
+            resolved_rear.ns_normal
+        );
+
+        // 3. High threat (5 sectors from Red's Hub) commits majority (2 of 3) to defend/counterattack,
+        //    whereas distant Blue force near Blue's Hub (`HubThreatLevel::None`) leaves full offensive priority.
+        let mut intel_high = SectorIntelGrid::default();
+        intel_high.ensure_dims(&cfg);
+        let high_cell = (red_col - 5, red_row);
+        intel_high.cells[high_cell.1 * cols + high_cell.0].observed_blue_power = 14.0;
+        let high_threat = intel_high.assess_hub_threat(red_col, red_row, blue_col, &terr, &cfg);
+        assert_eq!(high_threat.level, HubThreatLevel::High);
+
+        let mut intel_far = SectorIntelGrid::default();
+        intel_far.ensure_dims(&cfg);
+        let far_cell = (blue_col + 2, blue_row);
+        intel_far.cells[far_cell.1 * cols + far_cell.0].observed_blue_power = 24.0;
+        let far_threat = intel_far.assess_hub_threat(red_col, red_row, blue_col, &terr, &cfg);
+        assert_eq!(
+            far_threat.level,
+            HubThreatLevel::None,
+            "Blue forces near Blue's own Hub must NOT trigger Red Hub defense"
         );
     }
 

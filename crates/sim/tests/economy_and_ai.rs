@@ -2833,7 +2833,6 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
     // =========================================================================
     {
         let (mut app, cfg, red_hub, _) = build_ai_app();
-        let (_, rows) = sector_grid_dims(&cfg);
         app.world_mut().resource_mut::<FogOfWar>().debug_reveal_all = true;
 
         // Spawn 2 combat-ready Red BGs (35 Lights -> BG 1 = 20, BG 2 = 15)
@@ -2848,13 +2847,30 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
         for _ in 0..6 {
             app.update();
         }
-        let front_col = app
-            .world()
-            .resource::<EnemyAiState>()
-            .red_front_col
-            .expect("front_col initialized");
+        // Set Red's frontline at mid-map so Phase B tests mid-map flank containment (`ContainThrust`)
+        // rather than emergency Hub defense (`DefendHub`).
+        let (cols, rows) = sector_grid_dims(&cfg);
+        let front_col = cols / 2;
+        {
+            app.world_mut().resource_mut::<EnemyAiState>().red_front_col = Some(front_col);
+            let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+            let _ = bgs.set_group_hold_line(
+                Faction::Red,
+                1,
+                vec![(front_col, rows / 2)],
+                Some(red_hub),
+                &cfg,
+            );
+            let _ = bgs.set_group_hold_line(
+                Faction::Red,
+                2,
+                vec![(front_col, rows / 2 - 1)],
+                Some(red_hub),
+                &cfg,
+            );
+        }
 
-        // Place a heavy Blue salient pushing eastward PAST Red's `front_col` in the north,
+        // Place a heavy Blue salient pushing eastward PAST Red's mid-map `front_col` in the north,
         // spotted by a Red Surveillance drone (genuine Red fog-of-war vision)!
         let thrust_cell = (front_col + 1, rows.saturating_sub(2));
         let thrust_pos = sector_cell_center(thrust_cell, &cfg);
@@ -2924,11 +2940,18 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
         for _ in 0..6 {
             app.update();
         }
-        let front_col = app
-            .world()
-            .resource::<EnemyAiState>()
-            .red_front_col
-            .expect("front_col initialized");
+        // Place Red's frontline at mid-map so Phase C tests offensive `FlankingHook` when Blue is
+        // concentrated in the mid-map south (outside Red's Hub-defense radius).
+        let (cols, _) = sector_grid_dims(&cfg);
+        let front_col = cols / 2;
+        {
+            app.world_mut().resource_mut::<EnemyAiState>().red_front_col = Some(front_col);
+            let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+            let _ =
+                bgs.set_group_hold_line(Faction::Red, 1, vec![(front_col, 4)], Some(red_hub), &cfg);
+            let _ =
+                bgs.set_group_hold_line(Faction::Red, 2, vec![(front_col, 6)], Some(red_hub), &cfg);
+        }
 
         // Concentrate Blue forces purely in the southern half (well west of front_col so it's
         // NOT an eastern salient, leaving the northern flank wide open for a FlankingHook!),
@@ -3025,6 +3048,50 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
             "Phase C: Northern FlankingHook turn_inward must form an E/W line facing South (-Y), got {:?}",
             hook_res.ew_normal
         );
+
+        // =====================================================================
+        // Phase D: End-to-end Hub Defense priority (`DefendHub::Critical`)
+        //          When Blue troops appear right beside Red's Hub mid-FlankingHook,
+        //          Red MUST abort the northern flank and rally ALL BGs to counterattack!
+        // =====================================================================
+        let (red_col, red_row) = sim::battle_groups::sector_cell_for_pos(red_hub, &cfg);
+        let siege_cell = (red_col.saturating_sub(1), red_row);
+        let siege_pos = sector_cell_center(siege_cell, &cfg);
+        let _blue_siege = spawn_units(
+            &mut app,
+            &cfg,
+            Faction::Blue,
+            DroneKind::HeavyCombat,
+            6,
+            siege_pos,
+        );
+        for _ in 0..6 {
+            app.update();
+        }
+        let op_defend = app
+            .world()
+            .resource::<EnemyAiState>()
+            .operation
+            .kind
+            .clone();
+        assert!(
+            matches!(
+                op_defend,
+                OperationKind::DefendHub {
+                    level: sim::enemy_ai::combat::intel::HubThreatLevel::Critical,
+                    ..
+                }
+            ),
+            "Phase D: Blue force beside Red's Hub must override FlankingHook with DefendHub::Critical, got {op_defend:?}"
+        );
+        let bgs_def = app.world().resource::<BattleGroupsState>();
+        for gid in [1u32, 2u32] {
+            let cell = bgs_def.group(Faction::Red, gid).unwrap().hold_sector_line[0];
+            assert!(
+                cell.0 >= red_col.saturating_sub(2) && cell.1.abs_diff(red_row) <= 2,
+                "Phase D: Red BG {gid} must rally near Red's Hub ({red_col}, {red_row}) instead of staying on northern lane, got {cell:?}"
+            );
+        }
     }
 }
 

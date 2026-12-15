@@ -32,3 +32,5 @@ acid rain
 hub requires power; can be powered by power line; otherwise burns it's reserves of diesel.
 
 armor system
+
+tech tree, research

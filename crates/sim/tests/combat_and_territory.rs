@@ -600,8 +600,8 @@ fn hold_sector_advance_crosses_large_lake_without_stalling() {
     }
     app.update();
 
-    // Advance Red BG 1 by assigning its Hold sector line on the far (west) shore of the lake
-    let far_shore_x = lake_center_x - 420.0;
+    // Advance Red BG 1 by assigning its Hold sector line cleanly on the dry far (west) shore of the lake
+    let far_shore_x = lake_center_x - 360.0 - sim::battle_groups::sector_cell_size(&cfg).x * 0.55;
     {
         let (west_col, mid_row) = sector_cell_for_pos(Vec2::new(far_shore_x, 0.0), &cfg);
         let lo_r = mid_row.saturating_sub(1);

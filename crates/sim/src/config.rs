@@ -131,10 +131,10 @@ pub struct TerritoryConfig {
 }
 
 fn default_sector_grid_cols() -> usize {
-    20
+    22
 }
 fn default_sector_grid_rows() -> usize {
-    10
+    11
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -1118,6 +1118,31 @@ mod tests {
         assert!(cfg.perf.spike_frame_ms > 0.0);
         assert!(cfg.perf.min_cpu_ms_for_spike >= 0.0);
         assert!(cfg.perf.rolling_window_frames >= 5);
+
+        // Both Hubs must spawn well inside a single strategic sector (never on a 4-sector vertex)
+        // so Heavy Combat units holding the Hub's sector can comfortably target the Hub from their line.
+        let sx = crate::map::effective_start_x_offset(&cfg);
+        let sector_sz = crate::battle_groups::sector_cell_size(&cfg);
+        let heavy_offset = cfg.territory.heavy_offset_behind;
+        let heavy_range = cfg.weapons.light_cannon.range;
+        for raw_hub in [Vec2::new(-sx, 0.0), Vec2::new(sx, 0.0)] {
+            let hub = crate::map::snap_hub_to_grid(raw_hub, &cfg);
+            let cell = crate::battle_groups::sector_cell_for_pos(hub, &cfg);
+            let center = crate::battle_groups::sector_cell_center(cell, &cfg);
+            let delta = (hub - center).abs();
+            assert!(
+                delta.x < sector_sz.x * 0.15 && delta.y < sector_sz.y * 0.15,
+                "Hub at {hub:?} must sit near center {center:?} of sector {cell:?} (sector_sz={sector_sz:?})"
+            );
+            // Worst-case Heavy on the Hub-sector Hold line (offset behind centerline, near sector edge)
+            let worst_heavy = Vec2::new(center.x - heavy_offset, center.y + sector_sz.y * 0.42);
+            assert!(
+                worst_heavy.distance(hub) < heavy_range,
+                "Heavies holding the Hub sector must reach the Hub from their line (dist={:.1} >= range={:.1})",
+                worst_heavy.distance(hub),
+                heavy_range
+            );
+        }
     }
 
     #[test]

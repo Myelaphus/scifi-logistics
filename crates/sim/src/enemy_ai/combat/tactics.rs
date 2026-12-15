@@ -270,14 +270,16 @@ pub(crate) fn bg_combat_power(g: &BattleGroup) -> f32 {
 /// `MovementStance::Retreat` to fall back to its Retreat line BEFORE being wiped out (preserving
 /// Heavies & Artillery when overwhelmed or heavily depleted under fire).
 /// Higher `aggressiveness` makes BGs hold ground longer and accept tougher local odds.
+/// Never retreats when making a last-stand defense right on Red's Hub doorstep (`near_red_hub`).
 pub(crate) fn should_elastic_retreat(
     g: &BattleGroup,
     intel: &SectorIntelGrid,
     blue_frac: f32,
     aggressiveness: f32,
+    near_red_hub: bool,
     cfg: &GameConfig,
 ) -> bool {
-    if !g.has_hold_sector_line() || g.light_count == 0 {
+    if near_red_hub || !g.has_hold_sector_line() || g.light_count == 0 {
         return false;
     }
     let a = aggressiveness.clamp(0.0, 1.0);
@@ -392,6 +394,25 @@ pub(crate) fn assign_hold_with_retreat(
         let _ = bgs.set_group_retreat_line(Faction::Red, gid, Vec::new(), Some(red_hub_pos), cfg);
     }
     true
+}
+
+/// Ensures a Red battle group's vertical (`NorthSouth`) Hold line faces East (`want_east = true`,
+/// e.g. when counterattacking Blue forces that slipped behind Red's Hub) or West (`false`).
+pub(crate) fn ensure_ns_facing_east(
+    bgs: &mut BattleGroupsState,
+    gid: u32,
+    want_east: bool,
+    blue_hub_pos: Option<Vec2>,
+    cfg: &GameConfig,
+) {
+    if let Some(res) = bgs.resolve_group_line(Faction::Red, gid, false, blue_hub_pos, -Vec2::X, cfg)
+        && res.has_vertical
+    {
+        let currently_east = res.ns_normal.x >= 0.0;
+        if currently_east != want_east {
+            bgs.flip_group_hold_facing(Faction::Red, gid);
+        }
+    }
 }
 
 /// Picks a safe rear sector (inside Red-controlled or uncontested rear territory, strictly
@@ -572,14 +593,27 @@ pub(crate) fn pick_advance_lane_cells(
                 score += 75.0 + a * 35.0;
             } else {
                 let has_local_edge = blue_pwr > 0.5 && my_power >= blue_pwr * required_ratio;
-                let enemy_caution = if has_local_edge {
-                    caution_mult * 0.35
+                // The closer `col` is to Red's Hub, the less Red should dodge around Blue into
+                // empty outer lanes — prioritize intercepting and counterattacking enemies on
+                // Red's half of the map.
+                let span = hub_shield_col.saturating_sub(blue_col).max(1) as f32;
+                let home_prox = (col.saturating_sub(blue_col) as f32 / span).clamp(0.0, 1.0);
+                let defense_mult = if home_prox >= 0.55 {
+                    1.0 - ((home_prox - 0.55) / 0.45) * 0.70
                 } else {
-                    caution_mult
+                    1.0
+                };
+                let enemy_caution = if has_local_edge {
+                    caution_mult * 0.35 * defense_mult
+                } else {
+                    caution_mult * defense_mult
                 };
                 score -= blue_frac * 30.0 * enemy_caution;
                 score -= heat.min(20.0) * 2.5 * enemy_caution;
                 score -= blue_pwr.min(25.0) * 1.2 * enemy_caution;
+                if home_prox >= 0.60 && blue_pwr >= 2.0 {
+                    score += blue_pwr.min(20.0) * 1.4 * ((home_prox - 0.50) * 2.0);
+                }
                 if has_local_edge {
                     score += 18.0 * a;
                 }

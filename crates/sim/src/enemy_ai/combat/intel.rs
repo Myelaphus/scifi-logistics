@@ -29,6 +29,34 @@ pub struct BlueThrust {
     pub is_northern_half: bool,
 }
 
+/// Severity of known Blue forces threatening Red's Hub, scaling steeply with Hub proximity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HubThreatLevel {
+    /// No imminent threat near Red's Hub; offensive operations may proceed normally.
+    #[default]
+    None,
+    /// Blue force has pushed deep into Red's half of the map (approaching Red's Hub):
+    /// majority of ready BGs prioritize blocking & counterattacking over distant flanks.
+    High,
+    /// Blue force is on Red's doorstep (within ~3 sectors of Red's Hub, or on/behind `red_col`):
+    /// ALL ready BGs rally immediately to defend the Hub and counterattack besiegers.
+    Critical,
+}
+
+/// Fog-fair assessment of Blue forces threatening Red's Hub, ordered by urgency (closest &
+/// strongest threats first).
+#[derive(Clone, Debug, Default)]
+pub struct HubThreat {
+    pub level: HubThreatLevel,
+    pub primary_col: usize,
+    pub primary_row: usize,
+    pub primary_power: f32,
+    pub total_threat_power: f32,
+    pub min_hub_dist: f32,
+    /// Threatening sectors `((col, row), effective_power)` sorted from most urgent to least.
+    pub threat_sectors: Vec<((usize, usize), f32)>,
+}
+
 /// Fog-fair battlefield intelligence grid maintained by Red's combat AI.
 /// Updated exclusively from Red's `FogOfWar`, visible Blue units/trenches, territory borders,
 /// and Red's own casualty positions.
@@ -296,13 +324,117 @@ impl SectorIntelGrid {
             .sum()
     }
 
+    /// Fog-fair Hub proximity threat assessment: scans the ENTIRE sector grid (including
+    /// Red's Hub sector and sectors behind it) so Blue forces close to Red's Hub can never go
+    /// undetected or be ignored in favor of distant northern/southern flanking lanes.
+    ///
+    /// Urgency scales steeply as opposing forces get closer to Red's Hub (`(red_col, red_row)`):
+    /// - `Critical`: Blue force within ~3 sectors of Red's Hub (or on/behind `red_col`).
+    /// - `High`: Blue force deep in Red's half of the map (within ~6 sectors of Red's Hub).
+    /// - `None`: No nearby threat; standard frontline/offensive operations apply.
+    pub fn assess_hub_threat(
+        &self,
+        red_col: usize,
+        red_row: usize,
+        blue_col: usize,
+        territory: &TerritoryState,
+        cfg: &GameConfig,
+    ) -> HubThreat {
+        if self.cols == 0 || self.rows == 0 {
+            return HubThreat::default();
+        }
+        let mid_col = (blue_col + red_col) / 2;
+        let mut scored: Vec<(f32, f32, (usize, usize), f32)> = Vec::new();
+        let mut has_critical = false;
+        let mut has_high = false;
+        let mut total_threat_power = 0.0_f32;
+        let mut min_hub_dist = f32::MAX;
+
+        for col in 0..self.cols {
+            for row in 0..self.rows {
+                let d_col = col.abs_diff(red_col) as f32;
+                let d_row = row.abs_diff(red_row) as f32;
+                let d_hub = (d_col * d_col + d_row * d_row).sqrt();
+                let on_or_behind_hub = col >= red_col && d_row <= 3.5;
+                if !on_or_behind_hub && (d_hub > 6.5 || col <= mid_col) {
+                    continue;
+                }
+
+                let obs = self
+                    .cell((col, row))
+                    .map(|c| c.observed_blue_power)
+                    .unwrap_or(0.0);
+                let (blue_frac, _) =
+                    territory.sector_territory_fractions_for(Faction::Red, (col, row), cfg);
+
+                let near_hub = d_hub <= 3.5 || on_or_behind_hub;
+                let eff_power = obs + blue_frac * if near_hub { 10.0 } else { 6.0 };
+                let qualifies = if near_hub {
+                    obs >= 2.0 || (blue_frac >= 0.20 && d_hub <= 2.5)
+                } else {
+                    obs >= 4.0 || (obs >= 2.0 && blue_frac >= 0.25)
+                };
+                if !qualifies {
+                    continue;
+                }
+
+                // Steep inverse-distance priority: forces next to the Hub dwarf mid-map threats.
+                let mut prox_weight = (1.0 / (0.60 + d_hub * 0.45)).powf(1.65);
+                if col >= red_col {
+                    prox_weight *= 1.5;
+                }
+                let urgency = eff_power * prox_weight;
+                scored.push((urgency, d_hub, (col, row), eff_power));
+                total_threat_power += eff_power;
+                min_hub_dist = min_hub_dist.min(d_hub);
+
+                if (d_hub <= 3.25 && eff_power >= 3.5)
+                    || (col >= red_col && d_row <= 2.5 && eff_power >= 2.5)
+                {
+                    has_critical = true;
+                } else if d_hub <= 6.25 && eff_power >= 5.5 {
+                    has_high = true;
+                }
+            }
+        }
+
+        if !has_critical && !has_high && total_threat_power >= 8.0 && min_hub_dist <= 6.25 {
+            has_high = true;
+        }
+        if scored.is_empty() || (!has_critical && !has_high) {
+            return HubThreat::default();
+        }
+
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let (_, _, (primary_col, primary_row), primary_power) = scored[0];
+        let threat_sectors = scored
+            .into_iter()
+            .map(|(_, _, cell, pwr)| (cell, pwr))
+            .collect();
+
+        HubThreat {
+            level: if has_critical {
+                HubThreatLevel::Critical
+            } else {
+                HubThreatLevel::High
+            },
+            primary_col,
+            primary_row,
+            primary_power,
+            total_threat_power,
+            min_hub_dist,
+            threat_sectors,
+        }
+    }
+
     /// Detects a dangerous Blue eastern salient/thrust pushing east of `front_col` (toward Red's
-    /// Hub at `red_col`) or actively surging into `front_col`. Static Blue defenders sitting on
-    /// their Hold line at `front_col` do not trigger defensive containment pullback.
+    /// Hub at `red_col`) or actively surging into `front_col`. Scans all the way to the map's
+    /// eastern edge (`cols - 1`) so penetrations into or behind Red's Hub column are never missed.
     pub fn detect_blue_thrust(
         &self,
         front_col: usize,
         red_col: usize,
+        blue_col: usize,
         territory: &TerritoryState,
         aggressiveness: f32,
         cfg: &GameConfig,
@@ -311,8 +443,9 @@ impl SectorIntelGrid {
             return None;
         }
         let a = aggressiveness.clamp(0.0, 1.0);
+        let mid_col = (blue_col + red_col) / 2;
         let min_alert_col = front_col.min(red_col);
-        let max_alert_col = red_col.min(self.cols.saturating_sub(1));
+        let max_alert_col = self.cols.saturating_sub(1);
         let mut best: Option<(f32, BlueThrust)> = None;
 
         // Higher aggressiveness ignores tiny scouting probes and only contains real penetrations.
@@ -341,9 +474,13 @@ impl SectorIntelGrid {
                     } else {
                         0.0
                     };
+                // On Red's half of the map (`col > mid_col`), a stationary Blue BG holding at
+                // `front_col` is STILL a live threat (not a passive mid-map stalemate).
                 let is_salient =
                     (col > front_col && obs >= 3.0 && effective_power >= penetration_min_power)
-                        || (col == front_col && blue_delta >= 4.0 && obs >= front_surge_min_power);
+                        || (col == front_col
+                            && ((blue_delta >= 4.0 && obs >= front_surge_min_power)
+                                || (col > mid_col && obs >= penetration_min_power + 2.0)));
                 if !is_salient {
                     continue;
                 }

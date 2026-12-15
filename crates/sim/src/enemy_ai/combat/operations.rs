@@ -1,11 +1,12 @@
 use bevy::prelude::*;
 use std::collections::HashMap;
 
-use crate::battle_groups::{BattleGroupsState, SectorLineOrientation};
+use crate::battle_groups::{BattleGroupsState, SectorLineOrientation, is_sector_majority_lake};
 use crate::config::GameConfig;
-use crate::enemy_ai::combat::intel::{BlueThrust, SectorIntelGrid};
+use crate::enemy_ai::combat::intel::{BlueThrust, HubThreat, HubThreatLevel, SectorIntelGrid};
 use crate::enemy_ai::combat::tactics::{
-    assign_hold_with_retreat, lane_dry_fraction, lane_territory_fractions, pick_advance_lane_cells,
+    assign_hold_with_retreat, bg_combat_power, ensure_ns_facing_east, lane_dry_fraction,
+    lane_territory_fractions, occupied_by_other_red_groups, pick_advance_lane_cells,
     pick_single_sector_near,
 };
 use crate::nav::NavGrid;
@@ -23,6 +24,14 @@ pub enum OperationKind {
     /// Cohesive step-by-step wall push across contiguous lanes.
     #[default]
     BroadFront,
+    /// Highest priority: defend Red's Hub and counterattack opposing forces that have pushed
+    /// deep into Red's half of the map or onto Red's Hub doorstep. Priority and committed force
+    /// scale steeply as Blue gets closer to Red's Hub.
+    DefendHub {
+        level: HubThreatLevel,
+        target_col: usize,
+        target_row: usize,
+    },
     /// Phase B: Reactive defense containing an eastern Blue salient with a N/S blocker + E/W L-corner.
     ContainThrust {
         thrust_col: usize,
@@ -133,6 +142,91 @@ fn evaluate_outer_flank(
     best
 }
 
+/// Picks a dry, unoccupied defense/counterattack sector near `preferred` (preferring cells
+/// directly on or adjacent to `threat_cell` and close to `red_hub_cell`).
+#[allow(clippy::too_many_arguments)]
+fn pick_hub_defense_cell(
+    bgs: &BattleGroupsState,
+    gid: u32,
+    preferred: (usize, usize),
+    threat_cell: (usize, usize),
+    red_hub_cell: (usize, usize),
+    cols: usize,
+    rows: usize,
+    nav: &NavGrid,
+    cfg: &GameConfig,
+) -> Option<(usize, usize)> {
+    let occupied = occupied_by_other_red_groups(bgs, gid);
+    let is_usable = |c: (usize, usize)| -> bool {
+        c.0 < cols && c.1 < rows && !occupied.contains(&c) && !is_sector_majority_lake(c, nav, cfg)
+    };
+    if is_usable(preferred) && lane_dry_fraction(&[preferred], nav, cfg) >= 0.30 {
+        return Some(preferred);
+    }
+
+    let min_c = preferred.0.min(red_hub_cell.0).saturating_sub(2);
+    let max_c = (preferred.0.max(red_hub_cell.0) + 2).min(cols.saturating_sub(1));
+    let min_r = preferred.1.min(red_hub_cell.1).saturating_sub(2);
+    let max_r = (preferred.1.max(red_hub_cell.1) + 2).min(rows.saturating_sub(1));
+
+    let mut best: Option<(f32, (usize, usize))> = None;
+    for c in min_c..=max_c {
+        for r in min_r..=max_r {
+            let cell = (c, r);
+            if !is_usable(cell) {
+                continue;
+            }
+            let dry = lane_dry_fraction(&[cell], nav, cfg);
+            let d_pref = ((c.abs_diff(preferred.0) as f32).powi(2)
+                + (r.abs_diff(preferred.1) as f32).powi(2))
+            .sqrt();
+            let d_threat = ((c.abs_diff(threat_cell.0) as f32).powi(2)
+                + (r.abs_diff(threat_cell.1) as f32).powi(2))
+            .sqrt();
+            let d_hub = ((c.abs_diff(red_hub_cell.0) as f32).powi(2)
+                + (r.abs_diff(red_hub_cell.1) as f32).powi(2))
+            .sqrt();
+            let score = if dry >= 0.35 {
+                100.0
+            } else {
+                -40.0 + dry * 40.0
+            } - d_pref * 28.0
+                - d_threat * 12.0
+                - d_hub * 4.0;
+            if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                best = Some((score, cell));
+            }
+        }
+    }
+    best.map(|(_, cell)| cell)
+}
+
+/// Computes `(orientation, desired_ew_north, want_ns_east)` so a defending/counterattacking BG
+/// placed at `chosen` faces straight toward `threat_cell` (or outward from `red_hub_cell` when
+/// assaulting directly inside `threat_cell`).
+fn defense_line_facing(
+    chosen: (usize, usize),
+    threat_cell: (usize, usize),
+    red_hub_cell: (usize, usize),
+) -> (SectorLineOrientation, Option<bool>, bool) {
+    let (dx, dy) = if chosen != threat_cell {
+        (
+            threat_cell.0 as isize - chosen.0 as isize,
+            threat_cell.1 as isize - chosen.1 as isize,
+        )
+    } else {
+        (
+            threat_cell.0 as isize - red_hub_cell.0 as isize,
+            threat_cell.1 as isize - red_hub_cell.1 as isize,
+        )
+    };
+    if dy.abs() > dx.abs() {
+        (SectorLineOrientation::EastWest, Some(dy > 0), false)
+    } else {
+        (SectorLineOrientation::NorthSouth, None, dx > 0)
+    }
+}
+
 /// Evaluates battlefield intel and selects/updates Red's active `OperationState`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn update_operation_plan(
@@ -145,6 +239,7 @@ pub(crate) fn update_operation_plan(
     rows: usize,
     ready_groups: &[(u32, usize)],
     group_arrived: &HashMap<u32, bool>,
+    hub_threat: &HubThreat,
     intel: &SectorIntelGrid,
     nav: &NavGrid,
     territory: &TerritoryState,
@@ -176,11 +271,33 @@ pub(crate) fn update_operation_plan(
         op.orders_applied = false;
     }
 
+    // 0. HIGHEST PRIORITY — Hub Defense & Active Counterattack:
+    //    The closer opposing forces get to Red's Hub, the higher priority defense & counterattack
+    //    takes over attacking Blue's Hub. Never suppressed by `contain_cooldown_secs` and never
+    //    abandoned for a distant northern/southern flanking lane while the Hub threat persists.
+    if hub_threat.level != HubThreatLevel::None {
+        let desired = OperationKind::DefendHub {
+            level: hub_threat.level,
+            target_col: hub_threat.primary_col,
+            target_row: hub_threat.primary_row,
+        };
+        if op.kind != desired {
+            op.switch_to(desired);
+        }
+        return;
+    } else if matches!(op.kind, OperationKind::DefendHub { .. }) {
+        if op.elapsed_secs >= 4.0 {
+            op.switch_to(OperationKind::BroadFront);
+        } else {
+            return;
+        }
+    }
+
     // 1. Phase B high-priority reactive check: if Blue launches an eastern salient/thrust past
     //    Red's frontline (or surges hard into `front_col`), contain it — UNLESS we just broke out
     //    into a counter-flanking offensive and Blue hasn't pushed any deeper east.
     let thrust_opt: Option<BlueThrust> = if front_col > blue_col {
-        intel.detect_blue_thrust(front_col, red_col, territory, a, cfg)
+        intel.detect_blue_thrust(front_col, red_col, blue_col, territory, a, cfg)
     } else {
         None
     };
@@ -490,6 +607,8 @@ pub(crate) fn apply_coordinated_operation(
     ready_groups: &[(u32, usize)],
     front_col: &mut usize,
     red_col: usize,
+    red_row: usize,
+    hub_shield_col: usize,
     blue_col: usize,
     blue_row: usize,
     cols: usize,
@@ -499,12 +618,186 @@ pub(crate) fn apply_coordinated_operation(
     blue_hub_pos: Option<Vec2>,
     nav: &NavGrid,
     territory: &TerritoryState,
+    hub_threat: &HubThreat,
     intel: &SectorIntelGrid,
     aggressiveness: f32,
     cfg: &GameConfig,
 ) -> bool {
+    let red_hub_cell = (red_col, red_row);
     match op.kind.clone() {
         OperationKind::BroadFront => false,
+
+        OperationKind::DefendHub {
+            level,
+            target_col,
+            target_row,
+        } => {
+            if op.orders_applied {
+                return true;
+            }
+            let fallback_threats = [((target_col, target_row), 10.0_f32)];
+            let threats: &[((usize, usize), f32)] = if hub_threat.threat_sectors.is_empty() {
+                &fallback_threats
+            } else {
+                &hub_threat.threat_sectors
+            };
+
+            // Proximity-scaled commitment:
+            // - Critical (<= 3 sectors from Hub or on/behind Hub): commit ALL ready BGs.
+            // - High (deep in Red's half, <= 6 sectors from Hub): commit enough BGs to match
+            //   and counterattack the threat (minimum 2 BGs when available, all if <= 2 BGs).
+            let commit_count = match level {
+                HubThreatLevel::Critical => ready_groups.len(),
+                HubThreatLevel::High => {
+                    let needed = ((hub_threat.total_threat_power / 16.0).ceil() as usize) + 1;
+                    needed.clamp(ready_groups.len().min(2), ready_groups.len())
+                }
+                HubThreatLevel::None => ready_groups.len(),
+            };
+
+            let committed_power: f32 = ready_groups
+                .iter()
+                .take(commit_count)
+                .filter_map(|&(gid, _)| bgs.group(Faction::Red, gid))
+                .map(bg_combat_power)
+                .sum();
+            let have_local_parity = committed_power >= hub_threat.total_threat_power * 0.85;
+
+            for (idx, &(gid, _)) in ready_groups.iter().take(commit_count).enumerate() {
+                let ((tc, tr), tpwr) = if idx < threats.len() {
+                    threats[idx]
+                } else {
+                    threats[idx % threats.len()]
+                };
+                let threat_cell = (tc, tr);
+                let my_power = bgs
+                    .group(Faction::Red, gid)
+                    .map(bg_combat_power)
+                    .unwrap_or(15.0);
+                let on_hub_doorstep =
+                    (tc.abs_diff(red_col) <= 1 && tr.abs_diff(red_row) <= 1) || tc >= red_col;
+                let direct_counterattack =
+                    on_hub_doorstep || have_local_parity || my_power >= tpwr * 0.85;
+
+                // Determine the ideal sector for this BG:
+                // - Primary assignment per threat: counterattack directly into `(tc, tr)` when on
+                //   the Hub's doorstep or when Red has parity; otherwise block 1 step toward Hub.
+                // - Supporting BGs (extra BGs beyond distinct threats): take an adjacent flanking
+                //   / crossfire sector (North or South of the threat, or between threat & Hub) so
+                //   Red converges on and crushes Blue's invading BGs together.
+                let preferred = if idx < threats.len() {
+                    if direct_counterattack {
+                        threat_cell
+                    } else {
+                        let step_c = match tc.cmp(&red_col) {
+                            std::cmp::Ordering::Less => (tc + 1).min(red_col),
+                            std::cmp::Ordering::Greater => tc.saturating_sub(1),
+                            std::cmp::Ordering::Equal => tc,
+                        };
+                        let step_r = match tr.cmp(&red_row) {
+                            std::cmp::Ordering::Less if tc.abs_diff(red_col) <= 1 => {
+                                (tr + 1).min(rows.saturating_sub(1))
+                            }
+                            std::cmp::Ordering::Greater if tc.abs_diff(red_col) <= 1 => {
+                                tr.saturating_sub(1)
+                            }
+                            _ => tr,
+                        };
+                        (step_c, step_r)
+                    }
+                } else {
+                    // Supporting BG: pick an adjacent N/S crossfire cell or Hub-side screen cell
+                    let prefer_north = tr <= red_row;
+                    let adj_r = if prefer_north && tr + 1 < rows {
+                        tr + 1
+                    } else if !prefer_north && tr > 0 {
+                        tr - 1
+                    } else if tr + 1 < rows {
+                        tr + 1
+                    } else {
+                        tr.saturating_sub(1)
+                    };
+                    let flank_c = if direct_counterattack {
+                        tc
+                    } else {
+                        (tc + 1).min(red_col)
+                    };
+                    (flank_c, adj_r)
+                };
+
+                if let Some(chosen) = pick_hub_defense_cell(
+                    bgs,
+                    gid,
+                    preferred,
+                    threat_cell,
+                    red_hub_cell,
+                    cols,
+                    rows,
+                    nav,
+                    cfg,
+                ) {
+                    let (orient, desired_ew_north, want_ns_east) =
+                        defense_line_facing(chosen, threat_cell, red_hub_cell);
+                    assign_hold_with_retreat(
+                        bgs,
+                        gid,
+                        vec![chosen],
+                        orient,
+                        desired_ew_north,
+                        hub_shield_col,
+                        cols,
+                        red_hub_pos,
+                        blue_hub_pos,
+                        cfg,
+                    );
+                    if orient == SectorLineOrientation::NorthSouth {
+                        ensure_ns_facing_east(bgs, gid, want_ns_east, blue_hub_pos, cfg);
+                    }
+                }
+            }
+
+            // Surplus ready BGs (only possible in High threat with >= 3 BGs that already
+            // outnumber the threat): keep pressure on the active front column.
+            for &(gid, slot_idx) in ready_groups.iter().skip(commit_count) {
+                let surplus_col = (*front_col).min(hub_shield_col);
+                if let Some(cells) = pick_advance_lane_cells(
+                    bgs,
+                    gid,
+                    surplus_col,
+                    hub_shield_col,
+                    blue_col,
+                    blue_row,
+                    cols,
+                    bands,
+                    slot_idx,
+                    nav,
+                    territory,
+                    intel,
+                    aggressiveness,
+                    cfg,
+                ) {
+                    assign_hold_with_retreat(
+                        bgs,
+                        gid,
+                        cells,
+                        SectorLineOrientation::NorthSouth,
+                        None,
+                        hub_shield_col,
+                        cols,
+                        red_hub_pos,
+                        blue_hub_pos,
+                        cfg,
+                    );
+                }
+            }
+
+            // Anchor `front_col` to the active defense/counterattack column so BroadFront resumes
+            // cleanly from here once the Hub threat is neutralized.
+            *front_col = target_col.min(hub_shield_col);
+            op.orders_applied = true;
+            op.applied_group_ids = ready_groups.iter().map(|&(id, _)| id).collect();
+            true
+        }
 
         OperationKind::ContainThrust {
             thrust_col,
@@ -514,7 +807,7 @@ pub(crate) fn apply_coordinated_operation(
             if op.orders_applied {
                 return true;
             }
-            let block_col = (thrust_col + 1).min(red_col);
+            let block_col = (thrust_col + 1).min(hub_shield_col);
             // Blocker BG: N/S Hold line directly east of Blue's thrust
             if let Some(&(blocker_gid, _)) = ready_groups.first() {
                 let mut rows_pref = vec![thrust_row];
@@ -551,7 +844,7 @@ pub(crate) fn apply_coordinated_operation(
                         hold_cells,
                         SectorLineOrientation::NorthSouth,
                         None,
-                        red_col,
+                        hub_shield_col,
                         cols,
                         red_hub_pos,
                         blue_hub_pos,
@@ -572,7 +865,7 @@ pub(crate) fn apply_coordinated_operation(
                 let ew_col = if thrust_col >= block_col {
                     block_col.saturating_sub(1)
                 } else {
-                    thrust_col.min(red_col)
+                    thrust_col.min(hub_shield_col)
                 };
                 if let Some(flank_cell) =
                     pick_single_sector_near(bgs, flank_gid, ew_col, &flank_rows, rows, nav, cfg)
@@ -583,7 +876,7 @@ pub(crate) fn apply_coordinated_operation(
                         vec![flank_cell],
                         SectorLineOrientation::EastWest,
                         Some(is_northern_half), // face North if sealing south of northern thrust, else South
-                        red_col,
+                        hub_shield_col,
                         cols,
                         red_hub_pos,
                         blue_hub_pos,
@@ -623,7 +916,7 @@ pub(crate) fn apply_coordinated_operation(
                         vec![cell],
                         SectorLineOrientation::NorthSouth,
                         None,
-                        red_col,
+                        hub_shield_col,
                         cols,
                         red_hub_pos,
                         blue_hub_pos,
@@ -633,7 +926,7 @@ pub(crate) fn apply_coordinated_operation(
                     bgs,
                     gid,
                     block_col,
-                    red_col,
+                    hub_shield_col,
                     blue_col,
                     blue_row,
                     cols,
@@ -651,7 +944,7 @@ pub(crate) fn apply_coordinated_operation(
                         cells,
                         SectorLineOrientation::NorthSouth,
                         None,
-                        red_col,
+                        hub_shield_col,
                         cols,
                         red_hub_pos,
                         blue_hub_pos,
@@ -694,7 +987,7 @@ pub(crate) fn apply_coordinated_operation(
                     pin_cells,
                     SectorLineOrientation::NorthSouth,
                     None,
-                    red_col,
+                    hub_shield_col,
                     cols,
                     red_hub_pos,
                     blue_hub_pos,
@@ -728,7 +1021,7 @@ pub(crate) fn apply_coordinated_operation(
                         vec![cell],
                         SectorLineOrientation::NorthSouth,
                         None,
-                        red_col,
+                        hub_shield_col,
                         cols,
                         red_hub_pos,
                         blue_hub_pos,
@@ -750,13 +1043,66 @@ pub(crate) fn apply_coordinated_operation(
             if op.orders_applied {
                 return true;
             }
-            // Anvil BG (first ready BG): holds `front_col` across from Blue's main concentration
-            if let Some(&(anvil_gid, slot_idx)) = ready_groups.first()
-                && let Some(cells) = pick_advance_lane_cells(
+            // Anvil BG (first ready BG): explicitly anchors on `*front_col` directly across from
+            // Blue's main concentration so it pins & blocks Blue while the Hook BG flanks (instead
+            // of dodging away from Blue into the same outer lane!).
+            if let Some(&(anvil_gid, slot_idx)) = ready_groups.first() {
+                let anchor_row = intel
+                    .blue_concentration_centroid()
+                    .map(|(_, avg_r, _)| {
+                        (avg_r.round() as isize).clamp(0, rows as isize - 1) as usize
+                    })
+                    .unwrap_or(red_row);
+                let mut anvil_rows = vec![anchor_row];
+                for delta in 1..rows {
+                    if anchor_row + delta < rows {
+                        anvil_rows.push(anchor_row + delta);
+                    }
+                    if anchor_row >= delta {
+                        anvil_rows.push(anchor_row - delta);
+                    }
+                }
+                if let Some(c0) = pick_single_sector_near(
+                    bgs,
+                    anvil_gid,
+                    (*front_col).min(hub_shield_col),
+                    &anvil_rows,
+                    rows,
+                    nav,
+                    cfg,
+                ) {
+                    let mut cells = vec![c0];
+                    let adj_r = if hook_north && c0.1 > 0 {
+                        Some(c0.1 - 1)
+                    } else if !hook_north && c0.1 + 1 < rows {
+                        Some(c0.1 + 1)
+                    } else {
+                        None
+                    };
+                    if let Some(r2) = adj_r
+                        && !is_sector_majority_lake((c0.0, r2), nav, cfg)
+                        && !bgs.is_sector_taken_by_other_group(Faction::Red, anvil_gid, (c0.0, r2))
+                    {
+                        cells.push((c0.0, r2));
+                        cells.sort_by_key(|c| c.1);
+                    }
+                    assign_hold_with_retreat(
+                        bgs,
+                        anvil_gid,
+                        cells,
+                        SectorLineOrientation::NorthSouth,
+                        None,
+                        hub_shield_col,
+                        cols,
+                        red_hub_pos,
+                        blue_hub_pos,
+                        cfg,
+                    );
+                } else if let Some(cells) = pick_advance_lane_cells(
                     bgs,
                     anvil_gid,
                     *front_col,
-                    red_col,
+                    hub_shield_col,
                     blue_col,
                     blue_row,
                     cols,
@@ -767,20 +1113,20 @@ pub(crate) fn apply_coordinated_operation(
                     intel,
                     aggressiveness,
                     cfg,
-                )
-            {
-                assign_hold_with_retreat(
-                    bgs,
-                    anvil_gid,
-                    cells,
-                    SectorLineOrientation::NorthSouth,
-                    None,
-                    red_col,
-                    cols,
-                    red_hub_pos,
-                    blue_hub_pos,
-                    cfg,
-                );
+                ) {
+                    assign_hold_with_retreat(
+                        bgs,
+                        anvil_gid,
+                        cells,
+                        SectorLineOrientation::NorthSouth,
+                        None,
+                        hub_shield_col,
+                        cols,
+                        red_hub_pos,
+                        blue_hub_pos,
+                        cfg,
+                    );
+                }
             }
 
             // Hook BG(s): BG 1 drives down the primary outer flank (`hook_north`) and swings inward
@@ -834,7 +1180,7 @@ pub(crate) fn apply_coordinated_operation(
                         cfg,
                     ) {
                         let mut cells = vec![c0];
-                        let east_c = (c0.0 + 1).min(red_col);
+                        let east_c = (c0.0 + 1).min(hub_shield_col);
                         if east_c != c0.0
                             && !bgs.is_sector_taken_by_other_group(
                                 Faction::Red,
@@ -850,7 +1196,7 @@ pub(crate) fn apply_coordinated_operation(
                             cells,
                             SectorLineOrientation::EastWest,
                             Some(!this_north), // North hook faces South (-Y); South hook faces North (+Y)
-                            red_col,
+                            hub_shield_col,
                             cols,
                             red_hub_pos,
                             blue_hub_pos,
@@ -866,7 +1212,7 @@ pub(crate) fn apply_coordinated_operation(
                         vec![c0],
                         SectorLineOrientation::NorthSouth,
                         None,
-                        red_col,
+                        hub_shield_col,
                         cols,
                         red_hub_pos,
                         blue_hub_pos,
@@ -910,7 +1256,7 @@ pub(crate) fn apply_coordinated_operation(
                             vec![cell],
                             SectorLineOrientation::NorthSouth,
                             None,
-                            red_col,
+                            hub_shield_col,
                             cols,
                             red_hub_pos,
                             blue_hub_pos,
@@ -927,7 +1273,7 @@ pub(crate) fn apply_coordinated_operation(
                             vec![cell],
                             SectorLineOrientation::NorthSouth,
                             None,
-                            red_col,
+                            hub_shield_col,
                             cols,
                             red_hub_pos,
                             blue_hub_pos,
@@ -938,7 +1284,7 @@ pub(crate) fn apply_coordinated_operation(
                     bgs,
                     gid,
                     *front_col,
-                    red_col,
+                    hub_shield_col,
                     blue_col,
                     blue_row,
                     cols,
@@ -956,7 +1302,7 @@ pub(crate) fn apply_coordinated_operation(
                         cells,
                         SectorLineOrientation::NorthSouth,
                         None,
-                        red_col,
+                        hub_shield_col,
                         cols,
                         red_hub_pos,
                         blue_hub_pos,

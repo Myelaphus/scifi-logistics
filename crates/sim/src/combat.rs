@@ -763,7 +763,8 @@ fn run_combat_firing(
             || drone_is_offline(power, fuel)
             || combat.ammo < 1.0
             || combat.fire_cooldown > 0.0
-            || (drone.kind == DroneKind::LightCombat && moved_opt.is_some_and(|m| m.moved))
+            || (matches!(drone.kind, DroneKind::LightCombat | DroneKind::Artillery)
+                && moved_opt.is_some_and(|m| m.moved))
         {
             continue;
         }
@@ -1420,6 +1421,118 @@ mod tests {
         assert!(
             pos_after_clear.x < pos_after_halt.x - 1.0,
             "Light Combat drone should resume moving once enemies in range are cleared"
+        );
+    }
+
+    #[test]
+    fn artillery_must_stop_to_fire_and_cannot_fire_while_moving() {
+        let cfg = GameConfig::load_from_disk();
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(cfg.clone());
+        let mut fog = FogOfWar::new(&cfg);
+        fog.debug_reveal_all = true;
+        app.insert_resource(fog);
+        app.insert_resource(NavGrid::new(&cfg));
+        app.insert_resource(SimRng::from_seed(DEFAULT_SIM_SEED));
+        app.insert_resource(TerritoryState::new(&cfg));
+        let mut bgs = BattleGroupsState::new();
+        bgs.blue_groups.push(BattleGroup::new(1, Faction::Blue));
+        app.insert_resource(bgs);
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(100),
+        ));
+        app.add_systems(Update, (move_combat_units, run_combat_firing).chain());
+        app.update();
+
+        let arty_range = cfg.weapons.heavy_cannon.range;
+        let start_pos = Vec2::new(0.0, 0.0);
+        let sector_target = Vec2::new(arty_range * 0.5, 0.0);
+
+        let mut arty_cu =
+            CombatUnit::new(DroneKind::Artillery, cfg.drones.artillery.storage_capacity);
+        arty_cu.ammo = arty_cu.max_ammo;
+        arty_cu.ready_to_deploy = true;
+        arty_cu.move_target = Some(Vec2::new(-400.0, 0.0));
+        arty_cu.artillery_sector_target = Some(sector_target);
+        arty_cu.continuous_fire = true;
+        let arty_e = app
+            .world_mut()
+            .spawn((
+                Faction::Blue,
+                Drone {
+                    kind: DroneKind::Artillery,
+                },
+                Transform::from_translation(start_pos.extend(1.0)),
+                Health::new(cfg.drones.artillery.max_health),
+                Fuel::new(cfg.drones.artillery.max_power),
+                arty_cu,
+                MovementFlag::default(),
+                NavPath::default(),
+                BattleGroupMember { group_id: 1 },
+            ))
+            .id();
+
+        app.world_mut().spawn((
+            Faction::Red,
+            Drone {
+                kind: DroneKind::Worker,
+            },
+            Transform::from_translation(sector_target.extend(1.0)),
+            Health::new(cfg.drones.worker.max_health),
+        ));
+
+        // 1. While moving toward move_target, Artillery MUST NOT fire (even with enemy detected
+        //    and continuous_fire enabled).
+        app.update();
+        let pos_after_move = app
+            .world()
+            .entity(arty_e)
+            .get::<Transform>()
+            .unwrap()
+            .translation
+            .truncate();
+        let moved_flag = app
+            .world()
+            .entity(arty_e)
+            .get::<MovementFlag>()
+            .unwrap()
+            .moved;
+        let cu_after_move = app.world().entity(arty_e).get::<CombatUnit>().unwrap();
+        assert!(
+            moved_flag && pos_after_move.x < start_pos.x - 1.0,
+            "Artillery should be moving toward its move_target"
+        );
+        assert!(
+            (cu_after_move.ammo - cu_after_move.max_ammo).abs() < 0.001,
+            "Moving Artillery must NOT fire while moving (ammo={}/{})",
+            cu_after_move.ammo,
+            cu_after_move.max_ammo
+        );
+
+        // 2. Once stopped at its position (`move_target` at current position), Artillery fires!
+        app.world_mut()
+            .entity_mut(arty_e)
+            .get_mut::<CombatUnit>()
+            .unwrap()
+            .move_target = Some(pos_after_move);
+        app.update();
+        let moved_when_stopped = app
+            .world()
+            .entity(arty_e)
+            .get::<MovementFlag>()
+            .unwrap()
+            .moved;
+        let cu_after_stop = app.world().entity(arty_e).get::<CombatUnit>().unwrap();
+        assert!(
+            !moved_when_stopped,
+            "Artillery at its move_target should be stationary"
+        );
+        assert!(
+            cu_after_stop.ammo < cu_after_stop.max_ammo - 0.5,
+            "Stationary Artillery must fire at its target sector (ammo={}/{})",
+            cu_after_stop.ammo,
+            cu_after_stop.max_ammo
         );
     }
 }

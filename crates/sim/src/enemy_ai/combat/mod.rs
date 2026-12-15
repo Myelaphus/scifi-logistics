@@ -12,7 +12,7 @@ use crate::battle_groups::{
 use crate::config::{EnemyAiMode, GameConfig};
 use crate::core::SimRng;
 use crate::enemy_ai::EnemyAiState;
-use crate::enemy_ai::combat::intel::SectorIntelGrid;
+use crate::enemy_ai::combat::intel::{HubThreatLevel, SectorIntelGrid};
 use crate::enemy_ai::combat::operations::{apply_coordinated_operation, update_operation_plan};
 use crate::enemy_ai::combat::tactics::{
     LaneDoctrine, SHATTERED_LIGHT_COUNT, SHATTERED_MIN_PEAK, assign_hold_with_retreat,
@@ -240,9 +240,21 @@ pub(crate) fn run_red_battle_group_ai(
     ai.rebuilding_groups.retain(|id| alive_ids.contains(id));
     ai.committed_groups.retain(|id| alive_ids.contains(id));
 
+    // Evaluate proximity-scaled Hub threat early so Critical Hub emergencies can immediately
+    // mobilize forming BGs (>= 50% Lights) and disable elastic retreat on the Hub's doorstep.
+    let hub_threat = ai
+        .intel
+        .assess_hub_threat(red_col, red_row, blue_col, &territory, &cfg);
+
     let aggr = cfg.enemy_ai.effective_aggressiveness();
-    // Commit threshold scales from 80% Lights (passive) down to 55% Lights (relentless)
-    let commit_frac = 0.80 + (0.55 - 0.80) * aggr;
+    // Commit threshold scales from 80% Lights (passive) down to 55% Lights (relentless), dropping
+    // to 50% during a Critical Hub emergency so nearby forming BGs rally to save the Hub.
+    let base_commit_frac = 0.80 + (0.55 - 0.80) * aggr;
+    let commit_frac = if hub_threat.level == HubThreatLevel::Critical {
+        base_commit_frac.min(0.50)
+    } else {
+        base_commit_frac
+    };
     let min_commit_lights = ((cfg.battle_groups.max_light_combat.max(1) as f32) * commit_frac)
         .ceil()
         .max(1.0) as usize;
@@ -267,7 +279,12 @@ pub(crate) fn run_red_battle_group_ai(
             let (blue_frac, red_frac) =
                 lane_territory_fractions(&g.hold_sector_line, &territory, &cfg);
             let threat = lane_enemy_threat(&g.hold_sector_line, &visible_blue_positions, &cfg);
-            let elastic_retreat = should_elastic_retreat(g, &ai.intel, blue_frac, aggr, &cfg);
+            let near_red_hub = hub_threat.level == HubThreatLevel::Critical
+                && g.hold_sector_line
+                    .iter()
+                    .any(|&(c, r)| c.abs_diff(red_col) <= 2 && r.abs_diff(red_row) <= 2);
+            let elastic_retreat =
+                should_elastic_retreat(g, &ai.intel, blue_frac, aggr, near_red_hub, &cfg);
             (
                 g.id,
                 slot_idx,
@@ -437,12 +454,13 @@ pub(crate) fn run_red_battle_group_ai(
         step_dt,
         operation,
         front_col,
-        hub_shield_col,
+        red_col,
         blue_col,
         cols,
         rows,
         &ready_groups,
         &group_arrived,
+        &hub_threat,
         intel,
         &nav,
         &territory,
@@ -459,6 +477,8 @@ pub(crate) fn run_red_battle_group_ai(
         &mut bgs,
         &ready_groups,
         &mut front_col,
+        red_col,
+        red_row,
         hub_shield_col,
         blue_col,
         blue_row,
@@ -469,6 +489,7 @@ pub(crate) fn run_red_battle_group_ai(
         blue_hub_pos,
         &nav,
         &territory,
+        &hub_threat,
         intel,
         aggr,
         &cfg,
