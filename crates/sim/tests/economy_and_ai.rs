@@ -2757,8 +2757,13 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
             "Fog-fair SectorIntelGrid must NOT cheat by seeing Blue units hidden in Red's fog"
         );
 
-        // Reveal battlefield & drop BG 1 from 16 Lights down to 8 Lights (40% <= 45% threshold)
-        // in contact with a strong visible Blue force right on BG 1's current Hold sector!
+        // Reveal battlefield & drop BG 1 from 16 Lights down to 6 Lights (30% strength, outnumbered
+        // 3.0x by 6 Blue Heavies) right on BG 1's current Hold sector so even Hard AI triggers
+        // pre-emptive Elastic Retreat! Pause BroadFront advance during setup tick so BG 1's Hold
+        // line stays on `hold_center` while we stage the casualties.
+        app.world_mut()
+            .resource_mut::<EnemyAiState>()
+            .red_advance_cooldown = 10.0;
         let bg1_hold = app
             .world()
             .resource::<BattleGroupsState>()
@@ -2768,14 +2773,14 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
             .clone();
         let hold_center = sector_cell_center(bg1_hold[0], &cfg);
         app.world_mut().resource_mut::<FogOfWar>().debug_reveal_all = true;
-        // Move surviving Red BG 1 units onto hold_center, then despawn 8 of them to stamp attrition_heat
+        // Move surviving Red BG 1 units onto hold_center, then despawn 10 of them to stamp attrition_heat
         for &e in &red_es {
             if let Some(mut tf) = app.world_mut().get_mut::<Transform>(e) {
                 tf.translation = hold_center.extend(2.0);
             }
         }
         app.update();
-        for &e in red_es.iter().take(8) {
+        for &e in red_es.iter().take(10) {
             app.world_mut().despawn(e);
         }
         // Spawn 6 visible Blue Heavies right on the western edge of BG 1's sector (with 0 ammo

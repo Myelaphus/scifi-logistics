@@ -345,52 +345,54 @@ pub(crate) fn sync_right_menu_panel(
                             hold_res.as_ref().is_some_and(|r| r.is_locked_corner);
                         let ret_locked_corner =
                             ret_res.as_ref().is_some_and(|r| r.is_locked_corner);
-                        let hold_has_h = hold_res.as_ref().is_some_and(|r| r.has_horizontal);
-                        let ret_has_h = ret_res.as_ref().is_some_and(|r| r.has_horizontal);
                         let hold_face_lbl = hold_res
                             .as_ref()
-                            .map(|r| if r.ew_normal.y >= 0.0 { "N" } else { "S" })
-                            .unwrap_or("N");
+                            .map(|r| {
+                                if r.has_horizontal {
+                                    if r.ew_normal.y >= 0.0 { "N" } else { "S" }
+                                } else if r.ns_normal.x >= 0.0 {
+                                    "E"
+                                } else {
+                                    "W"
+                                }
+                            })
+                            .unwrap_or("E");
                         let ret_face_lbl = ret_res
                             .as_ref()
-                            .map(|r| if r.ew_normal.y >= 0.0 { "N" } else { "S" })
-                            .unwrap_or("N");
+                            .map(|r| {
+                                if r.has_horizontal {
+                                    if r.ew_normal.y >= 0.0 { "N" } else { "S" }
+                                } else if r.ns_normal.x >= 0.0 {
+                                    "E"
+                                } else {
+                                    "W"
+                                }
+                            })
+                            .unwrap_or("E");
 
                         let hold_txt = if hold_len == 0 {
                             "Unset".to_string()
                         } else if hold_len == 1 && hold_auto_corner {
                             format!("1s (L, {hold_face_lbl})")
                         } else if hold_len == 1 {
-                            if hold_has_h {
-                                format!(
-                                    "1s ({}, {hold_face_lbl})",
-                                    g.hold_single_orientation.label()
-                                )
-                            } else {
-                                format!("1s ({})", g.hold_single_orientation.label())
-                            }
-                        } else if hold_has_h {
-                            format!("{hold_len}s ({hold_face_lbl})")
+                            format!(
+                                "1s ({}, {hold_face_lbl})",
+                                g.hold_single_orientation.label()
+                            )
                         } else {
-                            format!("{hold_len}s")
+                            format!("{hold_len}s ({hold_face_lbl})")
                         };
                         let ret_txt = if ret_len == 0 {
                             "Unset".to_string()
                         } else if ret_len == 1 && ret_auto_corner {
                             format!("1s (L, {ret_face_lbl})")
                         } else if ret_len == 1 {
-                            if ret_has_h {
-                                format!(
-                                    "1s ({}, {ret_face_lbl})",
-                                    g.retreat_single_orientation.label()
-                                )
-                            } else {
-                                format!("1s ({})", g.retreat_single_orientation.label())
-                            }
-                        } else if ret_has_h {
-                            format!("{ret_len}s ({ret_face_lbl})")
+                            format!(
+                                "1s ({}, {ret_face_lbl})",
+                                g.retreat_single_orientation.label()
+                            )
                         } else {
-                            format!("{ret_len}s")
+                            format!("{ret_len}s ({ret_face_lbl})")
                         };
                         let detail = format!(
                             "BG {} (L:{}/{} H:{}/{} A:{}/{}) | Stance: {} | Hold: {} | Retreat: {}",
@@ -457,7 +459,7 @@ pub(crate) fn sync_right_menu_panel(
                                     false,
                                 );
                             }
-                            if hold_has_h {
+                            if hold_len > 0 && !hold_locked_corner {
                                 let face_btn = format!("Hold Face: {hold_face_lbl}");
                                 spawn_styled_button(
                                     row,
@@ -498,7 +500,7 @@ pub(crate) fn sync_right_menu_panel(
                                         false,
                                     );
                                 }
-                                if ret_has_h {
+                                if ret_len > 0 && !ret_locked_corner {
                                     let face_btn = format!("Retreat Face: {ret_face_lbl}");
                                     spawn_styled_button(
                                         row,

@@ -591,10 +591,16 @@ pub struct SpawnerPresetConfig {
     pub max_combat_cap: usize,
     #[serde(default = "default_advance_cooldown_secs")]
     pub advance_cooldown_secs: f32,
+    #[serde(default = "default_aggressiveness")]
+    pub aggressiveness: f32,
 }
 
 fn default_advance_cooldown_secs() -> f32 {
     10.0
+}
+
+fn default_aggressiveness() -> f32 {
+    0.55
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -628,6 +634,8 @@ pub struct EnemyAiConfig {
     pub mode: EnemyAiMode,
     #[serde(default)]
     pub difficulty: EnemyAiDifficulty,
+    #[serde(default = "default_aggressiveness")]
+    pub aggressiveness: f32,
     pub spawner: SpawnerAiConfig,
     pub decision_interval: f32,
     pub target_constructors: usize,
@@ -640,6 +648,18 @@ pub struct EnemyAiConfig {
     pub target_haulers: usize,
     pub heavy_per_lights: usize,
     pub artillery_per_lights: usize,
+}
+
+impl EnemyAiConfig {
+    /// Returns the active clamped AI aggressiveness in `0.0..=1.0` for the current mode & difficulty.
+    #[inline]
+    pub fn effective_aggressiveness(&self) -> f32 {
+        match self.mode {
+            EnemyAiMode::Spawner => self.spawner.preset(self.difficulty).aggressiveness,
+            EnemyAiMode::FullEconomy | EnemyAiMode::Disabled => self.aggressiveness,
+        }
+        .clamp(0.0, 1.0)
+    }
 }
 
 fn default_max_battle_groups() -> usize {
@@ -811,6 +831,17 @@ mod tests {
             cfg.battle_groups.min_sectors_per_group >= 1
                 && cfg.battle_groups.min_sectors_per_group
                     <= cfg.battle_groups.max_sectors_per_group
+        );
+        assert!(
+            (0.0..=1.0).contains(&cfg.enemy_ai.aggressiveness)
+                && (0.0..=1.0).contains(&cfg.enemy_ai.spawner.easy.aggressiveness)
+                && (0.0..=1.0).contains(&cfg.enemy_ai.spawner.medium.aggressiveness)
+                && (0.0..=1.0).contains(&cfg.enemy_ai.spawner.hard.aggressiveness)
+                && cfg.enemy_ai.spawner.easy.aggressiveness
+                    < cfg.enemy_ai.spawner.medium.aggressiveness
+                && cfg.enemy_ai.spawner.medium.aggressiveness
+                    < cfg.enemy_ai.spawner.hard.aggressiveness,
+            "Enemy AI aggressiveness must be in 0..=1 and scale monotonically easy < medium < hard"
         );
         assert!(!DroneKind::Artillery.uses_battery_packs());
         for &wk in &DroneKind::FACTORY_WORKER_DRONES {

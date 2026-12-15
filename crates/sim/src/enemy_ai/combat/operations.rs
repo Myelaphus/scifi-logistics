@@ -12,9 +12,10 @@ use crate::nav::NavGrid;
 use crate::territory::TerritoryState;
 use crate::types::*;
 
-const MIN_OP_DURATION_SECS: f32 = 12.0;
-const MAX_OP_DURATION_SECS: f32 = 50.0;
-const STALEMATE_TRIGGER_SECS: f32 = 35.0;
+#[inline]
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t.clamp(0.0, 1.0)
+}
 
 /// Coordinated multi-battle-group operational maneuver currently executed by Red AI.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -85,8 +86,17 @@ pub(crate) fn update_operation_plan(
     intel: &SectorIntelGrid,
     nav: &NavGrid,
     territory: &TerritoryState,
+    aggressiveness: f32,
     cfg: &GameConfig,
 ) {
+    let a = aggressiveness.clamp(0.0, 1.0);
+    let min_op_duration = lerp(12.0, 5.0, a);
+    let max_op_duration = lerp(55.0, 18.0, a);
+    let stalemate_trigger = lerp(45.0, 14.0, a);
+    let contain_release_secs = lerp(10.0, 4.0, a);
+    let hook_pivot_timeout = lerp(22.0, 9.0, a);
+    let feint_timeout = lerp(15.0, 7.0, a);
+
     op.elapsed_secs += dt;
 
     if ready_groups.is_empty() {
@@ -102,10 +112,10 @@ pub(crate) fn update_operation_plan(
         op.orders_applied = false;
     }
 
-    // 1. Phase B high-priority reactive check: if Blue launches a salient/thrust into or past
-    //    Red's frontline (and we aren't already sitting on Blue's Hub), immediately contain it!
+    // 1. Phase B high-priority reactive check: if Blue launches an eastern salient/thrust past
+    //    Red's frontline (or surges hard into `front_col`), immediately contain it!
     let thrust_opt: Option<BlueThrust> = if front_col > blue_col {
-        intel.detect_blue_thrust(front_col, red_col, territory, cfg)
+        intel.detect_blue_thrust(front_col, red_col, territory, a, cfg)
     } else {
         None
     };
@@ -127,13 +137,41 @@ pub(crate) fn update_operation_plan(
             });
             return;
         }
-    } else if matches!(op.kind, OperationKind::ContainThrust { .. }) && op.elapsed_secs >= 8.0 {
+    } else if matches!(op.kind, OperationKind::ContainThrust { .. })
+        && op.elapsed_secs >= contain_release_secs
+    {
         // Thrust contained / cleared -> return to offensive planning
         op.switch_to(OperationKind::BroadFront);
     }
 
-    // 2. Phase C progression for active multi-phase operations
+    // 2. Phase C progression & aggressive follow-through for active multi-phase operations
     match op.kind.clone() {
+        OperationKind::LocalBreakthrough {
+            focus_row,
+            pin_row,
+            target_col,
+        } => {
+            // Exploit & chain: once the assault BG arrives on a cleared/open breakthrough sector,
+            // immediately step another column west instead of stalling for `max_op_duration`.
+            let assault_arrived = ready_groups
+                .get(1)
+                .is_some_and(|&(id, _)| group_arrived.get(&id).copied().unwrap_or(false));
+            let focus_blue_pwr = intel.lane_blue_power(&[(target_col, focus_row)], false);
+            if assault_arrived
+                && focus_blue_pwr < 3.0
+                && target_col > blue_col
+                && op.elapsed_secs >= min_op_duration * 0.6
+            {
+                op.kind = OperationKind::LocalBreakthrough {
+                    focus_row,
+                    pin_row,
+                    target_col: target_col.saturating_sub(1).max(blue_col),
+                };
+                op.elapsed_secs = 0.0;
+                op.orders_applied = false;
+                return;
+            }
+        }
         OperationKind::FlankingHook {
             hook_north,
             hook_col,
@@ -142,14 +180,46 @@ pub(crate) fn update_operation_plan(
             // Once the Hook BG (second ready BG) has arrived at `hook_col`, pivot inward!
             let hook_gid = ready_groups.get(1).map(|&(id, _)| id);
             if hook_gid.is_some_and(|id| group_arrived.get(&id).copied().unwrap_or(false))
-                || op.elapsed_secs >= 18.0
+                || op.elapsed_secs >= hook_pivot_timeout
             {
                 op.kind = OperationKind::FlankingHook {
                     hook_north,
                     hook_col,
                     turn_inward: true,
                 };
+                op.elapsed_secs = 0.0;
                 op.orders_applied = false;
+                return;
+            }
+        }
+        OperationKind::FlankingHook {
+            hook_north,
+            hook_col,
+            turn_inward: true,
+        } => {
+            // Once the turned-inward Hook BG has arrived and cleared its flank, advance the hook
+            // further west or hand off to BroadFront instead of sitting idle.
+            let hook_arrived = ready_groups
+                .get(1)
+                .is_some_and(|&(id, _)| group_arrived.get(&id).copied().unwrap_or(false));
+            let flank_row = if hook_north {
+                rows.saturating_sub(2)
+            } else {
+                1.min(rows.saturating_sub(1))
+            };
+            let flank_clear = intel.lane_blue_power(&[(hook_col, flank_row)], false) < 3.0;
+            if hook_arrived && flank_clear && op.elapsed_secs >= min_op_duration {
+                if hook_col > blue_col {
+                    op.kind = OperationKind::FlankingHook {
+                        hook_north,
+                        hook_col: hook_col.saturating_sub(1).max(blue_col),
+                        turn_inward: false,
+                    };
+                    op.elapsed_secs = 0.0;
+                    op.orders_applied = false;
+                } else {
+                    op.switch_to(OperationKind::BroadFront);
+                }
                 return;
             }
         }
@@ -159,7 +229,7 @@ pub(crate) fn update_operation_plan(
             exploiting: false,
         } => {
             let blue_shifted_to_feint = intel.half_map_blue_delta(feint_north) >= 3.0;
-            if blue_shifted_to_feint || op.elapsed_secs >= 12.0 {
+            if blue_shifted_to_feint || op.elapsed_secs >= feint_timeout {
                 op.kind = OperationKind::FeintAndShift {
                     feint_group_id,
                     feint_north,
@@ -178,19 +248,20 @@ pub(crate) fn update_operation_plan(
 
     // Respect commitment window before switching offensive plans unless BroadFront sees an opening
     let can_replan = match op.kind {
-        OperationKind::BroadFront => op.elapsed_secs >= 6.0 || ready_groups.len() >= 2,
-        _ => op.elapsed_secs >= MAX_OP_DURATION_SECS,
+        OperationKind::BroadFront => {
+            op.elapsed_secs >= lerp(8.0, 3.0, a) || ready_groups.len() >= 2
+        }
+        _ => op.elapsed_secs >= max_op_duration,
     };
     if !can_replan || ready_groups.len() < 2 || front_col <= blue_col {
-        if (ready_groups.len() < 2
-            || (front_col <= blue_col && op.elapsed_secs >= MAX_OP_DURATION_SECS))
+        if (ready_groups.len() < 2 || (front_col <= blue_col && op.elapsed_secs >= max_op_duration))
             && op.kind != OperationKind::BroadFront
         {
             op.switch_to(OperationKind::BroadFront);
         }
         return;
     }
-    if op.kind != OperationKind::BroadFront && op.elapsed_secs < MIN_OP_DURATION_SECS {
+    if op.kind != OperationKind::BroadFront && op.elapsed_secs < min_op_duration {
         return;
     }
 
@@ -198,7 +269,7 @@ pub(crate) fn update_operation_plan(
     let next_col = front_col.saturating_sub(1).max(blue_col);
 
     // 3a. Feint & Shift when deadlocked in a high-attrition stalemate with >= 3 ready BGs
-    if ready_groups.len() >= 3 && intel.stalemate_secs >= STALEMATE_TRIGGER_SECS {
+    if ready_groups.len() >= 3 && intel.stalemate_secs >= stalemate_trigger {
         let feint_north = intel
             .blue_concentration_centroid()
             .is_none_or(|(_, avg_row, _)| avg_row < rows as f32 * 0.5);
@@ -228,7 +299,13 @@ pub(crate) fn update_operation_plan(
             let dry = lane_dry_fraction(&[flank_cell], nav, cfg);
             let blue_pwr = intel.lane_blue_power(&[flank_cell], false);
             let (blue_frac, _) = lane_territory_fractions(&[flank_cell], territory, cfg);
-            if dry >= 0.45 && blue_pwr < 4.0 && blue_frac < 0.35 && next_col + 1 < cols {
+            let max_hook_pwr = lerp(3.0, 6.5, a);
+            let max_hook_bf = lerp(0.25, 0.50, a);
+            if dry >= 0.45
+                && blue_pwr < max_hook_pwr
+                && blue_frac < max_hook_bf
+                && next_col + 1 < cols
+            {
                 op.switch_to(OperationKind::FlankingHook {
                     hook_north,
                     hook_col: next_col,
@@ -262,10 +339,12 @@ pub(crate) fn update_operation_plan(
             }
         }
     }
+    let min_strong_res = lerp(8.0, 4.5, a);
+    let max_weak_cost = lerp(3.0, 6.5, a);
     if let (Some((strong_res, pin_row)), Some((weak_cost, focus_row))) =
         (strongest_blue, weakest_dry)
-        && strong_res >= 7.0
-        && weak_cost <= 3.5
+        && strong_res >= min_strong_res
+        && weak_cost <= max_weak_cost
         && pin_row.abs_diff(focus_row) >= 1
     {
         op.switch_to(OperationKind::LocalBreakthrough {
@@ -277,7 +356,7 @@ pub(crate) fn update_operation_plan(
     }
 
     // Default fallback: cohesive BroadFront
-    if op.kind != OperationKind::BroadFront && op.elapsed_secs >= MAX_OP_DURATION_SECS {
+    if op.kind != OperationKind::BroadFront && op.elapsed_secs >= max_op_duration {
         op.switch_to(OperationKind::BroadFront);
     }
 }
@@ -302,6 +381,7 @@ pub(crate) fn apply_coordinated_operation(
     nav: &NavGrid,
     territory: &TerritoryState,
     intel: &SectorIntelGrid,
+    aggressiveness: f32,
     cfg: &GameConfig,
 ) -> bool {
     match op.kind.clone() {
@@ -396,8 +476,20 @@ pub(crate) fn apply_coordinated_operation(
             // Remaining ready BGs hold defensive lanes along `block_col`
             for &(gid, slot_idx) in ready_groups.iter().skip(2) {
                 if let Some(cells) = pick_advance_lane_cells(
-                    bgs, gid, block_col, red_col, blue_col, blue_row, cols, bands, slot_idx, nav,
-                    territory, intel, cfg,
+                    bgs,
+                    gid,
+                    block_col,
+                    red_col,
+                    blue_col,
+                    blue_row,
+                    cols,
+                    bands,
+                    slot_idx,
+                    nav,
+                    territory,
+                    intel,
+                    aggressiveness,
+                    cfg,
                 ) {
                     assign_hold_with_retreat(
                         bgs,
@@ -507,8 +599,20 @@ pub(crate) fn apply_coordinated_operation(
             // Anvil BG (first ready BG): holds `front_col` across from Blue's main concentration
             if let Some(&(anvil_gid, slot_idx)) = ready_groups.first()
                 && let Some(cells) = pick_advance_lane_cells(
-                    bgs, anvil_gid, *front_col, red_col, blue_col, blue_row, cols, bands, slot_idx,
-                    nav, territory, intel, cfg,
+                    bgs,
+                    anvil_gid,
+                    *front_col,
+                    red_col,
+                    blue_col,
+                    blue_row,
+                    cols,
+                    bands,
+                    slot_idx,
+                    nav,
+                    territory,
+                    intel,
+                    aggressiveness,
+                    cfg,
                 )
             {
                 assign_hold_with_retreat(
@@ -644,8 +748,20 @@ pub(crate) fn apply_coordinated_operation(
                         );
                     }
                 } else if let Some(cells) = pick_advance_lane_cells(
-                    bgs, gid, *front_col, red_col, blue_col, blue_row, cols, bands, slot_idx, nav,
-                    territory, intel, cfg,
+                    bgs,
+                    gid,
+                    *front_col,
+                    red_col,
+                    blue_col,
+                    blue_row,
+                    cols,
+                    bands,
+                    slot_idx,
+                    nav,
+                    territory,
+                    intel,
+                    aggressiveness,
+                    cfg,
                 ) {
                     assign_hold_with_retreat(
                         bgs,

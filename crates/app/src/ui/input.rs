@@ -89,6 +89,12 @@ pub(crate) fn handle_hotkeys(
         };
     }
     if keys.just_pressed(KeyCode::KeyR) && control.assigning_sector.is_some() {
+        // Cycle 90° through all 4 cardinal facings:
+        // (N/S, false) -> (E/W, false) -> (N/S, true) -> (E/W, true) -> (N/S, false)
+        if control.single_sector_orientation == sim::battle_groups::SectorLineOrientation::EastWest
+        {
+            control.sector_flip_facing = !control.sector_flip_facing;
+        }
         control.single_sector_orientation = control.single_sector_orientation.toggle();
     }
     if keys.just_pressed(KeyCode::KeyF) && control.assigning_sector.is_some() {

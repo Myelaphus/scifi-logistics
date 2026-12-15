@@ -670,6 +670,7 @@ impl BattleGroupsState {
             has_horizontal: false,
             has_vertical: true,
             ew_normal: Vec2::Y,
+            ns_normal: vert_normal,
             is_auto_corner: false,
             is_locked_corner: false,
         }
@@ -814,20 +815,96 @@ pub fn sync_battle_groups(
     }
 }
 
+/// Finds the nearest valid, unoccupied, friendly-controlled sector to `anchor_pos` so a battle
+/// group whose Hold order was invalidated (e.g. revealed majority lake) forms up nearby instead
+/// of returning all the way to its Hub.
+#[allow(clippy::too_many_arguments)]
+pub fn find_nearest_friendly_unoccupied_sector(
+    faction: Faction,
+    group_id: u32,
+    anchor_pos: Vec2,
+    friendly_hub_pos: Option<Vec2>,
+    bg_state: &BattleGroupsState,
+    nav: &NavGrid,
+    fog: &FogOfWar,
+    territory: Option<&crate::territory::TerritoryState>,
+    cfg: &GameConfig,
+) -> Option<(usize, usize)> {
+    let (cols, rows) = sector_grid_dims(cfg);
+    // Tier 0: >= 50% friendly & friendly >= enemy
+    // Tier 1: > 0% friendly & friendly >= enemy
+    // Tier 2: fallback non-hostile sector when no friendly territory is unoccupied/available
+    let mut best: Option<(u8, f32, f32, (usize, usize))> = None;
+
+    for col in 0..cols {
+        for row in 0..rows {
+            let cell = (col, row);
+            if bg_state.is_sector_taken_by_other_group(faction, group_id, cell)
+                || is_sector_known_majority_lake(cell, faction, nav, fog, cfg)
+            {
+                continue;
+            }
+            let (friendly_frac, enemy_frac) = territory
+                .map(|t| {
+                    let (bf, rf) = t.sector_territory_fractions(cell, cfg);
+                    match faction {
+                        Faction::Blue => (bf, rf),
+                        Faction::Red => (rf, bf),
+                    }
+                })
+                .unwrap_or((0.0, 0.0));
+
+            let tier = if friendly_frac >= 0.50 && friendly_frac >= enemy_frac {
+                0u8
+            } else if friendly_frac > 0.01 && friendly_frac >= enemy_frac {
+                1u8
+            } else if enemy_frac <= 0.05 {
+                2u8
+            } else {
+                continue;
+            };
+
+            let center = sector_cell_center(cell, cfg);
+            let d_anchor_sq = center.distance_squared(anchor_pos);
+            let d_hub_sq = friendly_hub_pos
+                .map(|hp| center.distance_squared(hp))
+                .unwrap_or(0.0);
+
+            let is_better = match best {
+                None => true,
+                Some((bt, bd, bh, _)) => {
+                    tier < bt
+                        || (tier == bt
+                            && (d_anchor_sq + 1.0 < bd
+                                || ((d_anchor_sq - bd).abs() <= 1.0 && d_hub_sq < bh)))
+                }
+            };
+            if is_better {
+                best = Some((tier, d_anchor_sq, d_hub_sq, cell));
+            }
+        }
+    }
+
+    best.map(|(_, _, _, cell)| cell)
+}
+
 /// Abandons any Hold or Retreat sector order once fog-of-war reveals that a sector in the order
-/// is majority lake (`> 50%` revealed water), preventing battle groups from bunching up on lakes
-/// that were selected while hidden in unexplored fog.
+/// is majority lake (`> 50%` revealed water). Abandoned Hold orders relocate the battle group to
+/// form up in the nearest friendly, unoccupied sector instead of returning to the Hub.
 pub fn abandon_revealed_majority_lake_orders(
     cfg: Res<GameConfig>,
     nav: Option<Res<NavGrid>>,
     fog: Option<Res<FogOfWar>>,
+    territory: Option<Res<crate::territory::TerritoryState>>,
     mut bg_state: ResMut<BattleGroupsState>,
 ) {
     let (Some(nav), Some(fog)) = (nav.as_deref(), fog.as_deref()) else {
         return;
     };
+    let terr = territory.as_deref();
     for faction in [Faction::Blue, Faction::Red] {
-        let hold_to_clear: Vec<u32> = bg_state
+        let friendly_hub_pos = terr.and_then(|t| t.front(faction).hub_pos);
+        let hold_to_relocate: Vec<(u32, Vec2, SectorLineOrientation)> = bg_state
             .groups(faction)
             .iter()
             .filter(|g| {
@@ -835,10 +912,47 @@ pub fn abandon_revealed_majority_lake_orders(
                     .iter()
                     .any(|&c| is_sector_known_majority_lake(c, faction, nav, fog, &cfg))
             })
-            .map(|g| g.id)
+            .map(|g| {
+                let n = g.hold_sector_line.len().max(1) as f32;
+                let anchor = g
+                    .hold_sector_line
+                    .iter()
+                    .map(|&c| sector_cell_center(c, &cfg))
+                    .sum::<Vec2>()
+                    / n;
+                (g.id, anchor, g.hold_single_orientation)
+            })
             .collect();
-        for gid in hold_to_clear {
-            bg_state.set_group_hold_line(faction, gid, Vec::new(), None, &cfg);
+        for (gid, anchor, prev_orient) in hold_to_relocate {
+            if let Some(fallback_cell) = find_nearest_friendly_unoccupied_sector(
+                faction,
+                gid,
+                anchor,
+                friendly_hub_pos,
+                &bg_state,
+                nav,
+                fog,
+                terr,
+                &cfg,
+            ) {
+                let new_cells = vec![fallback_cell];
+                bg_state.set_group_hold_line(
+                    faction,
+                    gid,
+                    new_cells.clone(),
+                    friendly_hub_pos,
+                    &cfg,
+                );
+                bg_state.set_group_hold_orientation(faction, gid, prev_orient);
+                if let Some(t) = terr {
+                    let enemy_hub_pos = t.front(faction.enemy()).hub_pos;
+                    let ew_north =
+                        t.suggest_ew_facing_north(faction, &new_cells, enemy_hub_pos, &cfg);
+                    bg_state.set_group_hold_ew_face_north(faction, gid, Some(ew_north));
+                }
+            } else {
+                bg_state.set_group_hold_line(faction, gid, Vec::new(), friendly_hub_pos, &cfg);
+            }
         }
 
         let retreat_to_clear: Vec<u32> = bg_state
@@ -852,7 +966,7 @@ pub fn abandon_revealed_majority_lake_orders(
             .map(|g| g.id)
             .collect();
         for gid in retreat_to_clear {
-            bg_state.set_group_retreat_line(faction, gid, Vec::new(), None, &cfg);
+            bg_state.set_group_retreat_line(faction, gid, Vec::new(), friendly_hub_pos, &cfg);
         }
     }
 }

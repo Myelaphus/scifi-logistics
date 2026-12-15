@@ -286,28 +286,50 @@ impl SectorIntelGrid {
         }
     }
 
-    /// Detects a dangerous Blue eastern salient/thrust pushing into or past `front_col`
-    /// (toward Red's Hub at `red_col`) based on observed Blue power AND Blue territory encroachment.
+    /// Total observed Blue combat power across all rows in sector column `col`.
+    pub fn column_blue_power(&self, col: usize) -> f32 {
+        if col >= self.cols {
+            return 0.0;
+        }
+        (0..self.rows)
+            .map(|r| self.cells[r * self.cols + col].observed_blue_power)
+            .sum()
+    }
+
+    /// Detects a dangerous Blue eastern salient/thrust pushing east of `front_col` (toward Red's
+    /// Hub at `red_col`) or actively surging into `front_col`. Static Blue defenders sitting on
+    /// their Hold line at `front_col` do not trigger defensive containment pullback.
     pub fn detect_blue_thrust(
         &self,
         front_col: usize,
         red_col: usize,
         territory: &TerritoryState,
+        aggressiveness: f32,
         cfg: &GameConfig,
     ) -> Option<BlueThrust> {
         if self.cols == 0 || self.rows == 0 {
             return None;
         }
+        let a = aggressiveness.clamp(0.0, 1.0);
         let min_alert_col = front_col.min(red_col);
         let max_alert_col = red_col.min(self.cols.saturating_sub(1));
         let mut best: Option<(f32, BlueThrust)> = None;
 
+        // Higher aggressiveness ignores tiny scouting probes and only contains real penetrations.
+        let penetration_min_power = 5.0 + a * 3.5;
+        let front_surge_min_power = 16.0 + a * 10.0;
+
         for col in min_alert_col..=max_alert_col {
             for row in 0..self.rows {
-                let obs = self
+                let (obs, blue_delta) = self
                     .cell((col, row))
-                    .map(|c| c.observed_blue_power)
-                    .unwrap_or(0.0);
+                    .map(|c| {
+                        (
+                            c.observed_blue_power,
+                            c.observed_blue_power - c.prev_blue_power,
+                        )
+                    })
+                    .unwrap_or((0.0, 0.0));
                 let (blue_frac, _) = territory.sector_territory_fractions((col, row), cfg);
                 // Deeper eastward penetration multiplies urgency; require either visible Blue
                 // combat force or significant Blue territory encroachment past `front_col`.
@@ -318,8 +340,8 @@ impl SectorIntelGrid {
                     } else {
                         0.0
                     };
-                let is_salient = (col > front_col && effective_power >= 5.0)
-                    || (col == front_col && obs >= 14.0);
+                let is_salient = (col > front_col && effective_power >= penetration_min_power)
+                    || (col == front_col && blue_delta >= 4.0 && obs >= front_surge_min_power);
                 if !is_salient {
                     continue;
                 }

@@ -186,15 +186,18 @@ pub(crate) fn bg_combat_power(g: &BattleGroup) -> f32 {
 /// Phase A — Elastic Defense trigger: returns `true` when a frontline Red BG should switch to
 /// `MovementStance::Retreat` to fall back to its Retreat line BEFORE being wiped out (preserving
 /// Heavies & Artillery when overwhelmed or heavily depleted under fire).
+/// Higher `aggressiveness` makes BGs hold ground longer and accept tougher local odds.
 pub(crate) fn should_elastic_retreat(
     g: &BattleGroup,
     intel: &SectorIntelGrid,
     blue_frac: f32,
+    aggressiveness: f32,
     cfg: &GameConfig,
 ) -> bool {
     if !g.has_hold_sector_line() || g.light_count == 0 {
         return false;
     }
+    let a = aggressiveness.clamp(0.0, 1.0);
     let my_power = bg_combat_power(g);
     let local_blue = intel.lane_blue_power(&g.hold_sector_line, true);
     let local_heat = intel.lane_attrition(&g.hold_sector_line);
@@ -202,10 +205,17 @@ pub(crate) fn should_elastic_retreat(
     let light_frac = g.light_count as f32 / max_l as f32;
     let in_contact = local_blue >= 4.0 || local_heat >= 4.0 || blue_frac >= 0.15;
 
-    // Trigger 1: Dropped below ~45% Light strength after fighting from >= 12 peak while still in contact
-    let heavy_losses_in_contact = g.peak_count >= 12 && light_frac <= 0.45 && in_contact;
-    // Trigger 2: Severely outnumbered locally (> 1.65x combat power) and already below 60% Lights
-    let overwhelmed = local_blue > (my_power * 1.65).max(10.0) && light_frac < 0.60;
+    // Lerp bravery thresholds smoothly across aggressiveness [0.0..=1.0]:
+    // Passive (0.0): retreats at <=50% Lights or 1.4x outnumbered (<70% Lights)
+    // Aggressive (1.0): fights down to <=22% Lights or 2.4x outnumbered (<40% Lights)
+    let retreat_light_frac = 0.50 + (0.22 - 0.50) * a;
+    let overwhelmed_ratio = 1.40 + (2.40 - 1.40) * a;
+    let overwhelmed_light_frac = 0.70 + (0.40 - 0.70) * a;
+
+    let heavy_losses_in_contact =
+        g.peak_count >= 12 && light_frac <= retreat_light_frac && in_contact;
+    let overwhelmed = local_blue > (my_power * overwhelmed_ratio).max(10.0)
+        && light_frac < overwhelmed_light_frac;
 
     heavy_losses_in_contact || overwhelmed
 }
@@ -367,7 +377,8 @@ pub(crate) fn pick_safe_rebuild_cells(
 
 /// Picks the best unoccupied advance/frontline lane at `target_col` for a combat-ready Red
 /// battle group, weighting dry passable ground, Red territory backing, Blue territory resistance,
-/// observed Blue power / killzone `attrition_heat`, and proximity to Blue's Hub lane.
+/// observed Blue power / killzone `attrition_heat`, local combat superiority, and proximity to
+/// Blue's Hub lane.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pick_advance_lane_cells(
     bgs: &BattleGroupsState,
@@ -382,10 +393,20 @@ pub(crate) fn pick_advance_lane_cells(
     nav: &NavGrid,
     territory: &TerritoryState,
     intel: &SectorIntelGrid,
+    aggressiveness: f32,
     cfg: &GameConfig,
 ) -> Option<Vec<(usize, usize)>> {
+    let a = aggressiveness.clamp(0.0, 1.0);
     let occupied = occupied_by_other_red_groups(bgs, gid);
     let max_col = hub_shield_col.min(cols.saturating_sub(1));
+    let my_power = bgs
+        .group(Faction::Red, gid)
+        .map(bg_combat_power)
+        .unwrap_or(15.0);
+    // Required Red/Blue local power ratio to willingly assault a contested sector directly
+    let required_ratio = 1.60 + (0.95 - 1.60) * a;
+    // Avoidance multiplier drops from 1.25 (cautious) down to 0.30 (relentlessly aggressive)
+    let caution_mult = 1.25 + (0.30 - 1.25) * a;
 
     let mut candidate_cols = vec![target_col.min(max_col)];
     let mut back = target_col + 1;
@@ -421,12 +442,20 @@ pub(crate) fn pick_advance_lane_cells(
             };
             score += backing_red_frac * 35.0 + red_frac * 25.0;
             if col == blue_col && band.contains(&blue_row) {
-                score += 75.0;
+                score += 75.0 + a * 35.0;
             } else {
-                score -= blue_frac * 30.0;
-                // Avoid blindly re-entering high-attrition killzones when cleaner lanes exist
-                score -= heat.min(20.0) * 2.5;
-                score -= blue_pwr.min(25.0) * 1.2;
+                let has_local_edge = blue_pwr > 0.5 && my_power >= blue_pwr * required_ratio;
+                let enemy_caution = if has_local_edge {
+                    caution_mult * 0.35
+                } else {
+                    caution_mult
+                };
+                score -= blue_frac * 30.0 * enemy_caution;
+                score -= heat.min(20.0) * 2.5 * enemy_caution;
+                score -= blue_pwr.min(25.0) * 1.2 * enemy_caution;
+                if has_local_edge {
+                    score += 18.0 * a;
+                }
             }
             score -= offset as f32 * 8.0;
 

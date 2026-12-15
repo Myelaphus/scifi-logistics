@@ -4268,9 +4268,41 @@ mod tests {
         app.insert_resource(nav);
         app.insert_resource(fog);
 
+        let mut terr = TerritoryState::new(&cfg);
+        terr.blue_front.hub_pos = Some(blue_hub);
+        // Paint friendly Blue territory on `(9, 5)` (taken by BG 3) and `(8, 5)` (nearest free friendly),
+        // plus hostile Red territory on `(10, 4)` so relocation must skip both occupied and hostile cells.
+        let occupied_friendly = (9usize, 5usize);
+        let nearest_free_friendly = (8usize, 5usize);
+        let nearby_hostile = (10usize, 4usize);
+        for (cell, owner) in [
+            (occupied_friendly, Some(Faction::Blue)),
+            (nearest_free_friendly, Some(Faction::Blue)),
+            (nearby_hostile, Some(Faction::Red)),
+        ] {
+            let center = sector_cell_center(cell, &cfg);
+            let gx_min = ((center.x - sz.x * 0.45) / terr.cell_size).floor() as isize;
+            let gx_max = ((center.x + sz.x * 0.45) / terr.cell_size).ceil() as isize;
+            let gy_min = ((center.y - sz.y * 0.45) / terr.cell_size).floor() as isize;
+            let gy_max = ((center.y + sz.y * 0.45) / terr.cell_size).ceil() as isize;
+            for wy in gy_min..=gy_max {
+                for wx in gx_min..=gx_max {
+                    let p = Vec2::new(wx as f32 * terr.cell_size, wy as f32 * terr.cell_size);
+                    let cx = (((p.x + terr.map_width * 0.5) / terr.cell_size).floor() as isize)
+                        .clamp(0, terr.cols as isize - 1) as usize;
+                    let cy = (((p.y + terr.map_height * 0.5) / terr.cell_size).floor() as isize)
+                        .clamp(0, terr.rows as isize - 1) as usize;
+                    let idx = cy * terr.cols + cx;
+                    terr.owners[idx] = owner;
+                }
+            }
+        }
+        app.insert_resource(terr);
+
         let mut bgs = BattleGroupsState::new();
         bgs.blue_groups.push(BattleGroup::new(1, Faction::Blue));
         bgs.blue_groups.push(BattleGroup::new(2, Faction::Blue));
+        bgs.blue_groups.push(BattleGroup::new(3, Faction::Blue));
         assert!(bgs.set_group_hold_line(Faction::Blue, 1, vec![lake_cell], Some(blue_hub), &cfg));
         assert!(bgs.set_group_hold_line(
             Faction::Blue,
@@ -4279,23 +4311,32 @@ mod tests {
             Some(blue_hub),
             &cfg
         ));
+        assert!(bgs.set_group_hold_line(
+            Faction::Blue,
+            3,
+            vec![occupied_friendly],
+            Some(blue_hub),
+            &cfg
+        ));
         app.insert_resource(bgs);
         app.add_systems(Update, abandon_revealed_majority_lake_orders);
 
         // Tick while hidden: BG 1's Hold order on the hidden lake must stay active
         app.update();
-        assert!(
+        assert_eq!(
             app.world()
                 .resource::<BattleGroupsState>()
                 .group(Faction::Blue, 1)
                 .unwrap()
-                .has_hold_sector_line(),
+                .hold_sector_line,
+            vec![lake_cell],
             "Hold order on unexplored majority-lake sector must persist while hidden"
         );
 
-        // Now reveal both sectors in Blue fog-of-war:
-        // BG 1's order on majority-lake `lake_cell` must be abandoned, while BG 2's order on
-        // minority-lake `partial_cell` stays intact!
+        // Now reveal all sectors in Blue fog-of-war:
+        // BG 1's invalid Hold order on `lake_cell` must relocate to the nearest friendly,
+        // unoccupied sector (`nearest_free_friendly`, skipping occupied `(9, 5)` and hostile `(10, 4)`),
+        // instead of returning to the Hub!
         app.world_mut().resource_mut::<FogOfWar>().debug_reveal_all = true;
         {
             let nav_r = app.world().resource::<NavGrid>();
@@ -4318,19 +4359,123 @@ mod tests {
         app.update();
 
         let bgs_after = app.world().resource::<BattleGroupsState>();
+        assert_eq!(
+            bgs_after.group(Faction::Blue, 1).unwrap().hold_sector_line,
+            vec![nearest_free_friendly],
+            "Abandoned majority-lake Hold order must relocate to nearest friendly unoccupied sector"
+        );
+        assert_eq!(
+            bgs_after.group(Faction::Blue, 2).unwrap().hold_sector_line,
+            vec![partial_cell],
+            "Hold order on revealed minority-lake sector must remain active"
+        );
+    }
+
+    #[test]
+    fn ns_line_east_of_enemy_hub_faces_hub_and_flips_cleanly_for_encirclement() {
+        use crate::battle_groups::{
+            BattleGroup, BattleGroupsState, sector_cell_center, sector_cell_for_pos,
+        };
+
+        let cfg = GameConfig::load_from_disk();
+        let blue_hub = Vec2::new(-cfg.map.width * 0.4, 0.0);
+        let red_hub = Vec2::new(cfg.map.width * 0.35, 0.0);
+        let (red_col, red_row) = sector_cell_for_pos(red_hub, &cfg);
+        let east_of_red = (red_col + 1, red_row);
+        let west_of_red = (red_col.saturating_sub(2), red_row);
+
+        let mut bgs = BattleGroupsState::new();
+        bgs.blue_groups.push(BattleGroup::new(1, Faction::Blue));
+        bgs.blue_groups.push(BattleGroup::new(2, Faction::Blue));
+        assert!(bgs.set_group_hold_line(Faction::Blue, 1, vec![east_of_red], Some(blue_hub), &cfg));
+        assert!(bgs.set_group_hold_line(Faction::Blue, 2, vec![west_of_red], Some(blue_hub), &cfg));
+
+        // 1. N/S line east of Red Hub automatically faces West (-X) toward Red Hub
+        let res_east = bgs
+            .resolve_group_line(Faction::Blue, 1, false, Some(red_hub), Vec2::X, &cfg)
+            .expect("resolve east line");
         assert!(
-            !bgs_after
-                .group(Faction::Blue, 1)
-                .unwrap()
-                .has_hold_sector_line(),
-            "Hold order on hidden sector revealed to be majority lake must be automatically abandoned"
+            res_east.ns_normal.x < -0.5 && res_east.segment_normals.iter().all(|n| n.x < -0.5),
+            "Blue N/S line east of Red Hub must auto-face West toward Red Hub, got {:?}",
+            res_east.ns_normal
+        );
+
+        // 2. Unified FactionHoldFront keeps rear (east of BG 1) friendly and pocket (Red Hub) hostile
+        let front = bgs
+            .build_faction_hold_front(Faction::Blue, Some(red_hub), Vec2::X, &cfg)
+            .expect("build hold front");
+        let bg1_center = sector_cell_center(east_of_red, &cfg);
+        assert!(
+            !front.is_beyond(bg1_center + Vec2::new(120.0, 0.0)),
+            "Rear side (east) of west-facing Blue encircling line must remain friendly"
         );
         assert!(
-            bgs_after
-                .group(Faction::Blue, 2)
-                .unwrap()
-                .has_hold_sector_line(),
-            "Hold order on revealed minority-lake sector must remain active"
+            front.is_beyond(red_hub),
+            "Red Hub trapped between west- and east-facing Blue Hold lines must be hostile"
+        );
+
+        // 3. Flipping Hold facing on an N/S line reverses its facing (West <-> East)
+        bgs.flip_group_hold_facing(Faction::Blue, 1);
+        let res_flipped = bgs
+            .resolve_group_line(Faction::Blue, 1, false, Some(red_hub), Vec2::X, &cfg)
+            .expect("resolve flipped east line");
+        assert!(
+            res_flipped.ns_normal.x > 0.5 && res_flipped.segment_normals.iter().all(|n| n.x > 0.5),
+            "Flipping facing on an N/S line must reverse its East/West normal, got {:?}",
+            res_flipped.ns_normal
+        );
+    }
+
+    #[test]
+    fn ai_aggressiveness_prevents_static_frontline_containment_and_scales_bravery() {
+        use crate::battle_groups::BattleGroup;
+        use crate::enemy_ai::combat::intel::SectorIntelGrid;
+        use crate::enemy_ai::combat::tactics::should_elastic_retreat;
+
+        let cfg = GameConfig::load_from_disk();
+        let terr = TerritoryState::new(&cfg);
+        let mut intel = SectorIntelGrid::default();
+        intel.ensure_dims(&cfg);
+
+        // Static Blue defender sitting on `front_col` (prev == observed -> delta == 0) must NOT
+        // trigger defensive ContainThrust pullback!
+        let front_col = 8usize;
+        let red_col = 14usize;
+        let idx = 4 * intel.cols + front_col;
+        intel.cells[idx].observed_blue_power = 22.0;
+        intel.cells[idx].prev_blue_power = 22.0;
+        assert!(
+            intel
+                .detect_blue_thrust(front_col, red_col, &terr, 0.55, &cfg)
+                .is_none(),
+            "Static Blue defender on front_col must not trigger ContainThrust pullback"
+        );
+
+        // Active eastern penetration (`col > front_col`) MUST still trigger ContainThrust
+        let pen_idx = 4 * intel.cols + (front_col + 1);
+        intel.cells[pen_idx].observed_blue_power = 12.0;
+        intel.cells[pen_idx].prev_blue_power = 0.0;
+        assert!(
+            intel
+                .detect_blue_thrust(front_col, red_col, &terr, 0.85, &cfg)
+                .is_some(),
+            "Eastern Blue penetration past front_col must trigger ContainThrust"
+        );
+
+        // Higher aggressiveness makes Elastic Retreat braver (holds ground at 35% Lights & 1.75x
+        // local odds vs retreating at low aggressiveness)
+        let mut bg = BattleGroup::new(1, Faction::Red);
+        bg.hold_sector_line = vec![(front_col, 4)];
+        bg.peak_count = 20;
+        bg.light_count = 7; // 35% of 20 Lights
+        bg.heavy_count = 3; // my_power = 16.0 vs local_blue = 28.0 (1.75x odds)
+        assert!(
+            should_elastic_retreat(&bg, &intel, 0.30, 0.25, &cfg),
+            "Low-aggressiveness AI should elastically retreat at 35% Lights / 1.75x odds"
+        );
+        assert!(
+            !should_elastic_retreat(&bg, &intel, 0.30, 0.85, &cfg),
+            "High-aggressiveness AI should stay committed and fight at 35% Lights / 1.75x odds"
         );
     }
 }

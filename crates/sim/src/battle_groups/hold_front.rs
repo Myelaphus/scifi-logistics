@@ -72,11 +72,16 @@ impl FactionHoldFront {
     /// never lets a recessed echelon segment block friendly transit behind a forward segment.
     pub fn is_beyond(&self, pos: Vec2) -> bool {
         let east_front = self.default_front_dir.x >= 0.0;
-        let past_far_x = if east_front {
-            pos.x > self.max_x + 36.0
-        } else {
-            pos.x < self.min_x - 36.0
-        };
+        let has_reverse_vert = self
+            .segments
+            .iter()
+            .any(|&(_, _, n)| if east_front { n.x < -0.5 } else { n.x > 0.5 });
+        let past_far_x = !has_reverse_vert
+            && if east_front {
+                pos.x > self.max_x + 36.0
+            } else {
+                pos.x < self.min_x - 36.0
+            };
         if past_far_x {
             return true;
         }

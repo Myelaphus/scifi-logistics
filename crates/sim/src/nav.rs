@@ -1313,6 +1313,15 @@ pub fn steer_with_nav_budgeted(
     path.repath_timer = (path.repath_timer - dt).max(0.0);
     path.sidestep_timer = (path.sidestep_timer - dt).max(0.0);
 
+    let goal_changed = path.goal.is_none_or(|g| g.distance(goal) > 26.0);
+    let constraint_changed = path.constraint_hash != constraint_hash;
+    if goal_changed || constraint_changed {
+        path.stuck_timer = 0.0;
+        path.last_check_pos = pos;
+        path.stuck_repath_streak = 0;
+        path.sidestep_timer = 0.0;
+    }
+
     // Stuck detection: if drone made almost no progress over 0.30s, flag stuck; only trigger
     // an A* repath once `repath_timer` expires (exponential backoff prevents thrashing).
     path.stuck_timer += dt;
@@ -1331,11 +1340,12 @@ pub fn steer_with_nav_budgeted(
 
     // Fast path: straight line is clear of buildings, immobile drones, forbidden territory,
     // and penalized frontline transit zones (never consumes A* budget).
-    if path.sidestep_timer <= 0.0
-        && nav.line_of_sight_clear_filtered(pos, goal, body_radius, &|p| {
-            is_forbidden(p) || (p.distance_squared(pos) > 28.0 * 28.0 && extra_cell_cost(p) > 0)
-        })
-    {
+    // If `stuck_detected` or an active sidestep is running (blocked by live traffic), skip the
+    // early return so sidestep selection/blending still fires without wasting A* budget.
+    let direct_los_clear = nav.line_of_sight_clear_filtered(pos, goal, body_radius, &|p| {
+        is_forbidden(p) || (p.distance_squared(pos) > 28.0 * 28.0 && extra_cell_cost(p) > 0)
+    });
+    if direct_los_clear && !stuck_detected && path.sidestep_timer <= 0.0 {
         path.waypoints.clear();
         path.goal = Some(goal);
         path.constraint_hash = constraint_hash;
@@ -1347,80 +1357,82 @@ pub fn steer_with_nav_budgeted(
         return (clamp_to_map(pos + dir * step, cfg, body_radius + 4.0), dir);
     }
 
-    // Recompute A* path if goal shifted, map changed, hold-line constraint changed, stuck, or empty
-    let goal_changed = path.goal.is_none_or(|g| g.distance(goal) > 26.0);
-    let constraint_changed = path.constraint_hash != constraint_hash;
-    if goal_changed || constraint_changed {
-        path.stuck_repath_streak = 0;
-    }
-    let needs_repath = force_repath
-        || goal_changed
-        || constraint_changed
-        || path.nav_version != nav.version
-        || (path.waypoints.is_empty() && path.repath_timer <= 0.0);
-    if needs_repath {
-        let can_run_astar = match astar_budget {
-            Some(rem) => {
-                if *rem > 0 {
-                    *rem -= 1;
-                    true
+    let target = if direct_los_clear {
+        path.waypoints.clear();
+        path.goal = Some(goal);
+        path.constraint_hash = constraint_hash;
+        goal
+    } else {
+        // Recompute A* path if goal shifted, map changed, hold-line constraint changed, stuck, or empty
+        let needs_repath = force_repath
+            || goal_changed
+            || constraint_changed
+            || path.nav_version != nav.version
+            || (path.waypoints.is_empty() && path.repath_timer <= 0.0);
+        if needs_repath {
+            let can_run_astar = match astar_budget {
+                Some(rem) => {
+                    if *rem > 0 {
+                        *rem -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => true,
+            };
+            if can_run_astar {
+                path.waypoints = nav.find_path_weighted(
+                    pos,
+                    goal,
+                    body_radius,
+                    is_forbidden,
+                    allow_retreat_step,
+                    extra_cell_cost,
+                );
+                path.goal = Some(goal);
+                path.nav_version = nav.version;
+                path.constraint_hash = constraint_hash;
+                if force_repath && !goal_changed && !constraint_changed {
+                    path.stuck_repath_streak = (path.stuck_repath_streak + 1).min(4);
+                    let backoff = 0.50 * (1u32 << (path.stuck_repath_streak - 1)) as f32;
+                    path.repath_timer = backoff.min(2.5);
                 } else {
-                    false
+                    path.repath_timer = 0.50;
                 }
             }
-            None => true,
-        };
-        if can_run_astar {
-            path.waypoints = nav.find_path_weighted(
-                pos,
-                goal,
-                body_radius,
-                is_forbidden,
-                allow_retreat_step,
-                extra_cell_cost,
-            );
-            path.goal = Some(goal);
-            path.nav_version = nav.version;
-            path.constraint_hash = constraint_hash;
-            if force_repath && !goal_changed && !constraint_changed {
-                path.stuck_repath_streak = (path.stuck_repath_streak + 1).min(4);
-                let backoff = 0.50 * (1u32 << (path.stuck_repath_streak - 1)) as f32;
-                path.repath_timer = backoff.min(2.5);
+        }
+
+        // Pop reached waypoints without cutting corners back into narrow gaps, hostile territory,
+        // or penalized frontline troop bands.
+        while let Some(&wp) = path.waypoints.front() {
+            let d_wp = pos.distance(wp);
+            if path.waypoints.len() == 1 {
+                let reach_r = (body_radius * 0.65).max(8.0);
+                if d_wp <= reach_r {
+                    path.waypoints.pop_front();
+                } else {
+                    break;
+                }
             } else {
-                path.repath_timer = 0.50;
+                let next_wp = path.waypoints[1];
+                let reach_r = (body_radius * 0.9).max(14.0);
+                let avoid_transit = extra_cell_cost(pos) == 0 && extra_cell_cost(next_wp) == 0;
+                let can_pop = d_wp <= 6.0
+                    || (d_wp <= reach_r
+                        && nav.line_of_sight_clear_filtered(pos, next_wp, body_radius, &|p| {
+                            is_forbidden(p) || (avoid_transit && extra_cell_cost(p) > 0)
+                        }));
+                if can_pop {
+                    path.waypoints.pop_front();
+                } else {
+                    break;
+                }
             }
         }
-    }
 
-    // Pop reached waypoints without cutting corners back into narrow gaps, hostile territory,
-    // or penalized frontline troop bands.
-    while let Some(&wp) = path.waypoints.front() {
-        let d_wp = pos.distance(wp);
-        if path.waypoints.len() == 1 {
-            let reach_r = (body_radius * 0.65).max(8.0);
-            if d_wp <= reach_r {
-                path.waypoints.pop_front();
-            } else {
-                break;
-            }
-        } else {
-            let next_wp = path.waypoints[1];
-            let reach_r = (body_radius * 0.9).max(14.0);
-            let avoid_transit = extra_cell_cost(pos) == 0 && extra_cell_cost(next_wp) == 0;
-            let can_pop = d_wp <= 6.0
-                || (d_wp <= reach_r
-                    && nav.line_of_sight_clear_filtered(pos, next_wp, body_radius, &|p| {
-                        is_forbidden(p) || (avoid_transit && extra_cell_cost(p) > 0)
-                    }));
-            if can_pop {
-                path.waypoints.pop_front();
-            } else {
-                break;
-            }
-        }
-    }
-
-    let target = path.waypoints.front().copied().unwrap_or(goal);
+        path.waypoints.front().copied().unwrap_or(goal)
+    };
     let delta = target - pos;
     let dist = delta.length();
     if dist <= 0.5 {
@@ -1428,28 +1440,31 @@ pub fn steer_with_nav_budgeted(
     }
     let mut dir = delta / dist;
 
-    // When stuck in open space (blocked by live traffic), pick a clearance-verified sidestep
-    // perpendicular to the actual waypoint direction `dir`, never stepping into hostile territory.
+    // When stuck against live traffic (including along a lake shoreline or building wall in transit
+    // where one side is blocked and the other side is open), pick a clearance-verified perpendicular
+    // sidestep. Skip when docking right against a solid destination building so drones never bounce
+    // sideways off their delivery face.
     if stuck_detected {
         let here_clear = nav.exact_clearance(pos);
-        if here_clear >= body_radius + 3.0 {
+        let near_solid_goal =
+            pos.distance(goal) <= body_radius + 110.0 && nav.exact_clearance(goal) < body_radius;
+        if here_clear >= body_radius + 3.0 || !near_solid_goal {
             let right = Vec2::new(dir.y, -dir.x);
             let probe = body_radius + 14.0;
-            let r_pos = pos + right * probe;
-            let l_pos = pos - right * probe;
-            let right_clear = if is_forbidden(r_pos) {
-                -999.0
-            } else {
-                nav.exact_clearance(r_pos)
+            let mid_probe = probe * 0.5;
+            let side_clearance = |side_dir: Vec2| -> f32 {
+                let mid = pos + side_dir * mid_probe;
+                let far = pos + side_dir * probe;
+                if is_forbidden(mid) || is_forbidden(far) {
+                    return -999.0;
+                }
+                nav.exact_clearance(mid).min(nav.exact_clearance(far))
             };
-            let left_clear = if is_forbidden(l_pos) {
-                -999.0
-            } else {
-                nav.exact_clearance(l_pos)
-            };
+            let right_clear = side_clearance(right);
+            let left_clear = side_clearance(-right);
             let min_side = body_radius + 3.0;
             if right_clear >= min_side || left_clear >= min_side {
-                path.sidestep_timer = 0.55;
+                path.sidestep_timer = 0.65;
                 if right_clear >= min_side && left_clear < min_side {
                     path.sidestep_sign = 1.0;
                 } else if left_clear >= min_side && right_clear < min_side {
@@ -1852,7 +1867,7 @@ fn resolve_collisions(
                                 let ratio_j = imj / total_im;
                                 mobiles[i].pos -= dir * (overlap * ratio_i);
                                 mobiles[j].pos += dir * (overlap * ratio_j);
-                                // Apply right-hand-rule passing slide ONLY when both units are actively
+                                // Apply clearance-aware passing slide ONLY when both units are actively
                                 // moving head-on toward each other, so nearby drones converging on
                                 // adjacent slots never spin around each other like a pinwheel.
                                 let is_opposing = both_moving
@@ -1860,10 +1875,19 @@ fn resolve_collisions(
                                     && mobiles[i].heading.dot(dir) > 0.20
                                     && mobiles[j].heading.dot(-dir) > 0.20;
                                 if is_opposing {
-                                    let right_slide = Vec2::new(dir.y, -dir.x);
-                                    let slide_mag = overlap * 0.70;
-                                    mobiles[i].pos += right_slide * (slide_mag * ratio_i);
-                                    mobiles[j].pos -= right_slide * (slide_mag * ratio_j);
+                                    let (slide_i, slide_j) = opposing_passing_slide(
+                                        &nav,
+                                        mobiles[i].pos,
+                                        ri,
+                                        ratio_i,
+                                        mobiles[j].pos,
+                                        rj,
+                                        ratio_j,
+                                        dir,
+                                        overlap,
+                                    );
+                                    mobiles[i].pos += slide_i;
+                                    mobiles[j].pos += slide_j;
                                 }
                             } else if !mobiles[i].rail_locked && !mobiles[j].rail_locked {
                                 mobiles[i].pos -= dir * (overlap * 0.5);
@@ -1953,6 +1977,68 @@ fn resolve_collisions(
         if let Ok((_, _, mut tf, _, _, _, _, _, _, _, _, _, _)) = drones_q.get_mut(u.entity) {
             tf.translation.x = u.pos.x;
             tf.translation.y = u.pos.y;
+        }
+    }
+}
+
+/// Computes lateral passing offsets `(delta_i, delta_j)` for two actively opposing colliding units.
+/// Uses the standard right-hand rule in open space, and shifts the passing slide onto the open-side
+/// unit along shorelines/walls so neither unit gets shoved into water or solid geometry only to
+/// bounce straight back into a head-on deadlock.
+#[allow(clippy::too_many_arguments)]
+fn opposing_passing_slide(
+    nav: &NavGrid,
+    pi: Vec2,
+    ri: f32,
+    ratio_i: f32,
+    pj: Vec2,
+    rj: f32,
+    ratio_j: f32,
+    dir: Vec2,
+    overlap: f32,
+) -> (Vec2, Vec2) {
+    let right_slide = Vec2::new(dir.y, -dir.x);
+    let slide_mag = (overlap * 0.85).max(1.5);
+    let probe = ri.max(rj) + 10.0;
+    let need_i = ri + 3.0;
+    let need_j = rj + 3.0;
+
+    let ci_pos = nav.exact_clearance(pi + right_slide * probe);
+    let cj_neg = nav.exact_clearance(pj - right_slide * probe);
+    let i_right_ok = ci_pos >= need_i && ratio_i > 0.0;
+    let j_right_ok = cj_neg >= need_j && ratio_j > 0.0;
+
+    let asym_i = (ratio_i * 2.0).min(1.0) * 1.45;
+    let asym_j = (ratio_j * 2.0).min(1.0) * 1.45;
+
+    if i_right_ok && j_right_ok {
+        (
+            right_slide * (slide_mag * ratio_i),
+            -right_slide * (slide_mag * ratio_j),
+        )
+    } else if !i_right_ok && j_right_ok {
+        (Vec2::ZERO, -right_slide * (slide_mag * asym_j))
+    } else if i_right_ok && !j_right_ok {
+        (right_slide * (slide_mag * asym_i), Vec2::ZERO)
+    } else {
+        let ci_neg = nav.exact_clearance(pi - right_slide * probe);
+        let cj_pos = nav.exact_clearance(pj + right_slide * probe);
+        let i_left_ok = ci_neg >= need_i && ratio_i > 0.0;
+        let j_left_ok = cj_pos >= need_j && ratio_j > 0.0;
+        if i_left_ok && j_left_ok {
+            (
+                -right_slide * (slide_mag * ratio_i),
+                right_slide * (slide_mag * ratio_j),
+            )
+        } else if i_left_ok {
+            (-right_slide * (slide_mag * asym_i), Vec2::ZERO)
+        } else if j_left_ok {
+            (Vec2::ZERO, right_slide * (slide_mag * asym_j))
+        } else {
+            (
+                right_slide * (slide_mag * 0.5 * ratio_i),
+                -right_slide * (slide_mag * 0.5 * ratio_j),
+            )
         }
     }
 }
@@ -2290,5 +2376,139 @@ mod tests {
         let _ = steer_with_nav_budget(&nav, &mut path, start, goal, 100.0, 0.05, &cfg, 10.0, None);
         assert_eq!(path.stuck_repath_streak, 3);
         assert!((path.repath_timer - 2.00).abs() < 0.01);
+    }
+
+    #[test]
+    fn opposing_drones_pass_cleanly_along_lake_shoreline_and_promontory() {
+        let cfg = GameConfig::load_from_disk();
+        let g = cfg.map.build_grid_size;
+        let r = cfg.drones.light_combat.body_radius;
+        let speed = cfg.drones.light_combat.speed;
+
+        // Build a lake with an irregular NE promontory (matching the shoreline pinch where two
+        // opposing Red Light Combat drones previously locked nose-to-nose).
+        let mut water_cells = Vec::new();
+        for gy in -5..=0 {
+            for gx in -5..=0 {
+                water_cells.push((gx, gy));
+            }
+        }
+        // NE promontory jutting north at gx=0, gy=1 and east at gx=1, gy=-1..=0
+        water_cells.push((0, 1));
+        water_cells.push((1, 0));
+        water_cells.push((1, -1));
+
+        let mut nav = NavGrid::new(&cfg);
+        nav.rebuild_from_shapes_and_water(&[], &[], &water_cells);
+
+        let project_water = |mut p: Vec2| -> Vec2 {
+            let whalf = Vec2::splat(g * 0.5);
+            let gx = (p.x / g).floor() as i32;
+            let gy = (p.y / g).floor() as i32;
+            let min_dist = r + 1.5;
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    let cx = gx + dx;
+                    let cy = gy + dy;
+                    if !nav.is_water_cell(cx, cy) {
+                        continue;
+                    }
+                    let wpos = Vec2::new((cx as f32 + 0.5) * g, (cy as f32 + 0.5) * g);
+                    let clamped = (p - wpos).clamp(-whalf, whalf);
+                    let closest = wpos + clamped;
+                    let delta = p - closest;
+                    let dist_sq = delta.length_squared();
+                    if dist_sq > 0.0001 && dist_sq < min_dist * min_dist {
+                        p = closest + (delta / dist_sq.sqrt()) * min_dist;
+                    }
+                }
+            }
+            p
+        };
+
+        let run_pair = |mut pa: Vec2, ga: Vec2, mut pb: Vec2, gb: Vec2| -> (Vec2, Vec2) {
+            let mut path_a = NavPath::default();
+            let mut path_b = NavPath::default();
+            let mut ha = (ga - pa).normalize_or_zero();
+            let mut hb = (gb - pb).normalize_or_zero();
+            let dt = 1.0 / 30.0;
+            let min_dist = r * 2.0 + 1.0;
+
+            for _ in 0..(30 * 14) {
+                if pa.distance(ga) <= 14.0 && pb.distance(gb) <= 14.0 {
+                    break;
+                }
+                let moving_a = pa.distance(ga) > 14.0;
+                let moving_b = pb.distance(gb) > 14.0;
+                if moving_a {
+                    let (next, dir) = steer_with_nav(&nav, &mut path_a, pa, ga, speed, dt, &cfg, r);
+                    pa = next;
+                    if dir.length_squared() > 0.01 {
+                        ha = dir;
+                    }
+                }
+                if moving_b {
+                    let (next, dir) = steer_with_nav(&nav, &mut path_b, pb, gb, speed, dt, &cfg, r);
+                    pb = next;
+                    if dir.length_squared() > 0.01 {
+                        hb = dir;
+                    }
+                }
+
+                // Run the exact 2-iteration collision + shoreline-aware passing slide + water projection
+                for _ in 0..2 {
+                    let delta = pb - pa;
+                    let dist_sq = delta.length_squared();
+                    if dist_sq < min_dist * min_dist {
+                        let (dir, dist) = if dist_sq > 0.0001 {
+                            let d = dist_sq.sqrt();
+                            (delta / d, d)
+                        } else {
+                            (Vec2::X, 0.0)
+                        };
+                        let overlap = min_dist - dist;
+                        pa -= dir * (overlap * 0.5);
+                        pb += dir * (overlap * 0.5);
+                        let is_opposing = moving_a
+                            && moving_b
+                            && ha.dot(hb) < -0.25
+                            && ha.dot(dir) > 0.20
+                            && hb.dot(-dir) > 0.20;
+                        if is_opposing {
+                            let (si, sj) =
+                                opposing_passing_slide(&nav, pa, r, 0.5, pb, r, 0.5, dir, overlap);
+                            pa += si;
+                            pb += sj;
+                        }
+                    }
+                    pa = project_water(pa);
+                    pb = project_water(pb);
+                }
+            }
+            (pa, pb)
+        };
+
+        // Case 1: Opposing drones rounding the NE lake promontory (blocked LOS -> A* corner)
+        let a_start = Vec2::new(-1.5 * g, 2.6 * g);
+        let a_goal = Vec2::new(2.8 * g, -2.5 * g);
+        let b_start = Vec2::new(2.8 * g, -2.5 * g);
+        let b_goal = Vec2::new(-1.5 * g, 2.6 * g);
+        let (pa1, pb1) = run_pair(a_start, a_goal, b_start, b_goal);
+        assert!(
+            pa1.distance(a_goal) <= 18.0 && pb1.distance(b_goal) <= 18.0,
+            "Opposing drones deadlocked on lake promontory: pa={pa1:?} (goal {a_goal:?}), pb={pb1:?} (goal {b_goal:?})"
+        );
+
+        // Case 2: Opposing drones hugging the straight northern shoreline (clear LOS fast-path)
+        let shore_y = 1.0 * g + r + 1.5;
+        let c_start = Vec2::new(-4.5 * g, shore_y);
+        let c_goal = Vec2::new(-0.5 * g, shore_y);
+        let d_start = Vec2::new(-0.5 * g, shore_y);
+        let d_goal = Vec2::new(-4.5 * g, shore_y);
+        let (pc, pd) = run_pair(c_start, c_goal, d_start, d_goal);
+        assert!(
+            pc.distance(c_goal) <= 18.0 && pd.distance(d_goal) <= 18.0,
+            "Opposing drones deadlocked on straight shoreline: pc={pc:?} (goal {c_goal:?}), pd={pd:?} (goal {d_goal:?})"
+        );
     }
 }

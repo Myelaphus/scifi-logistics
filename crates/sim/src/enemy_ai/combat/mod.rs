@@ -219,18 +219,25 @@ pub(crate) fn run_red_battle_group_ai(
     ai.rebuilding_groups.retain(|id| alive_ids.contains(id));
     ai.committed_groups.retain(|id| alive_ids.contains(id));
 
+    let aggr = cfg.enemy_ai.effective_aggressiveness();
+    // Commit threshold scales from 80% Lights (passive) down to 55% Lights (relentless)
+    let commit_frac = 0.80 + (0.55 - 0.80) * aggr;
+    let min_commit_lights = ((cfg.battle_groups.max_light_combat.max(1) as f32) * commit_frac)
+        .ceil()
+        .max(1.0) as usize;
+
     // 2. Snapshot group states & evaluate Phase A Elastic Defense / Shattered Rebuild
     //    Deploy-vs-withdraw hysteresis:
-    //    - A fresh or rebuilding BG must reach >= 75% Light strength (`at_deploy_threshold`) to
+    //    - A fresh or rebuilding BG must reach `min_commit_lights` (`at_deploy_threshold`) to
     //      become `committed`.
-    //    - Once committed, it stays on the frontline even if it drops below 75% (e.g. losing
-    //      1-5 Lights), only pulling off the line when Elastic Defense triggers or it shatters.
+    //    - Once committed, it stays on the frontline even if it drops below threshold, only
+    //      pulling off the line when Elastic Defense triggers or it shatters.
     let group_infos: Vec<_> = bgs
         .groups(Faction::Red)
         .iter()
         .enumerate()
         .map(|(slot_idx, g)| {
-            let at_deploy_threshold = !g.is_below_light_threshold(&cfg);
+            let at_deploy_threshold = g.light_count >= min_commit_lights;
             let shattered =
                 g.light_count <= SHATTERED_LIGHT_COUNT && g.peak_count >= SHATTERED_MIN_PEAK;
             let has_hold = g.has_hold_sector_line();
@@ -239,7 +246,7 @@ pub(crate) fn run_red_battle_group_ai(
             let (blue_frac, red_frac) =
                 lane_territory_fractions(&g.hold_sector_line, &territory, &cfg);
             let threat = lane_enemy_threat(&g.hold_sector_line, &visible_blue_positions, &cfg);
-            let elastic_retreat = should_elastic_retreat(g, &ai.intel, blue_frac, &cfg);
+            let elastic_retreat = should_elastic_retreat(g, &ai.intel, blue_frac, aggr, &cfg);
             (
                 g.id,
                 slot_idx,
@@ -420,6 +427,7 @@ pub(crate) fn run_red_battle_group_ai(
         intel,
         &nav,
         &territory,
+        aggr,
         &cfg,
     );
 
@@ -443,6 +451,7 @@ pub(crate) fn run_red_battle_group_ai(
         &nav,
         &territory,
         intel,
+        aggr,
         &cfg,
     );
     ai.red_front_col = Some(front_col);
@@ -450,14 +459,14 @@ pub(crate) fn run_red_battle_group_ai(
         return;
     }
 
-    // 6. BroadFront default: align ready BGs on `front_col`, then step forward in concert
-    let mut all_aligned_and_arrived = true;
+    // 6. BroadFront default: align ready BGs on `front_col`, then step forward once the
+    //    aggressiveness-scaled quorum of ready BGs has arrived on the line.
+    let mut aligned_and_arrived = 0usize;
     for &(gid, slot_idx) in &ready_groups {
         let cur_col = bgs
             .group(Faction::Red, gid)
             .and_then(|g| g.hold_sector_line.first().map(|&(c, _)| c));
         if cur_col != Some(front_col) {
-            all_aligned_and_arrived = false;
             if let Some(cells) = pick_advance_lane_cells(
                 &bgs,
                 gid,
@@ -471,6 +480,7 @@ pub(crate) fn run_red_battle_group_ai(
                 &nav,
                 &territory,
                 &ai.intel,
+                aggr,
                 &cfg,
             ) {
                 assign_hold_with_retreat(
@@ -488,17 +498,38 @@ pub(crate) fn run_red_battle_group_ai(
             }
             continue;
         }
-        if !group_arrived.get(&gid).copied().unwrap_or(false) {
-            all_aligned_and_arrived = false;
+        if group_arrived.get(&gid).copied().unwrap_or(false) {
+            aligned_and_arrived += 1;
         }
     }
 
-    if !all_aligned_and_arrived || ai.red_advance_cooldown > 0.0 {
+    // Advance quorum scales from 100% (passive) down to 50% (aggressive) so trailing BGs don't
+    // stall an entire offensive wave.
+    let quorum_frac = 1.0 + (0.50 - 1.0) * aggr;
+    let required_arrived = ((ready_groups.len() as f32) * quorum_frac).ceil().max(1.0) as usize;
+    if aligned_and_arrived < required_arrived || ai.red_advance_cooldown > 0.0 {
         return;
     }
 
     if front_col > blue_col {
-        let next_col = front_col - 1;
+        let col_is_empty_of_blue = |c: usize| -> bool {
+            if ai.intel.column_blue_power(c) >= 2.0 {
+                return false;
+            }
+            let cells: Vec<(usize, usize)> = (0..rows).map(|r| (c, r)).collect();
+            let (bf, _) = lane_territory_fractions(&cells, &territory, &cfg);
+            bf < 0.15
+        };
+        let step_cols = if aggr >= 0.50
+            && front_col >= blue_col + 2
+            && col_is_empty_of_blue(front_col - 1)
+            && (aggr >= 0.75 || col_is_empty_of_blue(front_col - 2))
+        {
+            2
+        } else {
+            1
+        };
+        let next_col = front_col.saturating_sub(step_cols).max(blue_col);
         ai.red_front_col = Some(next_col);
         for &(gid, slot_idx) in &ready_groups {
             if let Some(cells) = pick_advance_lane_cells(
@@ -514,6 +545,7 @@ pub(crate) fn run_red_battle_group_ai(
                 &nav,
                 &territory,
                 &ai.intel,
+                aggr,
                 &cfg,
             ) {
                 assign_hold_with_retreat(

@@ -931,6 +931,8 @@ anti_air = false
 mode = "spawner"
 # Difficulty preset for "spawner" mode: "easy" | "medium" | "hard"
 difficulty = "medium"
+# Base aggressiveness (0.0 = very cautious, 1.0 = relentlessly aggressive) used in "full_economy" mode
+aggressiveness = 0.55
 # Seconds between full-economy AI strategic decision ticks (used when mode = "full_economy")
 decision_interval = 1.5
 # Target worker counts before prioritizing combat production (used when mode = "full_economy")
@@ -963,6 +965,7 @@ ramp_per_minute = 0.03
 max_ramp_mult = 2.0
 max_combat_cap = 35
 advance_cooldown_secs = 14.0
+aggressiveness = 0.25
 
 [enemy_ai.spawner.medium]
 grace_period_secs = 120.0
@@ -975,6 +978,7 @@ ramp_per_minute = 0.05
 max_ramp_mult = 2.2
 max_combat_cap = 60
 advance_cooldown_secs = 10.0
+aggressiveness = 0.55
 
 [enemy_ai.spawner.hard]
 grace_period_secs = 75.0
@@ -987,6 +991,7 @@ ramp_per_minute = 0.08
 max_ramp_mult = 2.5
 max_combat_cap = 95
 advance_cooldown_secs = 4.0
+aggressiveness = 0.85
 
 # ==============================================================================
 # Battle Groups (Per-Group Sector Hold & Retreat Assignment)

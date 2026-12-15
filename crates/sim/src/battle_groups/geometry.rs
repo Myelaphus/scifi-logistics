@@ -32,6 +32,8 @@ pub struct ResolvedSectorLine {
     pub has_vertical: bool,
     /// Unit North (`+Y`) or South (`-Y`) facing normal applied to horizontal (E/W) segments.
     pub ew_normal: Vec2,
+    /// Unit East (`+X`) or West (`-X`) facing normal applied to vertical (N/S) segments.
+    pub ns_normal: Vec2,
     /// True if this line was automatically shaped into an L-corner via neighboring battle groups.
     pub is_auto_corner: bool,
     /// True if a 1-sector L-corner is locked by two perpendicular neighbors (orientation toggle is a no-op).
@@ -702,10 +704,28 @@ pub(super) fn resolve_line_in_faction(
     } else {
         Vec2::X
     };
-    let vert_normal = Vec2::new(if fwd.x >= 0.0 { 1.0 } else { -1.0 }, 0.0);
+    let base_fwd_x = if fwd.x >= 0.0 { 1.0 } else { -1.0 };
+    // Auto-face vertical (N/S) lines toward the enemy Hub when placed beyond it (e.g. a Blue
+    // line placed east of the Red Hub faces West toward the Red Hub instead of off the map).
+    let default_vert_normal = if let Some(ehub) = enemy_hub_pos {
+        let mean_x = target
+            .cells
+            .iter()
+            .map(|&c| sector_cell_center(c, cfg).x)
+            .sum::<f32>()
+            / target.cells.len().max(1) as f32;
+        if (ehub.x - mean_x).abs() > 1.0 {
+            Vec2::new((ehub.x - mean_x).signum(), 0.0)
+        } else {
+            Vec2::new(base_fwd_x, 0.0)
+        }
+    } else {
+        Vec2::new(base_fwd_x, 0.0)
+    };
+    let local_fwd = Vec2::new(default_vert_normal.x, 0.0);
 
     let (points, is_auto_corner, is_locked_corner) =
-        build_connected_points(target, all_lines, enemy_hub_pos, fwd, cfg);
+        build_connected_points(target, all_lines, enemy_hub_pos, local_fwd, cfg);
     if points.len() < 2 {
         return None;
     }
@@ -713,9 +733,9 @@ pub(super) fn resolve_line_in_faction(
     // Determine continuous E/W normal (+Y North or -Y South):
     // 1. A 90-degree bend inside this line itself
     // 2. BFS across connected neighboring battle groups in the same faction for an L-bend
-    // 3. Fallback: face toward `enemy_hub_pos.y` (map center lane)
+    // 3. Fallback: snapshotted territory-aware `ew_face_north`, then enemy Hub Y lane
     let mut base_ew_normal: Option<Vec2> = find_bend_in_points(&points)
-        .map(|(v_in, h_out)| continuous_ew_normal_from_bend(v_in, h_out, fwd));
+        .map(|(v_in, h_out)| continuous_ew_normal_from_bend(v_in, h_out, local_fwd));
 
     if base_ew_normal.is_none() {
         let mut visited: HashSet<u32> = HashSet::new();
@@ -729,7 +749,7 @@ pub(super) fn resolve_line_in_faction(
             };
             if cur_id != target.id {
                 let (cur_pts, cur_auto_corner, cur_locked_corner) =
-                    build_connected_points(cur_line, all_lines, enemy_hub_pos, fwd, cfg);
+                    build_connected_points(cur_line, all_lines, enemy_hub_pos, local_fwd, cfg);
                 // Never inherit a bend normal from an open 1-sector auto-corner: its bend
                 // direction was derived from its straight neighbor (possibly `target` itself,
                 // including `target.flip_facing`), so inheriting it back would create a circular
@@ -739,12 +759,12 @@ pub(super) fn resolve_line_in_faction(
                 if !cur_is_open_single_corner
                     && let Some((v_in, h_out)) = find_bend_in_points(&cur_pts)
                 {
-                    base_ew_normal = Some(continuous_ew_normal_from_bend(v_in, h_out, fwd));
+                    base_ew_normal = Some(continuous_ew_normal_from_bend(v_in, h_out, local_fwd));
                     break;
                 }
             }
             let (s_dir, s_conn, e_dir, e_conn, _, _) =
-                resolved_endpoint_exits(cur_line, all_lines, enemy_hub_pos, fwd, cfg);
+                resolved_endpoint_exits(cur_line, all_lines, enemy_hub_pos, local_fwd, cfg);
             let endpoints = [
                 (cur_line.cells[0], s_dir, s_conn),
                 (cur_line.cells[cur_line.cells.len() - 1], e_dir, e_conn),
@@ -773,26 +793,39 @@ pub(super) fn resolve_line_in_faction(
         let ref_y = enemy_hub_pos.map(|p| p.y).unwrap_or(0.0);
         if mean_y <= ref_y { Vec2::Y } else { -Vec2::Y }
     });
-    // Single-neighbor open 1-sector L-corners already baked `target.flip_facing` into their bend
-    // direction inside `resolve_single_sector_exits`, so don't double-negate them.
-    let flip_already_applied = target.cells.len() == 1 && is_auto_corner && !is_locked_corner;
-    let ew_normal = if target.flip_facing && !flip_already_applied {
-        -default_ew
-    } else {
-        default_ew
-    };
 
-    let mut segment_normals = Vec::with_capacity(points.len() - 1);
     let mut has_horizontal = false;
     let mut has_vertical = false;
     for seg in points.windows(2) {
         let d = seg[1] - seg[0];
         if d.x.abs() > d.y.abs() {
             has_horizontal = true;
-            segment_normals.push(ew_normal);
         } else {
             has_vertical = true;
-            segment_normals.push(vert_normal);
+        }
+    }
+
+    // Single-neighbor open 1-sector L-corners already baked `target.flip_facing` into their bend
+    // direction inside `resolve_single_sector_exits`, so don't double-negate them.
+    let flip_already_applied = target.cells.len() == 1 && is_auto_corner && !is_locked_corner;
+    let ew_normal = if has_horizontal && target.flip_facing && !flip_already_applied {
+        -default_ew
+    } else {
+        default_ew
+    };
+    let ns_normal = if has_vertical && !has_horizontal && target.flip_facing {
+        -default_vert_normal
+    } else {
+        default_vert_normal
+    };
+
+    let mut segment_normals = Vec::with_capacity(points.len() - 1);
+    for seg in points.windows(2) {
+        let d = seg[1] - seg[0];
+        if d.x.abs() > d.y.abs() {
+            segment_normals.push(ew_normal);
+        } else {
+            segment_normals.push(ns_normal);
         }
     }
 
@@ -802,6 +835,7 @@ pub(super) fn resolve_line_in_faction(
         has_horizontal,
         has_vertical,
         ew_normal,
+        ns_normal,
         is_auto_corner,
         is_locked_corner,
     })
@@ -869,9 +903,9 @@ pub fn is_beyond_resolved_hold_line(
         max_y = max_y.max(p.y);
     }
 
-    // 1. Pure vertical N/S Hold line
+    // 1. Pure vertical N/S Hold line (respects auto/flipped `ns_normal`, e.g. lines east of enemy Hub)
     if resolved.has_vertical && !resolved.has_horizontal {
-        return if east_front {
+        return if resolved.ns_normal.x >= 0.0 {
             pos.x > max_x + margin
         } else {
             pos.x < min_x - margin
