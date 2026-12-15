@@ -98,7 +98,8 @@ pub(crate) fn update_nav_grid(
     }
     nav.refresh_timer = 0.0;
 
-    let mut circle_obstacles: Vec<(Vec2, f32)> = Vec::new();
+    let mut static_circle_obstacles: Vec<(Vec2, f32)> = Vec::new();
+    let mut dynamic_circle_obstacles: Vec<(Vec2, f32)> = Vec::new();
     let mut box_obstacles: Vec<(Vec2, Vec2)> = Vec::new();
     for (bldg, tf, br, half_opt) in bldgs_q.iter() {
         // Trenches, Transport Lines, and Pipes are passable ground structures, not solid walls.
@@ -127,7 +128,7 @@ pub(crate) fn update_nav_grid(
             if let Some(half) = half_opt {
                 box_obstacles.push((tf.translation.truncate(), half.0));
             } else {
-                circle_obstacles.push((tf.translation.truncate(), br.0));
+                static_circle_obstacles.push((tf.translation.truncate(), br.0));
             }
         }
     }
@@ -147,8 +148,15 @@ pub(crate) fn update_nav_grid(
 
         if is_building_hub {
             box_obstacles.push((tf.translation.truncate(), hub_half_extents(&cfg)));
-        } else if is_immobile_drone || is_rail_snapped {
-            circle_obstacles.push((tf.translation.truncate(), br.0));
+        } else if is_rail_snapped {
+            static_circle_obstacles.push((tf.translation.truncate(), br.0));
+        } else if is_immobile_drone {
+            // Quantize transient disabled/offline/parked drone positions to 10px and keep them
+            // in `dynamic_circle_obstacles` so local avoidance routes around them without churning
+            // macro HPA* portals or invalidating the global `CorridorCache`.
+            let p = tf.translation.truncate();
+            let qp = Vec2::new((p.x / 10.0).round() * 10.0, (p.y / 10.0).round() * 10.0);
+            dynamic_circle_obstacles.push((qp, br.0));
         }
     }
     if water_changed || !nav.has_built {
@@ -157,13 +165,19 @@ pub(crate) fn update_nav_grid(
             .filter(|w| w.remaining > WATER_DRY_EPS)
             .map(|w| w.cell)
             .collect();
-        nav.rebuild_from_shapes_and_optional_water(
-            &circle_obstacles,
+        nav.rebuild_from_shapes_with_dynamic_circles(
+            &static_circle_obstacles,
             &box_obstacles,
+            &dynamic_circle_obstacles,
             Some(&water_cells),
         );
     } else {
-        nav.rebuild_from_shapes_and_optional_water(&circle_obstacles, &box_obstacles, None);
+        nav.rebuild_from_shapes_with_dynamic_circles(
+            &static_circle_obstacles,
+            &box_obstacles,
+            &dynamic_circle_obstacles,
+            None,
+        );
     }
 }
 

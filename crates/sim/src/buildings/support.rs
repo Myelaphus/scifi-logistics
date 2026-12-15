@@ -7,6 +7,7 @@ use crate::map::{
     roll_building_wreckage, spawn_completed_building_with_rotation, spawn_completed_pumpjack,
     spawn_completed_water_pump, spawn_wreckage_pile,
 };
+use crate::perf::{PerfCollector, PerfScope};
 use crate::types::*;
 
 type DepotQuery<'w, 's> = Query<
@@ -71,10 +72,12 @@ type RepairDroneQuery<'w, 's> = Query<
 pub fn update_ammo_depots_and_hub_ammo(
     time: Res<Time>,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     mut depots_q: DepotQuery,
     mut hubs_q: HubAmmoQuery,
     mut combat_q: CombatAmmoQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimBuildings));
     let dt = time.delta_secs();
     let depot_stats = &cfg.buildings.ammo_depot;
 
@@ -154,9 +157,11 @@ pub fn update_ammo_depots_and_hub_ammo(
 pub fn update_repair_stations(
     time: Res<Time>,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     mut stations_q: RepairStationQuery,
     mut drones_q: RepairDroneQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimBuildings));
     let dt = time.delta_secs();
     let rstats = &cfg.buildings.repair_station;
 
@@ -216,8 +221,10 @@ type FinishedSiteQuery<'w, 's> = Query<
 pub fn complete_finished_constructions(
     mut commands: Commands,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     sites_q: FinishedSiteQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimBuildings));
     for (
         entity,
         faction,
@@ -296,10 +303,12 @@ type DestroyedBuildingQuery<'w, 's> = Query<
 pub fn cleanup_destroyed_buildings(
     mut commands: Commands,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     mut sim_rng: ResMut<SimRng>,
     bldgs_q: DestroyedBuildingQuery,
     sites_q: Query<(Entity, &Health), With<ConstructionSite>>,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimCleanup));
     for (entity, bldg, tf, health, inv_opt) in bldgs_q.iter() {
         if health.is_destroyed() {
             let pos = tf.translation.truncate();

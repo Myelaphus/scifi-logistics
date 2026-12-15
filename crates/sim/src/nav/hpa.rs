@@ -8,8 +8,8 @@ use crate::nav::hpa_search::PortalSearchScratch;
 /// Side length of each HPA* chunk in `NavGrid` cells (`32 * 20px = 640px`, matching Sector scale).
 pub const CHUNK_CELLS: usize = 32;
 /// Maximum contiguous passable border cells per single portal before splitting so open borders
-/// have fine-grained entry/exit portals (~200px spacing) with minimal detouring.
-const MAX_PORTAL_SPAN: usize = 10;
+/// have ~2 portals per 32-cell edge (~320px spacing), minimizing portal fan-out and rebuild cost.
+const MAX_PORTAL_SPAN: usize = 16;
 /// Base clearance tier for Worker / Light Combat / Harvester / Miner (`body_radius <= 12`).
 pub const CLEAR_TIER_SMALL: f32 = 11.5;
 /// Wide clearance tier for Heavy Combat / Artillery / Transport / Tanker (`body_radius <= 18`).
@@ -266,7 +266,9 @@ impl HpaGraph {
         let mut vert_edges_dirty: Vec<(usize, usize)> = Vec::new();
         let mut horiz_edges_dirty: Vec<(usize, usize)> = Vec::new();
 
-        // 1. Recompute intra-chunk connected-component maps ONLY for dirty chunks
+        // 1. Recompute intra-chunk connected-component maps ONLY for dirty chunks.
+        // Do NOT pre-mark neighbor chunks `need_edges`; only borders whose portals actually
+        // changed will trigger intra-chunk edge recomputation on the neighbor!
         for &(qx, qy) in dirty_chunks {
             let cidx = self.chunk_index(qx, qy);
             need_edges[cidx] = true;
@@ -274,19 +276,15 @@ impl HpaGraph {
 
             if qx + 1 < self.chunk_cols {
                 vert_edges_dirty.push((qx, qy));
-                need_edges[self.chunk_index(qx + 1, qy)] = true;
             }
             if qx > 0 {
                 vert_edges_dirty.push((qx - 1, qy));
-                need_edges[self.chunk_index(qx - 1, qy)] = true;
             }
             if qy + 1 < self.chunk_rows {
                 horiz_edges_dirty.push((qx, qy));
-                need_edges[self.chunk_index(qx, qy + 1)] = true;
             }
             if qy > 0 {
                 horiz_edges_dirty.push((qx, qy - 1));
-                need_edges[self.chunk_index(qx, qy - 1)] = true;
             }
         }
 
@@ -295,13 +293,26 @@ impl HpaGraph {
         horiz_edges_dirty.sort_unstable();
         horiz_edges_dirty.dedup();
 
-        // 2. Rebuild vertical shared borders `(qx, qy) <-> (qx + 1, qy)`
+        let portals_unchanged = |old_ids: &[u32], cands: &[PortalNode], portals: &[PortalNode]| {
+            if old_ids.len() != cands.len() {
+                return false;
+            }
+            old_ids.iter().zip(cands.iter()).all(|(&pid, c)| {
+                let p = &portals[pid as usize];
+                p.alive
+                    && p.cell_a == c.cell_a
+                    && p.cell_b == c.cell_b
+                    && (p.clearance - c.clearance).abs() < 0.25
+                    && p.reg_small_a == c.reg_small_a
+                    && p.reg_small_b == c.reg_small_b
+                    && p.reg_heavy_a == c.reg_heavy_a
+                    && p.reg_heavy_b == c.reg_heavy_b
+            })
+        };
+
+        // 2. Rebuild vertical shared borders `(qx, qy) <-> (qx + 1, qy)` ONLY if portals changed
         for (qx, qy) in vert_edges_dirty {
             let edge_idx = self.chunk_index(qx, qy);
-            let old_ids = std::mem::take(&mut self.vert_edge_portals[edge_idx]);
-            for pid in old_ids {
-                self.free_portal(pid);
-            }
             let ca_idx = self.chunk_index(qx, qy);
             let cb_idx = self.chunk_index(qx + 1, qy);
             let x_a = self.chunks[ca_idx].cx0 + self.chunks[ca_idx].w - 1;
@@ -313,6 +324,7 @@ impl HpaGraph {
                 let cy = y0 + off;
                 clearance[cy * cols + x_a].min(clearance[cy * cols + x_b])
             });
+            let mut candidates: Vec<PortalNode> = Vec::with_capacity(spans.len());
             for (s0, s1) in spans {
                 let best_off = pick_best_anchor(s0, s1, |off| {
                     let cy = y0 + off;
@@ -321,7 +333,7 @@ impl HpaGraph {
                 let cy = y0 + best_off;
                 let clear = clearance[cy * cols + x_a].min(clearance[cy * cols + x_b]);
                 let wp = (cell_world(x_a, cy) + cell_world(x_b, cy)) * 0.5;
-                let node = PortalNode {
+                candidates.push(PortalNode {
                     cell_a: (x_a, cy),
                     chunk_a: ca_idx as u32,
                     cell_b: (x_b, cy),
@@ -333,7 +345,22 @@ impl HpaGraph {
                     reg_heavy_a: self.chunks[ca_idx].region_at(x_a, cy, ClearanceTier::Heavy),
                     reg_heavy_b: self.chunks[cb_idx].region_at(x_b, cy, ClearanceTier::Heavy),
                     alive: true,
-                };
+                });
+            }
+            if portals_unchanged(
+                &self.vert_edge_portals[edge_idx],
+                &candidates,
+                &self.portals,
+            ) {
+                continue;
+            }
+            need_edges[ca_idx] = true;
+            need_edges[cb_idx] = true;
+            let old_ids = std::mem::take(&mut self.vert_edge_portals[edge_idx]);
+            for pid in old_ids {
+                self.free_portal(pid);
+            }
+            for node in candidates {
                 let pid = self.alloc_portal(node);
                 self.chunks[ca_idx].portals.push(pid);
                 self.chunks[cb_idx].portals.push(pid);
@@ -341,13 +368,9 @@ impl HpaGraph {
             }
         }
 
-        // 3. Rebuild horizontal shared borders `(qx, qy) <-> (qx, qy + 1)`
+        // 3. Rebuild horizontal shared borders `(qx, qy) <-> (qx, qy + 1)` ONLY if portals changed
         for (qx, qy) in horiz_edges_dirty {
             let edge_idx = self.chunk_index(qx, qy);
-            let old_ids = std::mem::take(&mut self.horiz_edge_portals[edge_idx]);
-            for pid in old_ids {
-                self.free_portal(pid);
-            }
             let ca_idx = self.chunk_index(qx, qy);
             let cb_idx = self.chunk_index(qx, qy + 1);
             let y_a = self.chunks[ca_idx].cy0 + self.chunks[ca_idx].h - 1;
@@ -359,6 +382,7 @@ impl HpaGraph {
                 let cx = x0 + off;
                 clearance[y_a * cols + cx].min(clearance[y_b * cols + cx])
             });
+            let mut candidates: Vec<PortalNode> = Vec::with_capacity(spans.len());
             for (s0, s1) in spans {
                 let best_off = pick_best_anchor(s0, s1, |off| {
                     let cx = x0 + off;
@@ -367,7 +391,7 @@ impl HpaGraph {
                 let cx = x0 + best_off;
                 let clear = clearance[y_a * cols + cx].min(clearance[y_b * cols + cx]);
                 let wp = (cell_world(cx, y_a) + cell_world(cx, y_b)) * 0.5;
-                let node = PortalNode {
+                candidates.push(PortalNode {
                     cell_a: (cx, y_a),
                     chunk_a: ca_idx as u32,
                     cell_b: (cx, y_b),
@@ -379,7 +403,22 @@ impl HpaGraph {
                     reg_heavy_a: self.chunks[ca_idx].region_at(cx, y_a, ClearanceTier::Heavy),
                     reg_heavy_b: self.chunks[cb_idx].region_at(cx, y_b, ClearanceTier::Heavy),
                     alive: true,
-                };
+                });
+            }
+            if portals_unchanged(
+                &self.horiz_edge_portals[edge_idx],
+                &candidates,
+                &self.portals,
+            ) {
+                continue;
+            }
+            need_edges[ca_idx] = true;
+            need_edges[cb_idx] = true;
+            let old_ids = std::mem::take(&mut self.horiz_edge_portals[edge_idx]);
+            for pid in old_ids {
+                self.free_portal(pid);
+            }
+            for node in candidates {
                 let pid = self.alloc_portal(node);
                 self.chunks[ca_idx].portals.push(pid);
                 self.chunks[cb_idx].portals.push(pid);
@@ -392,6 +431,8 @@ impl HpaGraph {
         // zero Dijkstra work; obstacle chunks run compact early-exiting Dijkstra on <= 1,024 cells!
         let mut small_dist = vec![u32::MAX; CHUNK_CELLS * CHUNK_CELLS];
         let mut heavy_dist = vec![u32::MAX; CHUNK_CELLS * CHUNK_CELLS];
+        let mut target_stamp = vec![0u32; CHUNK_CELLS * CHUNK_CELLS];
+        let mut cur_stamp = 0u32;
         let mut heap: BinaryHeap<LocalBfsNode> = BinaryHeap::with_capacity(256);
 
         for cidx in 0..self.chunks.len() {
@@ -456,10 +497,21 @@ impl HpaGraph {
                 if rs_i == 0 {
                     continue;
                 }
-                let small_targets: usize = local_coords[(i + 1)..]
-                    .iter()
-                    .filter(|&&(_, _, _, rs_j, _)| rs_j == rs_i)
-                    .count();
+                cur_stamp = cur_stamp.wrapping_add(1);
+                if cur_stamp == 0 {
+                    target_stamp.fill(0);
+                    cur_stamp = 1;
+                }
+                let mut small_targets = 0usize;
+                for &(_, tx, ty, rs_j, _) in &local_coords[(i + 1)..] {
+                    if rs_j == rs_i {
+                        let t_idx = ty * w + tx;
+                        if target_stamp[t_idx] != cur_stamp {
+                            target_stamp[t_idx] = cur_stamp;
+                            small_targets += 1;
+                        }
+                    }
+                }
                 if small_targets == 0 {
                     continue;
                 }
@@ -473,17 +525,29 @@ impl HpaGraph {
                     clearance,
                     cols,
                     CLEAR_TIER_SMALL,
+                    &target_stamp,
+                    cur_stamp,
+                    small_targets,
                     &mut small_dist,
                     &mut heap,
                 );
-                let heavy_targets: usize = if rh_i != 0 {
-                    local_coords[(i + 1)..]
-                        .iter()
-                        .filter(|&&(_, _, _, _, rh_j)| rh_j == rh_i)
-                        .count()
-                } else {
-                    0
-                };
+                let mut heavy_targets = 0usize;
+                if rh_i != 0 {
+                    cur_stamp = cur_stamp.wrapping_add(1);
+                    if cur_stamp == 0 {
+                        target_stamp.fill(0);
+                        cur_stamp = 1;
+                    }
+                    for &(_, tx, ty, _, rh_j) in &local_coords[(i + 1)..] {
+                        if rh_j == rh_i {
+                            let t_idx = ty * w + tx;
+                            if target_stamp[t_idx] != cur_stamp {
+                                target_stamp[t_idx] = cur_stamp;
+                                heavy_targets += 1;
+                            }
+                        }
+                    }
+                }
                 if heavy_targets > 0 {
                     intra_chunk_dijkstra(
                         sx,
@@ -495,6 +559,9 @@ impl HpaGraph {
                         clearance,
                         cols,
                         CLEAR_TIER_HEAVY,
+                        &target_stamp,
+                        cur_stamp,
+                        heavy_targets,
                         &mut heavy_dist,
                         &mut heap,
                     );
@@ -669,8 +736,9 @@ fn fill_regions_for_tier(
     }
 }
 
-/// Fast zero-allocation 8-connected intra-chunk Dijkstra (`<= 1,024` cells) writing octile
-/// distances (`10` cardinal, `14` diagonal) into `dist_buf[..w*h]`.
+/// Fast zero-allocation early-exiting 8-connected intra-chunk Dijkstra (`<= 1,024` cells)
+/// writing octile distances (`10` cardinal, `14` diagonal) into `dist_buf[..w*h]` and stopping
+/// as soon as all `target_count` sibling portals stamped with `target_stamp_id` are settled.
 #[allow(clippy::too_many_arguments)]
 fn intra_chunk_dijkstra(
     sx: usize,
@@ -682,13 +750,16 @@ fn intra_chunk_dijkstra(
     clearance: &[f32],
     cols: usize,
     min_clear: f32,
+    target_stamp: &[u32],
+    target_stamp_id: u32,
+    mut remaining_targets: usize,
     dist_buf: &mut [u32],
     heap: &mut BinaryHeap<LocalBfsNode>,
 ) {
     let n = w * h;
     dist_buf[..n].fill(u32::MAX);
     heap.clear();
-    if clearance[(cy0 + sy) * cols + (cx0 + sx)] < min_clear {
+    if clearance[(cy0 + sy) * cols + (cx0 + sx)] < min_clear || remaining_targets == 0 {
         return;
     }
     let s_idx = sy * w + sx;
@@ -713,6 +784,12 @@ fn intra_chunk_dijkstra(
         let idx = cur.idx as usize;
         if cur.dist > dist_buf[idx] {
             continue;
+        }
+        if target_stamp[idx] == target_stamp_id {
+            remaining_targets = remaining_targets.saturating_sub(1);
+            if remaining_targets == 0 {
+                break;
+            }
         }
         let x = idx % w;
         let y = idx / w;

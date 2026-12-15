@@ -7,6 +7,7 @@ use rand::rngs::StdRng;
 
 use crate::config::GameConfig;
 use crate::map::MatchEntity;
+use crate::perf::{PerfCollector, PerfScope};
 use crate::types::{BuildQueueCounter, Faction, MatchOutcome, SimSpeed, TransportLineCounter};
 
 /// Default fixed simulation tick rate (20 Hz = 50ms per tick).
@@ -184,7 +185,12 @@ fn sync_match_outcome_to_state(
     }
 }
 
-fn advance_match_clock(time: Res<Time>, mut clock: ResMut<MatchClock>) {
+fn advance_match_clock(
+    time: Res<Time>,
+    perf: Option<Res<PerfCollector>>,
+    mut clock: ResMut<MatchClock>,
+) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimCleanup));
     clock.elapsed_secs += time.delta_secs_f64();
 }
 

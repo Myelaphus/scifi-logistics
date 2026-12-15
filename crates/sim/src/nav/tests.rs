@@ -557,6 +557,36 @@ fn chunked_hpa_dirty_rebuild_corridor_cache_and_instant_unreachable_rejection() 
         "Sibling drone in same chunk heading to same goal chunk must hit CorridorCache!"
     );
 
+    // 3b. Dynamic disabled drone circle updates local clearance without bumping `nav.version`
+    //     or wiping the global CorridorCache!
+    let ver_before_dyn = nav.version;
+    let dyn_pos = Vec2::new(-3200.0, 900.0);
+    nav.rebuild_from_shapes_with_dynamic_circles(&[], &boxes, &[(dyn_pos, r)], None);
+    assert_eq!(
+        nav.version, ver_before_dyn,
+        "Transient disabled drone obstacle must NOT bump nav.version or invalidate CorridorCache"
+    );
+    assert!(
+        nav.exact_clearance(dyn_pos) < 0.0,
+        "Dynamic disabled drone obstacle must still be stamped into local clearance"
+    );
+    let (hits_before_dyn, _) = nav.corridor_cache_stats();
+    let _ = nav.find_path_hpa_windowed(
+        start + Vec2::new(25.0, -10.0),
+        goal + Vec2::new(0.0, -15.0),
+        r,
+        42,
+        &|_| false,
+        &|_, _| false,
+        &|_| 0,
+        5_000,
+    );
+    let (hits_after_dyn, _) = nav.corridor_cache_stats();
+    assert!(
+        hits_after_dyn > hits_before_dyn,
+        "CorridorCache must remain warm across dynamic disabled-drone updates"
+    );
+
     // 4. End-to-end multi-window steering navigates all 12,000u around the lake to `goal`
     let mut pos = start;
     let mut path = NavPath::default();

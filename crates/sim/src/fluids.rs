@@ -5,6 +5,7 @@ use crate::buildings::building_prod_mult;
 use crate::config::GameConfig;
 use crate::core::MatchResetWorld;
 use crate::map::world_to_build_grid;
+use crate::perf::{PerfCollector, PerfScope};
 use crate::types::*;
 use crate::water::footprint_grid_cells;
 
@@ -575,6 +576,7 @@ type IndustrialFluidQuery<'w, 's> = Query<
 pub fn update_industrial_fluids(
     time: Res<Time>,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     mut water_bodies: ResMut<WaterBodies>,
     mut oil_reservoirs: ResMut<OilReservoirs>,
     mut pipe_net: ResMut<PipeNetworkState>,
@@ -582,6 +584,18 @@ pub fn update_industrial_fluids(
     oil_wells_q: Query<&OilWell>,
     mut bldgs_q: IndustrialFluidQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimBuildings));
+    if bldgs_q.is_empty() {
+        if !pipe_net.pressurized_cells.is_empty()
+            || !pipe_net.cell_fluids.is_empty()
+            || !pipe_net.conflicted_cells.is_empty()
+        {
+            pipe_net.pressurized_cells.clear();
+            pipe_net.cell_fluids.clear();
+            pipe_net.conflicted_cells.clear();
+        }
+        return;
+    }
     let dt = time.delta_secs();
 
     let mut active_water_cells: HashMap<(i32, i32), u32> = HashMap::new();
@@ -1728,9 +1742,11 @@ type FuelingDroneQuery<'w, 's> = Query<
 pub fn update_fueling_stations(
     time: Res<Time>,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     mut stations_q: FuelingStationQuery,
     mut drones_q: FuelingDroneQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimBuildings));
     let dt = time.delta_secs();
     if dt <= 0.0 {
         return;

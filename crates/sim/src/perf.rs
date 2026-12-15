@@ -450,14 +450,6 @@ impl Plugin for PerfPlugin {
                     begin_sim_tick
                         .before(SimSet::Spatial)
                         .run_if(in_state(MatchState::Playing)),
-                    perf_begin(PerfScope::SimCleanup)
-                        .after(SimSet::Physics)
-                        .before(SimSet::Cleanup)
-                        .run_if(in_state(MatchState::Playing)),
-                    perf_end(PerfScope::SimCleanup)
-                        .after(SimSet::Cleanup)
-                        .before(end_sim_tick)
-                        .run_if(in_state(MatchState::Playing)),
                     end_sim_tick
                         .after(SimSet::Cleanup)
                         .run_if(in_state(MatchState::Playing)),

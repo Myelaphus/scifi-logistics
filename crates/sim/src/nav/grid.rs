@@ -92,7 +92,12 @@ pub struct NavGrid {
     water_hash: u64,
     obstacles_hash: u64,
     /// Per-chunk obstacle hashes & spatial obstacle buckets for O(1) dirty-chunk rebuilds & lookups.
+    /// `chunk_obs_hashes` tracks ALL obstacles (static + small dynamic immobile drones) for local
+    /// clearance stamping; `chunk_macro_hashes` tracks ONLY static macro geometry (buildings,
+    /// deployed Hubs, rail-snapped transporters, water) so disabled drones never churn HPA* portals
+    /// or wipe the global `CorridorCache`.
     chunk_obs_hashes: Vec<u64>,
+    chunk_macro_hashes: Vec<u64>,
     pub(crate) chunk_circles: Vec<Vec<u32>>,
     pub(crate) chunk_boxes: Vec<Vec<u32>>,
     /// Embedded hierarchical portal graph over `32x32`-cell chunks.
@@ -139,6 +144,7 @@ impl NavGrid {
             water_hash: 0,
             obstacles_hash: 0,
             chunk_obs_hashes: vec![u64::MAX; num_chunks],
+            chunk_macro_hashes: vec![u64::MAX; num_chunks],
             chunk_circles: vec![Vec::new(); num_chunks],
             chunk_boxes: vec![Vec::new(); num_chunks],
             hpa,
@@ -190,6 +196,21 @@ impl NavGrid {
         boxes: &[(Vec2, Vec2)],
         water_grid_cells_opt: Option<&[(i32, i32)]>,
     ) {
+        self.rebuild_from_shapes_with_dynamic_circles(circles, boxes, &[], water_grid_cells_opt);
+    }
+
+    /// Incrementally updates dirty chunks while separating static macro obstacles (`static_circles`,
+    /// `boxes`, `water`) from small transient immobile drone obstacles (`dynamic_circles`).
+    /// Both stamp into `clearance` and `chunk_circles` for local avoidance, while only static
+    /// macro changes trigger HPA* portal/edge rebuilds and global `nav.version` / `CorridorCache`
+    /// invalidation.
+    pub fn rebuild_from_shapes_with_dynamic_circles(
+        &mut self,
+        static_circles: &[(Vec2, f32)],
+        boxes: &[(Vec2, Vec2)],
+        dynamic_circles: &[(Vec2, f32)],
+        water_grid_cells_opt: Option<&[(i32, i32)]>,
+    ) {
         let hw = self.map_width * 0.5;
         let hh = self.map_height * 0.5;
         let cols = self.cols;
@@ -202,8 +223,13 @@ impl NavGrid {
 
         let mut total_obs_xor = 0u64;
         let mut total_obs_sum = 0u64;
-        for &(c, r) in circles {
+        for &(c, r) in static_circles {
             let h = hash_circle(c, r);
+            total_obs_xor ^= h;
+            total_obs_sum = total_obs_sum.wrapping_add(h);
+        }
+        for &(c, r) in dynamic_circles {
+            let h = hash_circle(c, r) ^ 0x55aa_55aa_55aa_55aa;
             total_obs_xor ^= h;
             total_obs_sum = total_obs_sum.wrapping_add(h);
         }
@@ -215,7 +241,7 @@ impl NavGrid {
         let obs_hash = mix_u64(
             total_obs_xor
                 ^ total_obs_sum.rotate_left(19)
-                ^ ((circles.len() as u64) << 32)
+                ^ (((static_circles.len() + dynamic_circles.len()) as u64) << 32)
                 ^ (boxes.len() as u64),
         );
 
@@ -350,9 +376,13 @@ impl NavGrid {
         }
 
         // Bucket circles and boxes into chunks and compute per-chunk order-independent hashes
+        // (both combined hashes for local clearance stamping and static-only hashes for HPA*).
         let mut next_hashes = vec![0u64; num_chunks];
         let mut next_sums = vec![0u64; num_chunks];
         let mut next_counts = vec![0u32; num_chunks];
+        let mut macro_hashes = vec![0u64; num_chunks];
+        let mut macro_sums = vec![0u64; num_chunks];
+        let mut macro_counts = vec![0u32; num_chunks];
         for list in &mut self.chunk_circles {
             list.clear();
         }
@@ -360,7 +390,8 @@ impl NavGrid {
             list.clear();
         }
 
-        for (idx, &(center, radius)) in circles.iter().enumerate() {
+        let static_circle_count = static_circles.len();
+        for (idx, &(center, radius)) in static_circles.iter().enumerate() {
             let reach = radius + OBSTACLE_CHUNK_PAD;
             let qx0 = (((center.x - reach + hw) / chunk_world).floor() as isize)
                 .clamp(0, ccols as isize - 1) as usize;
@@ -371,6 +402,31 @@ impl NavGrid {
             let qy1 = (((center.y + reach + hh) / chunk_world).floor() as isize)
                 .clamp(0, crows as isize - 1) as usize;
             let h = hash_circle(center, radius);
+            for qy in qy0..=qy1 {
+                for qx in qx0..=qx1 {
+                    let cidx = qy * ccols + qx;
+                    self.chunk_circles[cidx].push(idx as u32);
+                    next_hashes[cidx] ^= h;
+                    next_sums[cidx] = next_sums[cidx].wrapping_add(h);
+                    next_counts[cidx] += 1;
+                    macro_hashes[cidx] ^= h;
+                    macro_sums[cidx] = macro_sums[cidx].wrapping_add(h);
+                    macro_counts[cidx] += 1;
+                }
+            }
+        }
+        for (dyn_idx, &(center, radius)) in dynamic_circles.iter().enumerate() {
+            let idx = static_circle_count + dyn_idx;
+            let reach = radius + OBSTACLE_CHUNK_PAD;
+            let qx0 = (((center.x - reach + hw) / chunk_world).floor() as isize)
+                .clamp(0, ccols as isize - 1) as usize;
+            let qx1 = (((center.x + reach + hw) / chunk_world).floor() as isize)
+                .clamp(0, ccols as isize - 1) as usize;
+            let qy0 = (((center.y - reach + hh) / chunk_world).floor() as isize)
+                .clamp(0, crows as isize - 1) as usize;
+            let qy1 = (((center.y + reach + hh) / chunk_world).floor() as isize)
+                .clamp(0, crows as isize - 1) as usize;
+            let h = hash_circle(center, radius) ^ 0x55aa_55aa_55aa_55aa;
             for qy in qy0..=qy1 {
                 for qx in qx0..=qx1 {
                     let cidx = qy * ccols + qx;
@@ -400,17 +456,37 @@ impl NavGrid {
                     next_hashes[cidx] ^= h;
                     next_sums[cidx] = next_sums[cidx].wrapping_add(h);
                     next_counts[cidx] += 1;
+                    macro_hashes[cidx] ^= h;
+                    macro_sums[cidx] = macro_sums[cidx].wrapping_add(h);
+                    macro_counts[cidx] += 1;
                 }
             }
         }
 
+        self.obstacles.clear();
+        self.obstacles.extend_from_slice(static_circles);
+        self.obstacles.extend_from_slice(dynamic_circles);
+
         let mut dirty_chunks: Vec<(usize, usize)> = Vec::new();
+        let mut macro_dirty_chunks: Vec<(usize, usize)> = Vec::new();
         for qy in 0..crows {
             for qx in 0..ccols {
                 let cidx = qy * ccols + qx;
                 let final_h = mix_u64(
                     next_hashes[cidx] ^ next_sums[cidx].rotate_left(19) ^ next_counts[cidx] as u64,
                 );
+                let final_macro_h = mix_u64(
+                    macro_hashes[cidx]
+                        ^ macro_sums[cidx].rotate_left(19)
+                        ^ macro_counts[cidx] as u64,
+                );
+                if !self.has_built
+                    || water_dirty_chunks[cidx]
+                    || final_macro_h != self.chunk_macro_hashes[cidx]
+                {
+                    self.chunk_macro_hashes[cidx] = final_macro_h;
+                    macro_dirty_chunks.push((qx, qy));
+                }
                 if !self.has_built
                     || water_dirty_chunks[cidx]
                     || final_h != self.chunk_obs_hashes[cidx]
@@ -431,7 +507,7 @@ impl NavGrid {
                     }
                     // Stamp ONLY circles overlapping this chunk
                     for &oi in &self.chunk_circles[cidx] {
-                        let (center, radius) = circles[oi as usize];
+                        let (center, radius) = self.obstacles[oi as usize];
                         let reach = radius + 64.0;
                         let min_cx = (((center.x - reach + hw) / cell_size).floor() as isize)
                             .clamp(cx0 as isize, cx1 as isize)
@@ -483,22 +559,20 @@ impl NavGrid {
             }
         }
 
-        self.obstacles.clear();
-        self.obstacles.extend_from_slice(circles);
         self.box_obstacles.clear();
         self.box_obstacles.extend_from_slice(boxes);
         self.obstacles_hash = obs_hash;
         self.has_built = true;
         self.last_dirty_chunks = dirty_chunks.len();
 
-        if !dirty_chunks.is_empty() {
+        if !macro_dirty_chunks.is_empty() {
             self.hpa.rebuild_dirty_chunks(
                 &self.clearance,
                 cols,
                 cell_size,
                 self.map_width,
                 self.map_height,
-                &dirty_chunks,
+                &macro_dirty_chunks,
             );
             self.version = self.version.wrapping_add(1);
         }

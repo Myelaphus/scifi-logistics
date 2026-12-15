@@ -3,6 +3,7 @@ use bevy::prelude::*;
 use crate::buildings::building_prod_mult;
 use crate::config::GameConfig;
 use crate::core::MatchResetWorld;
+use crate::perf::{PerfCollector, PerfScope};
 use crate::types::*;
 
 pub(crate) fn on_match_reset_drone_caps(
@@ -33,7 +34,13 @@ type DroneCenterUpdateQuery<'w, 's> = Query<
 /// - `Demolishing` advances automatically (even during power shortages so players can shed load)
 ///   and refunds `module_refund_fraction` of the Metal + Copper Wire cost into the building's
 ///   inventory upon completion.
-pub fn update_drone_centers(time: Res<Time>, cfg: Res<GameConfig>, mut q: DroneCenterUpdateQuery) {
+pub fn update_drone_centers(
+    time: Res<Time>,
+    cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
+    mut q: DroneCenterUpdateQuery,
+) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimBuildings));
     let dt = time.delta_secs();
     if dt <= 0.0 {
         return;
@@ -152,11 +159,13 @@ type CapDroneQuery<'w, 's> = Query<
 pub fn update_drone_caps_and_overcap(
     mut commands: Commands,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     mut caps: ResMut<DroneCapState>,
     hubs_q: CapHubQuery,
     centers_q: CapCenterQuery,
     drones_q: CapDroneQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimBuildings));
     let mut blue_cap = [0usize; DroneCategory::COUNT];
     let mut red_cap = [0usize; DroneCategory::COUNT];
 

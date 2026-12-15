@@ -993,11 +993,13 @@ type CleanupDroneQuery<'w, 's> = Query<
 fn cleanup_destroyed_drones_and_check_victory(
     mut commands: Commands,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     mut sim_rng: ResMut<SimRng>,
     mut outcome: ResMut<MatchOutcome>,
     mut next_state: ResMut<NextState<MatchState>>,
     drones_q: CleanupDroneQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimCleanup));
     if *outcome != MatchOutcome::Playing {
         return;
     }
@@ -1047,9 +1049,20 @@ fn cleanup_destroyed_drones_and_check_victory(
 fn consolidate_wreckage_piles(
     mut commands: Commands,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
+    mut recheck_after_merge: Local<bool>,
     mut piles_q: Query<(Entity, &mut Transform, &mut BodyRadius, &mut ResourcePile)>,
     mut workers_q: Query<&mut WorkerTask>,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimCleanup));
+    let has_new_wreckage = piles_q
+        .iter_mut()
+        .any(|(_, _, _, pile)| pile.is_added() && pile.is_wreckage);
+    if !has_new_wreckage && !*recheck_after_merge {
+        return;
+    }
+    *recheck_after_merge = false;
+
     let merge_r = cfg.health.wreckage_merge_radius.max(1.0);
     let merge_r_sq = merge_r * merge_r;
     let threshold = cfg.health.wreckage_merge_threshold.max(2) as u32;
@@ -1125,6 +1138,7 @@ fn consolidate_wreckage_piles(
     if merges.is_empty() {
         return;
     }
+    *recheck_after_merge = true;
 
     let base_r = cfg.map.build_grid_size * 0.36;
     for (anchor_e, victims) in merges {

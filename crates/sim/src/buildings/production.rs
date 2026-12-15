@@ -7,6 +7,7 @@ use crate::config::GameConfig;
 use crate::core::SimRng;
 use crate::map::{clamp_to_map, spawn_drone_with_initial_power};
 use crate::nav::NavGrid;
+use crate::perf::{PerfCollector, PerfScope};
 use crate::types::*;
 
 const SMELTER_INPUTS: [ResourceKind; 1] = [ResourceKind::Ore];
@@ -105,9 +106,11 @@ type FactoryQuery<'w, 's> = Query<
 pub fn update_smelters(
     time: Res<Time>,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     mut sim_rng: ResMut<SimRng>,
     mut q: SmelterQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimBuildings));
     let dt = time.delta_secs();
     let stats = &cfg.buildings.smelter;
     let inputs = [RecipeInput::AnyOf(&SMELTER_INPUTS, stats.ore_per_batch)];
@@ -133,10 +136,12 @@ pub fn update_smelters(
 pub fn update_recycling_plants(
     time: Res<Time>,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     mut sim_rng: ResMut<SimRng>,
     mut q: RecyclingQuery,
     workers_q: RecyclingWorkerQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimBuildings));
     let dt = time.delta_secs();
     let stats = &cfg.buildings.recycling_plant;
     let max_workers = stats
@@ -357,10 +362,12 @@ pub fn process_recycling_decommission(
     mut commands: Commands,
     time: Res<Time>,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     mut sim_rng: ResMut<SimRng>,
     mut plants_q: DecommissionPlantQuery,
     drones_q: DecommissionDroneQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimBuildings));
     let dt = time.delta_secs();
     let stats = &cfg.buildings.recycling_plant;
     let g = cfg.map.build_grid_size.max(8.0);
@@ -457,7 +464,13 @@ pub fn process_recycling_decommission(
     }
 }
 
-pub fn update_oil_refineries(time: Res<Time>, cfg: Res<GameConfig>, mut q: OilRefineryQuery) {
+pub fn update_oil_refineries(
+    time: Res<Time>,
+    cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
+    mut q: OilRefineryQuery,
+) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimBuildings));
     let dt = time.delta_secs();
     let stats = &cfg.buildings.oil_refinery;
     let dur = stats.production_time.max(0.05);
@@ -496,7 +509,13 @@ pub fn update_oil_refineries(time: Res<Time>, cfg: Res<GameConfig>, mut q: OilRe
     }
 }
 
-pub fn update_chemical_plants(time: Res<Time>, cfg: Res<GameConfig>, mut q: ChemicalPlantQuery) {
+pub fn update_chemical_plants(
+    time: Res<Time>,
+    cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
+    mut q: ChemicalPlantQuery,
+) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimBuildings));
     let dt = time.delta_secs();
     let stats = &cfg.buildings.chemical_plant;
     let dur = stats.production_time.max(0.05);
@@ -714,15 +733,18 @@ pub fn update_chemical_plants(time: Res<Time>, cfg: Res<GameConfig>, mut q: Chem
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_factories(
     mut commands: Commands,
     time: Res<Time>,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     nav: Res<NavGrid>,
     mut caps: ResMut<DroneCapState>,
     mut sim_rng: ResMut<SimRng>,
     mut q: FactoryQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimBuildings));
     let dt = time.delta_secs();
     let fstats = &cfg.buildings.factory;
 

@@ -5,6 +5,7 @@ use crate::config::GameConfig;
 use crate::core::SimRng;
 use crate::map::{clamp_to_map, spawn_drone};
 use crate::nav::{NavGrid, NavPath, steer_with_nav};
+use crate::perf::{PerfCollector, PerfScope};
 use crate::types::*;
 
 type HubQuery<'w, 's> = Query<
@@ -23,15 +24,18 @@ type HubQuery<'w, 's> = Query<
     ),
 >;
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_hub_vehicle_and_production(
     mut commands: Commands,
     time: Res<Time>,
     cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
     nav: Res<NavGrid>,
     mut caps: ResMut<DroneCapState>,
     mut sim_rng: ResMut<SimRng>,
     mut hub_q: HubQuery,
 ) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimBuildings));
     let dt = time.delta_secs();
     let hub_stats = &cfg.drones.hub;
     let rng = &mut sim_rng.rng;

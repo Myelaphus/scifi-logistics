@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimSet};
 use crate::map::world_to_build_grid;
-use crate::perf::{PerfScope, perf_begin, perf_end};
+use crate::perf::{PerfCollector, PerfScope, perf_begin, perf_end};
 use crate::types::*;
 use crate::water::update_water_pipes_and_power_plants;
 
@@ -574,7 +574,13 @@ type DrainDroneQuery<'w, 's> = Query<
     ),
 >;
 
-fn drain_drone_power(time: Res<Time>, cfg: Res<GameConfig>, mut drones_q: DrainDroneQuery) {
+fn drain_drone_power(
+    time: Res<Time>,
+    cfg: Res<GameConfig>,
+    perf: Option<Res<PerfCollector>>,
+    mut drones_q: DrainDroneQuery,
+) {
+    let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimCleanup));
     let dt = time.delta_secs();
 
     for (
