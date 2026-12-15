@@ -734,7 +734,7 @@ fn hpa_optimal_corridor_and_enemy_territory_avoidance_route_via_friendly_south_c
         goal,
         r,
         &|p| mask.is_forbidden_exact(p, &hf),
-        &|cur, nxt| (nxt - cur).dot(hf.nearest_normal(cur)) <= 0.1,
+        &|cur, nxt| hf.allows_retreat_step(cur, nxt, mask.is_forbidden_exact(cur, &hf)),
         &|p| {
             if p.distance(goal) <= 100.0 {
                 0
@@ -769,7 +769,7 @@ fn hpa_optimal_corridor_and_enemy_territory_avoidance_route_via_friendly_south_c
             goal,
             r,
             &|p| mask.is_forbidden_exact(p, &hf),
-            &|cur, nxt| (nxt - cur).dot(hf.nearest_normal(cur)) <= 0.1,
+            &|cur, nxt| hf.allows_retreat_step(cur, nxt, mask.is_forbidden_exact(cur, &hf)),
             &|p| {
                 if p.distance(goal) <= 100.0 {
                     return 0;

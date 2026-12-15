@@ -1571,14 +1571,18 @@ fn assign_combat_positions(
                     let mut arrived_lights: Vec<(Entity, Vec2, Option<Entity>)> = Vec::new();
                     let mut enroute_lights: Vec<(Entity, Vec2, Option<Entity>)> = Vec::new();
                     for (e, pos, cur_trench, was_on_fl) in grp_lights {
-                        let in_sector = active_cells.contains(&sector_cell_for_pos(pos, &cfg));
-                        let (_nearest_pt, dist_eff) =
+                        let (nearest_pt, dist_eff) =
                             nearest_point_on_spans(pos, &cached.light_spans).unwrap_or_else(|| {
                                 nearest_point_on_polyline(pos, &cached.active_res.points, false)
                             });
+                        let on_wrong_side = is_hostile(pos)
+                            || (pos - nearest_pt).dot(cached.active_res.nearest_normal(pos))
+                                > crate::battle_groups::HOLD_HOSTILE_MARGIN;
+                        let in_sector = !on_wrong_side
+                            && active_cells.contains(&sector_cell_for_pos(pos, &cfg));
                         if in_sector
-                            || dist_eff <= join_thresh
-                            || (was_on_fl && dist_eff <= FRONTLINE_JOIN_DIST)
+                            || (!on_wrong_side && dist_eff <= join_thresh)
+                            || (!on_wrong_side && was_on_fl && dist_eff <= FRONTLINE_JOIN_DIST)
                         {
                             arrived_lights.push((e, pos, cur_trench));
                         } else {
@@ -1857,14 +1861,20 @@ fn assign_combat_positions(
                     let mut arrived_heavies: Vec<(Entity, Vec2)> = Vec::new();
                     let mut enroute_heavies: Vec<(Entity, Vec2)> = Vec::new();
                     for (e, pos, was_on_fl) in grp_heavies {
-                        let in_sector = active_cells.contains(&sector_cell_for_pos(pos, &cfg));
                         let (nearest_pt, dist_eff) =
                             nearest_point_on_spans(pos, &cached.heavy_spans).unwrap_or_else(|| {
                                 nearest_point_on_polyline(pos, &cached.heavy_poly, false)
                             });
+                        let (line_pt, _) =
+                            nearest_point_on_polyline(pos, &cached.active_res.points, false);
+                        let on_wrong_side = is_hostile(pos)
+                            || (pos - line_pt).dot(cached.active_res.nearest_normal(pos))
+                                > crate::battle_groups::HOLD_HOSTILE_MARGIN;
+                        let in_sector = !on_wrong_side
+                            && active_cells.contains(&sector_cell_for_pos(pos, &cfg));
                         if in_sector
-                            || dist_eff <= join_thresh
-                            || (was_on_fl && dist_eff <= FRONTLINE_JOIN_DIST)
+                            || (!on_wrong_side && dist_eff <= join_thresh)
+                            || (!on_wrong_side && was_on_fl && dist_eff <= FRONTLINE_JOIN_DIST)
                         {
                             arrived_heavies.push((e, pos));
                         } else {
@@ -2013,14 +2023,20 @@ fn assign_combat_positions(
                     let mut arrived_artys: Vec<(Entity, Vec2)> = Vec::new();
                     let mut enroute_artys: Vec<(Entity, Vec2, Vec2)> = Vec::new();
                     for (e, pos, was_on_fl) in grp_artys {
-                        let in_sector = active_cells.contains(&sector_cell_for_pos(pos, &cfg));
                         let (nearest_pt, dist_eff) =
                             nearest_point_on_spans(pos, &cached.arty_spans).unwrap_or_else(|| {
                                 nearest_point_on_polyline(pos, &cached.arty_poly, false)
                             });
+                        let (line_pt, _) =
+                            nearest_point_on_polyline(pos, &cached.active_res.points, false);
+                        let on_wrong_side = is_hostile(pos)
+                            || (pos - line_pt).dot(cached.active_res.nearest_normal(pos))
+                                > crate::battle_groups::HOLD_HOSTILE_MARGIN;
+                        let in_sector = !on_wrong_side
+                            && active_cells.contains(&sector_cell_for_pos(pos, &cfg));
                         if in_sector
-                            || dist_eff <= join_thresh
-                            || (was_on_fl && dist_eff <= FRONTLINE_JOIN_DIST)
+                            || (!on_wrong_side && dist_eff <= join_thresh)
+                            || (!on_wrong_side && was_on_fl && dist_eff <= FRONTLINE_JOIN_DIST)
                         {
                             arrived_artys.push((e, pos));
                         } else {
@@ -3302,7 +3318,10 @@ mod tests {
             end_pt,
             12.0,
             &|p| is_beyond_resolved_hold_line(p, &hold_res, Vec2::X),
-            &|cur, nxt| (nxt - cur).dot(hold_res.nearest_normal(cur)) <= 0.1,
+            &|cur, nxt| {
+                is_beyond_resolved_hold_line(cur, &hold_res, Vec2::X)
+                    && (nxt - cur).dot(hold_res.nearest_normal(cur)) <= 0.1
+            },
         );
         assert!(
             path.len() >= 2,
@@ -3969,7 +3988,7 @@ mod tests {
                 goal,
                 body_r,
                 &|p| hold_front.is_beyond(p),
-                &|cur, nxt| (nxt - cur).dot(hold_front.nearest_normal(cur)) <= 0.1,
+                &|cur, nxt| hold_front.allows_retreat_step(cur, nxt, hold_front.is_beyond(cur)),
                 &|p| {
                     if p.distance_squared(goal) <= approach_r_sq {
                         0
@@ -5860,5 +5879,193 @@ mod tests {
             vec![(9, 8), (9, 9)],
             "Forward BG on [8, 9] should preserve lane continuity instead of zig-zagging onto [6, 7]"
         );
+    }
+
+    #[test]
+    fn bg_units_east_of_deep_rear_l_corner_cross_back_and_form_up_without_stalling() {
+        use crate::battle_groups::{
+            BattleGroup, BattleGroupMember, SectorLineOrientation, sector_cell_center,
+        };
+        use crate::combat::move_combat_units;
+        use crate::nav::{HoldFrontMaskCache, NavPath, resolve_collisions};
+
+        let cfg = GameConfig::load_from_disk();
+        let mut app = App::new();
+        app.insert_resource(cfg.clone());
+        let mut time: Time = Time::default();
+        time.advance_by(std::time::Duration::from_millis(50));
+        app.insert_resource(time);
+        let mut nav = NavGrid::new(&cfg);
+        nav.rebuild_from_shapes_and_water(&[], &[], &[]);
+        app.insert_resource(nav);
+        let mut fog = FogOfWar::new(&cfg);
+        fog.debug_reveal_all = true;
+        app.insert_resource(fog);
+        app.insert_resource(HoldFrontMaskCache::default());
+
+        let blue_hub = Vec2::new(-cfg.map.start_x_offset, 0.0);
+        let red_hub = Vec2::new(cfg.map.start_x_offset, 0.0);
+        let mut terr = TerritoryState::new(&cfg);
+        terr.blue_front.init(blue_hub, Faction::Blue, &cfg);
+        terr.red_front.init(red_hub, Faction::Red, &cfg);
+        app.insert_resource(terr);
+
+        // Reproduce the exact screenshot layout:
+        // - BG 1 holds N/S directly north of BG 2 at `(8, 6)`
+        // - BG 2 holds an L-corner `1s (L, S)` at `(8, 5)` (vertical arm facing East, horizontal facing South)
+        // - BG 3 holds forward at `(11, 7)` (> 600u east), triggering `is_deep_rear_seg` (220u slab) on BG 1 + BG 2!
+        let mut bgs = BattleGroupsState::new();
+        for id in 1..=3 {
+            bgs.blue_groups.push(BattleGroup::new(id, Faction::Blue));
+        }
+        assert!(bgs.set_group_hold_line(Faction::Blue, 1, vec![(8, 6)], Some(blue_hub), &cfg));
+        assert!(bgs.set_group_hold_line(Faction::Blue, 2, vec![(8, 5)], Some(blue_hub), &cfg));
+        bgs.set_group_hold_orientation(Faction::Blue, 2, SectorLineOrientation::EastWest);
+        if let Some(res) =
+            bgs.resolve_group_line(Faction::Blue, 2, false, Some(red_hub), Vec2::X, &cfg)
+            && res.ew_normal.y > 0.0
+        {
+            bgs.flip_group_hold_facing(Faction::Blue, 2);
+        }
+        assert!(bgs.set_group_hold_line(Faction::Blue, 3, vec![(11, 7)], Some(blue_hub), &cfg));
+
+        // Verify BG 2 resolved to an L-corner facing East & South, and its `HoldFront` blocks
+        // outward crossing from the NW friendly side while permitting inward retreat from East/SE.
+        let bg2_res = bgs
+            .resolve_group_line(Faction::Blue, 2, false, Some(red_hub), Vec2::X, &cfg)
+            .expect("BG 2 L-corner should resolve");
+        assert!(bg2_res.has_vertical && bg2_res.has_horizontal && bg2_res.ew_normal.y < -0.5);
+        let hf = bgs
+            .build_faction_hold_front(Faction::Blue, Some(red_hub), Vec2::X, &cfg)
+            .expect("HoldFront should build");
+        let bg2_center = sector_cell_center((8, 5), &cfg);
+        assert!(
+            !hf.allows_retreat_step(
+                bg2_center + Vec2::new(-10.0, 60.0),
+                bg2_center + Vec2::new(25.0, 60.0),
+                false,
+            ),
+            "Friendly-side unit must still be blocked from stepping East past BG 2's Hold line"
+        );
+        assert!(
+            hf.allows_retreat_step(
+                bg2_center + Vec2::new(226.0, -40.0),
+                bg2_center + Vec2::new(210.0, -40.0),
+                false,
+            ),
+            "Unit east of BG 2's 220u deep-rear guard slab must be allowed to retreat West toward its line"
+        );
+        app.insert_resource(bgs);
+
+        // Spawn 3 Lights + 2 Heavies already on the NW friendly side, AND 3 Lights + 2 Heavies
+        // starting right on the east edge of BG 2's sector (`center.x + 224` in both NE & SE quadrants).
+        let mut stuck_candidates = Vec::new();
+        for (i, pos) in [
+            bg2_center + Vec2::new(-40.0, 40.0),
+            bg2_center + Vec2::new(-90.0, 40.0),
+            bg2_center + Vec2::new(-40.0, 110.0),
+            bg2_center + Vec2::new(224.0, 120.0),
+            bg2_center + Vec2::new(224.0, -40.0),
+            bg2_center + Vec2::new(224.0, -140.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut cu = CombatUnit::new(
+                DroneKind::LightCombat,
+                cfg.drones.light_combat.storage_capacity,
+            );
+            cu.ammo = cu.max_ammo;
+            cu.ready_to_deploy = true;
+            let e = app
+                .world_mut()
+                .spawn((
+                    Faction::Blue,
+                    Drone {
+                        kind: DroneKind::LightCombat,
+                    },
+                    Transform::from_translation(pos.extend(1.0)),
+                    Health::new(cfg.drones.light_combat.max_health),
+                    Power::new(cfg.drones.light_combat.max_power),
+                    cu,
+                    MovementFlag::default(),
+                    NavPath::default(),
+                    BattleGroupMember { group_id: 2 },
+                ))
+                .id();
+            if i >= 3 {
+                stuck_candidates.push(e);
+            }
+        }
+        for (i, pos) in [
+            bg2_center + Vec2::new(-110.0, 110.0),
+            bg2_center + Vec2::new(-130.0, 70.0),
+            bg2_center + Vec2::new(224.0, 20.0),
+            bg2_center + Vec2::new(224.0, -70.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut cu = CombatUnit::new(
+                DroneKind::HeavyCombat,
+                cfg.drones.heavy_combat.storage_capacity,
+            );
+            cu.ammo = cu.max_ammo;
+            cu.ready_to_deploy = true;
+            let e = app
+                .world_mut()
+                .spawn((
+                    Faction::Blue,
+                    Drone {
+                        kind: DroneKind::HeavyCombat,
+                    },
+                    Transform::from_translation(pos.extend(1.0)),
+                    Health::new(cfg.drones.heavy_combat.max_health),
+                    Fuel::new(cfg.drones.heavy_combat.max_power),
+                    cu,
+                    MovementFlag::default(),
+                    NavPath::default(),
+                    BattleGroupMember { group_id: 2 },
+                ))
+                .id();
+            if i >= 2 {
+                stuck_candidates.push(e);
+            }
+        }
+
+        app.add_systems(
+            Update,
+            (
+                assign_combat_positions,
+                move_combat_units,
+                resolve_collisions,
+            )
+                .chain(),
+        );
+
+        // Simulate 10 seconds (200 ticks @ 50ms): every unit that started on the east border must
+        // cross back cleanly onto/behind BG 2's L-line (x <= bg2_center.x + 25) instead of
+        // stalling against the east sector edge!
+        for _ in 0..200 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(50));
+            app.update();
+        }
+
+        for e in stuck_candidates {
+            let p = app
+                .world()
+                .entity(e)
+                .get::<Transform>()
+                .unwrap()
+                .translation
+                .truncate();
+            let kind = app.world().entity(e).get::<Drone>().unwrap().kind;
+            assert!(
+                p.x <= bg2_center.x + 25.0 && p.y >= bg2_center.y - 25.0,
+                "BG 2 {kind:?} starting on east edge must cross back and form up on/behind the L-line (bg2_center={bg2_center:?}, got {p:?})"
+            );
+        }
     }
 }

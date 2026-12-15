@@ -54,23 +54,67 @@ impl FactionHoldFront {
         })
     }
 
-    /// Returns the unit enemy-facing normal of the Hold segment closest to `pos`.
+    /// Returns the unit enemy-facing normal of the Hold segment(s) closest to `pos`.
+    /// At 90-degree L-corners where two perpendicular segments tie at the corner vertex (within
+    /// `1.5u`), returns their normalized vector sum (e.g. `(+0.707, -0.707)` in the SE quadrant)
+    /// so every inward retreat direction has a consistent negative dot product.
     pub fn nearest_normal(&self, pos: Vec2) -> Vec2 {
-        let mut best_sq = f32::MAX;
-        let mut best_n = if self.default_front_dir.length_squared() > 0.001 {
+        let fallback = if self.default_front_dir.length_squared() > 0.001 {
             self.default_front_dir.normalize()
         } else {
             Vec2::X
         };
-        for &(a, b, n) in &self.segments {
+        let mut best_sq = f32::MAX;
+        for &(a, b, _) in &self.segments {
             let closest = closest_point_on_segment(pos, a, b);
             let d_sq = pos.distance_squared(closest);
             if d_sq < best_sq {
                 best_sq = d_sq;
-                best_n = n;
             }
         }
-        best_n
+        if !best_sq.is_finite() {
+            return fallback;
+        }
+        let max_d = best_sq.sqrt() + 1.5;
+        let max_d_sq = max_d * max_d;
+        let mut sum = Vec2::ZERO;
+        let mut first_n = fallback;
+        let mut found = false;
+        for &(a, b, n) in &self.segments {
+            let closest = closest_point_on_segment(pos, a, b);
+            if pos.distance_squared(closest) <= max_d_sq {
+                if !found {
+                    first_n = n;
+                    found = true;
+                }
+                sum += n;
+            }
+        }
+        if sum.length_squared() > 0.001 {
+            sum.normalize()
+        } else {
+            first_n
+        }
+    }
+
+    /// Returns `true` if stepping `cur -> nxt` into a forbidden cell is a valid backward retreat
+    /// toward the friendly side:
+    /// - When already inside forbidden space (`cur_forbidden`), permits any step not moving deeper
+    ///   into hostile territory (`(nxt - cur).dot(nearest_normal(cur)) <= 0.1`).
+    /// - When outside forbidden space (`!cur_forbidden`, e.g. approaching the far enemy-side face
+    ///   of a bounded `DEEP_REAR_GUARD_DEPTH` slab from forward friendly territory), permits ONLY
+    ///   strictly inward steps (`dir.dot(nearest_normal(nxt)) <= -0.35`) so returning units cross
+    ///   back smoothly to their Hold line while units on the friendly side can never step outward
+    ///   across the Hold line.
+    #[inline]
+    pub fn allows_retreat_step(&self, cur: Vec2, nxt: Vec2, cur_forbidden: bool) -> bool {
+        let d = nxt - cur;
+        if cur_forbidden {
+            d.dot(self.nearest_normal(cur)) <= 0.1
+        } else {
+            let len = d.length();
+            len > 0.001 && (d / len).dot(self.nearest_normal(nxt)) <= -0.35
+        }
     }
 
     /// Returns `true` if `pos` lies strictly beyond ANY friendly Hold line segment on the hostile

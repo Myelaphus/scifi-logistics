@@ -221,7 +221,7 @@ impl HpaGraph {
                 continue;
             }
             let p_forb = is_forbidden(p.world_pos);
-            if p_forb && !(start_forb && allow_retreat_step(start_w, p.world_pos)) {
+            if p_forb && !allow_retreat_step(start_w, p.world_pos) {
                 continue;
             }
             let idx = pid as usize;
@@ -288,7 +288,6 @@ impl HpaGraph {
                     }
                 }
                 let cur_w = self.portals[pid].world_pos;
-                let cur_forb = is_forbidden(cur_w);
 
                 for edge in &self.adj[pid] {
                     let step = match tier {
@@ -304,7 +303,7 @@ impl HpaGraph {
                         continue;
                     }
                     let next_forb = is_forbidden(tp.world_pos);
-                    if next_forb && !(cur_forb && allow_retreat_step(cur_w, tp.world_pos)) {
+                    if next_forb && !allow_retreat_step(cur_w, tp.world_pos) {
                         continue;
                     }
                     let extra = if next_forb {

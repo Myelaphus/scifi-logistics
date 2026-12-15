@@ -676,8 +676,8 @@ pub fn steer_with_nav_budgeted(
             let side_clearance = |side_dir: Vec2| -> f32 {
                 let mid = pos + side_dir * mid_probe;
                 let far = pos + side_dir * probe;
-                let mid_ok = !is_forbidden(mid) || (pos_in_forb && allow_retreat_step(pos, mid));
-                let far_ok = !is_forbidden(far) || (pos_in_forb && allow_retreat_step(pos, far));
+                let mid_ok = !is_forbidden(mid) || allow_retreat_step(pos, mid);
+                let far_ok = !is_forbidden(far) || allow_retreat_step(pos, far);
                 if !mid_ok || !far_ok {
                     return -999.0;
                 }
@@ -709,7 +709,7 @@ pub fn steer_with_nav_budgeted(
     if path.sidestep_timer > 0.0 {
         let right = Vec2::new(dir.y, -dir.x) * path.sidestep_sign;
         let probe = pos + right * (body_radius + 10.0);
-        let probe_forb_ok = !is_forbidden(probe) || (pos_in_forb && allow_retreat_step(pos, probe));
+        let probe_forb_ok = !is_forbidden(probe) || allow_retreat_step(pos, probe);
         if probe_forb_ok && nav.exact_clearance(probe) >= body_radius + 1.5 {
             dir = (dir * 0.50 + right * 0.86).normalize_or_zero();
         } else {
@@ -719,7 +719,7 @@ pub fn steer_with_nav_budgeted(
 
     let step = (speed * dt).min(dist.max(speed * dt * 0.5));
     let mut next_pos = clamp_to_map(pos + dir * step, cfg, body_radius + 4.0);
-    if !is_forbidden(pos) && is_forbidden(next_pos) {
+    if !pos_in_forb && is_forbidden(next_pos) && !allow_retreat_step(pos, next_pos) {
         path.sidestep_timer = 0.0;
         path.waypoints.clear();
         path.macro_portals.clear();

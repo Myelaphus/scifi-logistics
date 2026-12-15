@@ -525,6 +525,13 @@ pub(crate) fn move_combat_units(
                 Faction::Blue => &c.blue,
                 Faction::Red => &c.red,
             });
+            let is_forb = |p: Vec2| -> bool {
+                if let Some(m) = faction_mask {
+                    m.is_forbidden_exact(p, hold_front)
+                } else {
+                    hold_front.is_beyond(p)
+                }
+            };
             steer_with_nav_budgeted(
                 &nav,
                 &mut nav_path,
@@ -535,14 +542,8 @@ pub(crate) fn move_combat_units(
                 &cfg,
                 stats.body_radius,
                 *c_hash,
-                &|p| {
-                    if let Some(m) = faction_mask {
-                        m.is_forbidden_exact(p, hold_front)
-                    } else {
-                        hold_front.is_beyond(p)
-                    }
-                },
-                &|cur, nxt| (nxt - cur).dot(hold_front.nearest_normal(cur)) <= 0.1,
+                &is_forb,
+                &|cur, nxt| hold_front.allows_retreat_step(cur, nxt, is_forb(cur)),
                 &|p| {
                     if p.distance_squared(target) <= approach_r_sq {
                         return 0;

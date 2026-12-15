@@ -41,14 +41,14 @@ pub struct ResolvedSectorLine {
 }
 
 impl ResolvedSectorLine {
-    /// Returns the unit enemy-facing normal for the segment closest to `pos`.
+    /// Returns the unit enemy-facing normal for the segment(s) closest to `pos` (averaging tied
+    /// perpendicular segments at L-corner vertices so exterior quadrants resolve cleanly).
     pub fn nearest_normal(&self, pos: Vec2) -> Vec2 {
         if self.points.len() < 2 || self.segment_normals.is_empty() {
             return Vec2::X;
         }
         let mut best_sq = f32::MAX;
-        let mut best_n = self.segment_normals[0];
-        for (seg, &n) in self.points.windows(2).zip(&self.segment_normals) {
+        for (seg, _) in self.points.windows(2).zip(&self.segment_normals) {
             let a = seg[0];
             let b = seg[1];
             let ab = b - a;
@@ -61,10 +61,36 @@ impl ResolvedSectorLine {
             let d_sq = pos.distance_squared(a + ab * t);
             if d_sq < best_sq {
                 best_sq = d_sq;
-                best_n = n;
             }
         }
-        best_n
+        let max_d = best_sq.sqrt() + 1.5;
+        let max_d_sq = max_d * max_d;
+        let mut sum = Vec2::ZERO;
+        let mut first_n = self.segment_normals[0];
+        let mut found = false;
+        for (seg, &n) in self.points.windows(2).zip(&self.segment_normals) {
+            let a = seg[0];
+            let b = seg[1];
+            let ab = b - a;
+            let len_sq = ab.length_squared();
+            let t = if len_sq > 0.0001 {
+                ((pos - a).dot(ab) / len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if pos.distance_squared(a + ab * t) <= max_d_sq {
+                if !found {
+                    first_n = n;
+                    found = true;
+                }
+                sum += n;
+            }
+        }
+        if sum.length_squared() > 0.001 {
+            sum.normalize()
+        } else {
+            first_n
+        }
     }
 }
 

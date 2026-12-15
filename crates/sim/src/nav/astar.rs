@@ -279,14 +279,19 @@ impl NavGrid {
                 }
                 let next_w = self.cell_to_world(ux, uy);
                 let next_forbidden = is_forbidden(next_w);
-                if next_forbidden && !(cur_forbidden && allow_retreat_step(cur_w, next_w)) {
+                let retreat_ok = allow_retreat_step(cur_w, next_w);
+                if next_forbidden && !retreat_ok {
                     continue;
                 }
                 if dx != 0 && dy != 0 {
                     let s1_ok = self.is_passable(ux, cy, body_radius)
-                        && (cur_forbidden || !is_forbidden(self.cell_to_world(ux, cy)));
+                        && (cur_forbidden
+                            || retreat_ok
+                            || !is_forbidden(self.cell_to_world(ux, cy)));
                     let s2_ok = self.is_passable(cx, uy, body_radius)
-                        && (cur_forbidden || !is_forbidden(self.cell_to_world(cx, uy)));
+                        && (cur_forbidden
+                            || retreat_ok
+                            || !is_forbidden(self.cell_to_world(cx, uy)));
                     if !s1_ok || !s2_ok {
                         continue;
                     }
