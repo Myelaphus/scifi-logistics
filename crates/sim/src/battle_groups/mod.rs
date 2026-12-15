@@ -764,6 +764,27 @@ pub fn on_match_reset_battle_groups(
     bg_state.reset();
 }
 
+/// Returns `true` when a combat drone is disabled or incapacitated for any reason (destroyed,
+/// heavy damage, over drone cap, out of battery/fuel, carried by a Hauler, or marked for
+/// decommission) and therefore must not count toward or occupy a Battle Group slot.
+#[inline]
+pub fn is_combat_drone_disabled_for_bg(
+    health: &Health,
+    power: Option<&Power>,
+    fuel: Option<&Fuel>,
+    marked_decomm: bool,
+    over_cap: bool,
+    carried: bool,
+    cfg: &GameConfig,
+) -> bool {
+    health.is_destroyed()
+        || health.is_disabled(&cfg.health)
+        || drone_is_offline(power, fuel)
+        || marked_decomm
+        || over_cap
+        || carried
+}
+
 type BattleGroupSyncQuery<'w, 's> = Query<
     'w,
     's,
@@ -772,14 +793,19 @@ type BattleGroupSyncQuery<'w, 's> = Query<
         &'static Faction,
         &'static Drone,
         &'static Health,
+        (Option<&'static Power>, Option<&'static Fuel>),
         Option<&'static BattleGroupMember>,
-        Has<MarkedForDecommission>,
+        (
+            Has<MarkedForDecommission>,
+            Has<OverCapDisabled>,
+            Has<CarriedBy>,
+        ),
     ),
 >;
 
-/// Reconciles live combat unit rosters per battle group and assigns any newly created combat
-/// drones (factory-built or spawner-created) to a battle group according to the 75% fill threshold
-/// and heaviest-losses-first reinforcement policy.
+/// Reconciles live active combat unit rosters per battle group and assigns any newly created or
+/// recovered (no longer disabled) combat drones to a battle group according to the 75% fill
+/// threshold and fewest-of-type reinforcement policy.
 pub fn sync_battle_groups(
     mut commands: Commands,
     cfg: Res<GameConfig>,
@@ -800,8 +826,31 @@ pub fn sync_battle_groups(
     }
 
     let mut unassigned: Vec<(Entity, Faction, DroneKind)> = Vec::new();
-    for (e, faction, drone, health, member_opt, marked_decomm) in combat_q.iter() {
-        if !drone.kind.is_combat() || health.is_destroyed() || marked_decomm {
+    for (
+        e,
+        faction,
+        drone,
+        health,
+        (power, fuel),
+        member_opt,
+        (marked_decomm, over_cap, carried),
+    ) in combat_q.iter()
+    {
+        if !drone.kind.is_combat() {
+            continue;
+        }
+        if is_combat_drone_disabled_for_bg(
+            health,
+            power,
+            fuel,
+            marked_decomm,
+            over_cap,
+            carried,
+            &cfg,
+        ) {
+            if member_opt.is_some() {
+                commands.entity(e).try_remove::<BattleGroupMember>();
+            }
             continue;
         }
         if let Some(member) = member_opt {

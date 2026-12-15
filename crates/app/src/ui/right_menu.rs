@@ -1,6 +1,6 @@
 use bevy::prelude::*;
 
-use sim::battle_groups::BattleGroupsState;
+use sim::battle_groups::{BattleGroupsState, is_combat_drone_disabled_for_bg};
 use sim::config::GameConfig;
 use sim::perf::{PerfCollector, PerfScope};
 use sim::territory::TerritoryState;
@@ -17,6 +17,23 @@ const BUILD_HOTKEYS: [&str; BuildingKind::ALL.len()] = [
     "1", "2", "3", "4", "6", "7", "8", "9", "0", "-", "=", "[", "]", "P", "J", "T", "O", "C", "U",
     "L", "N",
 ];
+
+type ArmyDroneQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Drone,
+        &'static Health,
+        (Option<&'static Power>, Option<&'static Fuel>),
+        Option<&'static CombatUnit>,
+        (
+            Has<MarkedForDecommission>,
+            Has<OverCapDisabled>,
+            Has<CarriedBy>,
+        ),
+    ),
+>;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_right_menu_panel(
@@ -37,7 +54,7 @@ pub(crate) fn sync_right_menu_panel(
         &mut ButtonBaseColor,
         &mut BackgroundColor,
     )>,
-    drones_q: Query<(&Faction, &Drone, &Health, Option<&CombatUnit>)>,
+    drones_q: ArmyDroneQuery,
     perf: Option<Res<PerfCollector>>,
 ) {
     let _perf = perf.as_deref().map(|p| p.scope(PerfScope::AppUiPanels));
@@ -247,7 +264,10 @@ pub(crate) fn sync_right_menu_panel(
             let mut heavies = 0usize;
             let mut artys = 0usize;
             let mut ready = 0usize;
-            for (f, d, h, cu) in drones_q.iter() {
+            let mut active_combat = 0usize;
+            let mut disabled_combat = 0usize;
+            for (f, d, h, (power, fuel), cu, (marked_decomm, over_cap, carried)) in drones_q.iter()
+            {
                 if *f != Faction::Blue || h.is_destroyed() {
                     continue;
                 }
@@ -257,6 +277,21 @@ pub(crate) fn sync_right_menu_panel(
                     DroneKind::Artillery => artys += 1,
                     _ => continue,
                 }
+                if is_combat_drone_disabled_for_bg(
+                    h,
+                    power,
+                    fuel,
+                    marked_decomm,
+                    over_cap,
+                    carried,
+                    &cfg,
+                ) {
+                    if !marked_decomm {
+                        disabled_combat += 1;
+                    }
+                    continue;
+                }
+                active_combat += 1;
                 if cu.is_some_and(|c| c.ready_to_deploy) {
                     ready += 1;
                 }
@@ -269,16 +304,21 @@ pub(crate) fn sync_right_menu_panel(
                 .iter()
                 .map(|g| g.total_alive())
                 .sum();
-            let reserve_total = (lights + heavies + artys).saturating_sub(assigned_total);
+            let reserve_total = active_combat.saturating_sub(assigned_total);
             let reserve_str = if reserve_total > 0 {
                 format!(" | Reserve: {reserve_total}")
             } else {
                 String::new()
             };
+            let disabled_str = if disabled_combat > 0 {
+                format!(" | Disabled: {disabled_combat}")
+            } else {
+                String::new()
+            };
             header.0 = "Army Controls".into();
             body.0 = format!(
-                "Combat Drones: L:{}  H:{}  A:{}  (Ready: {})\nBattle Groups: {}/{}{}",
-                lights, heavies, artys, ready, bg_count, max_groups, reserve_str,
+                "Combat Drones: L:{}  H:{}  A:{}  (Ready: {})\nBattle Groups: {}/{}{}{}",
+                lights, heavies, artys, ready, bg_count, max_groups, reserve_str, disabled_str,
             );
 
             if needs_rebuild {

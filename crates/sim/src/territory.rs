@@ -1088,10 +1088,8 @@ fn assign_combat_positions(
                 || carried.is_some()
             {
                 c.on_frontline = false;
-                if marked_decomm || over_cap {
-                    c.trench = None;
-                    c.move_target = None;
-                }
+                c.trench = None;
+                c.move_target = None;
                 continue;
             }
             let pos = tf.translation.truncate();
@@ -4684,6 +4682,167 @@ mod tests {
         assert!(
             !should_elastic_retreat(&bg, &intel, 0.30, 0.85, &cfg),
             "High-aggressiveness AI should stay committed and fight at 35% Lights / 1.75x odds"
+        );
+    }
+
+    #[test]
+    fn disabled_drones_excluded_from_battle_groups_and_reassigned_on_recovery() {
+        use crate::battle_groups::{BattleGroup, BattleGroupMember, BattleGroupsState};
+
+        let cfg = GameConfig::load_from_disk();
+        let mut app = App::new();
+        app.insert_resource(cfg.clone());
+        let mut bgs = BattleGroupsState::new();
+        bgs.blue_groups.push(BattleGroup::new(1, Faction::Blue));
+        bgs.blue_groups.push(BattleGroup::new(2, Faction::Blue));
+        app.insert_resource(bgs);
+        app.add_systems(Update, sync_battle_groups);
+
+        // Spawn 6 active Lights in BG 1 (3 will become disabled) + 2 active Lights in BG 2,
+        // plus 1 active Heavy in BG 1 (will run out of fuel).
+        let mut bg1_lights = Vec::new();
+        for i in 0..6 {
+            let e = app
+                .world_mut()
+                .spawn((
+                    Faction::Blue,
+                    Drone {
+                        kind: DroneKind::LightCombat,
+                    },
+                    Health::new(cfg.drones.light_combat.max_health),
+                    Power::new(cfg.drones.light_combat.max_power),
+                    BattleGroupMember { group_id: 1 },
+                    Transform::from_xyz(i as f32 * 10.0, 0.0, 1.0),
+                ))
+                .id();
+            bg1_lights.push(e);
+        }
+        for i in 0..2 {
+            app.world_mut().spawn((
+                Faction::Blue,
+                Drone {
+                    kind: DroneKind::LightCombat,
+                },
+                Health::new(cfg.drones.light_combat.max_health),
+                Power::new(cfg.drones.light_combat.max_power),
+                BattleGroupMember { group_id: 2 },
+                Transform::from_xyz(i as f32 * 10.0, 50.0, 1.0),
+            ));
+        }
+        let bg1_heavy = app
+            .world_mut()
+            .spawn((
+                Faction::Blue,
+                Drone {
+                    kind: DroneKind::HeavyCombat,
+                },
+                Health::new(cfg.drones.heavy_combat.max_health),
+                Fuel::new(cfg.drones.heavy_combat.max_power),
+                BattleGroupMember { group_id: 1 },
+                Transform::from_xyz(0.0, -50.0, 1.0),
+            ))
+            .id();
+
+        app.update();
+        {
+            let bgs = app.world().resource::<BattleGroupsState>();
+            assert_eq!(bgs.group(Faction::Blue, 1).unwrap().light_count, 6);
+            assert_eq!(bgs.group(Faction::Blue, 1).unwrap().heavy_count, 1);
+            assert_eq!(bgs.group(Faction::Blue, 2).unwrap().light_count, 2);
+        }
+
+        // Disable 3 Lights in BG 1 via 3 distinct causes + Heavy via empty Diesel fuel:
+        //  - light[0]: Heavy damage (disabled)
+        //  - light[1]: OverCapDisabled
+        //  - light[2]: Empty battery (Power == 0)
+        //  - bg1_heavy: Empty diesel (Fuel == 0)
+        {
+            let mut h = app
+                .world_mut()
+                .get_mut::<Health>(bg1_lights[0])
+                .expect("health");
+            h.current = h.max * (cfg.health.heavy_threshold * 0.5);
+            assert!(h.is_disabled(&cfg.health));
+        }
+        app.world_mut()
+            .entity_mut(bg1_lights[1])
+            .insert(OverCapDisabled);
+        app.world_mut()
+            .get_mut::<Power>(bg1_lights[2])
+            .expect("power")
+            .current = 0.0;
+        app.world_mut()
+            .get_mut::<Fuel>(bg1_heavy)
+            .expect("fuel")
+            .current = 0.0;
+
+        app.update();
+        {
+            let bgs = app.world().resource::<BattleGroupsState>();
+            assert_eq!(
+                bgs.group(Faction::Blue, 1).unwrap().light_count,
+                3,
+                "Damage-, overcap-, and battery-disabled Lights must not count in BG 1"
+            );
+            assert_eq!(
+                bgs.group(Faction::Blue, 1).unwrap().heavy_count,
+                0,
+                "Out-of-fuel Heavy must not count in BG 1"
+            );
+            assert_eq!(bgs.group(Faction::Blue, 2).unwrap().light_count, 2);
+            for &e in &[bg1_lights[0], bg1_lights[1], bg1_lights[2], bg1_heavy] {
+                assert!(
+                    app.world().entity(e).get::<BattleGroupMember>().is_none(),
+                    "Disabled drone must lose BattleGroupMember so it is reassigned fresh on recovery"
+                );
+            }
+        }
+
+        // Recover light[0] (repaired): BG 2 currently has fewer Lights (2 vs BG 1's 3), so
+        // standard new-drone assignment MUST assign the recovered drone to BG 2!
+        {
+            let mut h = app
+                .world_mut()
+                .get_mut::<Health>(bg1_lights[0])
+                .expect("health");
+            h.current = h.max;
+        }
+        app.update();
+        assert_eq!(
+            app.world()
+                .entity(bg1_lights[0])
+                .get::<BattleGroupMember>()
+                .copied(),
+            Some(BattleGroupMember { group_id: 2 }),
+            "Recovered Light should be assigned to fewest-Lights BG (BG 2), not blindly back to BG 1"
+        );
+
+        // Recover remaining disabled drones (cap restored, recharged, refueled): all get reassigned
+        app.world_mut()
+            .entity_mut(bg1_lights[1])
+            .remove::<OverCapDisabled>();
+        app.world_mut()
+            .get_mut::<Power>(bg1_lights[2])
+            .expect("power")
+            .current = cfg.drones.light_combat.max_power;
+        app.world_mut()
+            .get_mut::<Fuel>(bg1_heavy)
+            .expect("fuel")
+            .current = cfg.drones.heavy_combat.max_power;
+
+        app.update();
+        let bgs = app.world().resource::<BattleGroupsState>();
+        let g1 = bgs.group(Faction::Blue, 1).unwrap();
+        let g2 = bgs.group(Faction::Blue, 2).unwrap();
+        assert_eq!(g1.light_count + g2.light_count, 8);
+        assert_eq!(g1.light_count, 4);
+        assert_eq!(g2.light_count, 4);
+        assert_eq!(g1.heavy_count + g2.heavy_count, 1);
+        assert!(
+            app.world()
+                .entity(bg1_heavy)
+                .get::<BattleGroupMember>()
+                .is_some()
         );
     }
 }
