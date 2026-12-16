@@ -108,6 +108,7 @@ impl SectorIntelGrid {
     pub fn drone_power_weight(kind: DroneKind) -> f32 {
         match kind {
             DroneKind::LightCombat => 1.0,
+            DroneKind::Commander => 1.5,
             DroneKind::HeavyCombat => 3.0,
             DroneKind::Artillery => 3.5,
             _ => 0.0,
@@ -344,6 +345,13 @@ impl SectorIntelGrid {
             return HubThreat::default();
         }
         let mid_col = (blue_col + red_col) / 2;
+        let cell_w = crate::battle_groups::sector_cell_size(cfg).x.max(100.0);
+        // Keep Hub-defense radii physically consistent in world space across sector grid sizes
+        // (~1480u critical perimeter, ~2840u high-alert perimeter).
+        let crit_r = (1480.0 / cell_w).clamp(2.2, 3.5);
+        let near_r = (1590.0 / cell_w).clamp(2.4, 3.8);
+        let high_r = (2840.0 / cell_w).clamp(3.5, 6.5);
+        let scan_r = high_r + 0.25;
         let mut scored: Vec<(f32, f32, (usize, usize), f32)> = Vec::new();
         let mut has_critical = false;
         let mut has_high = false;
@@ -355,8 +363,8 @@ impl SectorIntelGrid {
                 let d_col = col.abs_diff(red_col) as f32;
                 let d_row = row.abs_diff(red_row) as f32;
                 let d_hub = (d_col * d_col + d_row * d_row).sqrt();
-                let on_or_behind_hub = col >= red_col && d_row <= 3.5;
-                if !on_or_behind_hub && (d_hub > 6.5 || col <= mid_col) {
+                let on_or_behind_hub = col >= red_col && d_row <= near_r;
+                if !on_or_behind_hub && (d_hub > scan_r || col <= mid_col) {
                     continue;
                 }
 
@@ -367,10 +375,10 @@ impl SectorIntelGrid {
                 let (blue_frac, _) =
                     territory.sector_territory_fractions_for(Faction::Red, (col, row), cfg);
 
-                let near_hub = d_hub <= 3.5 || on_or_behind_hub;
+                let near_hub = d_hub <= near_r || on_or_behind_hub;
                 let eff_power = obs + blue_frac * if near_hub { 10.0 } else { 6.0 };
                 let qualifies = if near_hub {
-                    obs >= 2.0 || (blue_frac >= 0.20 && d_hub <= 2.5)
+                    obs >= 2.0 || (blue_frac >= 0.20 && d_hub <= crit_r)
                 } else {
                     obs >= 4.0 || (obs >= 2.0 && blue_frac >= 0.25)
                 };
@@ -388,17 +396,17 @@ impl SectorIntelGrid {
                 total_threat_power += eff_power;
                 min_hub_dist = min_hub_dist.min(d_hub);
 
-                if (d_hub <= 3.25 && eff_power >= 3.5)
-                    || (col >= red_col && d_row <= 2.5 && eff_power >= 2.5)
+                if (d_hub <= crit_r && eff_power >= 3.5)
+                    || (col >= red_col && d_row <= crit_r && eff_power >= 2.5)
                 {
                     has_critical = true;
-                } else if d_hub <= 6.25 && eff_power >= 5.5 {
+                } else if d_hub <= high_r && eff_power >= 5.5 {
                     has_high = true;
                 }
             }
         }
 
-        if !has_critical && !has_high && total_threat_power >= 8.0 && min_hub_dist <= 6.25 {
+        if !has_critical && !has_high && total_threat_power >= 8.0 && min_hub_dist <= high_r {
             has_high = true;
         }
         if scored.is_empty() || (!has_critical && !has_high) {

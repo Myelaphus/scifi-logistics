@@ -125,6 +125,12 @@ pub(crate) fn sync_right_menu_panel(
                     .wrapping_mul(131)
                     .wrapping_add(g.id as u64)
                     .wrapping_mul(31)
+                    .wrapping_add(g.commander_count as u64)
+                    .wrapping_mul(31)
+                    .wrapping_add(g.command_ready as u64)
+                    .wrapping_mul(31)
+                    .wrapping_add(g.awaiting_commander_arrival as u64)
+                    .wrapping_mul(31)
                     .wrapping_add(g.light_count as u64)
                     .wrapping_mul(31)
                     .wrapping_add(g.heavy_count as u64)
@@ -260,6 +266,7 @@ pub(crate) fn sync_right_menu_panel(
             }
         }
         RightMenu::Army => {
+            let mut cmdrs = 0usize;
             let mut lights = 0usize;
             let mut heavies = 0usize;
             let mut artys = 0usize;
@@ -272,6 +279,7 @@ pub(crate) fn sync_right_menu_panel(
                     continue;
                 }
                 match d.kind {
+                    DroneKind::Commander => cmdrs += 1,
                     DroneKind::LightCombat => lights += 1,
                     DroneKind::HeavyCombat => heavies += 1,
                     DroneKind::Artillery => artys += 1,
@@ -317,8 +325,16 @@ pub(crate) fn sync_right_menu_panel(
             };
             header.0 = "Army Controls".into();
             body.0 = format!(
-                "Combat Drones: L:{}  H:{}  A:{}  (Ready: {})\nBattle Groups: {}/{}{}{}",
-                lights, heavies, artys, ready, bg_count, max_groups, reserve_str, disabled_str,
+                "Combat Drones: C:{}  L:{}  H:{}  A:{}  (Ready: {})\nBattle Groups: {}/{}{}{}",
+                cmdrs,
+                lights,
+                heavies,
+                artys,
+                ready,
+                bg_count,
+                max_groups,
+                reserve_str,
+                disabled_str,
             );
 
             if needs_rebuild {
@@ -347,7 +363,9 @@ pub(crate) fn sync_right_menu_panel(
                         .with_children(|row| {
                             for g in &battle_groups.blue_groups {
                                 let is_sel = control.selected_battle_group == Some(g.id);
-                                let lbl = format!("BG {} ({}/{})", g.id, g.total_alive(), bg_cap);
+                                let lock = if g.command_ready { "" } else { "!" };
+                                let lbl =
+                                    format!("BG {}{} ({}/{})", g.id, lock, g.total_alive(), bg_cap);
                                 spawn_styled_button(
                                     row,
                                     &lbl,
@@ -435,8 +453,10 @@ pub(crate) fn sync_right_menu_panel(
                             format!("{ret_len}s ({ret_face_lbl})")
                         };
                         let detail = format!(
-                            "BG {} (L:{}/{} H:{}/{} A:{}/{}) | Stance: {} | Hold: {} | Retreat: {}",
+                            "BG {} (C:{}/{} L:{}/{} H:{}/{} A:{}/{}) | Stance: {} | Hold: {} | Retreat: {}",
                             g.id,
+                            g.commander_count,
+                            cfg.battle_groups.max_commanders,
                             g.light_count,
                             cfg.battle_groups.max_light_combat,
                             g.heavy_count,
@@ -449,6 +469,15 @@ pub(crate) fn sync_right_menu_panel(
                         );
                         spawn_section_label(root, &detail, Color::srgb(0.76, 0.94, 0.92));
 
+                        if !g.command_ready {
+                            let lock_msg = if g.commander_count == 0 {
+                                "Orders Locked: Commander destroyed (defending in place until replacement reaches sector)"
+                            } else {
+                                "Orders Locked: Replacement Commander en route to sector"
+                            };
+                            spawn_section_label(root, lock_msg, Color::srgb(1.0, 0.48, 0.36));
+                        }
+
                         spawn_section_label(root, "Movement Stance:", Color::srgb(1.0, 0.80, 0.45));
                         root.spawn(Node {
                             flex_wrap: FlexWrap::Wrap,
@@ -458,12 +487,16 @@ pub(crate) fn sync_right_menu_panel(
                         })
                         .with_children(|row| {
                             for &stance in &MovementStance::ALL {
-                                spawn_styled_button(
-                                    row,
-                                    stance.label(),
-                                    UiAction::SetBattleGroupStance(g.id, stance),
-                                    g.stance == stance,
-                                );
+                                if g.command_ready {
+                                    spawn_styled_button(
+                                        row,
+                                        stance.label(),
+                                        UiAction::SetBattleGroupStance(g.id, stance),
+                                        g.stance == stance,
+                                    );
+                                } else {
+                                    spawn_disabled_button(row, stance.label());
+                                }
                             }
                         });
 
@@ -478,6 +511,11 @@ pub(crate) fn sync_right_menu_panel(
                             ..default()
                         })
                         .with_children(|row| {
+                            if !g.command_ready {
+                                spawn_disabled_button(row, "Set Hold Location");
+                                spawn_disabled_button(row, "Set Retreat Location");
+                                return;
+                            }
                             let hold_btn_lbl = if picking_hold {
                                 format!("Draw Hold (1-{max_sec})...")
                             } else {

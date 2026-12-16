@@ -303,7 +303,30 @@ pub(crate) fn move_combat_units(
                 let stop_dist = if bay_open { 8.0 } else { 18.0 };
                 if pos.distance(target) > stop_dist {
                     let stats = drone.kind.stats(&cfg);
-                    let speed = stats.speed * health.mobility_multiplier(&cfg.health);
+                    let own_speed = stats.speed * health.mobility_multiplier(&cfg.health);
+                    let speed = if let Some(g) = bg_member
+                        .and_then(|m| battle_groups.as_deref()?.group(*faction, m.group_id))
+                        && combat.ready_to_deploy
+                        && !combat.resupplying
+                    {
+                        let use_group_speed = if drone.kind == DroneKind::Commander {
+                            !g.awaiting_commander_arrival
+                        } else {
+                            combat.joined_bg_formation || !g.had_commander
+                        };
+                        if use_group_speed && g.group_move_speed.is_finite() {
+                            let base = own_speed.min(g.group_move_speed);
+                            if drone.kind == DroneKind::Commander {
+                                base * g.commander_cohesion_mult
+                            } else {
+                                base
+                            }
+                        } else {
+                            own_speed
+                        }
+                    } else {
+                        own_speed
+                    };
                     let fnav = match *faction {
                         Faction::Blue => blue_nav,
                         Faction::Red => red_nav,
@@ -432,9 +455,12 @@ pub(crate) fn move_combat_units(
             .map(|g| g.stance)
             .unwrap_or(MovementStance::Hold);
 
-        // Light Combat drones must stop to fire (cannot fire while moving). When not retreating,
-        // halt to engage any active visible target within weapon range, then resume moving once clear.
-        if drone.kind == DroneKind::LightCombat && combat.ready_to_deploy && combat.ammo >= 1.0 {
+        // Light Combat and Commander drones must stop to fire (same light_gun weapon). When not
+        // retreating, halt to engage any active visible target within weapon range, then resume.
+        if matches!(drone.kind, DroneKind::LightCombat | DroneKind::Commander)
+            && combat.ready_to_deploy
+            && combat.ammo >= 1.0
+        {
             let is_retreating = unit_stance == MovementStance::Retreat;
             if !is_retreating
                 && let Some(weapon) = drone.kind.weapon_stats(&cfg)
@@ -512,7 +538,30 @@ pub(crate) fn move_combat_units(
                 continue;
             }
         }
-        let speed = stats.speed * health.mobility_multiplier(&cfg.health);
+        let own_speed = stats.speed * health.mobility_multiplier(&cfg.health);
+        let speed = if let Some(g) =
+            bg_member.and_then(|m| battle_groups.as_deref()?.group(*faction, m.group_id))
+            && combat.ready_to_deploy
+            && !combat.resupplying
+        {
+            let use_group_speed = if drone.kind == DroneKind::Commander {
+                !g.awaiting_commander_arrival
+            } else {
+                combat.joined_bg_formation || !g.had_commander
+            };
+            if use_group_speed && g.group_move_speed.is_finite() {
+                let base = own_speed.min(g.group_move_speed);
+                if drone.kind == DroneKind::Commander {
+                    base * g.commander_cohesion_mult
+                } else {
+                    base
+                }
+            } else {
+                own_speed
+            }
+        } else {
+            own_speed
+        };
         let enemy = faction.enemy();
         let target_in_enemy = territory
             .as_deref()
@@ -789,8 +838,10 @@ fn run_combat_firing(
             || drone_is_offline(power, fuel)
             || combat.ammo < 1.0
             || combat.fire_cooldown > 0.0
-            || (matches!(drone.kind, DroneKind::LightCombat | DroneKind::Artillery)
-                && moved_opt.is_some_and(|m| m.moved))
+            || (matches!(
+                drone.kind,
+                DroneKind::LightCombat | DroneKind::Commander | DroneKind::Artillery
+            ) && moved_opt.is_some_and(|m| m.moved))
         {
             continue;
         }
@@ -805,7 +856,8 @@ fn run_combat_firing(
 
         let my_pos = tf.translation.truncate();
         let my_faction = *faction;
-        let can_hit_structures = drone.kind != DroneKind::LightCombat;
+        let can_hit_structures =
+            !matches!(drone.kind, DroneKind::LightCombat | DroneKind::Commander);
         let can_hit_air = has_anti_air || weapon.anti_air || drone.kind.is_anti_air(&cfg);
 
         let chosen_aim: Option<Vec2> = if drone.kind == DroneKind::Artillery {

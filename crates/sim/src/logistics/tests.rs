@@ -68,6 +68,7 @@ fn mk_bldg(
         } else {
             0.0
         },
+        needs_copper_wire: 0.0,
         needs_armor_plates: 0.0,
         needs_battery_packs: 0.0,
         needs_lead: 0.0,

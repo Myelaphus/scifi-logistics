@@ -387,6 +387,12 @@ pub(crate) fn handle_world_mouse_input(
                     );
                 }
             } else {
+                if !battle_groups.can_receive_orders(Faction::Blue, group_id) {
+                    control.assigning_sector = None;
+                    control.sector_line_draft.clear();
+                    control.sector_flip_facing = false;
+                    return;
+                }
                 let draft = std::mem::take(&mut control.sector_line_draft);
                 let orient = control.single_sector_orientation;
                 let flip = control.sector_flip_facing;

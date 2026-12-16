@@ -332,7 +332,10 @@ pub(crate) fn red_held_frontline_col(
 /// Estimated combat power of a Red battle group.
 #[inline]
 pub(crate) fn bg_combat_power(g: &BattleGroup) -> f32 {
-    g.light_count as f32 * 1.0 + g.heavy_count as f32 * 3.0 + g.artillery_count as f32 * 3.5
+    g.commander_count as f32 * 1.5
+        + g.light_count as f32 * 1.0
+        + g.heavy_count as f32 * 3.0
+        + g.artillery_count as f32 * 3.5
 }
 
 /// Phase A — Elastic Defense trigger: returns `true` when a frontline Red BG should switch to

@@ -21,6 +21,7 @@ pub enum DroneKind {
     LightCombat,
     HeavyCombat,
     Artillery,
+    Commander,
     Surveillance,
 }
 
@@ -42,15 +43,16 @@ impl DroneKind {
         DroneKind::Tanker,
     ];
 
-    pub const FACTORY_COMBAT_DRONES: [DroneKind; 3] = [
+    pub const FACTORY_COMBAT_DRONES: [DroneKind; 4] = [
         DroneKind::LightCombat,
         DroneKind::HeavyCombat,
         DroneKind::Artillery,
+        DroneKind::Commander,
     ];
 
     pub const FACTORY_AERIAL_DRONES: [DroneKind; 1] = [DroneKind::Surveillance];
 
-    pub const FACTORY_BUILDABLE: [DroneKind; 13] = [
+    pub const FACTORY_BUILDABLE: [DroneKind; 14] = [
         DroneKind::Worker,
         DroneKind::Constructor,
         DroneKind::Harvester,
@@ -63,6 +65,7 @@ impl DroneKind {
         DroneKind::LightCombat,
         DroneKind::HeavyCombat,
         DroneKind::Artillery,
+        DroneKind::Commander,
         DroneKind::Surveillance,
     ];
 
@@ -93,6 +96,7 @@ impl DroneKind {
             DroneKind::LightCombat => "Light Combat",
             DroneKind::HeavyCombat => "Heavy Combat",
             DroneKind::Artillery => "Artillery",
+            DroneKind::Commander => "Commander",
             DroneKind::Surveillance => "Surveillance Drone",
         }
     }
@@ -106,7 +110,9 @@ impl DroneKind {
             | DroneKind::Transport
             | DroneKind::LightCombat
             | DroneKind::Surveillance => SizeClass::Small,
-            DroneKind::HeavyCombat | DroneKind::Artillery => SizeClass::Medium,
+            DroneKind::HeavyCombat | DroneKind::Artillery | DroneKind::Commander => {
+                SizeClass::Medium
+            }
             DroneKind::Repair | DroneKind::Supply | DroneKind::Hauler | DroneKind::Tanker => {
                 SizeClass::Large
             }
@@ -135,9 +141,10 @@ impl DroneKind {
             | DroneKind::Harvester
             | DroneKind::Miner
             | DroneKind::Transport => Some(DroneCategory::Worker),
-            DroneKind::LightCombat | DroneKind::HeavyCombat | DroneKind::Artillery => {
-                Some(DroneCategory::Combat)
-            }
+            DroneKind::LightCombat
+            | DroneKind::HeavyCombat
+            | DroneKind::Artillery
+            | DroneKind::Commander => Some(DroneCategory::Combat),
             DroneKind::Repair | DroneKind::Supply | DroneKind::Hauler | DroneKind::Tanker => {
                 Some(DroneCategory::Support)
             }
@@ -165,9 +172,13 @@ impl DroneKind {
     }
 
     /// True if this drone runs on Diesel fuel (`Fuel` component) instead of electric `Power`:
-    /// all Support units and non-light Combat drones (`HeavyCombat`, `Artillery`).
+    /// all Support units and non-light Combat drones (`HeavyCombat`, `Artillery`, `Commander`).
     pub fn uses_diesel(self) -> bool {
-        self.is_support_drone() || matches!(self, DroneKind::HeavyCombat | DroneKind::Artillery)
+        self.is_support_drone()
+            || matches!(
+                self,
+                DroneKind::HeavyCombat | DroneKind::Artillery | DroneKind::Commander
+            )
     }
 
     /// True if this drone is a ground unit (cannot traverse active water tiles).
@@ -185,7 +196,8 @@ impl DroneKind {
             | DroneKind::Tanker
             | DroneKind::LightCombat
             | DroneKind::HeavyCombat
-            | DroneKind::Artillery => true,
+            | DroneKind::Artillery
+            | DroneKind::Commander => true,
             DroneKind::Surveillance => false,
         }
     }
@@ -193,7 +205,10 @@ impl DroneKind {
     pub fn is_combat(self) -> bool {
         matches!(
             self,
-            DroneKind::LightCombat | DroneKind::HeavyCombat | DroneKind::Artillery
+            DroneKind::LightCombat
+                | DroneKind::HeavyCombat
+                | DroneKind::Artillery
+                | DroneKind::Commander
         )
     }
 
@@ -203,19 +218,39 @@ impl DroneKind {
 
     pub fn ammo_kind(self) -> Option<ResourceKind> {
         match self {
-            DroneKind::LightCombat => Some(ResourceKind::LightAmmo),
+            DroneKind::LightCombat | DroneKind::Commander => Some(ResourceKind::LightAmmo),
             DroneKind::HeavyCombat => Some(ResourceKind::LightShell),
             DroneKind::Artillery => Some(ResourceKind::ExplodingShell),
-            _ => None,
+            DroneKind::Hub
+            | DroneKind::Worker
+            | DroneKind::Constructor
+            | DroneKind::Harvester
+            | DroneKind::Miner
+            | DroneKind::Transport
+            | DroneKind::Repair
+            | DroneKind::Supply
+            | DroneKind::Hauler
+            | DroneKind::Tanker
+            | DroneKind::Surveillance => None,
         }
     }
 
     pub fn weapon_stats(self, cfg: &GameConfig) -> Option<&WeaponStats> {
         match self {
-            DroneKind::LightCombat => Some(&cfg.weapons.light_gun),
+            DroneKind::LightCombat | DroneKind::Commander => Some(&cfg.weapons.light_gun),
             DroneKind::HeavyCombat => Some(&cfg.weapons.light_cannon),
             DroneKind::Artillery => Some(&cfg.weapons.heavy_cannon),
-            _ => None,
+            DroneKind::Hub
+            | DroneKind::Worker
+            | DroneKind::Constructor
+            | DroneKind::Harvester
+            | DroneKind::Miner
+            | DroneKind::Transport
+            | DroneKind::Repair
+            | DroneKind::Supply
+            | DroneKind::Hauler
+            | DroneKind::Tanker
+            | DroneKind::Surveillance => None,
         }
     }
 
@@ -239,6 +274,7 @@ impl DroneKind {
             DroneKind::LightCombat => &cfg.drones.light_combat,
             DroneKind::HeavyCombat => &cfg.drones.heavy_combat,
             DroneKind::Artillery => &cfg.drones.artillery,
+            DroneKind::Commander => &cfg.drones.commander,
             DroneKind::Surveillance => &cfg.drones.surveillance,
         }
     }
@@ -483,6 +519,9 @@ pub struct CombatUnit {
     /// Newly created / en-route units march toward the frontline without causing existing
     /// frontline units to re-space or shift until they arrive.
     pub on_frontline: bool,
+    /// True once this unit has rallied to its Battle Group's Commander and moves as part of the
+    /// group formation (newly deployed units rally to the Commander first before joining the formation).
+    pub joined_bg_formation: bool,
     /// True while this unit is holding position to replenish ammo, battery packs, or power.
     pub resupplying: bool,
     pub move_target: Option<Vec2>,
@@ -500,6 +539,7 @@ impl CombatUnit {
             fire_cooldown: 0.0,
             ready_to_deploy: false,
             on_frontline: false,
+            joined_bg_formation: false,
             resupplying: false,
             move_target: None,
             trench: None,

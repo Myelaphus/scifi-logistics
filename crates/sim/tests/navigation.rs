@@ -1085,7 +1085,8 @@ fn long_river_distant_crossing_routes_all_nearby_units_and_handles_dynamic_bridg
         let mut path = NavPath::default();
         let mut max_y = pos.y;
         let dt = 1.0 / 20.0;
-        for _ in 0..(20 * 45) {
+        let max_steps = ((20.0 * 45.0) * (115.0 / speed).max(1.0)).ceil() as usize;
+        for _ in 0..max_steps {
             if pos.distance(goal_west) <= 32.0 {
                 break;
             }
@@ -1254,6 +1255,15 @@ fn enemy_ai_gives_up_on_unreachable_river_sectors_and_resumes_when_bridge_opens(
     let mut spawned_red = Vec::new();
     {
         let mut commands = app.world_mut().commands();
+        let ce = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Red,
+            DroneKind::Commander,
+            red_hub_pos + Vec2::new(-140.0, 0.0),
+        );
+        commands.entity(ce).insert(sim::types::UnlimitedSupplies);
+        spawned_red.push(ce);
         for i in 0..16 {
             let offset = Vec2::new(-180.0 - (i % 4) as f32 * 36.0, (i / 4) as f32 * 36.0 - 54.0);
             let e = spawn_drone(
@@ -2054,8 +2064,8 @@ fn seed_1473249534_bg1_lights_and_heavies_cross_southern_ford_with_bg2_holding_w
         }
     }
 
-    // Run 30 seconds of full headless sim (600 ticks @ 50ms)
-    for _ in 0..600 {
+    // Run 45 seconds of full headless sim (900 ticks @ 50ms; scaled for light/arty group speed)
+    for _ in 0..900 {
         app.update();
     }
 

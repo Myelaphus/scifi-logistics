@@ -419,6 +419,13 @@ impl FactoryRecipe {
         }
     }
 
+    pub fn copper_wire_input_needed(self, cfg: &GameConfig) -> f32 {
+        match self {
+            FactoryRecipe::Drone(dk) => dk.stats(cfg).copper_wire_cost,
+            FactoryRecipe::Ammo(_) | FactoryRecipe::ArmorPlate | FactoryRecipe::BatteryPack => 0.0,
+        }
+    }
+
     pub fn armor_plate_input_needed(self, cfg: &GameConfig) -> f32 {
         match self {
             FactoryRecipe::Drone(dk) => dk.stats(cfg).armor_plate_cost,
@@ -497,6 +504,9 @@ impl FactoryRecipe {
         let mut mask = ResourceMask::EMPTY;
         if self.metal_input_needed(cfg) > 0.0 {
             mask.insert(ResourceKind::Metal);
+        }
+        if self.copper_wire_input_needed(cfg) > 0.0 {
+            mask.insert(ResourceKind::CopperWire);
         }
         if self.armor_plate_input_needed(cfg) > 0.0 {
             mask.insert(ResourceKind::ArmorPlate);

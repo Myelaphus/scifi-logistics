@@ -88,6 +88,8 @@ pub(crate) fn run_spawner_enemy_ai(
     let mut blue_hub_pos: Option<Vec2> = None;
     let mut red_supply_count = 0usize;
     let mut blue_supply_count = 0usize;
+    let mut red_commander_count = 0usize;
+    let mut blue_commander_count = 0usize;
     for (faction, drone, tf, health) in drones_q.iter() {
         if health.is_destroyed() {
             continue;
@@ -96,6 +98,12 @@ pub(crate) fn run_spawner_enemy_ai(
             match *faction {
                 Faction::Red => red_supply_count += 1,
                 Faction::Blue => blue_supply_count += 1,
+            }
+        }
+        if drone.kind == DroneKind::Commander && !health.is_disabled(&cfg.health) {
+            match *faction {
+                Faction::Red => red_commander_count += 1,
+                Faction::Blue => blue_commander_count += 1,
             }
         }
         if drone.kind != DroneKind::Hub || health.is_disabled(&cfg.health) {
@@ -184,7 +192,10 @@ pub(crate) fn run_spawner_enemy_ai(
             &nav,
             &mut sim_rng,
             red_supply_count,
+            red_commander_count,
+            &mut ai.red_opening_commander_spawned,
             &mut ai.elapsed,
+            &mut ai.commander_spawn_timer,
             &mut ai.light_spawn_timer,
             &mut ai.heavy_spawn_timer,
             &mut ai.artillery_spawn_timer,
@@ -203,7 +214,10 @@ pub(crate) fn run_spawner_enemy_ai(
             &nav,
             &mut sim_rng,
             blue_supply_count,
+            blue_commander_count,
+            &mut ai.blue_opening_commander_spawned,
             &mut ai.blue_elapsed,
+            &mut ai.blue_commander_spawn_timer,
             &mut ai.blue_light_spawn_timer,
             &mut ai.blue_heavy_spawn_timer,
             &mut ai.blue_artillery_spawn_timer,
@@ -425,7 +439,10 @@ fn step_faction_spawner(
     nav: &NavGrid,
     sim_rng: &mut SimRng,
     mut live_supply_drones: usize,
+    mut live_commanders: usize,
+    opening_commander_spawned: &mut bool,
     elapsed: &mut f32,
+    commander_timer: &mut f32,
     light_timer: &mut f32,
     heavy_timer: &mut f32,
     artillery_timer: &mut f32,
@@ -471,6 +488,26 @@ fn step_faction_spawner(
             commands.entity(entity).try_insert(UnlimitedPower);
         }
     };
+
+    let max_commanders = cfg.battle_groups.max_groups.max(1);
+    if !*opening_commander_spawned {
+        *opening_commander_spawned = true;
+        if live_commanders < max_commanders {
+            spawn_unit(commands, sim_rng, DroneKind::Commander);
+            live_commanders += 1;
+        }
+    }
+    let cmdr_iv = preset.commander_interval_secs.max(10.0);
+    if live_commanders < max_commanders {
+        *commander_timer += dt * ramp;
+        while *commander_timer >= cmdr_iv && live_commanders < max_commanders {
+            *commander_timer -= cmdr_iv;
+            spawn_unit(commands, sim_rng, DroneKind::Commander);
+            live_commanders += 1;
+        }
+    } else {
+        *commander_timer = 0.0;
+    }
 
     let light_iv = preset.light_interval_secs.max(0.5);
     *light_timer += dt * ramp;

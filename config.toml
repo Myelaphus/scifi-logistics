@@ -10,7 +10,7 @@ height = 5000.0
 # Light brown terrain color (linear/sRGB 0.0..1.0)
 ground_color = [0.68, 0.56, 0.42]
 # Starting X offset from center for Blue (-X) and Red (+X) hubs (centered inside their home sectors)
-start_x_offset = 3880.0
+start_x_offset = 4160.0
 # Guaranteed starting scrap patch distance range from each player's Hub
 starting_scrap_min_dist = 150.0
 starting_scrap_max_dist = 230.0
@@ -147,9 +147,11 @@ light_drone_exertion_radius = 155.0
 # Desired spacing between Light Combat Drones along the perimeter
 light_perimeter_spacing = 52.0
 # Distance behind the light perimeter where Heavy Combat Drones position
-heavy_offset_behind = 72.0
+heavy_offset_behind = 62.0
 # Distance behind the light perimeter where Artillery Drones position
-artillery_offset_behind = 150.0
+artillery_offset_behind = 128.0
+# Additional distance behind Artillery Drones where Commander Drones anchor a Battle Group
+commander_behind_artillery = 48.0
 # Minimum enemy-to-friendly pressure ratio in a sector to trigger coordinated retreat
 retreat_pressure_ratio = 2.0
 # Distance (world units) a sector retreats toward its Hub when overwhelmed
@@ -161,8 +163,8 @@ trench_search_radius = 95.0
 # Seconds before a disconnected, undefended territory pocket decays
 pocket_decay_time = 2.0
 # Map sector grid divisions (visible while the Army menu is open; odd rows center Hubs inside a single sector)
-sector_grid_cols = 22
-sector_grid_rows = 11
+sector_grid_cols = 18
+sector_grid_rows = 9
 
 [logistics]
 # Rate (units/sec) at which worker drones stream resources while loading/unloading at buildings
@@ -846,7 +848,7 @@ service_radius = 65.0
 service_rate = 28.0
 
 [drones.light_combat]
-speed = 115.0
+speed = 50.0
 max_health = 110.0
 max_power = 90.0
 move_power_drain = 0.7
@@ -859,7 +861,7 @@ storage_capacity = 36.0
 body_radius = 11.0
 
 [drones.heavy_combat]
-speed = 64.0
+speed = 70.0
 max_health = 320.0
 # Own Diesel fuel tank capacity
 max_power = 60.0
@@ -888,6 +890,22 @@ diesel_cost = 20.0
 build_time = 10.0
 storage_capacity = 16.0
 body_radius = 17.0
+
+[drones.commander]
+speed = 76.0
+max_health = 220.0
+# Own Diesel fuel tank capacity
+max_power = 65.0
+move_power_drain = 0.34
+idle_power_drain = 0.015
+vision_radius = 270.0
+metal_cost = 60.0
+# Copper Wire & initial Diesel fuel required at Factory to construct a Commander Drone
+copper_wire_cost = 18.0
+diesel_cost = 20.0
+build_time = 8.5
+storage_capacity = 36.0
+body_radius = 15.0
 
 [drones.surveillance]
 # Fast aerial scout drone powered by a single Battery Pack; zero drain on a Launch Station pad, small drain idling on bare ground
@@ -990,6 +1008,7 @@ blue_spawner_enabled = true
 
 [enemy_ai.spawner.easy]
 grace_period_secs = 600.0
+commander_interval_secs = 420.0
 light_interval_secs = 56.0
 heavy_unlock_secs = 960.0
 heavy_interval_secs = 180.0
@@ -1004,6 +1023,7 @@ aggressiveness = 0.25
 
 [enemy_ai.spawner.medium]
 grace_period_secs = 120.0
+commander_interval_secs = 240.0
 light_interval_secs = 18.0
 heavy_unlock_secs = 360.0
 heavy_interval_secs = 60.0
@@ -1018,6 +1038,7 @@ aggressiveness = 0.55
 
 [enemy_ai.spawner.hard]
 grace_period_secs = 95.0
+commander_interval_secs = 180.0
 light_interval_secs = 13.5
 heavy_unlock_secs = 270.0
 heavy_interval_secs = 45.0
@@ -1037,10 +1058,11 @@ aggressiveness = 0.72
 # Maximum number of battle groups allowed per faction
 max_groups = 8
 # Maximum combat units per class inside a single battle group
+max_commanders = 1
 max_light_combat = 20
 max_heavy_combat = 5
 max_artillery = 2
-# Fraction of Light Combat capacity filled before excess Light Combat drones create a new battle group (0.75 = 75%)
+# Soft fill threshold for balancing Light Combat reinforcements across existing battle groups
 spawn_new_group_threshold = 0.75
 # Minimum and maximum contiguous (non-diagonal) sectors assignable per battle group
 min_sectors_per_group = 1

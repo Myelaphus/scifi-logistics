@@ -1019,6 +1019,14 @@ pub fn roll_drone_wreckage(
             .max(1.0);
         amounts[ResourceKind::ArmorPlate.index()] += plates;
     }
+    if stats.copper_wire_cost >= 1.0
+        && rng.random::<f32>() < cfg.health.wreckage_other_resource_chance.clamp(0.0, 1.0)
+    {
+        let wire = (stats.copper_wire_cost * rng.random_range(0.25..=0.55))
+            .round()
+            .max(1.0);
+        amounts[ResourceKind::CopperWire.index()] += wire;
+    }
     if let Some(inv) = inv {
         for &rk in &ResourceKind::ALL {
             let amt = inv.amount(rk);
@@ -1580,6 +1588,7 @@ pub fn spawn_completed_building_with_rotation(
         BuildingKind::Factory => Inventory::new_multi_input_producer(
             &[
                 ResourceKind::Metal,
+                ResourceKind::CopperWire,
                 ResourceKind::Lead,
                 ResourceKind::SingleBaseGunpowder,
             ],

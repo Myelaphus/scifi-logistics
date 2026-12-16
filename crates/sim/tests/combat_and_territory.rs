@@ -56,8 +56,8 @@ fn unarmed_waiting_drones_settle_into_spaced_ring_without_spinning() {
     }
     app.world_mut().flush();
 
-    // Let them spread out for 4 seconds (80 steps)
-    for _ in 0..80 {
+    // Let them spread out for 7 seconds (140 steps)
+    for _ in 0..140 {
         app.update();
     }
     let pos_before: Vec<Vec2> = drones
@@ -584,11 +584,22 @@ fn hold_sector_advance_crosses_large_lake_without_stalling() {
     app.world_mut().resource_mut::<NavGrid>().refresh_timer = 999.0;
     app.update();
 
-    // Spawn 10 armed Red Light Combat drones along the east shore of the lake (auto-assigned to BG 1)
+    // Spawn 1 Red Commander + 10 armed Red Light Combat drones along the east shore of the lake (auto-assigned to BG 1)
     let east_shore_x = red_hub.x - 1200.0;
     let mut red_drones = Vec::new();
     {
         let mut commands = app.world_mut().commands();
+        let ce = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Red,
+            DroneKind::Commander,
+            Vec2::new(east_shore_x + 40.0, 0.0),
+        );
+        let mut ccu = CombatUnit::new(DroneKind::Commander, cfg.drones.commander.storage_capacity);
+        ccu.ammo = ccu.max_ammo;
+        ccu.ready_to_deploy = true;
+        commands.entity(ce).try_insert((ccu, UnlimitedSupplies));
         for i in 0..10 {
             let y = -320.0 + i as f32 * 70.0;
             let pos = Vec2::new(east_shore_x, y);
@@ -628,9 +639,9 @@ fn hold_sector_advance_crosses_large_lake_without_stalling() {
         bgs.set_group_stance(Faction::Red, 1, MovementStance::Hold);
     }
 
-    // Simulate 35 seconds (700 ticks @ 50ms): Red drones must pathfind around the 720u lake
-    // onto the far (west) shore without deadlocking.
-    for _ in 0..700 {
+    // Simulate 75 seconds (1500 ticks @ 50ms): Red drones must pathfind around the 720u lake
+    // onto the far (west) shore without deadlocking (scaled for light_combat speed = 50 u/s).
+    for _ in 0..1500 {
         app.update();
     }
 
@@ -780,5 +791,959 @@ fn supply_drone_tops_off_entire_battle_group_before_returning_to_refill() {
     assert!(
         returned_to_refill,
         "After topping off all 3 LCDs in BG 1, Supply Drone should head back to refill missing LightShell"
+    );
+}
+
+#[test]
+fn commander_factory_recipe_diesel_and_light_gun_combat() {
+    use sim::config::EnemyAiMode;
+    use sim::types::*;
+
+    let mut app = common::build_sim_app_with_step(100);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+    }
+    app.update();
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let blue_hub = app
+        .world()
+        .resource::<sim::territory::TerritoryState>()
+        .blue_front
+        .hub_pos
+        .expect("Blue Hub deployed");
+    let fac_pos = blue_hub + Vec2::new(160.0, 120.0);
+    common::spawn_supplied_power_grid(
+        &mut app,
+        Faction::Blue,
+        fac_pos + Vec2::new(-120.0, 140.0),
+        &[fac_pos + Vec2::new(-40.0, 80.0)],
+    );
+
+    // Spawn a powered Factory selected to build Commander drones, initially missing CopperWire & Diesel
+    let fac_e = {
+        let mut commands = app.world_mut().commands();
+        sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Factory,
+            fac_pos,
+        )
+    };
+    app.world_mut().flush();
+    {
+        let mut fs = app.world_mut().get_mut::<FactoryState>(fac_e).unwrap();
+        fs.selected = Some(FactoryRecipe::Drone(DroneKind::Commander));
+        fs.active = Some(FactoryRecipe::Drone(DroneKind::Commander));
+        let mut inv = app.world_mut().get_mut::<Inventory>(fac_e).unwrap();
+        inv.add_unfiltered(ResourceKind::Metal, cfg.drones.commander.metal_cost + 10.0);
+    }
+
+    // Without CopperWire + Diesel, Factory cannot produce a Commander
+    for _ in 0..100 {
+        app.update();
+    }
+    let cmdr_before = app
+        .world_mut()
+        .query::<(&Faction, &Drone)>()
+        .iter(app.world())
+        .filter(|(f, d)| **f == Faction::Blue && d.kind == DroneKind::Commander)
+        .count();
+    assert_eq!(
+        cmdr_before, 0,
+        "Factory must not build a Commander without Copper Wire and Diesel"
+    );
+
+    // Supply CopperWire + Diesel -> Factory builds Commander and consumes Metal, CopperWire, Diesel
+    {
+        let mut inv = app.world_mut().get_mut::<Inventory>(fac_e).unwrap();
+        inv.add_unfiltered(
+            ResourceKind::CopperWire,
+            cfg.drones.commander.copper_wire_cost,
+        );
+        let mut fl = app.world_mut().get_mut::<FluidStorage>(fac_e).unwrap();
+        fl.add(FluidKind::Diesel, cfg.drones.commander.diesel_cost);
+    }
+    let mut built_cmdr: Option<Entity> = None;
+    for _ in 0..120 {
+        app.update();
+        built_cmdr = app
+            .world_mut()
+            .query::<(Entity, &Faction, &Drone)>()
+            .iter(app.world())
+            .find(|(_, f, d)| **f == Faction::Blue && d.kind == DroneKind::Commander)
+            .map(|(e, _, _)| e);
+        if built_cmdr.is_some() {
+            break;
+        }
+    }
+    let cmdr_e = built_cmdr
+        .expect("Factory must build Commander once Metal + CopperWire + Diesel are supplied");
+    assert!(
+        app.world().get::<Fuel>(cmdr_e).is_some() && app.world().get::<Power>(cmdr_e).is_none(),
+        "Commander must run on Diesel Fuel (not electric Power)"
+    );
+    let init_fuel = app.world().get::<Fuel>(cmdr_e).unwrap().current;
+    assert!(
+        (init_fuel - cfg.drones.commander.diesel_cost).abs() < 1.0,
+        "Built Commander must start with initial diesel_cost fuel ({init_fuel:.1} vs {})",
+        cfg.drones.commander.diesel_cost
+    );
+    let cu = app.world().get::<CombatUnit>(cmdr_e).unwrap();
+    assert_eq!(cu.ammo_kind, ResourceKind::LightAmmo);
+    assert_eq!(cu.ammo, 0.0, "Commander spawns with 0 ammo");
+    assert_eq!(
+        DroneKind::Commander.weapon_stats(&cfg).unwrap().damage,
+        cfg.weapons.light_gun.damage
+    );
+
+    // Arm Commander with LightAmmo and verify it fires light_gun at an enemy LightCombat drone
+    let cmdr_pos = app
+        .world()
+        .get::<Transform>(cmdr_e)
+        .unwrap()
+        .translation
+        .truncate();
+    {
+        let mut c = app.world_mut().get_mut::<CombatUnit>(cmdr_e).unwrap();
+        c.ammo = c.max_ammo;
+        c.ready_to_deploy = true;
+        c.move_target = None;
+    }
+    let enemy_e = {
+        let mut commands = app.world_mut().commands();
+        let e = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Red,
+            DroneKind::LightCombat,
+            cmdr_pos + Vec2::new(110.0, 0.0),
+        );
+        let mut ecu = CombatUnit::new(
+            DroneKind::LightCombat,
+            cfg.drones.light_combat.storage_capacity,
+        );
+        ecu.ammo = 0.0;
+        ecu.ready_to_deploy = true;
+        commands.entity(e).try_insert(ecu);
+        e
+    };
+    app.world_mut().flush();
+    app.world_mut()
+        .resource_mut::<sim::fog::FogOfWar>()
+        .debug_reveal_all = true;
+
+    let enemy_hp_before = app.world().get::<Health>(enemy_e).unwrap().current;
+    let ammo_before = app.world().get::<CombatUnit>(cmdr_e).unwrap().ammo;
+    for _ in 0..30 {
+        app.world_mut()
+            .get_mut::<CombatUnit>(cmdr_e)
+            .unwrap()
+            .move_target = None;
+        app.update();
+    }
+    let ammo_after = app.world().get::<CombatUnit>(cmdr_e).unwrap().ammo;
+    let enemy_hp_after = app
+        .world()
+        .get::<Health>(enemy_e)
+        .map(|h| h.current)
+        .unwrap_or(0.0);
+    assert!(
+        ammo_after < ammo_before && enemy_hp_after < enemy_hp_before,
+        "Commander must fire LightAmmo using light_gun (ammo {ammo_before}->{ammo_after}, enemy HP {enemy_hp_before}->{enemy_hp_after})"
+    );
+}
+
+#[test]
+fn commander_anchors_bg_behind_artillery_rallies_reinforcements_and_caps_group_speed() {
+    use sim::battle_groups::{BattleGroupsState, sector_cell_center, sector_cell_for_pos};
+    use sim::config::EnemyAiMode;
+    use sim::types::*;
+
+    let mut app = common::build_sim_app_with_step(50);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+        cfg.map.rivers_enabled = false;
+        cfg.map.cliffs_enabled = false;
+    }
+    app.update();
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let blue_hub = app
+        .world()
+        .resource::<sim::territory::TerritoryState>()
+        .blue_front
+        .hub_pos
+        .expect("Blue Hub deployed");
+    let (hub_col, hub_row) = sector_cell_for_pos(blue_hub, &cfg);
+    let hold_cell = (hub_col + 4, hub_row);
+    let hold_center = sector_cell_center(hold_cell, &cfg);
+    let start_base = sector_cell_center((hub_col + 1, hub_row), &cfg);
+
+    let spawn_armed = |app: &mut App, kind: DroneKind, pos: Vec2| -> Entity {
+        let mut commands = app.world_mut().commands();
+        let e = sim::map::spawn_drone(&mut commands, &cfg, Faction::Blue, kind, pos);
+        let mut cu = CombatUnit::new(kind, kind.stats(&cfg).storage_capacity);
+        cu.ammo = cu.max_ammo;
+        cu.ready_to_deploy = true;
+        commands.entity(e).try_insert((cu, UnlimitedSupplies));
+        e
+    };
+
+    // 1. Spawn 1 Commander + 2 Lights + 1 Heavy + 1 Artillery tightly grouped at `start_base`
+    let cmdr = spawn_armed(&mut app, DroneKind::Commander, start_base);
+    let l1 = spawn_armed(
+        &mut app,
+        DroneKind::LightCombat,
+        start_base + Vec2::new(40.0, -25.0),
+    );
+    let l2 = spawn_armed(
+        &mut app,
+        DroneKind::LightCombat,
+        start_base + Vec2::new(40.0, 25.0),
+    );
+    let heavy = spawn_armed(
+        &mut app,
+        DroneKind::HeavyCombat,
+        start_base + Vec2::new(25.0, 0.0),
+    );
+    let arty = spawn_armed(
+        &mut app,
+        DroneKind::Artillery,
+        start_base + Vec2::new(15.0, -30.0),
+    );
+    app.world_mut().flush();
+    app.update();
+    app.update();
+
+    assert_eq!(
+        app.world()
+            .resource::<BattleGroupsState>()
+            .blue_groups
+            .len(),
+        1
+    );
+    assert!(
+        app.world_mut()
+            .resource_mut::<BattleGroupsState>()
+            .set_group_hold_line(Faction::Blue, 1, vec![hold_cell], Some(blue_hub), &cfg)
+    );
+    app.update();
+
+    // 2. Slowest-member speed check: Commander (76) and Heavy (70) must NOT move faster than
+    //    Artillery (48) during normal group movement!
+    let group_speed = app
+        .world()
+        .resource::<BattleGroupsState>()
+        .group(Faction::Blue, 1)
+        .unwrap()
+        .group_move_speed;
+    let expected_slowest = cfg.drones.artillery.speed;
+    assert!(
+        (group_speed - expected_slowest).abs() < 0.1,
+        "BG group_move_speed must equal slowest member (Artillery={expected_slowest}), got {group_speed}"
+    );
+    let cmdr_p0 = app
+        .world()
+        .get::<Transform>(cmdr)
+        .unwrap()
+        .translation
+        .truncate();
+    let heavy_p0 = app
+        .world()
+        .get::<Transform>(heavy)
+        .unwrap()
+        .translation
+        .truncate();
+    for _ in 0..20 {
+        // 1.0 second
+        app.update();
+    }
+    let cmdr_p1 = app
+        .world()
+        .get::<Transform>(cmdr)
+        .unwrap()
+        .translation
+        .truncate();
+    let heavy_p1 = app
+        .world()
+        .get::<Transform>(heavy)
+        .unwrap()
+        .translation
+        .truncate();
+    let cmdr_dist = cmdr_p0.distance(cmdr_p1);
+    let heavy_dist = heavy_p0.distance(heavy_p1);
+    assert!(
+        cmdr_dist <= expected_slowest * 1.15 && cmdr_dist >= expected_slowest * 0.35,
+        "Commander must move at slowest-member speed ({expected_slowest} u/s), moved {cmdr_dist:.1}u in 1s"
+    );
+    assert!(
+        heavy_dist <= expected_slowest * 1.15,
+        "HeavyCombat must not outrun slowest member ({expected_slowest} u/s), moved {heavy_dist:.1}u in 1s"
+    );
+
+    // 3. New reinforcement deployed to BG 1 back at Hub must rally to the COMMANDER's current
+    //    location, NOT directly to the Hold location!
+    let cmdr_live = app
+        .world()
+        .get::<Transform>(cmdr)
+        .unwrap()
+        .translation
+        .truncate();
+    assert!(
+        cmdr_live.distance(hold_center) > 600.0,
+        "Commander should still be mid-march well west of Hold sector"
+    );
+    let new_light = spawn_armed(
+        &mut app,
+        DroneKind::LightCombat,
+        blue_hub + Vec2::new(-40.0, 0.0),
+    );
+    app.world_mut().flush();
+    app.update();
+    app.update();
+    let new_tgt = app
+        .world()
+        .get::<CombatUnit>(new_light)
+        .unwrap()
+        .move_target
+        .expect("Newly deployed BG unit must get a rally target");
+    let cmdr_now = app
+        .world()
+        .get::<Transform>(cmdr)
+        .unwrap()
+        .translation
+        .truncate();
+    assert!(
+        new_tgt.distance(cmdr_now) < 100.0 && new_tgt.distance(hold_center) > 400.0,
+        "Newly deployed unit must rally to Commander ({cmdr_now:?}), NOT Hold ({hold_center:?}); got tgt={new_tgt:?}"
+    );
+
+    // 4. Deployed formation order: place BG inside the Hold sector -> Commander MUST position
+    //    strictly behind Artillery (cmdr.x < arty.x < heavy.x < light.x)!
+    for &(e, dx) in &[
+        (l1, 0.0_f32),
+        (l2, 0.0),
+        (new_light, 0.0),
+        (heavy, -70.0),
+        (arty, -145.0),
+        (cmdr, -195.0),
+    ] {
+        app.world_mut().get_mut::<Transform>(e).unwrap().translation =
+            (hold_center + Vec2::new(dx, 0.0)).extend(2.0);
+        app.world_mut()
+            .get_mut::<CombatUnit>(e)
+            .unwrap()
+            .joined_bg_formation = true;
+    }
+    app.update();
+    app.update();
+
+    let cmdr_slot = app
+        .world()
+        .get::<CombatUnit>(cmdr)
+        .unwrap()
+        .move_target
+        .unwrap();
+    let arty_slot = app
+        .world()
+        .get::<CombatUnit>(arty)
+        .unwrap()
+        .move_target
+        .unwrap();
+    let heavy_slot = app
+        .world()
+        .get::<CombatUnit>(heavy)
+        .unwrap()
+        .move_target
+        .unwrap();
+    let light_slot = app
+        .world()
+        .get::<CombatUnit>(l1)
+        .unwrap()
+        .move_target
+        .unwrap();
+    assert!(
+        cmdr_slot.x < arty_slot.x - 20.0
+            && arty_slot.x < heavy_slot.x - 20.0
+            && heavy_slot.x < light_slot.x - 20.0,
+        "Deployed BG order must be Commander < Artillery < Heavy < Light: cmdr={:.1}, arty={:.1}, heavy={:.1}, light={:.1}",
+        cmdr_slot.x,
+        arty_slot.x,
+        heavy_slot.x,
+        light_slot.x
+    );
+}
+
+#[test]
+fn commander_destruction_locks_bg_orders_until_replacement_reaches_sector_while_defending() {
+    use sim::battle_groups::{BattleGroupsState, sector_cell_center, sector_cell_for_pos};
+    use sim::config::EnemyAiMode;
+    use sim::types::*;
+
+    let mut app = common::build_sim_app_with_step(100);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+    }
+    app.update();
+    app.update();
+    app.world_mut()
+        .resource_mut::<sim::fog::FogOfWar>()
+        .debug_reveal_all = true;
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let blue_hub = app
+        .world()
+        .resource::<sim::territory::TerritoryState>()
+        .blue_front
+        .hub_pos
+        .expect("Blue Hub deployed");
+    let (hub_col, hub_row) = sector_cell_for_pos(blue_hub, &cfg);
+    let hold_cell = (hub_col + 3, hub_row);
+    let new_hold_cell = (hub_col + 4, hub_row);
+    let hold_center = sector_cell_center(hold_cell, &cfg);
+
+    let spawn_armed =
+        |app: &mut App, faction: Faction, kind: DroneKind, pos: Vec2, armed: bool| -> Entity {
+            let mut commands = app.world_mut().commands();
+            let e = sim::map::spawn_drone(&mut commands, &cfg, faction, kind, pos);
+            let mut cu = CombatUnit::new(kind, kind.stats(&cfg).storage_capacity);
+            cu.ammo = if armed { cu.max_ammo } else { 0.0 };
+            cu.ready_to_deploy = true;
+            if armed {
+                commands.entity(e).try_insert((cu, UnlimitedSupplies));
+            } else {
+                commands.entity(e).try_insert(cu);
+            }
+            e
+        };
+
+    let cmdr = spawn_armed(
+        &mut app,
+        Faction::Blue,
+        DroneKind::Commander,
+        hold_center + Vec2::new(-160.0, 0.0),
+        true,
+    );
+    let l1 = spawn_armed(
+        &mut app,
+        Faction::Blue,
+        DroneKind::LightCombat,
+        hold_center + Vec2::new(0.0, -30.0),
+        true,
+    );
+    let l2 = spawn_armed(
+        &mut app,
+        Faction::Blue,
+        DroneKind::LightCombat,
+        hold_center + Vec2::new(0.0, 30.0),
+        true,
+    );
+    app.world_mut().flush();
+    app.update();
+    app.update();
+
+    assert!(
+        app.world_mut()
+            .resource_mut::<BattleGroupsState>()
+            .set_group_hold_line(Faction::Blue, 1, vec![hold_cell], Some(blue_hub), &cfg)
+    );
+    app.update();
+    assert!(
+        app.world()
+            .resource::<BattleGroupsState>()
+            .can_receive_orders(Faction::Blue, 1)
+    );
+
+    // 1. Destroy the Commander -> BG 1 MUST be locked from receiving new movement orders!
+    app.world_mut().despawn(cmdr);
+    app.update();
+    app.update();
+    {
+        let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+        assert!(
+            !bgs.can_receive_orders(Faction::Blue, 1),
+            "BG without Commander must NOT be allowed to receive new movement orders"
+        );
+        assert!(
+            !bgs.set_group_hold_line(Faction::Blue, 1, vec![new_hold_cell], Some(blue_hub), &cfg),
+            "set_group_hold_line must be rejected while Commander is destroyed"
+        );
+        bgs.set_group_stance(Faction::Blue, 1, MovementStance::Retreat);
+        assert_eq!(
+            bgs.group(Faction::Blue, 1).unwrap().stance,
+            MovementStance::Hold,
+            "set_group_stance must be ignored while Commander is destroyed"
+        );
+        assert_eq!(
+            bgs.group(Faction::Blue, 1).unwrap().hold_sector_line,
+            vec![hold_cell]
+        );
+    }
+
+    // 2. While headless, surviving Lights hold position and still fire & defend themselves!
+    let enemy = spawn_armed(
+        &mut app,
+        Faction::Red,
+        DroneKind::HeavyCombat,
+        hold_center + Vec2::new(110.0, 0.0),
+        false,
+    );
+    app.world_mut().flush();
+    let enemy_hp0 = app.world().get::<Health>(enemy).unwrap().current;
+    for _ in 0..25 {
+        app.update();
+    }
+    let enemy_hp1 = app
+        .world()
+        .get::<Health>(enemy)
+        .map(|h| h.current)
+        .unwrap_or(0.0);
+    assert!(
+        enemy_hp1 < enemy_hp0,
+        "Headless BG units must still fire and defend themselves (enemy HP {enemy_hp0}->{enemy_hp1})"
+    );
+    assert!(
+        app.world()
+            .get::<CombatUnit>(l1)
+            .unwrap()
+            .move_target
+            .is_none()
+            && app
+                .world()
+                .get::<CombatUnit>(l2)
+                .unwrap()
+                .move_target
+                .is_none(),
+        "Headless BG units must hold ground in place"
+    );
+
+    // 3. Spawn a replacement Commander back at Blue Hub -> fills BG 1's vacancy (no BG 2 created!),
+    //    keeps orders locked while en route, and unlocks orders once it reaches the Hold sector!
+    let repl_cmdr = spawn_armed(
+        &mut app,
+        Faction::Blue,
+        DroneKind::Commander,
+        blue_hub + Vec2::new(60.0, 0.0),
+        true,
+    );
+    app.world_mut().flush();
+    app.update();
+    app.update();
+    {
+        let bgs = app.world().resource::<BattleGroupsState>();
+        assert_eq!(
+            bgs.blue_groups.len(),
+            1,
+            "Replacement Commander must fill BG 1 vacancy instead of creating BG 2"
+        );
+        assert!(
+            !bgs.can_receive_orders(Faction::Blue, 1),
+            "Orders must remain locked while replacement Commander has not yet reached BG 1's sector"
+        );
+        assert!(
+            app.world()
+                .get::<CombatUnit>(repl_cmdr)
+                .unwrap()
+                .move_target
+                .is_some(),
+            "Replacement Commander must route toward BG 1's sector"
+        );
+    }
+
+    // Move replacement Commander into BG 1's Hold sector -> orders unlock immediately!
+    app.world_mut()
+        .get_mut::<Transform>(repl_cmdr)
+        .unwrap()
+        .translation = (hold_center + Vec2::new(-120.0, 0.0)).extend(2.0);
+    app.update();
+    app.update();
+    {
+        let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+        assert!(
+            bgs.can_receive_orders(Faction::Blue, 1),
+            "Orders must unlock once replacement Commander reaches BG 1's sector"
+        );
+        assert!(
+            bgs.set_group_hold_line(Faction::Blue, 1, vec![new_hold_cell], Some(blue_hub), &cfg),
+            "New Hold order must succeed once replacement Commander reaches the sector"
+        );
+    }
+}
+
+#[test]
+fn spawner_test_spawns_commanders_and_forms_battle_groups_for_both_factions() {
+    use sim::battle_groups::BattleGroupsState;
+    use sim::config::{EnemyAiDifficulty, EnemyAiMode};
+    use sim::types::*;
+
+    let mut app = common::build_sim_app_with_step(100);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Spawner;
+        cfg.enemy_ai.difficulty = EnemyAiDifficulty::Medium;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = true;
+        cfg.enemy_ai.spawner.medium.grace_period_secs = 2.0;
+        cfg.enemy_ai.spawner.medium.commander_interval_secs = 12.0;
+    }
+    app.update();
+
+    // Run 6 seconds (past 2s grace period) -> both factions spawn opening Commander & form BG 1
+    for _ in 0..60 {
+        app.update();
+    }
+    let red_cmdrs = app
+        .world_mut()
+        .query::<(&Faction, &Drone)>()
+        .iter(app.world())
+        .filter(|(f, d)| **f == Faction::Red && d.kind == DroneKind::Commander)
+        .count();
+    let blue_cmdrs = app
+        .world_mut()
+        .query::<(&Faction, &Drone)>()
+        .iter(app.world())
+        .filter(|(f, d)| **f == Faction::Blue && d.kind == DroneKind::Commander)
+        .count();
+    assert!(red_cmdrs >= 1, "Red spawner must spawn opening Commander");
+    assert!(blue_cmdrs >= 1, "Blue spawner must spawn opening Commander");
+
+    let bgs = app.world().resource::<BattleGroupsState>();
+    assert!(
+        !bgs.red_groups.is_empty() && bgs.red_groups[0].command_ready,
+        "Red spawner opening Commander must create a command-ready BG 1"
+    );
+    assert!(
+        !bgs.blue_groups.is_empty() && bgs.blue_groups[0].command_ready,
+        "Blue spawner opening Commander must create a command-ready BG 1"
+    );
+}
+
+#[test]
+fn bg_maintains_line_formation_without_clumping_during_new_hold_order_transit() {
+    use sim::battle_groups::{BattleGroupsState, sector_cell_center, sector_cell_for_pos};
+    use sim::config::EnemyAiMode;
+    use sim::types::*;
+
+    let mut app = common::build_sim_app_with_step(50);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+        cfg.map.rivers_enabled = false;
+        cfg.map.cliffs_enabled = false;
+    }
+    app.update();
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let blue_hub = app
+        .world()
+        .resource::<sim::territory::TerritoryState>()
+        .blue_front
+        .hub_pos
+        .expect("Blue Hub deployed");
+    let (hub_col, hub_row) = sector_cell_for_pos(blue_hub, &cfg);
+    let cell_a = (hub_col + 2, hub_row);
+    let cell_b = (hub_col + 4, hub_row);
+    let center_a = sector_cell_center(cell_a, &cfg);
+    common::clear_procedural_terrain_near(&mut app, center_a + Vec2::new(400.0, 0.0), 1200.0);
+
+    let spawn_armed = |app: &mut App, kind: DroneKind, pos: Vec2| -> Entity {
+        let mut commands = app.world_mut().commands();
+        let e = sim::map::spawn_drone(&mut commands, &cfg, Faction::Blue, kind, pos);
+        let mut cu = CombatUnit::new(kind, kind.stats(&cfg).storage_capacity);
+        cu.ammo = cu.max_ammo;
+        cu.ready_to_deploy = true;
+        cu.joined_bg_formation = true;
+        commands.entity(e).try_insert((cu, UnlimitedSupplies));
+        e
+    };
+
+    // Deploy 1 Commander + 1 Heavy + 9 Lights in a crisp vertical line at Sector A
+    let cmdr = spawn_armed(
+        &mut app,
+        DroneKind::Commander,
+        center_a + Vec2::new(-205.0, 0.0),
+    );
+    let heavy = spawn_armed(
+        &mut app,
+        DroneKind::HeavyCombat,
+        center_a + Vec2::new(-72.0, 0.0),
+    );
+    let mut lights = Vec::new();
+    for i in 0..9 {
+        let y = ((i as f32 + 0.5) / 9.0 - 0.5) * 380.0;
+        lights.push(spawn_armed(
+            &mut app,
+            DroneKind::LightCombat,
+            center_a + Vec2::new(0.0, y),
+        ));
+    }
+    app.world_mut().flush();
+    app.update();
+    app.update();
+
+    assert!(
+        app.world_mut()
+            .resource_mut::<BattleGroupsState>()
+            .set_group_hold_line(Faction::Blue, 1, vec![cell_a], Some(blue_hub), &cfg)
+    );
+    for _ in 0..20 {
+        app.update();
+    }
+
+    // Issue a new Hold order 2 sectors East -> BG must maintain its vertical line & layering
+    // throughout EVERY stage of transit without collapsing into a clump!
+    assert!(
+        app.world_mut()
+            .resource_mut::<BattleGroupsState>()
+            .set_group_hold_line(Faction::Blue, 1, vec![cell_b], Some(blue_hub), &cfg)
+    );
+
+    for sec in 1..=10 {
+        for _ in 0..20 {
+            app.update();
+        }
+        let cpos = app
+            .world()
+            .get::<Transform>(cmdr)
+            .unwrap()
+            .translation
+            .truncate();
+        let hpos = app
+            .world()
+            .get::<Transform>(heavy)
+            .unwrap()
+            .translation
+            .truncate();
+        let lpos: Vec<Vec2> = lights
+            .iter()
+            .map(|&e| {
+                app.world()
+                    .get::<Transform>(e)
+                    .unwrap()
+                    .translation
+                    .truncate()
+            })
+            .collect();
+        let min_y = lpos.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        let max_y = lpos.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+        let min_x = lpos.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let max_x = lpos.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+        let mean_lx = lpos.iter().map(|p| p.x).sum::<f32>() / lpos.len() as f32;
+        let y_span = max_y - min_y;
+        let x_spread = max_x - min_x;
+
+        assert!(
+            y_span >= 280.0,
+            "At t={sec}s of transit, 9 Lights collapsed vertically (y_span={y_span:.1}u < 280u)"
+        );
+        assert!(
+            x_spread <= 35.0,
+            "At t={sec}s of transit, 9 Lights broke out of a straight line (x_spread={x_spread:.1}u > 35u)"
+        );
+        assert!(
+            cpos.x < hpos.x - 60.0 && hpos.x < mean_lx - 40.0,
+            "At t={sec}s of transit, layering broke: cmdr.x={:.1}, heavy.x={:.1}, lights_mean_x={:.1}",
+            cpos.x,
+            hpos.x,
+            mean_lx
+        );
+        // Check lateral Y order stays strictly preserved (no crossing/tangling!)
+        for w in lpos.windows(2) {
+            assert!(
+                w[1].y > w[0].y + 15.0,
+                "At t={sec}s of transit, Lights crossed/bunched laterally: {:.1} vs {:.1}",
+                w[0].y,
+                w[1].y
+            );
+        }
+    }
+}
+
+#[test]
+fn full_bg_with_two_row_lcds_stays_strictly_inside_assigned_sector() {
+    use sim::battle_groups::{
+        BattleGroupsState, point_inside_sector_line, sector_cell_center, sector_cell_for_pos,
+    };
+    use sim::config::EnemyAiMode;
+    use sim::types::*;
+
+    let mut app = common::build_sim_app_with_step(50);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+        cfg.map.rivers_enabled = false;
+        cfg.map.cliffs_enabled = false;
+    }
+    app.update();
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let blue_hub = app
+        .world()
+        .resource::<sim::territory::TerritoryState>()
+        .blue_front
+        .hub_pos
+        .expect("Blue Hub deployed");
+    let (hub_col, hub_row) = sector_cell_for_pos(blue_hub, &cfg);
+    let hold_cell = (hub_col + 3, hub_row);
+    let hold_center = sector_cell_center(hold_cell, &cfg);
+    common::clear_procedural_terrain_near(&mut app, hold_center, 800.0);
+
+    let spawn_armed = |app: &mut App, kind: DroneKind, pos: Vec2| -> Entity {
+        let mut commands = app.world_mut().commands();
+        let e = sim::map::spawn_drone(&mut commands, &cfg, Faction::Blue, kind, pos);
+        let mut cu = CombatUnit::new(kind, kind.stats(&cfg).storage_capacity);
+        cu.ammo = cu.max_ammo;
+        cu.ready_to_deploy = true;
+        cu.joined_bg_formation = true;
+        commands.entity(e).try_insert((cu, UnlimitedSupplies));
+        e
+    };
+
+    // Max-size BG: 1 Commander + 20 Lights (2 rows) + 5 Heavies + 2 Artillery in a single sector!
+    let cmdr = spawn_armed(
+        &mut app,
+        DroneKind::Commander,
+        hold_center + Vec2::new(-180.0, 0.0),
+    );
+    let mut lights = Vec::new();
+    for i in 0..20 {
+        let y = ((i % 10) as f32 - 4.5) * 40.0;
+        let x = if i < 10 { 0.0 } else { -38.0 };
+        lights.push(spawn_armed(
+            &mut app,
+            DroneKind::LightCombat,
+            hold_center + Vec2::new(x, y),
+        ));
+    }
+    let mut heavies = Vec::new();
+    for i in 0..5 {
+        heavies.push(spawn_armed(
+            &mut app,
+            DroneKind::HeavyCombat,
+            hold_center + Vec2::new(-95.0, (i as f32 - 2.0) * 65.0),
+        ));
+    }
+    let mut artys = Vec::new();
+    for i in 0..2 {
+        artys.push(spawn_armed(
+            &mut app,
+            DroneKind::Artillery,
+            hold_center + Vec2::new(-155.0, (i as f32 - 0.5) * 90.0),
+        ));
+    }
+    app.world_mut().flush();
+    app.update();
+    app.update();
+
+    assert!(
+        app.world_mut()
+            .resource_mut::<BattleGroupsState>()
+            .set_group_hold_line(Faction::Blue, 1, vec![hold_cell], Some(blue_hub), &cfg)
+    );
+    for _ in 0..10 {
+        app.update();
+    }
+
+    // Verify EVERY unit's assigned formation slot stays strictly inside `hold_cell` with body margin
+    for (label, list, pad) in [
+        (
+            "Commander",
+            vec![cmdr],
+            cfg.drones.commander.body_radius + 8.0,
+        ),
+        (
+            "Artillery",
+            artys.clone(),
+            cfg.drones.artillery.body_radius + 6.0,
+        ),
+        (
+            "Heavy",
+            heavies.clone(),
+            cfg.drones.heavy_combat.body_radius + 6.0,
+        ),
+        (
+            "Light",
+            lights.clone(),
+            cfg.drones.light_combat.body_radius + 4.0,
+        ),
+    ] {
+        for e in list {
+            let tgt = app
+                .world()
+                .get::<CombatUnit>(e)
+                .unwrap()
+                .move_target
+                .expect("Deployed unit must have formation target");
+            assert_eq!(
+                sector_cell_for_pos(tgt, &cfg),
+                hold_cell,
+                "{label} slot {tgt:?} spilled outside assigned sector {hold_cell:?}"
+            );
+            assert!(
+                point_inside_sector_line(tgt, &[hold_cell], pad, &cfg),
+                "{label} slot {tgt:?} is too close to the sector border (required pad {pad}u)"
+            );
+        }
+    }
+
+    // Verify strict back-to-front layering even with 2-row LCDs: Commander < Artillery < Heavy < Light
+    let cmdr_x = app
+        .world()
+        .get::<CombatUnit>(cmdr)
+        .unwrap()
+        .move_target
+        .unwrap()
+        .x;
+    let arty_max_x = artys
+        .iter()
+        .map(|&e| {
+            app.world()
+                .get::<CombatUnit>(e)
+                .unwrap()
+                .move_target
+                .unwrap()
+                .x
+        })
+        .fold(f32::NEG_INFINITY, f32::max);
+    let heavy_min_x = heavies
+        .iter()
+        .map(|&e| {
+            app.world()
+                .get::<CombatUnit>(e)
+                .unwrap()
+                .move_target
+                .unwrap()
+                .x
+        })
+        .fold(f32::INFINITY, f32::min);
+    let light_min_x = lights
+        .iter()
+        .map(|&e| {
+            app.world()
+                .get::<CombatUnit>(e)
+                .unwrap()
+                .move_target
+                .unwrap()
+                .x
+        })
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        cmdr_x < arty_max_x - 20.0
+            && arty_max_x < heavy_min_x - 20.0
+            && heavy_min_x < light_min_x - 20.0,
+        "2-row LCD layering must remain Commander < Artillery < Heavy < Light: cmdr={cmdr_x:.1}, arty={arty_max_x:.1}, heavy={heavy_min_x:.1}, light_rear={light_min_x:.1}"
     );
 }

@@ -137,6 +137,77 @@ pub fn sector_cell_center(cell: (usize, usize), cfg: &GameConfig) -> Vec2 {
     Vec2::new(-hw + (c as f32 + 0.5) * sz.x, -hh + (r as f32 + 0.5) * sz.y)
 }
 
+/// Returns `(min_x, max_x, min_y, max_y)` for `cell`, applying `outer_pad` only along edges that
+/// do NOT connect to another cell in `cells` (so multi-sector BGs have seamless internal seams
+/// while keeping units strictly inside the outer boundary of their assigned sector(s)).
+#[inline]
+fn padded_cell_bounds(
+    cell: (usize, usize),
+    cells: &[(usize, usize)],
+    outer_pad: f32,
+    cfg: &GameConfig,
+) -> (f32, f32, f32, f32) {
+    let center = sector_cell_center(cell, cfg);
+    let sz = sector_cell_size(cfg);
+    let half_x = sz.x * 0.5;
+    let half_y = sz.y * 0.5;
+    let pad_x = outer_pad.clamp(0.0, (half_x - 2.0).max(0.0));
+    let pad_y = outer_pad.clamp(0.0, (half_y - 2.0).max(0.0));
+    let has_west = cell.0 > 0 && cells.contains(&(cell.0 - 1, cell.1));
+    let has_east = cells.contains(&(cell.0 + 1, cell.1));
+    let has_south = cell.1 > 0 && cells.contains(&(cell.0, cell.1 - 1));
+    let has_north = cells.contains(&(cell.0, cell.1 + 1));
+    (
+        center.x - half_x + if has_west { 0.0 } else { pad_x },
+        center.x + half_x - if has_east { 0.0 } else { pad_x },
+        center.y - half_y + if has_south { 0.0 } else { pad_y },
+        center.y + half_y - if has_north { 0.0 } else { pad_y },
+    )
+}
+
+/// Returns `true` if `p` lies inside the union of `cells`, inset by `outer_pad` on outer borders.
+/// Always returns `true` when `cells` is empty (no sector constraint).
+#[inline]
+pub fn point_inside_sector_line(
+    p: Vec2,
+    cells: &[(usize, usize)],
+    outer_pad: f32,
+    cfg: &GameConfig,
+) -> bool {
+    if cells.is_empty() {
+        return true;
+    }
+    cells.iter().any(|&cell| {
+        let (x0, x1, y0, y1) = padded_cell_bounds(cell, cells, outer_pad, cfg);
+        p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1
+    })
+}
+
+/// Clamps `p` to the nearest point inside the union of `cells`, inset by `outer_pad` on outer borders.
+#[inline]
+pub fn clamp_point_to_sector_line(
+    p: Vec2,
+    cells: &[(usize, usize)],
+    outer_pad: f32,
+    cfg: &GameConfig,
+) -> Vec2 {
+    if cells.is_empty() {
+        return p;
+    }
+    let mut best = p;
+    let mut best_d2 = f32::INFINITY;
+    for &cell in cells {
+        let (x0, x1, y0, y1) = padded_cell_bounds(cell, cells, outer_pad, cfg);
+        let cand = Vec2::new(p.x.clamp(x0, x1), p.y.clamp(y0, y1));
+        let d2 = cand.distance_squared(p);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best = cand;
+        }
+    }
+    best
+}
+
 /// Samples a uniform 10x10 grid inside strategic sector `cell` and returns the fraction
 /// (`0.0..=1.0`) covered by impassable terrain (deep water or cliff faces).
 pub fn sector_water_fraction(cell: (usize, usize), nav: &NavGrid, cfg: &GameConfig) -> f32 {

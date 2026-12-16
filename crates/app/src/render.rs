@@ -2533,6 +2533,22 @@ fn draw_world_overlays(
                     Color::srgba(1.0, 0.55, 0.15, 0.55),
                 );
             }
+            // Commander gold command emblem (outer chevron ring + inner pip)
+            if drone.kind == DroneKind::Commander {
+                let cmd_col = Color::srgb(1.0, 0.86, 0.22);
+                let cr = r * 0.62;
+                gizmos.circle_2d(Isometry2d::from_translation(pos), r + 2.5, cmd_col);
+                gizmos.line_2d(
+                    pos + Vec2::new(-cr, -cr * 0.4),
+                    pos + Vec2::new(0.0, cr * 0.75),
+                    cmd_col,
+                );
+                gizmos.line_2d(
+                    pos + Vec2::new(0.0, cr * 0.75),
+                    pos + Vec2::new(cr, -cr * 0.4),
+                    cmd_col,
+                );
+            }
         }
 
         // Disabled (Heavy damage) indicator

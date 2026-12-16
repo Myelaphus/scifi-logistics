@@ -58,9 +58,26 @@ pub struct BattleGroup {
     /// Peak alive member count ever reached by this group (tracks losses for priority reinforcement).
     pub peak_count: usize,
     /// Live counts reconciled each tick from active combat drones.
+    pub commander_count: usize,
     pub light_count: usize,
     pub heavy_count: usize,
     pub artillery_count: usize,
+    /// Active Commander drone anchoring this battle group, if any.
+    pub commander_entity: Option<Entity>,
+    /// Last known world position of this battle group's active Commander drone.
+    pub commander_pos: Option<Vec2>,
+    /// True once a Commander drone has ever been assigned to this battle group.
+    pub had_commander: bool,
+    /// False while the battle group has lost its Commander and is waiting for a replacement
+    /// Commander to reach the group's sector (blocks new movement orders).
+    pub command_ready: bool,
+    /// True after a Commander is lost until a replacement Commander arrives at the group's sector.
+    pub awaiting_commander_arrival: bool,
+    /// Effective movement speed of the slowest active joined member in this battle group.
+    pub group_move_speed: f32,
+    /// Temporary speed multiplier (<= 1.0) applied to the Commander during transit when joined
+    /// escorts lag far behind around obstacles so the group stays cohesive.
+    pub commander_cohesion_mult: f32,
     /// Per-battle-group movement stance (`Hold` or `Retreat`).
     pub stance: MovementStance,
     /// Contiguous (non-diagonal) Hold sector line assigned to this battle group.
@@ -90,9 +107,17 @@ impl BattleGroup {
             id,
             faction,
             peak_count: 0,
+            commander_count: 0,
             light_count: 0,
             heavy_count: 0,
             artillery_count: 0,
+            commander_entity: None,
+            commander_pos: None,
+            had_commander: false,
+            command_ready: true,
+            awaiting_commander_arrival: false,
+            group_move_speed: f32::INFINITY,
+            commander_cohesion_mult: 1.0,
             stance: MovementStance::Hold,
             hold_sector_line: Vec::new(),
             hold_single_orientation: SectorLineOrientation::NorthSouth,
@@ -107,12 +132,13 @@ impl BattleGroup {
 
     #[inline]
     pub fn total_alive(&self) -> usize {
-        self.light_count + self.heavy_count + self.artillery_count
+        self.commander_count + self.light_count + self.heavy_count + self.artillery_count
     }
 
     #[inline]
     pub fn count_of(&self, kind: DroneKind) -> usize {
         match kind {
+            DroneKind::Commander => self.commander_count,
             DroneKind::LightCombat => self.light_count,
             DroneKind::HeavyCombat => self.heavy_count,
             DroneKind::Artillery => self.artillery_count,
@@ -123,6 +149,7 @@ impl BattleGroup {
     #[inline]
     pub fn capacity_of(kind: DroneKind, cfg: &GameConfig) -> usize {
         match kind {
+            DroneKind::Commander => cfg.battle_groups.max_commanders,
             DroneKind::LightCombat => cfg.battle_groups.max_light_combat,
             DroneKind::HeavyCombat => cfg.battle_groups.max_heavy_combat,
             DroneKind::Artillery => cfg.battle_groups.max_artillery,
@@ -245,17 +272,23 @@ impl BattleGroupsState {
         }
     }
 
-    /// Assigns a combat drone of `kind` to an appropriate battle group based on per-type unit
-    /// levels, returning `None` if the unit is excess reserve that must idle at home until a new
-    /// battle group is created or an existing slot opens:
-    /// - **Light Combat:** Prioritizes existing groups below the Light fill threshold (default 75%
-    ///   of `max_light_combat`) with the **fewest Light Combat** drones. If all existing groups
-    ///   meet that threshold (or none exist), creates a new battle group if under `max_groups`.
-    ///   Once at `max_groups`, fills remaining Light slots up to `max_light_combat` (fewest first);
-    ///   returns `None` only when all `max_groups` are at full Light cap.
-    /// - **Heavy Combat / Artillery:** NEVER creates a new battle group. Assigns to the existing
-    ///   group with room (`count_of(kind) < capacity_of(kind)`) that has the **fewest** units of
-    ///   that type. Returns `None` when no existing group has room (idles at home in reserve).
+    /// Returns `true` if battle group `group_id` exists and is permitted to receive new movement
+    /// orders (i.e. has not lost its Commander without a replacement reaching the sector).
+    #[inline]
+    pub fn can_receive_orders(&self, faction: Faction, group_id: u32) -> bool {
+        self.group(faction, group_id)
+            .is_some_and(|g| g.command_ready)
+    }
+
+    /// Assigns a combat drone of `kind` to an appropriate battle group, returning `None` if the
+    /// unit is excess reserve that must idle at home until a Commander creates a new battle group
+    /// or an existing slot opens:
+    /// - **Commander:** Fills any existing battle group with a commander vacancy first (prioritizing
+    ///   groups with the most surviving units). Only when no existing battle group has a commander
+    ///   vacancy does it create a new battle group (up to `max_groups`).
+    /// - **Light Combat / Heavy Combat / Artillery:** NEVER creates a new battle group. Assigns to
+    ///   an existing battle group with room (preferring groups with active command and fewest units
+    ///   of that type; Light Combat balances below `light_threshold_count` before topping up).
     pub fn assign_unit_to_group(
         &mut self,
         faction: Faction,
@@ -264,20 +297,27 @@ impl BattleGroupsState {
     ) -> Option<u32> {
         let max_groups = cfg.battle_groups.max_groups.max(1);
         let target_idx = match kind {
-            DroneKind::LightCombat => {
-                // 1. Existing group below light threshold with the fewest Light Combat drones
-                let below_thresh = self
+            DroneKind::Commander => {
+                // 1. Fill any existing battle group with a Commander vacancy first
+                //    (preferring groups that already have surviving troops waiting for a leader).
+                let vacant = self
                     .groups(faction)
                     .iter()
                     .enumerate()
-                    .filter(|(_, g)| g.has_room_for(kind, cfg) && g.is_below_light_threshold(cfg))
-                    .min_by_key(|(_, g)| (g.light_count, g.id))
+                    .filter(|(_, g)| g.has_room_for(DroneKind::Commander, cfg))
+                    .min_by_key(|(_, g)| {
+                        (
+                            !g.awaiting_commander_arrival,
+                            std::cmp::Reverse(g.total_alive()),
+                            g.id,
+                        )
+                    })
                     .map(|(i, _)| i);
 
-                if let Some(idx) = below_thresh {
+                if let Some(idx) = vacant {
                     Some(idx)
                 } else if self.groups(faction).len() < max_groups {
-                    // 2. Excess Light Combat creates a new battle group (up to max_groups)
+                    // 2. No vacancies in existing BGs: Commander forms a new battle group!
                     let id = match faction {
                         Faction::Blue => {
                             let id = self.next_blue_id;
@@ -290,27 +330,45 @@ impl BattleGroupsState {
                             id
                         }
                     };
+                    let mut bg = BattleGroup::new(id, faction);
+                    bg.had_commander = true;
+                    bg.command_ready = true;
+                    bg.awaiting_commander_arrival = false;
                     let groups = self.groups_mut(faction);
-                    groups.push(BattleGroup::new(id, faction));
+                    groups.push(bg);
                     Some(groups.len() - 1)
                 } else {
-                    // 3. Already at max_groups: top up existing groups up to max_light_combat
+                    None
+                }
+            }
+            DroneKind::LightCombat => {
+                // Lights never create new battle groups; fill existing groups below threshold
+                // first (fewest Lights), then top up to max_light_combat.
+                let below_thresh = self
+                    .groups(faction)
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| g.has_room_for(kind, cfg) && g.is_below_light_threshold(cfg))
+                    .min_by_key(|(_, g)| (!g.command_ready, g.light_count, g.id))
+                    .map(|(i, _)| i);
+
+                below_thresh.or_else(|| {
                     self.groups(faction)
                         .iter()
                         .enumerate()
                         .filter(|(_, g)| g.has_room_for(kind, cfg))
-                        .min_by_key(|(_, g)| (g.light_count, g.id))
+                        .min_by_key(|(_, g)| (!g.command_ready, g.light_count, g.id))
                         .map(|(i, _)| i)
-                }
+                })
             }
             DroneKind::HeavyCombat | DroneKind::Artillery => {
                 // Heavy & Artillery only fill existing battle groups (fewest of that type first);
-                // excess units idle at home until a new BG is created or a slot opens.
+                // excess units idle at home until a Commander creates a new BG or a slot opens.
                 self.groups(faction)
                     .iter()
                     .enumerate()
                     .filter(|(_, g)| g.has_room_for(kind, cfg))
-                    .min_by_key(|(_, g)| (g.count_of(kind), g.id))
+                    .min_by_key(|(_, g)| (!g.command_ready, g.count_of(kind), g.id))
                     .map(|(i, _)| i)
             }
             _ => None,
@@ -318,6 +376,13 @@ impl BattleGroupsState {
 
         let g = &mut self.groups_mut(faction)[target_idx];
         match kind {
+            DroneKind::Commander => {
+                g.commander_count += 1;
+                g.had_commander = true;
+                if !g.awaiting_commander_arrival {
+                    g.command_ready = true;
+                }
+            }
             DroneKind::LightCombat => g.light_count += 1,
             DroneKind::HeavyCombat => g.heavy_count += 1,
             DroneKind::Artillery => g.artillery_count += 1,
@@ -353,7 +418,7 @@ impl BattleGroupsState {
         hub_pos: Option<Vec2>,
         cfg: &GameConfig,
     ) -> bool {
-        if self.group(faction, group_id).is_none() {
+        if !self.can_receive_orders(faction, group_id) {
             return false;
         }
         if cells.is_empty() {
@@ -414,6 +479,9 @@ impl BattleGroupsState {
         hub_pos: Option<Vec2>,
         cfg: &GameConfig,
     ) -> bool {
+        if !self.can_receive_orders(faction, group_id) {
+            return false;
+        }
         let Some(hold_snapshot) = self
             .group(faction, group_id)
             .map(|g| g.hold_sector_line.clone())
@@ -462,6 +530,9 @@ impl BattleGroupsState {
         group_id: u32,
         orientation: SectorLineOrientation,
     ) {
+        if !self.can_receive_orders(faction, group_id) {
+            return;
+        }
         if let Some(g) = self.group_mut(faction, group_id) {
             g.hold_single_orientation = orientation;
             self.bump_layout_for(faction);
@@ -470,6 +541,9 @@ impl BattleGroupsState {
 
     /// Toggles the single-sector Hold orientation (N/S <-> E/W) for battle group `group_id`.
     pub fn toggle_group_hold_orientation(&mut self, faction: Faction, group_id: u32) {
+        if !self.can_receive_orders(faction, group_id) {
+            return;
+        }
         if let Some(g) = self.group_mut(faction, group_id) {
             g.hold_single_orientation = g.hold_single_orientation.toggle();
             self.bump_layout_for(faction);
@@ -483,6 +557,9 @@ impl BattleGroupsState {
         group_id: u32,
         orientation: SectorLineOrientation,
     ) {
+        if !self.can_receive_orders(faction, group_id) {
+            return;
+        }
         if let Some(g) = self.group_mut(faction, group_id) {
             g.retreat_single_orientation = orientation;
             self.bump_layout_for(faction);
@@ -491,6 +568,9 @@ impl BattleGroupsState {
 
     /// Toggles the single-sector Retreat orientation (N/S <-> E/W) for battle group `group_id`.
     pub fn toggle_group_retreat_orientation(&mut self, faction: Faction, group_id: u32) {
+        if !self.can_receive_orders(faction, group_id) {
+            return;
+        }
         if let Some(g) = self.group_mut(faction, group_id) {
             g.retreat_single_orientation = g.retreat_single_orientation.toggle();
             self.bump_layout_for(faction);
@@ -504,6 +584,9 @@ impl BattleGroupsState {
         group_id: u32,
         face_north: Option<bool>,
     ) {
+        if !self.can_receive_orders(faction, group_id) {
+            return;
+        }
         if let Some(g) = self.group_mut(faction, group_id) {
             g.hold_ew_face_north = face_north;
             self.bump_layout_for(faction);
@@ -517,6 +600,9 @@ impl BattleGroupsState {
         group_id: u32,
         face_north: Option<bool>,
     ) {
+        if !self.can_receive_orders(faction, group_id) {
+            return;
+        }
         if let Some(g) = self.group_mut(faction, group_id) {
             g.retreat_ew_face_north = face_north;
             self.bump_layout_for(faction);
@@ -525,6 +611,9 @@ impl BattleGroupsState {
 
     /// Flips the enemy-facing normal for a battle group's Hold line.
     pub fn flip_group_hold_facing(&mut self, faction: Faction, group_id: u32) {
+        if !self.can_receive_orders(faction, group_id) {
+            return;
+        }
         if let Some(g) = self.group_mut(faction, group_id) {
             g.hold_flip_facing = !g.hold_flip_facing;
             self.bump_layout_for(faction);
@@ -533,6 +622,9 @@ impl BattleGroupsState {
 
     /// Flips the enemy-facing normal for a battle group's Retreat line.
     pub fn flip_group_retreat_facing(&mut self, faction: Faction, group_id: u32) {
+        if !self.can_receive_orders(faction, group_id) {
+            return;
+        }
         if let Some(g) = self.group_mut(faction, group_id) {
             g.retreat_flip_facing = !g.retreat_flip_facing;
             self.bump_layout_for(faction);
@@ -654,6 +746,9 @@ impl BattleGroupsState {
 
     /// Sets the per-battle-group `MovementStance` (`Hold` or `Retreat`) and bumps `layout_version`.
     pub fn set_group_stance(&mut self, faction: Faction, group_id: u32, stance: MovementStance) {
+        if !self.can_receive_orders(faction, group_id) {
+            return;
+        }
         let mut changed = false;
         if let Some(g) = self.group_mut(faction, group_id)
             && g.stance != stance
@@ -792,7 +887,9 @@ type BattleGroupSyncQuery<'w, 's> = Query<
         Entity,
         &'static Faction,
         &'static Drone,
+        &'static Transform,
         &'static Health,
+        Option<&'static mut CombatUnit>,
         (Option<&'static Power>, Option<&'static Fuel>),
         Option<&'static BattleGroupMember>,
         (
@@ -803,42 +900,53 @@ type BattleGroupSyncQuery<'w, 's> = Query<
     ),
 >;
 
-/// Reconciles live active combat unit rosters per battle group and assigns any newly created or
-/// recovered (no longer disabled) combat drones to a battle group according to the 75% fill
-/// threshold and fewest-of-type reinforcement policy.
+/// Reconciles live active combat unit rosters per battle group, assigns newly created or recovered
+/// combat drones (with Commanders filling vacant BGs first or creating new BGs), tracks
+/// slowest-member group speed, and locks/unlocks movement orders on Commander loss/replacement.
 pub fn sync_battle_groups(
     mut commands: Commands,
     cfg: Res<GameConfig>,
     perf: Option<Res<PerfCollector>>,
     mut bg_state: ResMut<BattleGroupsState>,
-    combat_q: BattleGroupSyncQuery,
+    mut combat_q: BattleGroupSyncQuery,
 ) {
     let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimBattleGroups));
-    for g in &mut bg_state.blue_groups {
-        g.light_count = 0;
-        g.heavy_count = 0;
-        g.artillery_count = 0;
-    }
-    for g in &mut bg_state.red_groups {
-        g.light_count = 0;
-        g.heavy_count = 0;
-        g.artillery_count = 0;
+    {
+        let bg = &mut *bg_state;
+        for g in bg.blue_groups.iter_mut().chain(bg.red_groups.iter_mut()) {
+            g.commander_count = 0;
+            g.light_count = 0;
+            g.heavy_count = 0;
+            g.artillery_count = 0;
+            g.commander_entity = None;
+            g.commander_pos = None;
+            g.group_move_speed = f32::INFINITY;
+            g.commander_cohesion_mult = 1.0;
+        }
     }
 
-    let mut unassigned: Vec<(Entity, Faction, DroneKind)> = Vec::new();
+    let mut non_cmdr_centroids: std::collections::HashMap<(Faction, u32), (Vec2, usize)> =
+        std::collections::HashMap::new();
+    let mut joined_member_positions: std::collections::HashMap<(Faction, u32), Vec<Vec2>> =
+        std::collections::HashMap::new();
+    let mut unassigned: Vec<(Entity, Faction, DroneKind, Vec2, f32)> = Vec::new();
     for (
         e,
         faction,
         drone,
+        tf,
         health,
+        mut combat_opt,
         (power, fuel),
         member_opt,
         (marked_decomm, over_cap, carried),
-    ) in combat_q.iter()
+    ) in combat_q.iter_mut()
     {
         if !drone.kind.is_combat() {
             continue;
         }
+        let pos = tf.translation.truncate();
+        let own_speed = drone.kind.stats(&cfg).speed * health.mobility_multiplier(&cfg.health);
         if is_combat_drone_disabled_for_bg(
             health,
             power,
@@ -851,41 +959,185 @@ pub fn sync_battle_groups(
             if member_opt.is_some() {
                 commands.entity(e).try_remove::<BattleGroupMember>();
             }
+            if let Some(ref mut c) = combat_opt {
+                c.joined_bg_formation = false;
+            }
             continue;
         }
         if let Some(member) = member_opt {
             if let Some(g) = bg_state.group_mut(*faction, member.group_id) {
+                let is_joined = combat_opt.as_ref().is_some_and(|c| c.joined_bg_formation);
                 match drone.kind {
-                    DroneKind::LightCombat => g.light_count += 1,
-                    DroneKind::HeavyCombat => g.heavy_count += 1,
-                    DroneKind::Artillery => g.artillery_count += 1,
+                    DroneKind::Commander => {
+                        g.commander_count += 1;
+                        g.commander_entity = Some(e);
+                        g.commander_pos = Some(pos);
+                        g.had_commander = true;
+                        if !g.awaiting_commander_arrival {
+                            g.group_move_speed = g.group_move_speed.min(own_speed);
+                        }
+                    }
+                    DroneKind::LightCombat => {
+                        g.light_count += 1;
+                        let entry = non_cmdr_centroids
+                            .entry((*faction, g.id))
+                            .or_insert((Vec2::ZERO, 0));
+                        entry.0 += pos;
+                        entry.1 += 1;
+                        if is_joined {
+                            joined_member_positions
+                                .entry((*faction, g.id))
+                                .or_default()
+                                .push(pos);
+                        }
+                        if is_joined || !g.had_commander {
+                            g.group_move_speed = g.group_move_speed.min(own_speed);
+                        }
+                    }
+                    DroneKind::HeavyCombat => {
+                        g.heavy_count += 1;
+                        let entry = non_cmdr_centroids
+                            .entry((*faction, g.id))
+                            .or_insert((Vec2::ZERO, 0));
+                        entry.0 += pos;
+                        entry.1 += 1;
+                        if is_joined {
+                            joined_member_positions
+                                .entry((*faction, g.id))
+                                .or_default()
+                                .push(pos);
+                        }
+                        if is_joined || !g.had_commander {
+                            g.group_move_speed = g.group_move_speed.min(own_speed);
+                        }
+                    }
+                    DroneKind::Artillery => {
+                        g.artillery_count += 1;
+                        let entry = non_cmdr_centroids
+                            .entry((*faction, g.id))
+                            .or_insert((Vec2::ZERO, 0));
+                        entry.0 += pos;
+                        entry.1 += 1;
+                        if is_joined {
+                            joined_member_positions
+                                .entry((*faction, g.id))
+                                .or_default()
+                                .push(pos);
+                        }
+                        if is_joined || !g.had_commander {
+                            g.group_move_speed = g.group_move_speed.min(own_speed);
+                        }
+                    }
                     _ => {}
                 }
                 g.peak_count = g.peak_count.max(g.total_alive());
             } else {
                 commands.entity(e).try_remove::<BattleGroupMember>();
-                unassigned.push((e, *faction, drone.kind));
+                if let Some(ref mut c) = combat_opt {
+                    c.joined_bg_formation = false;
+                }
+                unassigned.push((e, *faction, drone.kind, pos, own_speed));
             }
         } else {
-            unassigned.push((e, *faction, drone.kind));
+            unassigned.push((e, *faction, drone.kind, pos, own_speed));
         }
     }
 
-    // Process LightCombat before Heavy/Artillery so excess Lights creating a new BG immediately
-    // unlock open Heavy/Artillery slots for reserve units waiting at home on the same tick.
-    unassigned.sort_by_key(|(e, _, kind)| {
-        let prio = if *kind == DroneKind::LightCombat {
-            0u8
-        } else {
-            1u8
+    // Process Commanders first so new Commanders fill vacant BGs or form new BGs on the same tick
+    // before unassigned Light/Heavy/Artillery drones look for open battle group slots.
+    unassigned.sort_by_key(|(e, _, kind, _, _)| {
+        let prio = match *kind {
+            DroneKind::Commander => 0u8,
+            DroneKind::LightCombat => 1u8,
+            _ => 2u8,
         };
         (prio, e.index())
     });
-    for (e, faction, kind) in unassigned {
+    for (e, faction, kind, pos, own_speed) in unassigned {
         if let Some(group_id) = bg_state.assign_unit_to_group(faction, kind, &cfg) {
+            if kind == DroneKind::Commander
+                && let Some(g) = bg_state.group_mut(faction, group_id)
+            {
+                g.commander_entity = Some(e);
+                g.commander_pos = Some(pos);
+                if !g.awaiting_commander_arrival {
+                    g.group_move_speed = g.group_move_speed.min(own_speed);
+                }
+            } else if kind != DroneKind::Commander {
+                let entry = non_cmdr_centroids
+                    .entry((faction, group_id))
+                    .or_insert((Vec2::ZERO, 0));
+                entry.0 += pos;
+                entry.1 += 1;
+            }
             commands
                 .entity(e)
                 .try_insert(BattleGroupMember { group_id });
+        }
+    }
+
+    // Reconcile Commander loss lock and replacement Commander arrival at the group's sector.
+    let bg = &mut *bg_state;
+    for g in bg.blue_groups.iter_mut().chain(bg.red_groups.iter_mut()) {
+        if g.had_commander && g.commander_count == 0 {
+            g.command_ready = false;
+            g.awaiting_commander_arrival = true;
+        } else if g.had_commander && g.commander_count > 0 && g.awaiting_commander_arrival {
+            let active_cells: &[(usize, usize)] =
+                if g.stance == MovementStance::Retreat && !g.retreat_sector_line.is_empty() {
+                    &g.retreat_sector_line
+                } else {
+                    &g.hold_sector_line
+                };
+            let non_cmdr_cnt = non_cmdr_centroids
+                .get(&(g.faction, g.id))
+                .map(|&(_, cnt)| cnt)
+                .unwrap_or(0);
+            let arrived = if non_cmdr_cnt == 0 {
+                // Entire BG was wiped out (no surviving members stranded in the old sector):
+                // a newly assigned Commander immediately assumes command of the empty BG slot.
+                true
+            } else if let Some(cpos) = g.commander_pos {
+                if !active_cells.is_empty() {
+                    let c_cell = sector_cell_for_pos(cpos, &cfg);
+                    active_cells.contains(&c_cell)
+                } else if let Some(&(sum, cnt)) = non_cmdr_centroids.get(&(g.faction, g.id)) {
+                    cnt == 0 || cpos.distance(sum / cnt as f32) <= 220.0
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+            if arrived {
+                g.awaiting_commander_arrival = false;
+                g.command_ready = true;
+            } else {
+                g.command_ready = false;
+            }
+        } else if g.commander_count > 0 {
+            g.command_ready = true;
+            // While a Commander is in transit outside its active sector, ease its speed slightly if
+            // any joined escort is detouring around an obstacle so the BG stays together as a group.
+            if let Some(cpos) = g.commander_pos {
+                let active_cells: &[(usize, usize)] =
+                    if g.stance == MovementStance::Retreat && !g.retreat_sector_line.is_empty() {
+                        &g.retreat_sector_line
+                    } else {
+                        &g.hold_sector_line
+                    };
+                let in_transit = !active_cells.is_empty()
+                    && !active_cells.contains(&sector_cell_for_pos(cpos, &cfg));
+                if in_transit
+                    && let Some(members) = joined_member_positions.get(&(g.faction, g.id))
+                    && members.iter().any(|&mp| {
+                        let d = mp.distance(cpos);
+                        d > 420.0 && d < 950.0
+                    })
+                {
+                    g.commander_cohesion_mult = 0.45;
+                }
+            }
         }
     }
 }

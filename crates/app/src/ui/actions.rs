@@ -324,7 +324,9 @@ pub(crate) fn process_pending_ui_actions(
                     };
             }
             UiAction::StartAssignHoldSector(group_id) => {
-                if let Some(group) = state.battle_groups.group(Faction::Blue, group_id) {
+                if let Some(group) = state.battle_groups.group(Faction::Blue, group_id)
+                    && group.command_ready
+                {
                     state.control.selected_battle_group = Some(group_id);
                     state.control.single_sector_orientation = group.hold_single_orientation;
                     state.control.placing = None;
@@ -351,6 +353,7 @@ pub(crate) fn process_pending_ui_actions(
             }
             UiAction::StartAssignRetreatSector(group_id) => {
                 if let Some(group) = state.battle_groups.group(Faction::Blue, group_id)
+                    && group.command_ready
                     && group.has_hold_sector_line()
                 {
                     state.control.selected_battle_group = Some(group_id);

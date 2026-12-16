@@ -261,6 +261,9 @@ pub fn compute_decommission_yield(
     if stats.armor_plate_cost > 0.0 {
         amounts[ResourceKind::ArmorPlate.index()] += recover_scaled(stats.armor_plate_cost);
     }
+    if stats.copper_wire_cost > 0.0 {
+        amounts[ResourceKind::CopperWire.index()] += recover_scaled(stats.copper_wire_cost);
+    }
     if stats.battery_pack_cost > 0.0 {
         amounts[ResourceKind::BatteryPack.index()] += recover_scaled(stats.battery_pack_cost);
     }
@@ -833,6 +836,7 @@ pub fn update_factories(
                     true
                 };
                 if inv.amount(ResourceKind::Metal) < dstats.metal_cost
+                    || inv.amount(ResourceKind::CopperWire) < dstats.copper_wire_cost
                     || inv.amount(ResourceKind::ArmorPlate) < dstats.armor_plate_cost
                     || inv.amount(ResourceKind::BatteryPack) < dstats.battery_pack_cost
                     || !has_diesel
@@ -847,6 +851,9 @@ pub fn update_factories(
                         continue;
                     }
                     inv.take(ResourceKind::Metal, dstats.metal_cost);
+                    if dstats.copper_wire_cost > 0.0 {
+                        inv.take(ResourceKind::CopperWire, dstats.copper_wire_cost);
+                    }
                     if dstats.armor_plate_cost > 0.0 {
                         inv.take(ResourceKind::ArmorPlate, dstats.armor_plate_cost);
                     }

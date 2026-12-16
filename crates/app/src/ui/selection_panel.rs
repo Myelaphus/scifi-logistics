@@ -1389,6 +1389,9 @@ pub(crate) fn sync_selection_panel(
                         |parent: &mut ChildSpawnerCommands, dk: DroneKind| {
                             let dstats = dk.stats(&cfg);
                             let mut costs = vec![format!("{}m", dstats.metal_cost as i32)];
+                            if dstats.copper_wire_cost > 0.0 {
+                                costs.push(format!("{}w", dstats.copper_wire_cost as i32));
+                            }
                             if dstats.armor_plate_cost > 0.0 {
                                 costs.push(format!("{}p", dstats.armor_plate_cost as i32));
                             }

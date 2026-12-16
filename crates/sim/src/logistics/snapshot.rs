@@ -40,6 +40,7 @@ pub struct BuildingSnap {
     pub factory_recipe: Option<FactoryRecipe>,
     pub chemical_recipe: Option<ChemicalRecipe>,
     pub needs_metal: f32,
+    pub needs_copper_wire: f32,
     pub needs_armor_plates: f32,
     pub needs_battery_packs: f32,
     pub needs_lead: f32,
@@ -96,6 +97,9 @@ impl BuildingSnap {
         let mut mask = ResourceMask::EMPTY;
         if self.needs_metal > 0.0 {
             mask.insert(ResourceKind::Metal);
+        }
+        if self.needs_copper_wire > 0.0 {
+            mask.insert(ResourceKind::CopperWire);
         }
         if self.needs_armor_plates > 0.0 {
             mask.insert(ResourceKind::ArmorPlate);
@@ -1033,6 +1037,8 @@ pub(crate) fn apply_in_flight_reservations(
             if b.kind == BuildingKind::Factory {
                 if res == ResourceKind::ArmorPlate && b.needs_armor_plates > 0.0 {
                     *b.amount_mut(ResourceKind::ArmorPlate) += amt;
+                } else if res == ResourceKind::CopperWire && b.needs_copper_wire > 0.0 {
+                    *b.amount_mut(ResourceKind::CopperWire) += amt;
                 } else if res == ResourceKind::BatteryPack && b.needs_battery_packs > 0.0 {
                     *b.amount_mut(ResourceKind::BatteryPack) += amt;
                 }
@@ -1233,6 +1239,9 @@ pub(crate) fn build_building_snap(
     let needs_metal = factory_recipe
         .map(|r| r.metal_input_needed(cfg))
         .unwrap_or(0.0);
+    let needs_copper_wire = factory_recipe
+        .map(|r| r.copper_wire_input_needed(cfg))
+        .unwrap_or(0.0);
     let needs_armor_plates = factory_recipe
         .map(|r| r.armor_plate_input_needed(cfg))
         .unwrap_or(0.0);
@@ -1356,6 +1365,7 @@ pub(crate) fn build_building_snap(
         factory_recipe,
         chemical_recipe,
         needs_metal,
+        needs_copper_wire,
         needs_armor_plates,
         needs_battery_packs,
         needs_lead,

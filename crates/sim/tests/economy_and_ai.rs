@@ -2421,8 +2421,31 @@ fn red_combat_ai_uses_battle_groups_holds_below_75_and_advances_in_concert() {
         out
     };
 
-    // 1. Spawn 10 Red Lights (< 75% threshold of 15) -> BG 1 created, assigned Hold sector,
-    //    and MUST NOT advance `red_front_col` while under-strength!
+    let spawn_red_commanders = |app: &mut App, count: usize, pos: Vec2| -> Vec<Entity> {
+        let mut out = Vec::with_capacity(count);
+        let mut commands = app.world_mut().commands();
+        for i in 0..count {
+            let offset = Vec2::new(40.0, (i as f32) * 20.0);
+            let e = sim::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Red,
+                DroneKind::Commander,
+                pos + offset,
+            );
+            let mut cu =
+                CombatUnit::new(DroneKind::Commander, cfg.drones.commander.storage_capacity);
+            cu.ammo = cu.max_ammo;
+            cu.ready_to_deploy = true;
+            commands.entity(e).try_insert((cu, UnlimitedSupplies));
+            out.push(e);
+        }
+        out
+    };
+
+    // 1. Spawn 1 Red Commander + 10 Red Lights (< 75% threshold of 15) -> BG 1 created, assigned
+    //    Hold sector, and MUST NOT advance `red_front_col` while under-strength!
+    let _bg1_cmdr = spawn_red_commanders(&mut app, 1, red_hub + Vec2::new(-140.0, 0.0));
     let _under_strength = spawn_red_lights(&mut app, 10, red_hub + Vec2::new(-180.0, 0.0));
     for _ in 0..10 {
         app.update();
@@ -2468,8 +2491,9 @@ fn red_combat_ai_uses_battle_groups_holds_below_75_and_advances_in_concert() {
         "Red AI must NOT advance a battle group below the 75% combat-ready threshold"
     );
 
-    // 2. Reinforce to 35 Red Lights -> creates BG 1 (20 Lights >= 75%) and BG 2 (15 Lights >= 75%).
+    // 2. Spawn 2nd Red Commander + reinforce to 35 Red Lights -> BG 1 (20 Lights >= 75%) and BG 2 (15 Lights >= 75%).
     //    Red AI must assign non-overlapping Hold lanes to both BGs and advance BOTH in concert!
+    let _bg2_cmdr = spawn_red_commanders(&mut app, 1, bg1_center + Vec2::new(40.0, 0.0));
     let _reinforcements = spawn_red_lights(&mut app, 25, bg1_center);
     for _ in 0..6 {
         app.update();
@@ -2585,8 +2609,9 @@ fn red_combat_ai_uses_battle_groups_holds_below_75_and_advances_in_concert() {
         terr.sync_known_from_owners();
     }
 
-    // Spawn 1 replacement Red Light (auto-assigned to wiped-out BG 1) and tick AI:
+    // Spawn 1 replacement Red Commander + 1 Light (auto-assigned to wiped-out BG 1) and tick AI:
     // BG 1 MUST relocate strictly behind `bg1_destroyed_col` into safe rear territory!
+    let _replacement_cmdr = spawn_red_commanders(&mut app, 1, red_hub + Vec2::new(-100.0, 0.0));
     let _replacement = spawn_red_lights(&mut app, 1, red_hub + Vec2::new(-120.0, 0.0));
     for _ in 0..10 {
         app.update();
@@ -2707,7 +2732,15 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
         let (_, rows) = sector_grid_dims(&cfg);
         let mid_row = rows / 2;
 
-        // Spawn 16 Red Lights (ready BG 1) so Red assigns Hold + automatic Retreat line
+        // Spawn 1 Red Commander + 16 Red Lights (ready BG 1) so Red assigns Hold + automatic Retreat line
+        let _red_cmdr = spawn_units(
+            &mut app,
+            &cfg,
+            Faction::Red,
+            DroneKind::Commander,
+            1,
+            red_hub + Vec2::new(-120.0, 0.0),
+        );
         let red_es = spawn_units(
             &mut app,
             &cfg,
@@ -2845,7 +2878,15 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
         let (mut app, cfg, red_hub, _) = build_ai_app();
         app.world_mut().resource_mut::<FogOfWar>().debug_reveal_all = true;
 
-        // Spawn 2 combat-ready Red BGs (35 Lights -> BG 1 = 20, BG 2 = 15)
+        // Spawn 2 combat-ready Red BGs (2 Commanders + 35 Lights -> BG 1 = 20, BG 2 = 15)
+        let _red_cmdrs = spawn_units(
+            &mut app,
+            &cfg,
+            Faction::Red,
+            DroneKind::Commander,
+            2,
+            red_hub + Vec2::new(-140.0, 0.0),
+        );
         let _reds = spawn_units(
             &mut app,
             &cfg,
@@ -2938,7 +2979,15 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
         let (mut app, cfg, red_hub, blue_hub) = build_ai_app();
         app.world_mut().resource_mut::<FogOfWar>().debug_reveal_all = true;
 
-        // Spawn 2 combat-ready Red BGs (35 Lights)
+        // Spawn 2 combat-ready Red BGs (2 Commanders + 35 Lights)
+        let _red_cmdrs = spawn_units(
+            &mut app,
+            &cfg,
+            Faction::Red,
+            DroneKind::Commander,
+            2,
+            red_hub + Vec2::new(-140.0, 0.0),
+        );
         let _reds = spawn_units(
             &mut app,
             &cfg,
@@ -3175,6 +3224,28 @@ fn red_ai_stays_committed_after_minor_losses_regroups_near_front_and_tasks_new_b
         out
     };
 
+    let spawn_cmdrs = |app: &mut App, faction: Faction, count: usize, pos: Vec2| -> Vec<Entity> {
+        let mut out = Vec::with_capacity(count);
+        let mut commands = app.world_mut().commands();
+        for i in 0..count {
+            let offset = Vec2::new(40.0, (i as f32) * 20.0);
+            let e = sim::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                faction,
+                DroneKind::Commander,
+                pos + offset,
+            );
+            let mut cu =
+                CombatUnit::new(DroneKind::Commander, cfg.drones.commander.storage_capacity);
+            cu.ammo = cu.max_ammo;
+            cu.ready_to_deploy = true;
+            commands.entity(e).try_insert((cu, UnlimitedSupplies));
+            out.push(e);
+        }
+        out
+    };
+
     // 1. Deploy BG 1 at exact 75% threshold (15 Lights) on a forward Red corridor at col 6..=17
     {
         let mut terr = app
@@ -3206,6 +3277,7 @@ fn red_ai_stays_committed_after_minor_losses_regroups_near_front_and_tasks_new_b
         terr.sync_known_from_owners();
     }
     app.world_mut().resource_mut::<EnemyAiState>().red_front_col = Some(6);
+    let _red1_cmdr = spawn_cmdrs(&mut app, Faction::Red, 1, sector_cell_center((6, 4), &cfg));
     let red1 = spawn_lights(&mut app, Faction::Red, 15, sector_cell_center((6, 4), &cfg));
     for _ in 0..6 {
         app.update();
@@ -3319,7 +3391,8 @@ fn red_ai_stays_committed_after_minor_losses_regroups_near_front_and_tasks_new_b
             turn_inward: false,
         });
     }
-    // Spawn 2 ready BGs (35 Lights -> BG 1 = 20, BG 2 = 15) so FlankingHook applies orders
+    // Spawn 2 ready BGs (2 Commanders + 35 Lights -> BG 1 = 20, BG 2 = 15) so FlankingHook applies orders
+    let _op_cmdrs = spawn_cmdrs(&mut app, Faction::Red, 2, red_hub + Vec2::new(-140.0, 0.0));
     let _op_bgs = spawn_lights(&mut app, Faction::Red, 35, red_hub + Vec2::new(-180.0, 0.0));
     for _ in 0..6 {
         app.update();
@@ -3331,7 +3404,8 @@ fn red_ai_stays_committed_after_minor_losses_regroups_near_front_and_tasks_new_b
             .orders_applied,
         "FlankingHook should have applied initial orders for BG 1 & BG 2"
     );
-    // Now spawn 15 more Red Lights to form a newly ready BG 3 mid-operation
+    // Now spawn 1 more Red Commander + 15 Red Lights to form a newly ready BG 3 mid-operation
+    let _bg3_cmdr = spawn_cmdrs(&mut app, Faction::Red, 1, red_hub + Vec2::new(-140.0, 0.0));
     let _bg3_lights = spawn_lights(&mut app, Faction::Red, 15, red_hub + Vec2::new(-180.0, 0.0));
     for _ in 0..8 {
         app.update();

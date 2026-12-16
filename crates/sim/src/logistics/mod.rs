@@ -1671,6 +1671,7 @@ fn dispatch_job_for_worker(
         | DroneKind::LightCombat
         | DroneKind::HeavyCombat
         | DroneKind::Artillery
+        | DroneKind::Commander
         | DroneKind::Surveillance => None,
     }
 }

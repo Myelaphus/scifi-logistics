@@ -140,6 +140,12 @@ fn pick_routine_transport_job(
     {
         return Some(job);
     }
+    if allowed.contains(ResourceKind::CopperWire)
+        && let Some(job) =
+            feed_factory_copper_wire(faction, pos, cap, bldgs, hubs, false, None, skip_tr)
+    {
+        return Some(job);
+    }
     if allowed.contains(ResourceKind::Lead)
         && let Some(job) = feed_factory_lead(faction, pos, cap, bldgs, false, None, skip_tr)
     {
@@ -288,6 +294,12 @@ fn pick_routine_transport_job(
     {
         return Some(job);
     }
+    if allowed.contains(ResourceKind::CopperWire)
+        && let Some(job) =
+            feed_factory_copper_wire(faction, pos, cap, bldgs, hubs, true, None, skip_tr)
+    {
+        return Some(job);
+    }
     if allowed.contains(ResourceKind::Lead)
         && let Some(job) = feed_factory_lead(faction, pos, cap, bldgs, true, None, skip_tr)
     {
@@ -383,15 +395,33 @@ pub(crate) fn find_best_delivery_dest(
         }
     }
 
-    if res == ResourceKind::CopperWire
-        && let Some(site) = sites.iter().find(|s| {
+    if res == ResourceKind::CopperWire {
+        if let Some(site) = sites.iter().find(|s| {
             s.faction == faction
                 && !s.cancelled
                 && not_excluded(s.entity)
                 && s.uncovered_copper_wire() > 0.01
-        })
-    {
-        return Some(site.entity);
+        }) {
+            return Some(site.entity);
+        }
+        if let Some(fac) = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && !b.has_demo
+                    && not_excluded(b.entity)
+                    && b.kind == BuildingKind::Factory
+                    && b.needs_copper_wire > 0.0
+                    && b.free_space_for(res) >= 0.5
+            })
+            .min_by(|a, b| {
+                (a.is_paused as u8)
+                    .cmp(&(b.is_paused as u8))
+                    .then_with(|| a.amount(res).total_cmp(&b.amount(res)))
+            })
+        {
+            return Some(fac.entity);
+        }
     }
 
     if res.is_ammo()
@@ -1048,6 +1078,59 @@ fn feed_factory_armor_plates(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn feed_factory_copper_wire(
+    faction: Faction,
+    pos: Vec2,
+    cap: f32,
+    bldgs: &[BuildingSnap],
+    hubs: &[HubSnap],
+    want_paused: bool,
+    only_dest: Option<Entity>,
+    skip_tr: bool,
+) -> Option<WorkerBehavior> {
+    let res = ResourceKind::CopperWire;
+    let fac = bldgs
+        .iter()
+        .filter(|b| {
+            b.faction == faction
+                && !b.has_demo
+                && only_dest.is_none_or(|e| e == b.entity)
+                && b.kind == BuildingKind::Factory
+                && b.is_paused == want_paused
+                && b.worker_can_deliver(res, skip_tr)
+                && b.needs_copper_wire > 0.0
+                && b.free_space_for(res) >= 1.0
+                && b.amount(res) < (b.needs_copper_wire * 3.0).max(24.0)
+        })
+        .min_by(|a, b| {
+            a.amount(res)
+                .total_cmp(&b.amount(res))
+                .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+        })?;
+
+    let (src_ent, src_avail) = find_copper_wire_supply_for(faction, pos, bldgs, hubs, skip_tr)?;
+    if src_ent == fac.entity {
+        return None;
+    }
+
+    let target_buf = (fac.needs_copper_wire * 3.0).max(24.0);
+    let need = (target_buf - fac.amount(res))
+        .max(0.0)
+        .min(fac.free_space_for(res));
+    let amt = cap.min(need).min(src_avail);
+    if amt >= 0.5 {
+        Some(WorkerBehavior::TransportPickup {
+            source: src_ent,
+            dest: fac.entity,
+            resource: res,
+            amount: amt,
+        })
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn feed_metal_consumers(
     faction: Faction,
     pos: Vec2,
@@ -1472,7 +1555,23 @@ fn unload_recycling_outputs(
                             && b.free_space >= 1.0
                     })
                     .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
-            } else if res == ResourceKind::CopperWire || res == ResourceKind::Metal {
+            } else if res == ResourceKind::CopperWire {
+                bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && !b.has_demo
+                            && b.kind == BuildingKind::Factory
+                            && b.worker_can_deliver(res, skip_tr)
+                            && b.needs_copper_wire > 0.0
+                            && b.free_space_for(res) >= 1.0
+                    })
+                    .min_by(|a, b| {
+                        (a.is_paused as u8)
+                            .cmp(&(b.is_paused as u8))
+                            .then_with(|| a.amount(res).total_cmp(&b.amount(res)))
+                    })
+            } else if res == ResourceKind::Metal {
                 None
             } else if res == ResourceKind::Lead {
                 bldgs

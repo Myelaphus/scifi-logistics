@@ -1918,7 +1918,7 @@ pub fn is_enemy_salvage_safe(
             && !u.is_carried
         {
             let weapon_range = match u.kind {
-                DroneKind::LightCombat => cfg.weapons.light_gun.range,
+                DroneKind::LightCombat | DroneKind::Commander => cfg.weapons.light_gun.range,
                 DroneKind::HeavyCombat => cfg.weapons.light_cannon.range,
                 DroneKind::Artillery => cfg.weapons.heavy_cannon.range,
                 DroneKind::Hub

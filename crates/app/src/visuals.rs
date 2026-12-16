@@ -311,6 +311,7 @@ pub fn drone_mesh_and_mat(
         ),
         DroneKind::HeavyCombat => (assets.rect.clone(), faction_material(assets, faction, 0)),
         DroneKind::Artillery => (assets.hex.clone(), faction_material(assets, faction, 2)),
+        DroneKind::Commander => (assets.diamond.clone(), faction_material(assets, faction, 0)),
         DroneKind::Surveillance => (
             assets.triangle.clone(),
             faction_material(assets, faction, 1),

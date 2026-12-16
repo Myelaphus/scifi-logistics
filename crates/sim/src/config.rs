@@ -210,6 +210,8 @@ pub struct TerritoryConfig {
     pub light_perimeter_spacing: f32,
     pub heavy_offset_behind: f32,
     pub artillery_offset_behind: f32,
+    #[serde(default = "default_commander_behind_artillery")]
+    pub commander_behind_artillery: f32,
     pub retreat_pressure_ratio: f32,
     pub retreat_distance: f32,
     pub retreat_duration: f32,
@@ -222,10 +224,13 @@ pub struct TerritoryConfig {
 }
 
 fn default_sector_grid_cols() -> usize {
-    22
+    18
 }
 fn default_sector_grid_rows() -> usize {
-    11
+    9
+}
+fn default_commander_behind_artillery() -> f32 {
+    48.0
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -544,6 +549,8 @@ pub struct DroneStats {
     pub vision_radius: f32,
     pub metal_cost: f32,
     #[serde(default)]
+    pub copper_wire_cost: f32,
+    #[serde(default)]
     pub armor_plate_cost: f32,
     #[serde(default)]
     pub battery_pack_cost: f32,
@@ -614,6 +621,7 @@ pub struct DronesConfig {
     pub light_combat: DroneStats,
     pub heavy_combat: DroneStats,
     pub artillery: DroneStats,
+    pub commander: DroneStats,
     pub surveillance: DroneStats,
 }
 
@@ -672,6 +680,8 @@ impl EnemyAiDifficulty {
 #[derive(Deserialize, Clone, Debug)]
 pub struct SpawnerPresetConfig {
     pub grace_period_secs: f32,
+    #[serde(default = "default_commander_interval_secs")]
+    pub commander_interval_secs: f32,
     pub light_interval_secs: f32,
     pub heavy_unlock_secs: f32,
     pub heavy_interval_secs: f32,
@@ -687,6 +697,10 @@ pub struct SpawnerPresetConfig {
     pub advance_cooldown_secs: f32,
     #[serde(default = "default_aggressiveness")]
     pub aggressiveness: f32,
+}
+
+fn default_commander_interval_secs() -> f32 {
+    240.0
 }
 
 fn default_supply_interval_secs() -> f32 {
@@ -770,10 +784,16 @@ fn default_max_battle_groups() -> usize {
     8
 }
 
+fn default_max_commanders() -> usize {
+    1
+}
+
 #[derive(Deserialize, Clone, Debug)]
 pub struct BattleGroupsConfig {
     #[serde(default = "default_max_battle_groups")]
     pub max_groups: usize,
+    #[serde(default = "default_max_commanders")]
+    pub max_commanders: usize,
     pub max_light_combat: usize,
     pub max_heavy_combat: usize,
     pub max_artillery: usize,
@@ -786,6 +806,7 @@ impl Default for BattleGroupsConfig {
     fn default() -> Self {
         Self {
             max_groups: default_max_battle_groups(),
+            max_commanders: default_max_commanders(),
             max_light_combat: 20,
             max_heavy_combat: 5,
             max_artillery: 2,
@@ -799,7 +820,7 @@ impl Default for BattleGroupsConfig {
 impl BattleGroupsConfig {
     #[inline]
     pub fn total_capacity(&self) -> usize {
-        self.max_light_combat + self.max_heavy_combat + self.max_artillery
+        self.max_commanders + self.max_light_combat + self.max_heavy_combat + self.max_artillery
     }
 
     /// Number of Light Combat drones an existing battle group reaches before excess Lights
@@ -924,9 +945,20 @@ mod tests {
         assert_eq!(cfg.drones.light_combat.diesel_cost, 0.0);
         assert!(!DroneKind::HeavyCombat.uses_battery_packs());
         assert_eq!(cfg.battle_groups.max_groups, 8);
+        assert_eq!(cfg.battle_groups.max_commanders, 1);
         assert!(cfg.battle_groups.max_light_combat > 0);
         assert!(cfg.battle_groups.max_heavy_combat > 0);
         assert!(cfg.battle_groups.max_artillery > 0);
+        assert!(
+            cfg.drones.commander.metal_cost > 0.0
+                && cfg.drones.commander.copper_wire_cost > 0.0
+                && cfg.drones.commander.diesel_cost > 0.0,
+            "Commander drone must require Metal, Copper Wire, and initial Diesel"
+        );
+        assert_eq!(
+            DroneKind::Commander.ammo_kind(),
+            Some(ResourceKind::LightAmmo)
+        );
         assert!(
             cfg.battle_groups.spawn_new_group_threshold > 0.0
                 && cfg.battle_groups.spawn_new_group_threshold <= 1.0
@@ -958,10 +990,11 @@ mod tests {
                 "{wk:?} must cost at least 1 Battery Pack to build"
             );
         }
-        for dk in DroneKind::FACTORY_SUPPORT_DRONES
-            .into_iter()
-            .chain([DroneKind::HeavyCombat, DroneKind::Artillery])
-        {
+        for dk in DroneKind::FACTORY_SUPPORT_DRONES.into_iter().chain([
+            DroneKind::HeavyCombat,
+            DroneKind::Artillery,
+            DroneKind::Commander,
+        ]) {
             assert!(
                 dk.uses_diesel() && !dk.uses_battery_packs(),
                 "{dk:?} must use Diesel fuel instead of electric/Battery Packs"

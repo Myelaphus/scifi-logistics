@@ -2637,10 +2637,20 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
     let hold_col = hub_col + 5;
     let retreat_col = hub_col + 2;
 
-    // Spawn enough Blue combat units to fill BG 1 past 75% (21/27) and spawn BG 2 (1/27)
+    // Spawn 2 Commanders + 14 Lights + 3 Heavies + 1 Artillery (20 total <= hub_combat cap)
+    // so both BG 1 and BG 2 are created with active, unlocked Commanders.
     {
         let mut commands = app.world_mut().commands();
-        for i in 0..17 {
+        for i in 0..2 {
+            sim::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Blue,
+                DroneKind::Commander,
+                blue_hub_pos + Vec2::new(40.0, -40.0 + i as f32 * 80.0),
+            );
+        }
+        for i in 0..14 {
             sim::map::spawn_drone(
                 &mut commands,
                 &cfg,
@@ -2649,7 +2659,7 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
                 blue_hub_pos + Vec2::new(120.0 + (i % 5) as f32 * 20.0, (i / 5) as f32 * 20.0),
             );
         }
-        for i in 0..4 {
+        for i in 0..3 {
             sim::map::spawn_drone(
                 &mut commands,
                 &cfg,
@@ -2676,7 +2686,7 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
             .blue_groups
             .len(),
         2,
-        "22 combat units (> 75% of 27) should automatically create BG 1 and BG 2"
+        "2 Commander drones should automatically create BG 1 and BG 2"
     );
 
     // Simulates pressing LMB on the first sector, dragging across `cells`, and releasing LMB.

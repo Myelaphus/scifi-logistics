@@ -616,25 +616,30 @@ fn hold_line_on_hostile_ramp_only_plateau_pulls_back_to_friendly_cliff_base_with
     let red_hub = Vec2::new(effective_start_x_offset(&cfg), 0.0);
     let blue_hub = Vec2::new(-effective_start_x_offset(&cfg), 0.0);
 
-    // Replicate the exact Seed 1994499010 geometry: a plateau spanning gx in -26..=-7, gy in -16..=16
-    // (x in [-1040..-240], y in [-640..+640]) whose ONLY ramp is on the WEST (hostile) edge
-    // at gx == -26, gy in -1..=1 (x = -1020), while the entire eastern face at gx == -7 (x = -260)
+    // Replicate the Seed 1994499010 geometry centered on the chosen Hold sector centerline:
+    // a plateau whose ONLY ramp is on the WEST (hostile) edge while the entire eastern face
     // is a solid cliff wall facing Red Hub.
+    let (p_col, p_row) = sector_cell_for_pos(Vec2::new(-682.0, 0.0), &cfg);
+    let hold_cells = vec![(p_col, p_row), (p_col, p_row + 1)];
+    let sector_cx = sim::battle_groups::sector_cell_center((p_col, p_row), &cfg).x;
+    let cx_gx = (sector_cx / cfg.map.build_grid_size).round() as i32;
+    let gx_west = cx_gx - 9;
+    let gx_east = cx_gx + 10;
     {
         let mut terrain = app.world_mut().resource_mut::<TerrainElevation>();
         *terrain = TerrainElevation::empty_for_config(&cfg);
-        for gy in -16..=16 {
-            for gx in -26..=-7 {
+        for gy in -22..=22 {
+            for gx in gx_west..=gx_east {
                 if let Some(idx) = terrain.cell_index(gx, gy) {
                     terrain.elevation[idx] = 1;
-                    if gx == -26 || gx == -7 || gy == -16 || gy == 16 {
+                    if gx == gx_west || gx == gx_east || gy == -22 || gy == 22 {
                         terrain.kind[idx] = CliffTileKind::CliffFace;
                     }
                 }
             }
         }
         for gy in -1..=1 {
-            if let Some(idx) = terrain.cell_index(-26, gy) {
+            if let Some(idx) = terrain.cell_index(gx_west, gy) {
                 terrain.kind[idx] = CliffTileKind::Ramp;
             }
         }
@@ -643,9 +648,6 @@ fn hold_line_on_hostile_ramp_only_plateau_pulls_back_to_friendly_cliff_base_with
     app.update();
     app.update();
 
-    // Red BG 1 holds sectors (9, 4), (9, 5) whose centerline x ≈ -682 sits atop the plateau,
-    // while its only ramp (x = -1020) lies strictly on the hostile side of the Hold line.
-    let hold_cells = vec![(9usize, 4usize), (9usize, 5usize)];
     let mut bgs = BattleGroupsState::new();
     bgs.red_groups.push(BattleGroup::new(1, Faction::Red));
     assert!(bgs.set_group_hold_line(Faction::Red, 1, hold_cells.clone(), Some(red_hub), &cfg));
@@ -657,7 +659,7 @@ fn hold_line_on_hostile_ramp_only_plateau_pulls_back_to_friendly_cliff_base_with
         .expect("Red Hold front should build");
 
     let nav = app.world().resource::<NavGrid>();
-    let east_cliff_x = build_grid_to_world(-7, 0, &cfg).x;
+    let east_cliff_x = build_grid_to_world(gx_east, 0, &cfg).x;
     let is_hostile = |p: Vec2| hf.is_beyond(p);
 
     // 1. `resolve_effective_spans` must detect that the plateau top is unreachable from Red Hub
@@ -692,8 +694,8 @@ fn hold_line_on_hostile_ramp_only_plateau_pulls_back_to_friendly_cliff_base_with
     // 2. Verify that an unreachable NavPath stays cached and consumes 0 A* budget on subsequent
     //    ticks until goal, constraint_hash, or nav.version changes (preventing budget starvation).
     let mut blocked_path = NavPath::default();
-    let plateau_top = Vec2::new(-682.0, 20.0);
-    let east_base = Vec2::new(-180.0, 20.0);
+    let plateau_top = Vec2::new(sector_cx, 20.0);
+    let east_base = Vec2::new(east_cliff_x + 80.0, 20.0);
     let mut budget_first = 6_000usize;
     let _ = steer_with_nav_budgeted(
         nav,
