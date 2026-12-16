@@ -3,6 +3,7 @@ use std::collections::HashSet;
 
 use crate::config::GameConfig;
 use crate::fog::FogOfWar;
+use crate::logistics::exec::is_in_enemy_territory;
 use crate::logistics::snapshot::{
     BuildingSnap, ClaimSets, ForestSnap, HubSnap, OreSnap, PileSnap, ScrapSnap, SiteSnap, UnitSnap,
 };
@@ -205,6 +206,7 @@ pub fn pick_resource_pile_job(
     sites: &[SiteSnap],
     piles: &[PileSnap],
     fog: &FogOfWar,
+    territory: &TerritoryState,
 ) -> Option<WorkerBehavior> {
     if inv.free_space() < 0.5 {
         return None;
@@ -214,6 +216,7 @@ pub fn pick_resource_pile_job(
         .filter(|p| {
             p.total() > 0.05
                 && fog.is_revealed(faction, p.pos)
+                && !is_in_enemy_territory(faction, p.pos, territory)
                 && ResourceKind::ALL
                     .iter()
                     .any(|&rk| allowed.contains(rk) && p.amount(rk) > 0.05)
@@ -347,6 +350,7 @@ pub fn pick_worker_job(
     units: &[UnitSnap],
     claims: &mut ClaimSets,
     fog: &FogOfWar,
+    territory: &TerritoryState,
     cfg: &GameConfig,
 ) -> Option<WorkerBehavior> {
     // Manual Recycling Plant assignment pins this Worker to sorting at that plant
@@ -382,6 +386,7 @@ pub fn pick_worker_job(
                     || u.marked_for_decommission
                     || u.over_cap_disabled
                     || claims.worker_battery.contains(&u.entity)
+                    || is_in_enemy_territory(faction, u.pos, territory)
                 {
                     return false;
                 }
@@ -434,6 +439,7 @@ pub fn pick_worker_job(
                         && !u.is_carried
                         && !u.marked_removal_cargo.is_empty()
                         && !claims.drone_removal.contains(&u.entity)
+                        && !is_in_enemy_territory(faction, u.pos, territory)
                 })
                 .collect();
             drone_candidates.sort_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
@@ -534,6 +540,7 @@ pub fn pick_worker_job(
             forests,
             piles,
             fog,
+            territory,
             None,
             None,
             require_dropoff,
@@ -572,6 +579,7 @@ pub fn pick_worker_job(
             sites,
             piles,
             fog,
+            territory,
             &mut claims.repair,
         )
     {
@@ -629,6 +637,7 @@ pub fn pick_worker_job(
             sites,
             piles,
             fog,
+            territory,
         ) {
             return Some(job);
         }
@@ -645,6 +654,7 @@ pub fn pick_worker_job(
             sites,
             piles,
             fog,
+            territory,
             &mut claims.repair,
         )
     {
@@ -675,6 +685,7 @@ pub fn pick_worker_job(
             forests,
             piles,
             fog,
+            territory,
             None,
             None,
             require_dropoff,
@@ -793,6 +804,7 @@ pub fn pick_constructor_job(
     sites: &[SiteSnap],
     piles: &[PileSnap],
     fog: &FogOfWar,
+    territory: &TerritoryState,
     claimed_repair: &mut HashSet<Entity>,
 ) -> Option<WorkerBehavior> {
     // 0. Deliver any carried non-build resources first (e.g., evacuated from a demolishing structure).
@@ -821,6 +833,7 @@ pub fn pick_constructor_job(
         .filter(|s| {
             s.faction == faction
                 && s.cancelled
+                && !is_in_enemy_territory(faction, s.pos, territory)
                 && (s.evacuable_metal() > 0.05 || s.evacuable_copper_wire() > 0.05)
         })
         .collect();
@@ -881,7 +894,9 @@ pub fn pick_constructor_job(
     //    then salvage building metal into Constructor inventory (depositing at Warehouse when full).
     let mut demo_bldgs: Vec<&BuildingSnap> = bldgs
         .iter()
-        .filter(|b| b.faction == faction && b.has_demo)
+        .filter(|b| {
+            b.faction == faction && b.has_demo && !is_in_enemy_territory(faction, b.pos, territory)
+        })
         .collect();
     demo_bldgs.sort_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
     for b in demo_bldgs {
@@ -940,7 +955,11 @@ pub fn pick_constructor_job(
     let find_ctor_metal = || {
         piles
             .iter()
-            .filter(|p| p.amount(ResourceKind::Metal) >= 0.5 && fog.is_revealed(faction, p.pos))
+            .filter(|p| {
+                p.amount(ResourceKind::Metal) >= 0.5
+                    && fog.is_revealed(faction, p.pos)
+                    && !is_in_enemy_territory(faction, p.pos, territory)
+            })
             .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
             .map(|p| p.entity)
             .or_else(|| find_metal_source(faction, pos, bldgs, hubs, 1.0))
@@ -961,7 +980,11 @@ pub fn pick_constructor_job(
         let res = ResourceKind::CopperWire;
         piles
             .iter()
-            .filter(|p| p.amount(res) >= 0.5 && fog.is_revealed(faction, p.pos))
+            .filter(|p| {
+                p.amount(res) >= 0.5
+                    && fog.is_revealed(faction, p.pos)
+                    && !is_in_enemy_territory(faction, p.pos, territory)
+            })
             .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
             .map(|p| p.entity)
             .or_else(|| {
@@ -995,7 +1018,9 @@ pub fn pick_constructor_job(
     };
 
     // 3. Strict FIFO order for active (non-cancelled) queued construction sites
-    if let Some(site) = sites.iter().find(|s| s.faction == faction && !s.cancelled) {
+    if let Some(site) = sites.iter().find(|s| {
+        s.faction == faction && !s.cancelled && !is_in_enemy_territory(faction, s.pos, territory)
+    }) {
         let needs_m = site.metal_needed > 0.01;
         let needs_w = site.copper_wire_needed > 0.01;
         if needs_m || needs_w {
@@ -1038,6 +1063,7 @@ pub fn pick_constructor_job(
                 && !b.has_demo
                 && b.health < b.max_health - 2.0
                 && !claimed_repair.contains(&b.entity)
+                && !is_in_enemy_territory(faction, b.pos, territory)
         })
         .min_by(|a, b| (a.health / a.max_health).total_cmp(&(b.health / b.max_health)))
     {
@@ -1117,6 +1143,7 @@ pub fn pick_miner_job(
     ores: &[OreSnap],
     piles: &[PileSnap],
     fog: &FogOfWar,
+    territory: &TerritoryState,
     assigned_ore: Option<Entity>,
 ) -> Option<WorkerBehavior> {
     let carrying_ore = inv.amount(ResourceKind::Ore);
@@ -1148,17 +1175,25 @@ pub fn pick_miner_job(
             sites,
             piles,
             fog,
+            territory,
         )
     {
         return Some(job);
     }
 
     let deposit = if let Some(target_ore) = assigned_ore {
-        ores.iter()
-            .find(|o| o.entity == target_ore && o.remaining > 0.05)
+        ores.iter().find(|o| {
+            o.entity == target_ore
+                && o.remaining > 0.05
+                && !is_in_enemy_territory(faction, o.pos, territory)
+        })
     } else {
         ores.iter()
-            .filter(|o| o.remaining > 0.05 && fog.is_revealed(faction, o.pos))
+            .filter(|o| {
+                o.remaining > 0.05
+                    && fog.is_revealed(faction, o.pos)
+                    && !is_in_enemy_territory(faction, o.pos, territory)
+            })
             .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
     };
 
@@ -1187,6 +1222,7 @@ pub fn pick_harvester_job(
     forests: &[ForestSnap],
     piles: &[PileSnap],
     fog: &FogOfWar,
+    territory: &TerritoryState,
     assigned_node: Option<Entity>,
     assigned_recycling: Option<Entity>,
     require_dropoff: bool,
@@ -1290,16 +1326,18 @@ pub fn pick_harvester_job(
             sites,
             piles,
             fog,
+            territory,
         )
     {
         return Some(job);
     }
 
     if let Some(target) = assigned_node {
-        if let Some(s) = scraps
-            .iter()
-            .find(|s| s.entity == target && s.remaining > 0.05)
-        {
+        if let Some(s) = scraps.iter().find(|s| {
+            s.entity == target
+                && s.remaining > 0.05
+                && !is_in_enemy_territory(faction, s.pos, territory)
+        }) {
             if carrying_ore > 0.1
                 && let Some(d) = ore_dropoff
             {
@@ -1313,10 +1351,11 @@ pub fn pick_harvester_job(
             if scrap_dropoff.is_some() || (!require_dropoff && inv.free_space() > 0.5) {
                 return Some(WorkerBehavior::HarvestingScrap(s.entity));
             }
-        } else if let Some(o) = ores
-            .iter()
-            .find(|o| o.entity == target && o.remaining > 0.05)
-        {
+        } else if let Some(o) = ores.iter().find(|o| {
+            o.entity == target
+                && o.remaining > 0.05
+                && !is_in_enemy_territory(faction, o.pos, territory)
+        }) {
             if carrying_scrap > 0.1
                 && let Some(d) = scrap_dropoff
             {
@@ -1330,10 +1369,11 @@ pub fn pick_harvester_job(
             if ore_dropoff.is_some() || (!require_dropoff && inv.free_space() > 0.5) {
                 return Some(WorkerBehavior::Mining(o.entity));
             }
-        } else if let Some(f) = forests
-            .iter()
-            .find(|f| f.entity == target && f.remaining > 0.05)
-        {
+        } else if let Some(f) = forests.iter().find(|f| {
+            f.entity == target
+                && f.remaining > 0.05
+                && !is_in_enemy_territory(faction, f.pos, territory)
+        }) {
             if carrying_scrap > 0.1
                 && let Some(d) = scrap_dropoff
             {
@@ -1351,15 +1391,27 @@ pub fn pick_harvester_job(
     } else {
         let nearest_scrap = scraps
             .iter()
-            .filter(|s| s.remaining > 0.05 && fog.is_revealed(faction, s.pos))
+            .filter(|s| {
+                s.remaining > 0.05
+                    && fog.is_revealed(faction, s.pos)
+                    && !is_in_enemy_territory(faction, s.pos, territory)
+            })
             .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
         let nearest_ore = ores
             .iter()
-            .filter(|o| o.remaining > 0.05 && fog.is_revealed(faction, o.pos))
+            .filter(|o| {
+                o.remaining > 0.05
+                    && fog.is_revealed(faction, o.pos)
+                    && !is_in_enemy_territory(faction, o.pos, territory)
+            })
             .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
         let nearest_forest = forests
             .iter()
-            .filter(|f| f.remaining > 0.05 && fog.is_revealed(faction, f.pos))
+            .filter(|f| {
+                f.remaining > 0.05
+                    && fog.is_revealed(faction, f.pos)
+                    && !is_in_enemy_territory(faction, f.pos, territory)
+            })
             .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
 
         // Prioritize Wood fuel only up to a proportional Wood-gatherer quota (1 per 2 PowerPlants)
@@ -1524,6 +1576,7 @@ pub fn pick_harvester_job(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn pick_repair_job(
     faction: Faction,
     pos: Vec2,
@@ -1531,6 +1584,7 @@ pub fn pick_repair_job(
     bldgs: &[BuildingSnap],
     hubs: &[HubSnap],
     units: &[UnitSnap],
+    territory: &TerritoryState,
     claimed: &mut HashSet<Entity>,
 ) -> Option<WorkerBehavior> {
     if inv.amount(ResourceKind::Metal) < 5.0 {
@@ -1549,6 +1603,7 @@ pub fn pick_repair_job(
                 && !u.over_cap_disabled
                 && matches!(u.health_tier, DamageTier::Minor | DamageTier::Moderate)
                 && !claimed.contains(&u.entity)
+                && !is_in_enemy_territory(faction, u.pos, territory)
         })
         .min_by(|a, b| {
             let a_prio = if a.kind.is_combat() { 0 } else { 1 };
@@ -1565,6 +1620,7 @@ pub fn pick_repair_job(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn pick_supply_job(
     faction: Faction,
     pos: Vec2,
@@ -1572,16 +1628,86 @@ pub fn pick_supply_job(
     bldgs: &[BuildingSnap],
     hubs: &[HubSnap],
     units: &[UnitSnap],
+    territory: &TerritoryState,
+    servicing_bg: Option<u32>,
+    last_resupply_pos: Option<Vec2>,
     claimed: &mut HashSet<Entity>,
 ) -> Option<WorkerBehavior> {
     let has_battery = inv.amount(ResourceKind::BatteryPack) >= 1.0;
+
+    // 1. Continue sweeping the active Battle Group (or local cluster when ungrouped) first!
+    // While already out servicing a BG, deliver carried ammo/battery packs to every eligible
+    // member missing even a single shot (`ammo_frac < 0.98`) before leaving or refilling.
+    if servicing_bg.is_some() || last_resupply_pos.is_some() {
+        const LOCAL_SWEEP_RADIUS: f32 = 260.0;
+        let bg_target = units
+            .iter()
+            .filter(|u| {
+                let in_scope = match servicing_bg {
+                    Some(gid) => u.battle_group == Some(gid),
+                    None => {
+                        last_resupply_pos.is_some_and(|lp| u.pos.distance(lp) <= LOCAL_SWEEP_RADIUS)
+                    }
+                };
+                if !in_scope {
+                    return false;
+                }
+                let needs_battery =
+                    u.kind.uses_battery_packs() && u.power_frac < 0.55 && has_battery;
+                let needs_ammo =
+                    u.ammo_frac < 0.98 && u.ammo_kind.is_some_and(|ak| inv.amount(ak) >= 0.5);
+                u.faction == faction
+                    && u.kind.is_combat()
+                    && u.health_tier != DamageTier::Heavy
+                    && !u.is_carried
+                    && !u.marked_for_decommission
+                    && !u.over_cap_disabled
+                    && !claimed.contains(&u.entity)
+                    && !is_in_enemy_territory(faction, u.pos, territory)
+                    && (needs_battery || needs_ammo)
+            })
+            .min_by(|a, b| {
+                let is_crit = |u: &UnitSnap| -> bool {
+                    u.ammo_frac < 0.35
+                        || (u.kind.uses_battery_packs() && u.power_frac < 0.25 && has_battery)
+                };
+                (is_crit(b) as u8)
+                    .cmp(&(is_crit(a) as u8))
+                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            });
+
+        if let Some(u) = bg_target {
+            claimed.insert(u.entity);
+            return Some(WorkerBehavior::ResupplyingUnit(u.entity));
+        }
+    }
+
+    // 2. Global dispatch: pick a friendly combat unit needing ammo (< 85%) or a battery pack.
+    // Skip freshly spawned `!ready_to_deploy` units that are already right next to a stocked
+    // base AmmoDepot / SupplyCache so Supply Drones don't abort their refill tour for them.
+    let loading_at_stocked_depot = |u: &UnitSnap| -> bool {
+        if u.ready_to_deploy {
+            return false;
+        }
+        let Some(ak) = u.ammo_kind else {
+            return false;
+        };
+        bldgs.iter().any(|b| {
+            b.faction == faction
+                && !b.has_demo
+                && matches!(b.kind, BuildingKind::AmmoDepot | BuildingKind::SupplyCache)
+                && b.amount(ak) >= 5.0
+                && u.pos.distance(b.pos) <= b.service_radius + 45.0
+        })
+    };
 
     let unit_target = units
         .iter()
         .filter(|u| {
             let needs_battery = u.kind.uses_battery_packs() && u.power_frac < 0.45 && has_battery;
-            let needs_ammo =
-                u.ammo_frac < 0.85 && u.ammo_kind.is_some_and(|ak| inv.amount(ak) >= 1.0);
+            let needs_ammo = u.ammo_frac < 0.85
+                && u.ammo_kind.is_some_and(|ak| inv.amount(ak) >= 1.0)
+                && !loading_at_stocked_depot(u);
             u.faction == faction
                 && u.kind.is_combat()
                 && u.health_tier != DamageTier::Heavy
@@ -1589,6 +1715,7 @@ pub fn pick_supply_job(
                 && !u.marked_for_decommission
                 && !u.over_cap_disabled
                 && !claimed.contains(&u.entity)
+                && !is_in_enemy_territory(faction, u.pos, territory)
                 && (needs_battery || needs_ammo)
         })
         .min_by(|a, b| {
@@ -1670,6 +1797,22 @@ pub fn pick_supply_job(
     }
 
     if wants_packs || wants_ammo {
+        let allowed_ammo_count = ResourceKind::ACTIVE_AMMO_TYPES
+            .iter()
+            .filter(|&&ak| inv.accepts(ak))
+            .count();
+        let target_per_type = if allowed_ammo_count > 0 {
+            inv.general_capacity() / allowed_ammo_count as f32
+        } else {
+            0.0
+        };
+        let wants_missing_ammo = |ak: ResourceKind| -> bool {
+            inv.accepts(ak) && inv.amount(ak) + 1.0 < target_per_type
+        };
+
+        // First prefer a depot/cache offering Battery Packs (if needed) or an accepted ammo type
+        // we are still below our balanced per-type share on, prioritizing ammo types actively
+        // needed by frontline combat units.
         let depot = bldgs
             .iter()
             .filter(|b| {
@@ -1679,9 +1822,46 @@ pub fn pick_supply_job(
                         || (wants_ammo
                             && ResourceKind::ACTIVE_AMMO_TYPES
                                 .iter()
-                                .any(|&ak| b.amount(ak) >= 5.0 && inv.accepts(ak))))
+                                .any(|&ak| wants_missing_ammo(ak) && b.amount(ak) >= 5.0)))
             })
-            .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
+            .min_by(|a, b| {
+                let depot_serves_urgent = |dep: &BuildingSnap| -> bool {
+                    wants_ammo
+                        && ResourceKind::ACTIVE_AMMO_TYPES.iter().any(|&ak| {
+                            wants_missing_ammo(ak)
+                                && dep.amount(ak) >= 5.0
+                                && units.iter().any(|u| {
+                                    u.faction == faction
+                                        && u.kind.is_combat()
+                                        && u.health_tier != DamageTier::Heavy
+                                        && !u.is_carried
+                                        && !u.marked_for_decommission
+                                        && !u.over_cap_disabled
+                                        && u.ammo_frac < 0.85
+                                        && u.ammo_kind == Some(ak)
+                                })
+                        })
+                };
+                (depot_serves_urgent(b) as u8)
+                    .cmp(&(depot_serves_urgent(a) as u8))
+                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            })
+            .or_else(|| {
+                // Fallback: if no source stocks any missing ammo type (e.g. single-ammo base),
+                // top off remaining cargo space from the nearest depot/cache with any accepted ammo.
+                bldgs
+                    .iter()
+                    .filter(|b| {
+                        b.faction == faction
+                            && matches!(b.kind, BuildingKind::SupplyCache | BuildingKind::AmmoDepot)
+                            && ((wants_packs && b.amount(ResourceKind::BatteryPack) >= 1.0)
+                                || (wants_ammo
+                                    && ResourceKind::ACTIVE_AMMO_TYPES
+                                        .iter()
+                                        .any(|&ak| b.amount(ak) >= 5.0 && inv.accepts(ak))))
+                    })
+                    .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            });
         if let Some(d) = depot {
             return Some(WorkerBehavior::RefillingSupply(d.entity));
         }
@@ -1834,6 +2014,7 @@ pub fn pick_hauler_job(
                     && !u.is_airborne
                     && !at_repair_station
                     && !claimed.contains(&u.entity)
+                    && !is_in_enemy_territory(faction, u.pos, territory)
             })
             .min_by(|a, b| {
                 let a_prio = if a.kind.is_combat() { 0 } else { 1 };
@@ -1862,6 +2043,7 @@ pub fn pick_hauler_job(
                     && !u.is_airborne
                     && !in_decomm_bay(u.pos)
                     && !claimed.contains(&u.entity)
+                    && !is_in_enemy_territory(faction, u.pos, territory)
             })
             .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)));
 
@@ -1907,6 +2089,7 @@ pub fn pick_tanker_job(
     fluid_inv: &FluidStorage,
     bldgs: &[BuildingSnap],
     units: &[UnitSnap],
+    territory: &TerritoryState,
     claims: &mut ClaimSets,
     cfg: &GameConfig,
 ) -> Option<WorkerBehavior> {
@@ -1922,6 +2105,7 @@ pub fn pick_tanker_job(
                     && !u.over_cap_disabled
                     && u.power_frac < max_frac
                     && !claimed.contains(&u.entity)
+                    && !is_in_enemy_territory(faction, u.pos, territory)
             })
             .min_by(|a, b| {
                 let prio = |u: &UnitSnap| -> u8 {

@@ -6,7 +6,9 @@ use crate::config::{EnemyAiMode, GameConfig, SpawnerPresetConfig};
 use crate::core::SimRng;
 use crate::enemy_ai::economy::find_build_spot;
 use crate::enemy_ai::{EnemyAiNodes, EnemyAiState};
-use crate::map::{clamp_to_map, snap_building_to_grid, spawn_completed_building, spawn_drone};
+use crate::map::{
+    build_grid_to_world, clamp_to_map, snap_building_to_grid, spawn_completed_building, spawn_drone,
+};
 use crate::nav::NavGrid;
 use crate::types::*;
 
@@ -47,10 +49,15 @@ pub(crate) struct SpawnerObstacleQueries<'w, 's> {
 /// Temporary fake-economy combat wave spawner for Red (when `cfg.enemy_ai.mode == Spawner`)
 /// and optionally for Blue (when `cfg.enemy_ai.spawner.blue_spawner_enabled == true`, for testing).
 ///
-/// Both factions share the active difficulty preset (`Easy` / `Medium` / `Hard`) and
-/// `unlimited_ammo_and_power` setting. When auto-spawn is enabled for a faction, that faction is
-/// also granted a Launch Station with 6 `UnlimitedSupplies` Surveillance drones (no battery
-/// consumption, while still calculating traversable distance as if battery-powered).
+/// Both factions share the active difficulty preset (`Easy` / `Medium` / `Hard`),
+/// `unlimited_ammo_and_power`, and `ammo_consumption_enabled` settings. When auto-spawn is enabled
+/// for a faction, that faction is also granted:
+/// - A Launch Station with 6 `UnlimitedSupplies` Surveillance drones (no battery consumption, while
+///   still calculating traversable distance as if battery-powered).
+/// - Three infinite-ammo `AmmoDepot`s near its Hub (one each for `LightAmmo`, `LightShell`, and
+///   `ExplodingShell`).
+/// - Capped, slow-cadence `Supply` drones (with `UnlimitedPower` so they do not consume Diesel).
+///
 /// Red battle groups are directed by `run_red_battle_group_ai`; Blue battle groups keep whatever
 /// Hold/Retreat lines and stances the player selects.
 #[allow(clippy::too_many_arguments)]
@@ -79,9 +86,19 @@ pub(crate) fn run_spawner_enemy_ai(
 
     let mut red_hub_pos: Option<Vec2> = None;
     let mut blue_hub_pos: Option<Vec2> = None;
+    let mut red_supply_count = 0usize;
+    let mut blue_supply_count = 0usize;
     for (faction, drone, tf, health) in drones_q.iter() {
-        if health.is_destroyed() || drone.kind != DroneKind::Hub || health.is_disabled(&cfg.health)
-        {
+        if health.is_destroyed() {
+            continue;
+        }
+        if drone.kind == DroneKind::Supply {
+            match *faction {
+                Faction::Red => red_supply_count += 1,
+                Faction::Blue => blue_supply_count += 1,
+            }
+        }
+        if drone.kind != DroneKind::Hub || health.is_disabled(&cfg.health) {
             continue;
         }
         match *faction {
@@ -90,11 +107,13 @@ pub(crate) fn run_spawner_enemy_ai(
         }
     }
 
-    // Grant a Launch Station with 6 Surveillance drones once per match whenever auto-spawn is
-    // enabled for a faction (including if Blue Spawner is toggled ON mid-match).
+    // Grant a Launch Station (with 6 Surveillance drones) and 3 infinite Ammo Depots once per
+    // match whenever auto-spawn is enabled for a faction (including mid-match toggles).
     let need_red_ls = run_red && !ai.red_spawner_launch_granted && red_hub_pos.is_some();
     let need_blue_ls = run_blue && !ai.blue_spawner_launch_granted && blue_hub_pos.is_some();
-    if need_red_ls || need_blue_ls {
+    let need_red_depots = run_red && !ai.red_spawner_depots_granted && red_hub_pos.is_some();
+    let need_blue_depots = run_blue && !ai.blue_spawner_depots_granted && blue_hub_pos.is_some();
+    if need_red_ls || need_blue_ls || need_red_depots || need_blue_depots {
         let mut obs = collect_spawner_obstacles(red_hub_pos, blue_hub_pos, &obstacles, &cfg);
         if need_red_ls
             && let Some(hub_pos) = red_hub_pos
@@ -111,9 +130,22 @@ pub(crate) fn run_spawner_enemy_ai(
                 .push((ls_pos, BuildingKind::LaunchStation.half_extents(&cfg)));
             ai.red_spawner_launch_granted = true;
         }
+        if need_red_depots
+            && let Some(hub_pos) = red_hub_pos
+            && grant_spawner_ammo_depots(
+                &mut commands,
+                Faction::Red,
+                hub_pos,
+                &obs.circles,
+                &mut obs.boxes,
+                &cfg,
+            )
+        {
+            ai.red_spawner_depots_granted = true;
+        }
         if need_blue_ls
             && let Some(hub_pos) = blue_hub_pos
-            && grant_spawner_launch_station(
+            && let Some(ls_pos) = grant_spawner_launch_station(
                 &mut commands,
                 Faction::Blue,
                 hub_pos,
@@ -121,9 +153,23 @@ pub(crate) fn run_spawner_enemy_ai(
                 &obs.boxes,
                 &cfg,
             )
-            .is_some()
         {
+            obs.boxes
+                .push((ls_pos, BuildingKind::LaunchStation.half_extents(&cfg)));
             ai.blue_spawner_launch_granted = true;
+        }
+        if need_blue_depots
+            && let Some(hub_pos) = blue_hub_pos
+            && grant_spawner_ammo_depots(
+                &mut commands,
+                Faction::Blue,
+                hub_pos,
+                &obs.circles,
+                &mut obs.boxes,
+                &cfg,
+            )
+        {
+            ai.blue_spawner_depots_granted = true;
         }
     }
 
@@ -137,10 +183,12 @@ pub(crate) fn run_spawner_enemy_ai(
             &cfg,
             &nav,
             &mut sim_rng,
+            red_supply_count,
             &mut ai.elapsed,
             &mut ai.light_spawn_timer,
             &mut ai.heavy_spawn_timer,
             &mut ai.artillery_spawn_timer,
+            &mut ai.supply_spawn_timer,
         );
     }
 
@@ -154,10 +202,12 @@ pub(crate) fn run_spawner_enemy_ai(
             &cfg,
             &nav,
             &mut sim_rng,
+            blue_supply_count,
             &mut ai.blue_elapsed,
             &mut ai.blue_light_spawn_timer,
             &mut ai.blue_heavy_spawn_timer,
             &mut ai.blue_artillery_spawn_timer,
+            &mut ai.blue_supply_spawn_timer,
         );
     }
 }
@@ -198,6 +248,17 @@ fn collect_spawner_obstacles(
             boxes.push((tf.translation.truncate(), water_half));
         }
     }
+    if let Some(terrain) = obstacles.nodes.terrain.as_deref() {
+        let base_range_sq = 1200.0_f32 * 1200.0_f32;
+        for &(gx, gy) in terrain.cliff_cells.iter().chain(terrain.ramp_cells.iter()) {
+            let p = build_grid_to_world(gx, gy, cfg);
+            let near_hub = red_hub_pos.is_some_and(|h| p.distance_squared(h) <= base_range_sq)
+                || blue_hub_pos.is_some_and(|h| p.distance_squared(h) <= base_range_sq);
+            if near_hub {
+                boxes.push((p, water_half));
+            }
+        }
+    }
     for (tf, _) in obstacles.nodes.ore_q.iter() {
         circles.push((tf.translation.truncate(), cfg.map.ore_deposit_radius));
     }
@@ -216,22 +277,17 @@ fn collect_spawner_obstacles(
     SpawnerObstacles { circles, boxes }
 }
 
-fn grant_spawner_launch_station(
-    commands: &mut Commands,
-    faction: Faction,
+fn find_spawner_building_spot(
+    anchor: Vec2,
     hub_pos: Vec2,
+    kind: BuildingKind,
     occupied_circles: &[(Vec2, f32)],
     occupied_boxes: &[(Vec2, Vec2)],
     cfg: &GameConfig,
 ) -> Option<Vec2> {
-    let fwd_x = match faction {
-        Faction::Blue => 140.0,
-        Faction::Red => -140.0,
-    };
-    let anchor = hub_pos + Vec2::new(fwd_x, 80.0);
-    let ls_pos = find_build_spot(
+    find_build_spot(
         anchor,
-        BuildingKind::LaunchStation,
+        kind,
         60.0,
         360.0,
         occupied_circles,
@@ -241,14 +297,14 @@ fn grant_spawner_launch_station(
     )
     .or_else(|| {
         // Tighter clearance fallback if the Hub area is unusually crowded
-        let half = BuildingKind::LaunchStation.half_extents(cfg);
+        let half = kind.half_extents(cfg);
         let edge_margin = half.x.max(half.y) + 40.0;
         for ring in 1..=16 {
             let r = 80.0 + ring as f32 * 48.0;
             for step in 0..32 {
                 let angle = (step as f32 / 32.0) * std::f32::consts::TAU;
                 let raw = clamp_to_map(hub_pos + Vec2::from_angle(angle) * r, cfg, edge_margin);
-                let cand = snap_building_to_grid(raw, BuildingKind::LaunchStation, cfg);
+                let cand = snap_building_to_grid(raw, kind, cfg);
                 let clear_circles = occupied_circles
                     .iter()
                     .all(|&(op, or)| box_signed_distance(op, cand, half) >= or + 6.0);
@@ -263,7 +319,30 @@ fn grant_spawner_launch_station(
             }
         }
         None
-    })?;
+    })
+}
+
+fn grant_spawner_launch_station(
+    commands: &mut Commands,
+    faction: Faction,
+    hub_pos: Vec2,
+    occupied_circles: &[(Vec2, f32)],
+    occupied_boxes: &[(Vec2, Vec2)],
+    cfg: &GameConfig,
+) -> Option<Vec2> {
+    let fwd_x = match faction {
+        Faction::Blue => 140.0,
+        Faction::Red => -140.0,
+    };
+    let anchor = hub_pos + Vec2::new(fwd_x, 80.0);
+    let ls_pos = find_spawner_building_spot(
+        anchor,
+        hub_pos,
+        BuildingKind::LaunchStation,
+        occupied_circles,
+        occupied_boxes,
+        cfg,
+    )?;
 
     let ls_entity =
         spawn_completed_building(commands, cfg, faction, BuildingKind::LaunchStation, ls_pos);
@@ -283,6 +362,58 @@ fn grant_spawner_launch_station(
     Some(ls_pos)
 }
 
+/// Grants three non-depleting (`infinite_supply = true`) Ammo Depots near `hub_pos`:
+/// one each for `LightAmmo`, `LightShell`, and `ExplodingShell`.
+fn grant_spawner_ammo_depots(
+    commands: &mut Commands,
+    faction: Faction,
+    hub_pos: Vec2,
+    occupied_circles: &[(Vec2, f32)],
+    occupied_boxes: &mut Vec<(Vec2, Vec2)>,
+    cfg: &GameConfig,
+) -> bool {
+    let fwd_x = match faction {
+        Faction::Blue => 140.0,
+        Faction::Red => -140.0,
+    };
+    let specs: [(ResourceKind, Vec2); 3] = [
+        (ResourceKind::LightAmmo, Vec2::new(fwd_x, -90.0)),
+        (ResourceKind::LightShell, Vec2::new(fwd_x, -190.0)),
+        (ResourceKind::ExplodingShell, Vec2::new(fwd_x * 0.4, -140.0)),
+    ];
+    let half = BuildingKind::AmmoDepot.half_extents(cfg);
+    let mut scratch_boxes = occupied_boxes.clone();
+    let mut placements: Vec<(ResourceKind, Vec2)> = Vec::with_capacity(specs.len());
+
+    for (ammo_kind, offset) in specs {
+        let Some(pos) = find_spawner_building_spot(
+            hub_pos + offset,
+            hub_pos,
+            BuildingKind::AmmoDepot,
+            occupied_circles,
+            &scratch_boxes,
+            cfg,
+        ) else {
+            return false;
+        };
+        scratch_boxes.push((pos, half));
+        placements.push((ammo_kind, pos));
+    }
+
+    for (ammo_kind, pos) in placements {
+        let depot_e =
+            spawn_completed_building(commands, cfg, faction, BuildingKind::AmmoDepot, pos);
+        let mut inv = Inventory::new(cfg.buildings.ammo_depot.storage_capacity);
+        inv.set_domain_slice(&ResourceKind::AMMO_TYPES);
+        inv.set_allowed_slice(&[ammo_kind]);
+        inv.add_unfiltered(ammo_kind, inv.capacity);
+        inv.infinite_supply = true;
+        commands.entity(depot_e).try_insert(inv);
+        occupied_boxes.push((pos, half));
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_faction_spawner(
     commands: &mut Commands,
@@ -293,10 +424,12 @@ fn step_faction_spawner(
     cfg: &GameConfig,
     nav: &NavGrid,
     sim_rng: &mut SimRng,
+    mut live_supply_drones: usize,
     elapsed: &mut f32,
     light_timer: &mut f32,
     heavy_timer: &mut f32,
     artillery_timer: &mut f32,
+    supply_timer: &mut f32,
 ) {
     *elapsed += dt;
     if *elapsed < preset.grace_period_secs {
@@ -306,22 +439,36 @@ fn step_faction_spawner(
     let minutes_active = ((*elapsed - preset.grace_period_secs) / 60.0).max(0.0);
     let ramp =
         (1.0 + minutes_active * preset.ramp_per_minute).clamp(1.0, preset.max_ramp_mult.max(1.0));
-    let unlimited = cfg.enemy_ai.spawner.unlimited_ammo_and_power;
+    let unlimited_energy = cfg.enemy_ai.spawner.unlimited_ammo_and_power;
+    let unlimited_ammo = unlimited_energy && !cfg.enemy_ai.spawner.ammo_consumption_enabled;
 
-    let spawn_unit = |commands: &mut Commands, sim_rng: &mut SimRng, kind: DroneKind| {
+    let pick_spawn_pos = |sim_rng: &mut SimRng, kind: DroneKind| -> Vec2 {
         let body_r = kind.stats(cfg).body_radius;
         let hub_r = cfg.drones.hub.body_radius.max(40.0);
         let angle = sim_rng.rng.random_range(0.0..std::f32::consts::TAU);
         let dist = hub_r + body_r + sim_rng.rng.random_range(26.0..58.0);
         let raw_pos = clamp_to_map(hub_pos + Vec2::from_angle(angle) * dist, cfg, 40.0);
-        let pos = nav.nearest_clear_point(raw_pos, body_r, Some(hub_pos));
+        nav.nearest_clear_point(raw_pos, body_r, Some(hub_pos))
+    };
 
+    let spawn_unit = |commands: &mut Commands, sim_rng: &mut SimRng, kind: DroneKind| {
+        let pos = pick_spawn_pos(sim_rng, kind);
         let entity = spawn_drone(commands, cfg, faction, kind, pos);
-        if unlimited {
+        if unlimited_ammo {
             let mut cu = CombatUnit::new(kind, kind.stats(cfg).storage_capacity);
             cu.ammo = cu.max_ammo;
             cu.ready_to_deploy = true;
             commands.entity(entity).try_insert((cu, UnlimitedSupplies));
+        } else if unlimited_energy {
+            commands.entity(entity).try_insert(UnlimitedPower);
+        }
+    };
+
+    let spawn_supply = |commands: &mut Commands, sim_rng: &mut SimRng| {
+        let pos = pick_spawn_pos(sim_rng, DroneKind::Supply);
+        let entity = spawn_drone(commands, cfg, faction, DroneKind::Supply, pos);
+        if unlimited_energy {
+            commands.entity(entity).try_insert(UnlimitedPower);
         }
     };
 
@@ -348,5 +495,17 @@ fn step_faction_spawner(
             *artillery_timer -= arty_iv;
             spawn_unit(commands, sim_rng, DroneKind::Artillery);
         }
+    }
+
+    let supply_iv = preset.supply_interval_secs.max(1.0);
+    if live_supply_drones < preset.max_supply_drones {
+        *supply_timer += dt;
+        while *supply_timer >= supply_iv && live_supply_drones < preset.max_supply_drones {
+            *supply_timer -= supply_iv;
+            spawn_supply(commands, sim_rng);
+            live_supply_drones += 1;
+        }
+    } else {
+        *supply_timer = 0.0;
     }
 }

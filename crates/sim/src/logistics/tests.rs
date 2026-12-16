@@ -225,7 +225,9 @@ fn warehouse_evicts_excluded_resources_and_constructor_falls_back_to_smelter() {
         copper_wire_needed: 0.0,
         copper_wire_incoming: 0.0,
     };
-    let fog = FogOfWar::new(&GameConfig::load_from_disk());
+    let cfg = GameConfig::load_from_disk();
+    let fog = FogOfWar::new(&cfg);
+    let territory = TerritoryState::new(&cfg);
     let mut claimed = HashSet::new();
     let cjob = pick_constructor_job(
         Faction::Blue,
@@ -236,6 +238,7 @@ fn warehouse_evicts_excluded_resources_and_constructor_falls_back_to_smelter() {
         std::slice::from_ref(&site),
         &[],
         &fog,
+        &territory,
         &mut claimed,
     );
     assert!(matches!(
@@ -583,6 +586,7 @@ fn assigned_miner_only_mines_its_assigned_ore_deposit() {
         patch_id: 2,
     };
 
+    let territory = TerritoryState::new(&GameConfig::load_from_disk());
     let auto_job = pick_miner_job(
         Faction::Blue,
         Vec2::ZERO,
@@ -593,6 +597,7 @@ fn assigned_miner_only_mines_its_assigned_ore_deposit() {
         &[near_ore.clone(), far_ore.clone()],
         &[],
         &fog,
+        &territory,
         None,
     );
     assert!(matches!(auto_job, Some(WorkerBehavior::Mining(e)) if e == near_ore.entity));
@@ -607,6 +612,7 @@ fn assigned_miner_only_mines_its_assigned_ore_deposit() {
         &[near_ore, far_ore.clone()],
         &[],
         &fog,
+        &territory,
         Some(far_ore.entity),
     );
     assert!(matches!(assigned_job, Some(WorkerBehavior::Mining(e)) if e == far_ore.entity));
@@ -652,6 +658,8 @@ fn only_constructors_repair_and_demolish_buildings() {
     let mut demo_bldg = mk_bldg(81, BuildingKind::Warehouse, 0.0, 300.0, false);
     demo_bldg.has_demo = true;
 
+    let cfg = GameConfig::load_from_disk();
+    let territory = TerritoryState::new(&cfg);
     let mut claimed = HashSet::new();
 
     let repair_drone_job = pick_repair_job(
@@ -661,11 +669,12 @@ fn only_constructors_repair_and_demolish_buildings() {
         std::slice::from_ref(&damaged_bldg),
         &[],
         &[],
+        &territory,
         &mut claimed,
     );
     assert!(repair_drone_job.is_none());
 
-    let fog = FogOfWar::new(&GameConfig::load_from_disk());
+    let fog = FogOfWar::new(&cfg);
     let ctor_repair = pick_constructor_job(
         Faction::Blue,
         Vec2::ZERO,
@@ -675,6 +684,7 @@ fn only_constructors_repair_and_demolish_buildings() {
         &[],
         &[],
         &fog,
+        &territory,
         &mut claimed,
     );
     assert!(
@@ -690,6 +700,7 @@ fn only_constructors_repair_and_demolish_buildings() {
         &[],
         &[],
         &fog,
+        &territory,
         &mut claimed,
     );
     assert!(matches!(ctor_demo, Some(WorkerBehavior::Demolishing(e)) if e == demo_bldg.entity));
@@ -721,6 +732,10 @@ fn hauler_ignores_disabled_unit_already_inside_repair_station_radius() {
         marked_removal_cargo: Vec::new(),
         ammo_kind: Some(ResourceKind::LightAmmo),
         ammo_frac: 0.5,
+        ammo_current: 18.0,
+        ammo_max: 36.0,
+        ready_to_deploy: true,
+        battle_group: None,
     };
     let unit_in_field = UnitSnap {
         entity: Entity::from_raw_u32(92).unwrap(),
@@ -742,6 +757,10 @@ fn hauler_ignores_disabled_unit_already_inside_repair_station_radius() {
         marked_removal_cargo: Vec::new(),
         ammo_kind: Some(ResourceKind::LightAmmo),
         ammo_frac: 0.5,
+        ammo_current: 18.0,
+        ammo_max: 36.0,
+        ready_to_deploy: true,
+        battle_group: None,
     };
 
     let cfg = GameConfig::load_from_disk();
@@ -938,7 +957,9 @@ fn transport_delivers_metal_to_queued_construction_sites_in_fifo_order() {
     ));
 
     // 3. Constructor heads straight to site1 without fetching metal when Transport covers it
-    let fog = FogOfWar::new(&GameConfig::load_from_disk());
+    let cfg = GameConfig::load_from_disk();
+    let fog = FogOfWar::new(&cfg);
+    let territory = TerritoryState::new(&cfg);
     let mut claimed = HashSet::new();
     let cjob = pick_constructor_job(
         Faction::Blue,
@@ -949,6 +970,7 @@ fn transport_delivers_metal_to_queued_construction_sites_in_fifo_order() {
         std::slice::from_ref(&site1_covered),
         &[],
         &fog,
+        &territory,
         &mut claimed,
     );
     assert!(matches!(cjob, Some(WorkerBehavior::BuildingSite(e)) if e == site1.entity));
@@ -989,6 +1011,7 @@ fn supply_drone_picks_battery_source_even_when_ammo_bay_is_full() {
     wh.pos = Vec2::new(160.0, 0.0);
     *wh.amount_mut(ResourceKind::BatteryPack) = 10.0;
 
+    let territory = TerritoryState::new(&GameConfig::load_from_disk());
     let mut claimed = HashSet::new();
     let job = pick_supply_job(
         Faction::Blue,
@@ -997,6 +1020,9 @@ fn supply_drone_picks_battery_source_even_when_ammo_bay_is_full() {
         &[depot.clone(), wh.clone()],
         &[],
         &[],
+        &territory,
+        None,
+        None,
         &mut claimed,
     );
     assert!(
@@ -1014,6 +1040,9 @@ fn supply_drone_picks_battery_source_even_when_ammo_bay_is_full() {
         &[depot, wh],
         &[],
         &[],
+        &territory,
+        None,
+        None,
         &mut claimed,
     );
     assert!(
@@ -1352,5 +1381,323 @@ fn per_resource_directional_service_masks_block_only_covered_flows() {
         ),
         "Worker should skip Metal delivery to inbound-serviced Warehouse and deliver unserviced CopperWire instead, got {:?}",
         job
+    );
+}
+
+#[test]
+fn supply_drone_rotates_across_specialized_ammo_depots_for_balanced_load() {
+    let mut inv = Inventory::new_with_dedicated(120.0, &[(ResourceKind::BatteryPack, 12.0)]);
+    inv.set_allowed_slice(&ResourceKind::ACTIVE_SUPPLY_TYPES);
+    assert_eq!(inv.add(ResourceKind::BatteryPack, 12.0), 12.0);
+    // Already loaded 1/3 share (40) of LightAmmo from nearest depot
+    assert_eq!(inv.add(ResourceKind::LightAmmo, 40.0), 40.0);
+
+    let mut d_light = mk_bldg(401, BuildingKind::AmmoDepot, 0.0, 0.0, false);
+    d_light.pos = Vec2::new(20.0, 0.0);
+    d_light.accepts_mask = ResourceMask::from_kind(ResourceKind::LightAmmo);
+    *d_light.amount_mut(ResourceKind::LightAmmo) = 400.0;
+
+    let mut d_shell = mk_bldg(402, BuildingKind::AmmoDepot, 0.0, 0.0, false);
+    d_shell.pos = Vec2::new(80.0, 0.0);
+    d_shell.accepts_mask = ResourceMask::from_kind(ResourceKind::LightShell);
+    *d_shell.amount_mut(ResourceKind::LightShell) = 400.0;
+
+    let mut d_exp = mk_bldg(403, BuildingKind::AmmoDepot, 0.0, 0.0, false);
+    d_exp.pos = Vec2::new(140.0, 0.0);
+    d_exp.accepts_mask = ResourceMask::from_kind(ResourceKind::ExplodingShell);
+    *d_exp.amount_mut(ResourceKind::ExplodingShell) = 400.0;
+
+    let territory = TerritoryState::new(&GameConfig::load_from_disk());
+    let mut claimed = HashSet::new();
+    let job = pick_supply_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &inv,
+        &[d_light.clone(), d_shell.clone(), d_exp.clone()],
+        &[],
+        &[],
+        &territory,
+        None,
+        None,
+        &mut claimed,
+    );
+    assert!(
+        matches!(job, Some(WorkerBehavior::RefillingSupply(e)) if e == d_shell.entity),
+        "With 40/40 LightAmmo already loaded, Supply Drone must pick the LightShell depot next instead of looping on LightAmmo, got {:?}",
+        job
+    );
+
+    // Once LightShell is also at 40, must pick ExplodingShell depot next
+    assert_eq!(inv.add(ResourceKind::LightShell, 40.0), 40.0);
+    let job2 = pick_supply_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &inv,
+        &[d_light, d_shell, d_exp.clone()],
+        &[],
+        &[],
+        &territory,
+        None,
+        None,
+        &mut claimed,
+    );
+    assert!(
+        matches!(job2, Some(WorkerBehavior::RefillingSupply(e)) if e == d_exp.entity),
+        "With LightAmmo & LightShell at 40 each, Supply Drone must pick ExplodingShell depot next, got {:?}",
+        job2
+    );
+}
+
+#[test]
+fn supply_drone_finishes_sweeping_active_battle_group_before_refilling() {
+    let mut inv = Inventory::new_with_dedicated(120.0, &[(ResourceKind::BatteryPack, 12.0)]);
+    inv.set_allowed_slice(&ResourceKind::ACTIVE_SUPPLY_TYPES);
+    // Partially loaded Supply Drone (39 LightAmmo, 0 LightShell, 40 ExplodingShell -> 41 free space)
+    assert_eq!(inv.add(ResourceKind::LightAmmo, 39.0), 39.0);
+    assert_eq!(inv.add(ResourceKind::ExplodingShell, 40.0), 40.0);
+
+    let mut d_shell = mk_bldg(501, BuildingKind::AmmoDepot, 0.0, 0.0, false);
+    d_shell.pos = Vec2::new(-800.0, 0.0);
+    d_shell.accepts_mask = ResourceMask::from_kind(ResourceKind::LightShell);
+    *d_shell.amount_mut(ResourceKind::LightShell) = 400.0;
+
+    // Two Light Combat drones in BG 1 sitting at 34/36 (94.4% — above global 85% trigger,
+    // but missing ammo while the Supply Drone is already servicing BG 1!).
+    let mk_lcd = |id: u32, pos: Vec2, ammo: f32, bg: u32| UnitSnap {
+        entity: Entity::from_raw_u32(id).unwrap(),
+        faction: Faction::Blue,
+        kind: DroneKind::LightCombat,
+        pos,
+        health_frac: 1.0,
+        health_tier: DamageTier::Nominal,
+        power_frac: 1.0,
+        power_current: 90.0,
+        power_max: 90.0,
+        is_carried: false,
+        is_moving: false,
+        is_rail_snapped: false,
+        is_airborne: false,
+        marked_for_decommission: false,
+        is_offline: false,
+        over_cap_disabled: false,
+        marked_removal_cargo: Vec::new(),
+        ammo_kind: Some(ResourceKind::LightAmmo),
+        ammo_frac: ammo / 36.0,
+        ammo_current: ammo,
+        ammo_max: 36.0,
+        ready_to_deploy: true,
+        battle_group: Some(bg),
+    };
+    let lcd_near = mk_lcd(502, Vec2::new(100.0, 40.0), 34.0, 1);
+    let lcd_far = mk_lcd(503, Vec2::new(100.0, 180.0), 34.0, 1);
+    let lcd_full = mk_lcd(504, Vec2::new(100.0, 0.0), 36.0, 1);
+
+    let territory = TerritoryState::new(&GameConfig::load_from_disk());
+    let mut claimed = HashSet::new();
+    // Already servicing BG 1 -> MUST top off the nearest 34/36 LCD in BG 1 instead of refilling!
+    let job = pick_supply_job(
+        Faction::Blue,
+        Vec2::new(80.0, 10.0),
+        &inv,
+        &[d_shell.clone()],
+        &[],
+        &[lcd_full.clone(), lcd_far.clone(), lcd_near.clone()],
+        &territory,
+        Some(1),
+        Some(Vec2::new(100.0, 0.0)),
+        &mut claimed,
+    );
+    assert!(
+        matches!(job, Some(WorkerBehavior::ResupplyingUnit(e)) if e == lcd_near.entity),
+        "While already servicing BG 1, Supply Drone must deliver remaining LightAmmo to 34/36 BG mates before refilling, got {:?}",
+        job
+    );
+
+    // Once all BG 1 units are full, THEN it schedules RefillingSupply at the missing LightShell depot
+    let mut lcd_near_full = lcd_near;
+    lcd_near_full.ammo_current = 36.0;
+    lcd_near_full.ammo_frac = 1.0;
+    let mut lcd_far_full = lcd_far;
+    lcd_far_full.ammo_current = 36.0;
+    lcd_far_full.ammo_frac = 1.0;
+    claimed.clear();
+    let job_after = pick_supply_job(
+        Faction::Blue,
+        Vec2::new(80.0, 10.0),
+        &inv,
+        &[d_shell.clone()],
+        &[],
+        &[lcd_full, lcd_near_full, lcd_far_full],
+        &territory,
+        Some(1),
+        Some(Vec2::new(100.0, 180.0)),
+        &mut claimed,
+    );
+    assert!(
+        matches!(job_after, Some(WorkerBehavior::RefillingSupply(e)) if e == d_shell.entity),
+        "Once BG 1 is topped off, Supply Drone should return to refill missing LightShell, got {:?}",
+        job_after
+    );
+}
+
+#[test]
+fn workers_and_support_drones_ignore_targets_in_enemy_territory_and_route_around_salient() {
+    use crate::logistics::dispatch::pick_resource_pile_job;
+    use crate::logistics::exec::{is_in_enemy_territory, move_toward};
+    use crate::logistics::snapshot::PileSnap;
+    use crate::nav::{NavGrid, NavPath};
+
+    let cfg = GameConfig::load_from_disk();
+    let mut fog = FogOfWar::new(&cfg);
+    fog.debug_reveal_all = true;
+
+    let mut territory = TerritoryState::new(&cfg);
+    // Paint a Red-owned territory block in the middle: x in [100..=380], y in [-140..=140]
+    let paint_red = |t: &mut TerritoryState, min: Vec2, max: Vec2| {
+        for cy in 0..t.rows {
+            for cx in 0..t.cols {
+                let wx = -t.map_width * 0.5 + (cx as f32 + 0.5) * t.cell_size;
+                let wy = -t.map_height * 0.5 + (cy as f32 + 0.5) * t.cell_size;
+                if wx >= min.x && wx <= max.x && wy >= min.y && wy <= max.y {
+                    t.owners[cy * t.cols + cx] = Some(Faction::Red);
+                }
+            }
+        }
+        t.sync_known_from_owners();
+    };
+    paint_red(
+        &mut territory,
+        Vec2::new(100.0, -140.0),
+        Vec2::new(380.0, 140.0),
+    );
+
+    // 1. Loose Scrap pile inside Red territory must NOT be picked by Blue Workers/Harvesters
+    let mut wh = mk_bldg(601, BuildingKind::Warehouse, 0.0, 200.0, false);
+    wh.pos = Vec2::new(-100.0, 0.0);
+    wh.accepts_mask = ResourceMask::ALL;
+    let mut enemy_pile = PileSnap {
+        entity: Entity::from_raw_u32(602).unwrap(),
+        amounts: [0.0; ResourceKind::COUNT],
+        pos: Vec2::new(240.0, 0.0),
+        radius: 14.0,
+        cell: (0, 0),
+    };
+    enemy_pile.amounts[ResourceKind::Scrap.index()] = 25.0;
+    let empty_inv = Inventory::new(40.0);
+    let pile_job = pick_resource_pile_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &empty_inv,
+        ResourceMask::ALL,
+        std::slice::from_ref(&wh),
+        &[],
+        &[],
+        std::slice::from_ref(&enemy_pile),
+        &fog,
+        &territory,
+    );
+    assert!(
+        pile_job.is_none(),
+        "Blue worker must ignore scrap pile inside Red territory, got {:?}",
+        pile_job
+    );
+
+    // 2. Supply & Repair drones must NOT target friendly units sitting inside Red territory
+    let unit_in_red = UnitSnap {
+        entity: Entity::from_raw_u32(603).unwrap(),
+        faction: Faction::Blue,
+        kind: DroneKind::LightCombat,
+        pos: Vec2::new(240.0, 0.0),
+        health_frac: 0.65,
+        health_tier: DamageTier::Minor,
+        power_frac: 1.0,
+        power_current: 90.0,
+        power_max: 90.0,
+        is_carried: false,
+        is_moving: false,
+        is_rail_snapped: false,
+        is_airborne: false,
+        marked_for_decommission: false,
+        is_offline: false,
+        over_cap_disabled: false,
+        marked_removal_cargo: Vec::new(),
+        ammo_kind: Some(ResourceKind::LightAmmo),
+        ammo_frac: 0.25,
+        ammo_current: 9.0,
+        ammo_max: 36.0,
+        ready_to_deploy: true,
+        battle_group: Some(1),
+    };
+    let mut supply_inv = Inventory::new_with_dedicated(120.0, &[(ResourceKind::BatteryPack, 12.0)]);
+    supply_inv.set_allowed_slice(&ResourceKind::ACTIVE_SUPPLY_TYPES);
+    supply_inv.add(ResourceKind::LightAmmo, 40.0);
+    supply_inv.add(ResourceKind::BatteryPack, 12.0);
+    let mut claimed = HashSet::new();
+    let sup_job = pick_supply_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &supply_inv,
+        &[],
+        &[],
+        std::slice::from_ref(&unit_in_red),
+        &territory,
+        Some(1),
+        Some(Vec2::new(240.0, 0.0)),
+        &mut claimed,
+    );
+    assert!(
+        sup_job.is_none(),
+        "Blue Supply Drone must ignore combat unit inside Red territory, got {:?}",
+        sup_job
+    );
+    let mut repair_inv = Inventory::new(60.0);
+    repair_inv.add(ResourceKind::Metal, 40.0);
+    let rep_job = pick_repair_job(
+        Faction::Blue,
+        Vec2::ZERO,
+        &repair_inv,
+        &[],
+        &[],
+        std::slice::from_ref(&unit_in_red),
+        &territory,
+        &mut claimed,
+    );
+    assert!(
+        rep_job.is_none(),
+        "Blue Repair Drone must ignore damaged unit inside Red territory, got {:?}",
+        rep_job
+    );
+
+    // 3. Pathfinding: moving from West of the Red salient (x=0, y=0) to a safe goal East of it
+    //    (x=480, y=0) must route cleanly AROUND the Red salient without ever stepping inside Red!
+    let mut nav = NavGrid::new(&cfg);
+    nav.rebuild_from_shapes_and_water(&[], &[], &[]);
+    let mut nav_path = NavPath::default();
+    let mut pos = Vec2::new(0.0, 0.0);
+    let goal = Vec2::new(480.0, 0.0);
+    for _ in 0..240 {
+        pos = move_toward(
+            Faction::Blue,
+            &territory,
+            &nav,
+            &mut nav_path,
+            pos,
+            goal,
+            100.0,
+            0.05,
+            &cfg,
+            11.0,
+        );
+        assert!(
+            !is_in_enemy_territory(Faction::Blue, pos, &territory),
+            "Worker/Support drone stepped into Red territory at {pos:?} while routing around salient!"
+        );
+        if pos.distance(goal) <= 20.0 {
+            break;
+        }
+    }
+    assert!(
+        pos.distance(goal) <= 24.0,
+        "Worker/Support drone should reach safe goal {goal:?} by routing around enemy salient (ended at {pos:?})"
     );
 }

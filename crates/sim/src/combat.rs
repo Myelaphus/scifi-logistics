@@ -56,7 +56,7 @@ type CombatMoveQuery<'w, 's> = Query<
         &'static mut CombatUnit,
         &'static mut MovementFlag,
         &'static mut NavPath,
-        Has<UnlimitedSupplies>,
+        (Has<UnlimitedSupplies>, Has<UnlimitedPower>),
         (
             Has<MarkedForDecommission>,
             Has<OverCapDisabled>,
@@ -253,12 +253,14 @@ pub(crate) fn move_combat_units(
         mut combat,
         mut moved,
         mut nav_path,
-        unlimited,
+        (unlimited_supplies, unlimited_power),
         (marked_decomm, over_cap, has_anti_air, bg_member),
     ) in q.iter_mut()
     {
         moved.moved = false;
-        if unlimited {
+        let unlimited_ammo = unlimited_supplies;
+        let unlimited_energy = unlimited_supplies || unlimited_power;
+        if unlimited_ammo {
             combat.ammo = combat.max_ammo;
             combat.ready_to_deploy = true;
             combat.resupplying = false;
@@ -332,33 +334,35 @@ pub(crate) fn move_combat_units(
         }
 
         // Check if a Supply or Tanker Drone is actively servicing this unit within range
-        let serviced_by_drone = !unlimited
-            && active_supply_drones
+        let serviced_by_drone =
+            active_supply_drones
                 .iter()
                 .any(|(sf, tgt, spos, rad, is_tanker, sinv)| {
                     if *sf != *faction || *tgt != entity || pos.distance(*spos) > *rad {
                         return false;
                     }
                     if *is_tanker {
-                        drone.kind.uses_diesel() && energy_frac < 0.96
+                        !unlimited_energy && drone.kind.uses_diesel() && energy_frac < 0.96
                     } else {
-                        let wants_bat = drone.kind.uses_battery_packs()
+                        let wants_bat = !unlimited_energy
+                            && drone.kind.uses_battery_packs()
                             && energy_frac < 0.65
                             && sinv.amount(ResourceKind::BatteryPack) >= 1.0;
-                        let wants_ammo =
-                            combat.ammo_fraction() < 0.96 && sinv.amount(combat.ammo_kind) > 0.05;
+                        let wants_ammo = !unlimited_ammo
+                            && combat.ammo_fraction() < 0.99
+                            && sinv.amount(combat.ammo_kind) > 0.05;
                         wants_bat || wants_ammo
                     }
                 });
 
         // Check if unit needs supplies from an in-range friendly Depot, Supply Cache, Hub (ammo only), or Fueling Station bay
         let wants_battery_now =
-            !unlimited && drone.kind.uses_battery_packs() && energy_frac <= 0.55;
-        let wants_ammo_now = !unlimited
+            !unlimited_energy && drone.kind.uses_battery_packs() && energy_frac <= 0.55;
+        let wants_ammo_now = !unlimited_ammo
             && (!combat.ready_to_deploy
                 || combat.ammo_fraction() < 0.35
-                || (combat.resupplying && combat.ammo_fraction() < 0.95));
-        let wants_diesel_now = !unlimited
+                || (combat.resupplying && combat.ammo_fraction() < 0.99));
+        let wants_diesel_now = !unlimited_energy
             && drone.kind.uses_diesel()
             && (energy_frac <= 0.40 || (combat.resupplying && energy_frac < 0.95));
 

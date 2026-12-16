@@ -841,6 +841,9 @@ pub(crate) fn sync_selection_panel(
                     "accepting nothing",
                 );
             } else if bldg.kind == BuildingKind::AmmoDepot {
+                if inv.infinite_supply {
+                    lines.push_str("\nSupply: Infinite (does not deplete)");
+                }
                 append_whitelist_status(&mut lines, inv, "All ammo accepted", "accepting nothing");
             }
         }

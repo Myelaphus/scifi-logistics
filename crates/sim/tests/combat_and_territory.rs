@@ -7,6 +7,11 @@ use sim::types::{BuildingKind, DroneKind, Faction, HubMode, HubState};
 #[test]
 fn unarmed_waiting_drones_settle_into_spaced_ring_without_spinning() {
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(50),
     ));
@@ -519,6 +524,11 @@ fn hold_sector_advance_crosses_large_lake_without_stalling() {
     use sim::types::{CombatUnit, MovementStance, UnlimitedSupplies, WaterTile};
 
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(50),
     ));
@@ -639,5 +649,136 @@ fn hold_sector_advance_crosses_large_lake_without_stalling() {
         drones_past_lake >= 6,
         "Expected at least 6/10 Red drones to pathfind around the 720u lake onto the far shore, got {}",
         drones_past_lake
+    );
+}
+
+#[test]
+fn supply_drone_tops_off_entire_battle_group_before_returning_to_refill() {
+    use sim::battle_groups::BattleGroupMember;
+    use sim::types::{
+        CombatUnit, Inventory, ResourceKind, UnlimitedPower, WorkerBehavior, WorkerTask,
+    };
+
+    let mut app = common::build_sim_app_with_step(50);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.map.cliffs_enabled = false;
+        cfg.map.rivers_enabled = false;
+        cfg.enemy_ai.mode = sim::config::EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+    }
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let bg_center = Vec2::new(-800.0, 0.0);
+    let depot_pos = Vec2::new(-1500.0, 0.0);
+    common::clear_procedural_terrain_near(&mut app, bg_center, 450.0);
+    common::clear_procedural_terrain_near(&mut app, depot_pos, 250.0);
+
+    // Spawn a stocked LightShell depot back at base, 3 Blue LightCombat drones in BG 1
+    // (one at 28/36 to initiate service, two others at 34/36), and a partially loaded Supply Drone
+    // right next to BG 1 carrying 39 LightAmmo + 40 ExplodingShell (0 LightShell).
+    let (depot, sd, lcds) = {
+        let mut commands = app.world_mut().commands();
+        let dp = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::AmmoDepot,
+            depot_pos,
+        );
+        let mut d_inv = Inventory::new(cfg.buildings.ammo_depot.storage_capacity);
+        d_inv.set_domain_slice(&ResourceKind::AMMO_TYPES);
+        d_inv.set_allowed_slice(&[ResourceKind::LightShell]);
+        d_inv.add_unfiltered(ResourceKind::LightShell, d_inv.capacity);
+        d_inv.infinite_supply = true;
+        commands.entity(dp).try_insert(d_inv);
+
+        let supply = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Supply,
+            bg_center + Vec2::new(-70.0, 0.0),
+        );
+        commands.entity(supply).try_insert(UnlimitedPower);
+
+        let mut units = Vec::new();
+        for (idx, (dy, start_ammo)) in [(0.0_f32, 28.0_f32), (65.0, 34.0), (-65.0, 34.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let u = sim::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Blue,
+                DroneKind::LightCombat,
+                bg_center + Vec2::new(0.0, dy),
+            );
+            let mut cu = CombatUnit::new(
+                DroneKind::LightCombat,
+                cfg.drones.light_combat.storage_capacity,
+            );
+            cu.ammo = start_ammo;
+            cu.ready_to_deploy = true;
+            commands
+                .entity(u)
+                .try_insert((cu, BattleGroupMember { group_id: 1 }, UnlimitedPower));
+            let _ = idx;
+            units.push(u);
+        }
+        (dp, supply, units)
+    };
+    app.world_mut().flush();
+
+    {
+        let mut s_inv = app.world_mut().get_mut::<Inventory>(sd).unwrap();
+        s_inv.add_unfiltered(ResourceKind::LightAmmo, 39.0);
+        s_inv.add_unfiltered(ResourceKind::ExplodingShell, 40.0);
+    }
+
+    // Hold all 3 LCDs stationary in BG 1 while the Supply Drone sweeps them;
+    // verify the Supply Drone NEVER transitions to RefillingSupply until all 3 LCDs are full (>= 35.6/36).
+    let max_ammo = cfg.drones.light_combat.storage_capacity;
+    let mut returned_to_refill = false;
+    for _ in 0..240 {
+        for (idx, &u) in lcds.iter().enumerate() {
+            let dy = [0.0_f32, 65.0, -65.0][idx];
+            app.world_mut()
+                .get_mut::<CombatUnit>(u)
+                .unwrap()
+                .move_target = None;
+            app.world_mut().get_mut::<Transform>(u).unwrap().translation =
+                (bg_center + Vec2::new(0.0, dy)).extend(3.5);
+        }
+        app.update();
+
+        let task = app.world().get::<WorkerTask>(sd).unwrap().state.clone();
+        if matches!(task, WorkerBehavior::RefillingSupply(e) if e == depot) {
+            let all_full = lcds
+                .iter()
+                .all(|&u| app.world().get::<CombatUnit>(u).unwrap().ammo >= max_ammo * 0.99);
+            assert!(
+                all_full,
+                "Supply Drone started RefillingSupply before topping off all 34/36 LCDs in BG 1! ammos={:?}",
+                lcds.iter()
+                    .map(|&u| app.world().get::<CombatUnit>(u).unwrap().ammo)
+                    .collect::<Vec<_>>()
+            );
+            returned_to_refill = true;
+            break;
+        }
+    }
+
+    for (idx, &u) in lcds.iter().enumerate() {
+        let ammo = app.world().get::<CombatUnit>(u).unwrap().ammo;
+        assert!(
+            ammo >= max_ammo * 0.99,
+            "BG 1 LCD #{idx} should be topped off to full ({max_ammo}), got {ammo:.2}"
+        );
+    }
+    assert!(
+        returned_to_refill,
+        "After topping off all 3 LCDs in BG 1, Supply Drone should head back to refill missing LightShell"
     );
 }

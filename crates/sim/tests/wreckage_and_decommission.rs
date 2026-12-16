@@ -484,6 +484,10 @@ fn hauler_delivers_immobile_marked_drone_and_salvages_safe_enemy_below_friendly_
         marked_removal_cargo: Vec::new(),
         ammo_kind: Some(ResourceKind::LightAmmo),
         ammo_frac: 1.0,
+        ammo_current: 36.0,
+        ammo_max: 36.0,
+        ready_to_deploy: true,
+        battle_group: None,
     };
     assert!(
         !is_enemy_salvage_safe(

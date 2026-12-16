@@ -677,12 +677,24 @@ pub struct SpawnerPresetConfig {
     pub heavy_interval_secs: f32,
     pub artillery_unlock_secs: f32,
     pub artillery_interval_secs: f32,
+    #[serde(default = "default_supply_interval_secs")]
+    pub supply_interval_secs: f32,
+    #[serde(default = "default_max_supply_drones")]
+    pub max_supply_drones: usize,
     pub ramp_per_minute: f32,
     pub max_ramp_mult: f32,
     #[serde(default = "default_advance_cooldown_secs")]
     pub advance_cooldown_secs: f32,
     #[serde(default = "default_aggressiveness")]
     pub aggressiveness: f32,
+}
+
+fn default_supply_interval_secs() -> f32 {
+    120.0
+}
+
+fn default_max_supply_drones() -> usize {
+    3
 }
 
 fn default_advance_cooldown_secs() -> f32 {
@@ -697,6 +709,8 @@ fn default_aggressiveness() -> f32 {
 pub struct SpawnerAiConfig {
     #[serde(default = "default_true")]
     pub unlimited_ammo_and_power: bool,
+    #[serde(default)]
+    pub ammo_consumption_enabled: bool,
     #[serde(default)]
     pub blue_spawner_enabled: bool,
     pub easy: SpawnerPresetConfig,
@@ -1199,8 +1213,14 @@ mod tests {
         );
         // Spawner AI presets must scale monotonically from Easy -> Medium -> Hard
         let sp = &cfg.enemy_ai.spawner;
+        assert!(sp.ammo_consumption_enabled);
         assert!(sp.easy.light_interval_secs > sp.medium.light_interval_secs);
         assert!(sp.medium.light_interval_secs > sp.hard.light_interval_secs);
+        assert!(sp.easy.supply_interval_secs > sp.medium.supply_interval_secs);
+        assert!(sp.medium.supply_interval_secs > sp.hard.supply_interval_secs);
+        assert!(sp.easy.max_supply_drones >= 1);
+        assert!(sp.easy.max_supply_drones <= sp.medium.max_supply_drones);
+        assert!(sp.medium.max_supply_drones <= sp.hard.max_supply_drones);
         assert!(cfg.health.wreckage_merge_radius > 0.0);
         assert!(cfg.health.wreckage_merge_threshold >= 2);
         assert!(cfg.perf.enabled);

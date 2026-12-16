@@ -789,7 +789,9 @@ fn allocate_counts_across_spans(spans: &[PassableSpan], total: usize) -> Vec<usi
 
 /// Samples non-overlapping slots across `spans`, spilling excess units into staggered rear rank(s)
 /// (`rank_spacing` behind along `-normal`) whenever `allow_multi_rank` is true and `total_count`
-/// exceeds single-rank comfortable spacing (`2.4 * unit_r`).
+/// exceeds single-rank comfortable spacing (`3.4 * unit_r`).
+/// When multiple ranks are needed, units are balanced across ranks (front ranks taking any
+/// remainder) so Rank 0 is never jammed shoulder-to-shoulder while Rank 1 holds a single straggler.
 /// Returns a `Vec` of ranks (`ranks[0]` = front rank, `ranks[1]` = staggered 2nd rank, etc.),
 /// each item being `(world_slot_pos, unit_enemy_normal)`.
 #[allow(clippy::too_many_arguments)]
@@ -809,23 +811,22 @@ pub fn sample_ranked_slots_from_spans(
     }
 
     let total_len: f32 = spans.iter().map(|s| s.length).sum();
-    let min_along_spacing = unit_r * 2.4;
+    // Leave comfortable maneuvering & visual-ring clearance between adjacent units in a rank
+    // (for Light Combat r=11, 3.4 * r = 37.4u -> ~10 per 1-sector row, well above 23u collision
+    // and 24u slot_occupied radii).
+    let min_along_spacing = unit_r * 3.4;
     let rank_cap = ((total_len / min_along_spacing).floor() as usize).max(1);
 
     let rank_sizes: Vec<usize> = if !allow_multi_rank || total_count <= rank_cap {
         vec![total_count]
     } else {
-        let mut sizes = Vec::new();
-        let mut rem = total_count;
-        for r_idx in 0..3 {
-            if rem == 0 {
-                break;
-            }
-            let take = if r_idx == 2 { rem } else { rem.min(rank_cap) };
-            sizes.push(take);
-            rem -= take;
-        }
-        sizes
+        let num_ranks = total_count.div_ceil(rank_cap).clamp(2, 5);
+        let base = total_count / num_ranks;
+        let rem = total_count % num_ranks;
+        (0..num_ranks)
+            .map(|r_idx| base + usize::from(r_idx < rem))
+            .filter(|&c| c > 0)
+            .collect()
     };
 
     let min_sep_sq = (unit_r * 2.0 + 3.0).powi(2);

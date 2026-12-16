@@ -22,7 +22,7 @@ use crate::logistics::dispatch::{
 use crate::logistics::exec::{
     AerialLogisticsQuery, BuildingQuery, CombatQuery, ForestQuery, HubQuery, OreQuery, PileQuery,
     ScrapQuery, SiteQuery, WorkerExecCtx, WorkerQuery, apply_deferred_effects,
-    execute_worker_behavior, in_source_reach, move_toward, take_from_source,
+    execute_worker_behavior, in_source_reach, is_in_enemy_territory, move_toward, take_from_source,
 };
 use crate::logistics::lines::{
     apply_transporter_service_masks, build_transport_line_snaps, pick_line_transport_job,
@@ -156,7 +156,9 @@ fn run_worker_logistics(
     let w_stats = &cfg.drones.worker;
     let bat_halt_rad = (w_stats.service_radius * 0.95).max(w_stats.body_radius + 32.0);
     let rem_halt_rad = w_stats.body_radius + 36.0;
-    for (_, _, d, tf, h, (p, fl), _, wt, _, _, carried, _, (_, _, over_cap)) in workers_q.iter() {
+    for (_, _, d, tf, h, (p, fl), _, wt, _, _, carried, _, (_, _, over_cap, _, _)) in
+        workers_q.iter()
+    {
         if d.kind != DroneKind::Worker
             || carried.is_some()
             || over_cap
@@ -202,7 +204,7 @@ fn run_worker_logistics(
         mut nav_path,
         carried,
         (transport_assign, miner_assign, recycling_assign, worker_focus, mut fluid_inv),
-        (has_rail_snapped, marked_decomm, over_cap),
+        (has_rail_snapped, marked_decomm, over_cap, has_unlimited_supplies, has_unlimited_power),
     ) in workers_q.iter_mut()
     {
         let nav: &NavGrid = faction_nav
@@ -279,6 +281,8 @@ fn run_worker_logistics(
                 });
             }
             task.state = WorkerBehavior::Idle;
+            task.servicing_bg = None;
+            task.last_resupply_pos = None;
             let friendly_rps: Vec<(Entity, Vec2, bool)> = snap
                 .bldgs
                 .iter()
@@ -293,6 +297,8 @@ fn run_worker_logistics(
                 let stop_dist = if bay_open { 8.0 } else { 18.0 };
                 if pos.distance(target) > stop_dist {
                     pos = move_toward(
+                        faction,
+                        &territory,
                         nav,
                         &mut nav_path,
                         pos,
@@ -393,7 +399,9 @@ fn run_worker_logistics(
             .unwrap_or(0.0);
         let (energy_current, energy_max) = drone_energy(power.as_deref(), fuel.as_deref());
         let bound_to_line = kind == DroneKind::Transport && active_line_id.is_some();
-        let needs_recharge = !on_powered_line
+        let unlimited_energy = has_unlimited_supplies || has_unlimited_power;
+        let needs_recharge = !unlimited_energy
+            && !on_powered_line
             && !bound_to_line
             && energy_current <= (energy_max * base_thresh).max(return_cost);
 
@@ -414,8 +422,12 @@ fn run_worker_logistics(
             }
             if let Some((station, bay, _)) = preferred_fuel_bay {
                 snap.claims.claim_fuel_bay(station, bay, w_entity);
+                task.servicing_bg = None;
+                task.last_resupply_pos = None;
                 task.state = WorkerBehavior::SeekingFuel { station, bay };
             } else if let Some((ch, _, _)) = preferred_charger {
+                task.servicing_bg = None;
+                task.last_resupply_pos = None;
                 task.state = WorkerBehavior::SeekingRecharge(ch);
             }
         }
@@ -434,6 +446,8 @@ fn run_worker_logistics(
                 let bay_pos = BuildingKind::fueling_bay_slots(b.pos, &cfg)[bay_idx];
                 if pos.distance(bay_pos) > 8.0 {
                     pos = move_toward(
+                        faction,
+                        &territory,
                         nav,
                         &mut nav_path,
                         pos,
@@ -463,6 +477,8 @@ fn run_worker_logistics(
                 } else if let Some((spos, shalf, is_box)) = snap.source_pos_and_shape(target) {
                     if !in_source_reach(pos, spos, shalf, is_box, stats.body_radius) {
                         pos = move_toward(
+                            faction,
+                            &territory,
                             nav,
                             &mut nav_path,
                             pos,
@@ -523,6 +539,8 @@ fn run_worker_logistics(
             }
             let (proj_pt, _, _) = project_onto_line(&line.tiles, pos, cfg.map.build_grid_size);
             pos = move_toward(
+                faction,
+                &territory,
                 nav,
                 &mut nav_path,
                 pos,
@@ -593,6 +611,8 @@ fn run_worker_logistics(
                     miner_assign.copied(),
                     recycling_assign.copied(),
                     worker_focus.copied().unwrap_or_default(),
+                    task.servicing_bg,
+                    task.last_resupply_pos,
                     &cfg,
                     &fog,
                     nav,
@@ -607,6 +627,18 @@ fn run_worker_logistics(
                         worker: w_entity,
                     });
                 }
+                match &job {
+                    WorkerBehavior::ResupplyingUnit(tgt) => {
+                        if let Some(u) = snap.units.iter().find(|u| u.entity == *tgt) {
+                            task.servicing_bg = u.battle_group;
+                            task.last_resupply_pos = Some(u.pos);
+                        }
+                    }
+                    _ => {
+                        task.servicing_bg = None;
+                        task.last_resupply_pos = None;
+                    }
+                }
                 snap.record_new_booking(&job, &inv, fluid_inv.as_deref());
                 task.state = job;
             } else if active_line_id.is_some() {
@@ -615,6 +647,8 @@ fn run_worker_logistics(
                 tf.translation.y = pos.y;
                 continue;
             } else {
+                task.servicing_bg = None;
+                task.last_resupply_pos = None;
                 step_idle_parking(
                     w_entity,
                     faction,
@@ -624,6 +658,7 @@ fn run_worker_logistics(
                     dt,
                     &cfg,
                     nav,
+                    &territory,
                     &snap,
                     &mut pos,
                     &mut task,
@@ -922,7 +957,9 @@ fn capture_world_snapshot(
     }
 
     let mut units: Vec<UnitSnap> = Vec::new();
-    for (e, f, d, tf, h, (p, fl), c, moved, carried, (marked_decomm, over_cap)) in combat_q.iter() {
+    for (e, f, d, tf, h, (p, fl), c, moved, carried, (marked_decomm, over_cap, bg_mem)) in
+        combat_q.iter()
+    {
         if !h.is_destroyed() {
             let (cur, max) = drone_energy(p, fl);
             units.push(UnitSnap {
@@ -945,6 +982,10 @@ fn capture_world_snapshot(
                 marked_removal_cargo: Vec::new(),
                 ammo_kind: Some(c.ammo_kind),
                 ammo_frac: c.ammo_fraction(),
+                ammo_current: c.ammo,
+                ammo_max: c.max_ammo,
+                ready_to_deploy: c.ready_to_deploy,
+                battle_group: bg_mem.map(|m| m.group_id),
             });
         }
     }
@@ -962,7 +1003,7 @@ fn capture_world_snapshot(
         _,
         carried,
         (t_asgn, _, _, _, _),
-        (has_rail, marked_decomm, over_cap),
+        (has_rail, marked_decomm, over_cap, _, _),
     ) in workers_q.iter()
     {
         if !h.is_destroyed() {
@@ -1008,6 +1049,10 @@ fn capture_world_snapshot(
                 marked_removal_cargo,
                 ammo_kind: None,
                 ammo_frac: 1.0,
+                ammo_current: 0.0,
+                ammo_max: 0.0,
+                ready_to_deploy: true,
+                battle_group: None,
             });
         }
     }
@@ -1034,6 +1079,10 @@ fn capture_world_snapshot(
                 marked_removal_cargo: Vec::new(),
                 ammo_kind: None,
                 ammo_frac: 1.0,
+                ammo_current: 0.0,
+                ammo_max: 0.0,
+                ready_to_deploy: true,
+                battle_group: None,
             });
         }
     }
@@ -1057,7 +1106,7 @@ fn capture_world_snapshot(
         _,
         carried,
         (_, _, _, _, wfluid),
-        (_, _, w_over),
+        (_, _, w_over, _, _),
     ) in workers_q.iter()
     {
         match wt.state {
@@ -1360,6 +1409,8 @@ fn dispatch_job_for_worker(
     miner_assign: Option<MinerAssignment>,
     recycling_assign: Option<RecyclingAssignment>,
     worker_focus: WorkerFocus,
+    servicing_bg: Option<u32>,
+    last_resupply_pos: Option<Vec2>,
     cfg: &GameConfig,
     fog: &FogOfWar,
     nav: &NavGrid,
@@ -1424,6 +1475,7 @@ fn dispatch_job_for_worker(
             &snap.units,
             &mut snap.claims,
             fog,
+            territory,
             cfg,
         ),
         DroneKind::Constructor => pick_constructor_job(
@@ -1435,6 +1487,7 @@ fn dispatch_job_for_worker(
             &snap.sites,
             &snap.piles,
             fog,
+            territory,
             &mut snap.claims.repair,
         ),
         DroneKind::Harvester => {
@@ -1503,6 +1556,7 @@ fn dispatch_job_for_worker(
                 &snap.forests,
                 &snap.piles,
                 fog,
+                territory,
                 valid_assign,
                 valid_recycling,
                 false,
@@ -1558,6 +1612,7 @@ fn dispatch_job_for_worker(
                 &snap.ores,
                 &snap.piles,
                 fog,
+                territory,
                 valid_assign,
             )
         }
@@ -1573,6 +1628,7 @@ fn dispatch_job_for_worker(
             &snap.bldgs,
             &snap.hubs,
             &snap.units,
+            territory,
             &mut snap.claims.repair,
         ),
         DroneKind::Supply => pick_supply_job(
@@ -1582,6 +1638,9 @@ fn dispatch_job_for_worker(
             &snap.bldgs,
             &snap.hubs,
             &snap.units,
+            territory,
+            servicing_bg,
+            last_resupply_pos,
             &mut snap.claims.supply,
         ),
         DroneKind::Hauler => pick_hauler_job(
@@ -1603,6 +1662,7 @@ fn dispatch_job_for_worker(
                 finv,
                 &snap.bldgs,
                 &snap.units,
+                territory,
                 &mut snap.claims,
                 cfg,
             )
@@ -1625,6 +1685,7 @@ fn step_idle_parking(
     dt: f32,
     cfg: &GameConfig,
     nav: &NavGrid,
+    territory: &TerritoryState,
     snap: &WorldSnapshot,
     pos: &mut Vec2,
     task: &mut WorkerTask,
@@ -1632,6 +1693,28 @@ fn step_idle_parking(
     nav_path: &mut crate::nav::NavPath,
     effects: &mut Vec<DeferredEffect>,
 ) {
+    // If an idle worker/support drone finds itself inside known enemy territory (e.g. enemy
+    // territory expanded over it), evacuate immediately toward its friendly Hub!
+    if !matches!(task.state, WorkerBehavior::Parked(_))
+        && is_in_enemy_territory(faction, *pos, territory)
+        && let Some(hub_pos) = territory.front(faction).hub_pos
+    {
+        *pos = move_toward(
+            faction,
+            territory,
+            nav,
+            nav_path,
+            *pos,
+            hub_pos,
+            speed,
+            dt,
+            cfg,
+            body_radius,
+        );
+        moved.moved = true;
+        return;
+    }
+
     match task.state {
         WorkerBehavior::Parked(st) => {
             if !snap.bldgs.iter().any(|b| b.entity == st) {
@@ -1650,7 +1733,18 @@ fn step_idle_parking(
                         worker: w_entity,
                     });
                 } else {
-                    *pos = move_toward(nav, nav_path, *pos, b.pos, speed, dt, cfg, body_radius);
+                    *pos = move_toward(
+                        faction,
+                        territory,
+                        nav,
+                        nav_path,
+                        *pos,
+                        b.pos,
+                        speed,
+                        dt,
+                        cfg,
+                        body_radius,
+                    );
                     moved.moved = true;
                 }
             } else {

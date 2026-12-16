@@ -2197,6 +2197,7 @@ fn spawner_enemy_ai_respects_grace_period_difficulty_presets_and_unlimited_suppl
             cfg.enemy_ai.mode = mode;
             cfg.enemy_ai.difficulty = difficulty;
             cfg.enemy_ai.spawner.unlimited_ammo_and_power = true;
+            cfg.enemy_ai.spawner.ammo_consumption_enabled = false;
             // Compress grace & unlock timers proportionally so the test runs in milliseconds
             let spawner = &mut cfg.enemy_ai.spawner;
             for p in [&mut spawner.easy, &mut spawner.medium, &mut spawner.hard] {
@@ -3415,5 +3416,256 @@ fn hard_ai_advances_cohesively_one_column_at_a_time_and_does_not_rush_hub_by_fiv
     assert!(
         front_at_5m > blue_col + 2,
         "Hard AI should not already be launching an attack on Blue's Hub at 5:00 (front_col={front_at_5m}, blue_col={blue_col})"
+    );
+}
+
+#[test]
+fn spawner_grants_three_infinite_ammo_depots_enables_ammo_consumption_and_spawns_fuel_free_supply_drones()
+ {
+    use sim::config::{EnemyAiDifficulty, EnemyAiMode};
+    use sim::types::{
+        Building, CombatUnit, Fuel, Health, Inventory, Power, ResourceKind, UnlimitedPower,
+        UnlimitedSupplies,
+    };
+
+    let mut app = common::build_sim_app_with_step(100);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.map.cliffs_enabled = false;
+        cfg.enemy_ai.mode = EnemyAiMode::Spawner;
+        cfg.enemy_ai.difficulty = EnemyAiDifficulty::Medium;
+        cfg.enemy_ai.spawner.unlimited_ammo_and_power = true;
+        cfg.enemy_ai.spawner.ammo_consumption_enabled = true;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = true;
+        // Compress spawner timers so combat & supply drones spawn quickly in headless test
+        let med = &mut cfg.enemy_ai.spawner.medium;
+        med.grace_period_secs = 1.0;
+        med.light_interval_secs = 2.0;
+        med.heavy_unlock_secs = 2.0;
+        med.heavy_interval_secs = 4.0;
+        med.artillery_unlock_secs = 2.0;
+        med.artillery_interval_secs = 5.0;
+        med.supply_interval_secs = 3.0;
+        med.max_supply_drones = 2;
+    }
+
+    // Step briefly so both factions receive their spawner base buildings (Launch Station + 3 Ammo Depots)
+    for _ in 0..5 {
+        app.update();
+    }
+
+    let depot_cap = app
+        .world()
+        .resource::<GameConfig>()
+        .buildings
+        .ammo_depot
+        .storage_capacity;
+
+    // 1. Both Red and Blue must have 3 infinite Ammo Depots: LightAmmo, LightShell, ExplodingShell
+    for faction in [Faction::Blue, Faction::Red] {
+        let mut found_kinds = Vec::new();
+        let mut depot_entities = Vec::new();
+        for (e, f, b, inv) in app
+            .world_mut()
+            .query::<(Entity, &Faction, &Building, &Inventory)>()
+            .iter(app.world())
+        {
+            if *f == faction && b.kind == BuildingKind::AmmoDepot {
+                assert!(
+                    inv.infinite_supply,
+                    "{faction:?} spawner AmmoDepot must have infinite_supply = true"
+                );
+                for ak in ResourceKind::ACTIVE_AMMO_TYPES {
+                    if inv.accepts(ak) && (inv.amount(ak) - depot_cap).abs() < 0.01 {
+                        found_kinds.push(ak);
+                        depot_entities.push((e, ak));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            found_kinds.len(),
+            3,
+            "{faction:?} must receive exactly 3 specialized infinite AmmoDepots, got {found_kinds:?}"
+        );
+        for ak in ResourceKind::ACTIVE_AMMO_TYPES {
+            assert!(
+                found_kinds.contains(&ak),
+                "{faction:?} missing infinite AmmoDepot for {ak:?}"
+            );
+        }
+
+        // Pulling ammo directly from each depot must return the requested amount WITHOUT depleting it
+        for (de, ak) in depot_entities {
+            let mut inv = app.world_mut().get_mut::<Inventory>(de).unwrap();
+            let before = inv.amount(ak);
+            let taken = inv.take(ak, 75.0);
+            assert!(
+                (taken - 75.0).abs() < 0.01,
+                "Expected to take 75.0 {ak:?} from infinite depot, got {taken}"
+            );
+            assert!(
+                (inv.amount(ak) - before).abs() < 0.01,
+                "Infinite {ak:?} depot inventory must NOT deplete on take() (before={before}, after={})",
+                inv.amount(ak)
+            );
+        }
+    }
+
+    // 2. Run 25 seconds (250 ticks * 100ms): combat units spawn, load ammo from infinite depots,
+    //    and Supply Drones spawn capped at max_supply_drones (2) without consuming fuel.
+    for _ in 0..250 {
+        app.update();
+    }
+
+    for faction in [Faction::Blue, Faction::Red] {
+        let mut combat_count = 0usize;
+        let mut ready_count = 0usize;
+        let mut supply_count = 0usize;
+
+        for (f, d, h, p, fl, cu, unl_sup, unl_pwr) in app
+            .world_mut()
+            .query::<(
+                &Faction,
+                &Drone,
+                &Health,
+                Option<&Power>,
+                Option<&Fuel>,
+                Option<&CombatUnit>,
+                Has<UnlimitedSupplies>,
+                Has<UnlimitedPower>,
+            )>()
+            .iter(app.world())
+        {
+            if *f != faction || h.is_destroyed() {
+                continue;
+            }
+            if d.kind.is_combat() {
+                combat_count += 1;
+                assert!(
+                    !unl_sup,
+                    "{faction:?} spawner combat drone must NOT have UnlimitedSupplies when ammo_consumption_enabled=true"
+                );
+                assert!(
+                    unl_pwr,
+                    "{faction:?} spawner combat drone must have UnlimitedPower"
+                );
+                let (e_cur, e_max) = sim::types::drone_energy(p, fl);
+                assert!(
+                    (e_cur - e_max).abs() < 0.01,
+                    "{faction:?} spawner combat drone must not consume power/fuel ({e_cur}/{e_max})"
+                );
+                if let Some(c) = cu
+                    && c.ready_to_deploy
+                {
+                    ready_count += 1;
+                }
+            } else if d.kind == DroneKind::Supply {
+                supply_count += 1;
+                assert!(
+                    unl_pwr,
+                    "{faction:?} spawner Supply Drone must have UnlimitedPower"
+                );
+                let fuel = fl.expect("Supply Drone must have Fuel component");
+                assert!(
+                    (fuel.current - fuel.max).abs() < 0.01,
+                    "{faction:?} spawner Supply Drone must NOT consume Diesel fuel ({}/{})",
+                    fuel.current,
+                    fuel.max
+                );
+            }
+        }
+
+        assert!(
+            combat_count >= 5,
+            "{faction:?} should have spawned combat drones, got {combat_count}"
+        );
+        assert!(
+            ready_count >= 1,
+            "{faction:?} combat drones should load from infinite base Ammo Depots and become ready_to_deploy (ready={ready_count}/{combat_count})"
+        );
+        assert!(
+            (1..=2).contains(&supply_count),
+            "{faction:?} Supply Drones must spawn and stay capped at max_supply_drones=2, got {supply_count}"
+        );
+
+        // Verify all 3 infinite Ammo Depots still remain at full capacity after loading combat & supply drones
+        for (f, b, inv) in app
+            .world_mut()
+            .query::<(&Faction, &Building, &Inventory)>()
+            .iter(app.world())
+        {
+            if *f == faction && b.kind == BuildingKind::AmmoDepot {
+                for ak in ResourceKind::ACTIVE_AMMO_TYPES {
+                    if inv.accepts(ak) {
+                        assert!(
+                            (inv.amount(ak) - depot_cap).abs() < 0.01,
+                            "{faction:?} infinite {ak:?} depot depleted to {} (expected {depot_cap})",
+                            inv.amount(ak)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Verify a spawned combat drone actually consumes ammo when firing at a visible enemy
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let duel_pos = Vec2::new(0.0, 0.0);
+    let (shooter, target) = {
+        let mut commands = app.world_mut().commands();
+        let s = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::LightCombat,
+            duel_pos,
+        );
+        let mut cu = CombatUnit::new(
+            DroneKind::LightCombat,
+            cfg.drones.light_combat.storage_capacity,
+        );
+        cu.ammo = cu.max_ammo;
+        cu.ready_to_deploy = true;
+        commands.entity(s).try_insert((cu, UnlimitedPower));
+
+        let t = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Red,
+            DroneKind::HeavyCombat,
+            duel_pos + Vec2::new(120.0, 0.0),
+        );
+        (s, t)
+    };
+    app.world_mut().flush();
+    // Freeze positions for a brief firing window so the Blue LightCombat fires several shots
+    let max_ammo = cfg.drones.light_combat.storage_capacity;
+    for _ in 0..25 {
+        app.world_mut()
+            .get_mut::<CombatUnit>(shooter)
+            .unwrap()
+            .move_target = None;
+        app.world_mut()
+            .get_mut::<Transform>(shooter)
+            .unwrap()
+            .translation = duel_pos.extend(3.5);
+        app.world_mut()
+            .get_mut::<Transform>(target)
+            .unwrap()
+            .translation = (duel_pos + Vec2::new(120.0, 0.0)).extend(3.5);
+        app.update();
+    }
+    let remaining_ammo = app.world().get::<CombatUnit>(shooter).unwrap().ammo;
+    let shooter_power = app.world().get::<Power>(shooter).unwrap();
+    assert!(
+        remaining_ammo < max_ammo - 1.5,
+        "UnlimitedPower combat drone must consume ammo when firing (ammo={remaining_ammo}/{max_ammo})"
+    );
+    assert!(
+        (shooter_power.current - shooter_power.max).abs() < 0.01,
+        "UnlimitedPower combat drone must keep full power while consuming ammo ({}/{})",
+        shooter_power.current,
+        shooter_power.max
     );
 }

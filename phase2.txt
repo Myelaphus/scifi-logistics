@@ -23,7 +23,7 @@ train tracks
 trains
 artillery train cars
 
-carrier drone, launches small flying drones, which return to recharge
+
 
 be able to rotate building before queuing?
 
@@ -52,3 +52,8 @@ seasons
 bridge building drones
 
 battle group composition customization
+
+carrier drone, launches small flying drones, which return to recharge
+OWA drones
+surveilance drones can optionally watch an area for a long as their battery allows
+anti-air drone

@@ -598,6 +598,10 @@ pub struct UnitSnap {
     pub marked_removal_cargo: Vec<(ResourceKind, f32)>,
     pub ammo_kind: Option<ResourceKind>,
     pub ammo_frac: f32,
+    pub ammo_current: f32,
+    pub ammo_max: f32,
+    pub ready_to_deploy: bool,
+    pub battle_group: Option<u32>,
 }
 
 #[derive(Default)]

@@ -275,6 +275,11 @@ pub struct RecyclingAssignment {
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct UnlimitedSupplies;
 
+/// Marker granting unlimited power/fuel (no power or diesel drain and exempt from drone caps),
+/// while still consuming ammo normally when attached to combat units.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct UnlimitedPower;
+
 /// Optional focus filter for generalist `DroneKind::Worker` drones.
 /// When no focus flags are selected (all `false`), all tasks are allowed;
 /// selecting one or more flags restricts the Worker to only those categories.
@@ -351,6 +356,11 @@ pub struct WorkerTask {
     pub state: WorkerBehavior,
     pub parked_at: Option<Entity>,
     pub carrying_unit: Option<Entity>,
+    /// Battle group currently being serviced by a Supply Drone so it tops off all eligible
+    /// units in that group before leaving or returning to refill.
+    pub servicing_bg: Option<u32>,
+    /// Last combat unit position serviced by a Supply Drone (local sweep fallback when ungrouped).
+    pub last_resupply_pos: Option<Vec2>,
 }
 
 impl Default for WorkerTask {
@@ -359,6 +369,8 @@ impl Default for WorkerTask {
             state: WorkerBehavior::Idle,
             parked_at: None,
             carrying_unit: None,
+            servicing_bg: None,
+            last_resupply_pos: None,
         }
     }
 }

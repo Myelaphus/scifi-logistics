@@ -1203,7 +1203,7 @@ type TerritoryCombatQuery<'w, 's> = Query<
         (Option<&'static Power>, Option<&'static Fuel>),
         &'static mut CombatUnit,
         Option<&'static CarriedBy>,
-        Has<UnlimitedSupplies>,
+        (Has<UnlimitedSupplies>, Has<UnlimitedPower>),
         (
             Has<MarkedForDecommission>,
             Has<OverCapDisabled>,
@@ -1248,6 +1248,7 @@ struct CachedBgFormation {
     heavy_poly: Vec<Vec2>,
     heavy_spans: Vec<PassableSpan>,
     heavy_slots_n: usize,
+    heavy_rank_count: usize,
     heavy_slots: Vec<Vec2>,
     arty_extra_back_q: i32,
     arty_poly: Vec<Vec2>,
@@ -1380,7 +1381,7 @@ fn assign_combat_positions(
             (p, fl),
             mut c,
             carried,
-            unlimited,
+            (unlimited_supplies, unlimited_power),
             (marked_decomm, over_cap, bg_mem),
         ) in combat_q.iter_mut()
         {
@@ -1401,7 +1402,7 @@ fn assign_combat_positions(
             }
             let pos = tf.translation.truncate();
             // Low-fuel Diesel combat units route to an open FuelingStation bay when one has Diesel
-            if !unlimited
+            if !(unlimited_supplies || unlimited_power)
                 && d.kind.uses_diesel()
                 && !fuel_bay_positions.is_empty()
                 && let Some(fuel) = fl
@@ -1725,6 +1726,7 @@ fn assign_combat_positions(
                             heavy_poly: Vec::new(),
                             heavy_spans: Vec::new(),
                             heavy_slots_n: 0,
+                            heavy_rank_count: 0,
                             heavy_slots: Vec::new(),
                             arty_extra_back_q: i32::MIN,
                             arty_poly: Vec::new(),
@@ -1829,7 +1831,7 @@ fn assign_combat_positions(
                     }
 
                     if !arrived_lights.is_empty() {
-                        let rank_spacing = 34.0;
+                        let rank_spacing = 38.0;
                         if cached.light_ranks_n != arrived_lights.len() {
                             let mut light_ranks = sample_ranked_slots_from_spans(
                                 &cached.light_spans,
@@ -1989,6 +1991,8 @@ fn assign_combat_positions(
                     .unwrap_or(hub_pos);
 
                 // Heavy Combat: spread cleanly across dry rear spans behind the deepest Light rank
+                let mut extra_heavy_rank_back = 0.0_f32;
+                let heavy_rank_spacing = 44.0_f32;
                 if !grp_heavies.is_empty() {
                     if cached.heavy_extra_back_q != extra_back_q {
                         let eff_heavy_offset = heavy_offset - extra_light_rank_back;
@@ -2072,6 +2076,7 @@ fn assign_combat_positions(
                         cached.heavy_poly = heavy_poly;
                         cached.heavy_spans = heavy_spans;
                         cached.heavy_slots_n = 0;
+                        cached.heavy_rank_count = 0;
                         cached.heavy_slots.clear();
                     }
 
@@ -2125,13 +2130,14 @@ fn assign_combat_positions(
                                 &cached.heavy_spans,
                                 arrived_heavies.len(),
                                 heavy_r,
-                                44.0,
+                                heavy_rank_spacing,
                                 true,
                                 nav,
                                 &is_hostile,
                                 30.0,
                                 &cfg,
                             );
+                            let h_rank_count = heavy_ranks.len();
                             let mut slots: Vec<Vec2> =
                                 heavy_ranks.into_iter().flatten().map(|(p, _)| p).collect();
                             if slots.is_empty() {
@@ -2163,8 +2169,11 @@ fn assign_combat_positions(
                                     .total_cmp(&polyline_arc_param(*b, &cached.heavy_poly))
                             });
                             cached.heavy_slots_n = arrived_heavies.len();
+                            cached.heavy_rank_count = h_rank_count.max(1);
                             cached.heavy_slots = slots;
                         }
+                        extra_heavy_rank_back =
+                            cached.heavy_rank_count.saturating_sub(1) as f32 * heavy_rank_spacing;
 
                         arrived_heavies.sort_by(|a, b| {
                             polyline_arc_param(a.1, &cached.heavy_poly)
@@ -2185,8 +2194,10 @@ fn assign_combat_positions(
 
                 // Artillery: spread cleanly across dry rear spans behind Heavies, aiming forward
                 if !grp_artys.is_empty() {
-                    let eff_arty_behind = desired_behind + extra_light_rank_back;
-                    if cached.arty_extra_back_q != extra_back_q {
+                    let total_arty_extra_back = extra_light_rank_back + extra_heavy_rank_back;
+                    let arty_extra_back_q = (total_arty_extra_back * 2.0).round() as i32;
+                    let eff_arty_behind = desired_behind + total_arty_extra_back;
+                    if cached.arty_extra_back_q != arty_extra_back_q {
                         let arty_poly =
                             offset_resolved_line(&cached.active_res, -eff_arty_behind, &cfg, 34.0);
                         let aim_poly =
@@ -2265,7 +2276,7 @@ fn assign_combat_positions(
                                 resolved
                             }
                         };
-                        cached.arty_extra_back_q = extra_back_q;
+                        cached.arty_extra_back_q = arty_extra_back_q;
                         cached.arty_poly = arty_poly;
                         cached.aim_poly = aim_poly;
                         cached.arty_spans = arty_spans;
@@ -6338,6 +6349,166 @@ mod tests {
             assert!(
                 p.x <= bg2_center.x + 25.0 && p.y >= bg2_center.y - 25.0,
                 "BG 2 {kind:?} starting on east edge must cross back and form up on/behind the L-line (bg2_center={bg2_center:?}, got {p:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_open_single_sector_hold_splits_light_combat_into_balanced_rows_and_shifts_backline() {
+        use crate::battle_groups::{
+            BattleGroup, BattleGroupMember, BattleGroupsState, SectorLineOrientation,
+            sector_cell_center,
+        };
+
+        let cfg = GameConfig::load_from_disk();
+        let blue_hub = Vec2::new(-3600.0, 0.0);
+        let red_hub = Vec2::new(3600.0, 0.0);
+        let hold_cell = (7usize, 5usize);
+        let center = sector_cell_center(hold_cell, &cfg);
+
+        let mut app = App::new();
+        app.insert_resource(cfg.clone());
+        app.insert_resource(NavGrid::new(&cfg));
+        let mut terr = TerritoryState::new(&cfg);
+        terr.blue_front.init(blue_hub, Faction::Blue, &cfg);
+        terr.red_front.init(red_hub, Faction::Red, &cfg);
+        app.insert_resource(terr);
+
+        let mut bgs = BattleGroupsState::new();
+        bgs.blue_groups.push(BattleGroup::new(1, Faction::Blue));
+        bgs.next_blue_id = 2;
+        assert!(bgs.set_group_hold_line(Faction::Blue, 1, vec![hold_cell], Some(blue_hub), &cfg));
+        bgs.set_group_hold_orientation(Faction::Blue, 1, SectorLineOrientation::NorthSouth);
+        app.insert_resource(bgs);
+        app.add_systems(Update, assign_combat_positions);
+
+        let spawn_unit = |app: &mut App, kind: DroneKind, pos: Vec2| -> Entity {
+            let stats = kind.stats(&cfg);
+            let mut cu = CombatUnit::new(kind, stats.storage_capacity);
+            cu.ammo = cu.max_ammo;
+            cu.ready_to_deploy = true;
+            let e = app
+                .world_mut()
+                .spawn((
+                    Faction::Blue,
+                    Drone { kind },
+                    Transform::from_xyz(pos.x, pos.y, 1.0),
+                    Health::new(stats.max_health),
+                    cu,
+                    BattleGroupMember { group_id: 1 },
+                ))
+                .id();
+            if kind.uses_diesel() {
+                app.world_mut()
+                    .entity_mut(e)
+                    .insert(Fuel::new(stats.max_power));
+            } else {
+                app.world_mut()
+                    .entity_mut(e)
+                    .insert(Power::new(stats.max_power));
+            }
+            e
+        };
+
+        // 16 Light Combat + 3 Heavy Combat + 2 Artillery on a single wide-open N/S sector
+        let lights: Vec<Entity> = (0..16)
+            .map(|i| {
+                let col = i / 8;
+                let row = i % 8;
+                spawn_unit(
+                    &mut app,
+                    DroneKind::LightCombat,
+                    center + Vec2::new(-10.0 - col as f32 * 38.0, -140.0 + row as f32 * 40.0),
+                )
+            })
+            .collect();
+        let heavies: Vec<Entity> = (0..3)
+            .map(|i| {
+                spawn_unit(
+                    &mut app,
+                    DroneKind::HeavyCombat,
+                    center + Vec2::new(-110.0, -80.0 + i as f32 * 80.0),
+                )
+            })
+            .collect();
+        let artys: Vec<Entity> = (0..2)
+            .map(|i| {
+                spawn_unit(
+                    &mut app,
+                    DroneKind::Artillery,
+                    center + Vec2::new(-190.0, -60.0 + i as f32 * 120.0),
+                )
+            })
+            .collect();
+
+        app.update();
+
+        let slot_of = |e: Entity| -> Vec2 {
+            app.world()
+                .entity(e)
+                .get::<CombatUnit>()
+                .unwrap()
+                .move_target
+                .unwrap()
+        };
+        let light_slots: Vec<Vec2> = lights.iter().map(|&e| slot_of(e)).collect();
+        let heavy_slots: Vec<Vec2> = heavies.iter().map(|&e| slot_of(e)).collect();
+        let arty_slots: Vec<Vec2> = artys.iter().map(|&e| slot_of(e)).collect();
+
+        // 1. 16 Lights on a 1-sector line (~382u) must split into 2 balanced rows (8 + 8)
+        let front_row: Vec<Vec2> = light_slots
+            .iter()
+            .copied()
+            .filter(|p| (p.x - center.x).abs() < 12.0)
+            .collect();
+        let back_row: Vec<Vec2> = light_slots
+            .iter()
+            .copied()
+            .filter(|p| p.x < center.x - 24.0)
+            .collect();
+        assert_eq!(
+            front_row.len(),
+            8,
+            "Expected 8 Lights in front row on 1-sector hold, got {} (slots={light_slots:?})",
+            front_row.len()
+        );
+        assert_eq!(
+            back_row.len(),
+            8,
+            "Expected 8 Lights in 2nd row on 1-sector hold, got {} (slots={light_slots:?})",
+            back_row.len()
+        );
+
+        // 2. Every pair of Light slots must have comfortable separation (>= 32u, well above 22u body diameter)
+        for i in 0..light_slots.len() {
+            for j in (i + 1)..light_slots.len() {
+                let d = light_slots[i].distance(light_slots[j]);
+                assert!(
+                    d >= 32.0,
+                    "Light slots {i} and {j} are too crowded (dist={d:.1}, a={:?}, b={:?})",
+                    light_slots[i],
+                    light_slots[j]
+                );
+            }
+        }
+
+        // 3. Backline (Heavies and Artillery) must shift back behind Rank 1 of Lights
+        let back_light_x = back_row.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let expected_heavy_x = center.x - cfg.territory.heavy_offset_behind - 38.0;
+        for &hp in &heavy_slots {
+            assert!(
+                hp.x <= expected_heavy_x + 4.0 && hp.x < back_light_x - 60.0,
+                "Heavy slot {hp:?} must shift behind 2nd Light rank (back_light_x={back_light_x:.1}, expected_x<={expected_heavy_x:.1})"
+            );
+        }
+        let min_heavy_x = heavy_slots
+            .iter()
+            .map(|p| p.x)
+            .fold(f32::INFINITY, f32::min);
+        for &ap in &arty_slots {
+            assert!(
+                ap.x < min_heavy_x - 50.0,
+                "Artillery slot {ap:?} must shift back behind shifted Heavy line (min_heavy_x={min_heavy_x:.1})"
             );
         }
     }

@@ -981,8 +981,10 @@ heavy_per_lights = 4
 artillery_per_lights = 7
 
 [enemy_ai.spawner]
-# Grants spawned enemy combat units unlimited ammo and power (temporary while economy iterates)
+# Grants spawned units unlimited power/fuel (and unlimited ammo when `ammo_consumption_enabled = false`)
 unlimited_ammo_and_power = true
+# When true, spawned combat units consume ammo normally and reload from base infinite Ammo Depots / Supply Drones
+ammo_consumption_enabled = true
 # Testing flag: spawns Blue combat units using the active easy / medium / hard difficulty settings
 blue_spawner_enabled = true
 
@@ -993,6 +995,8 @@ heavy_unlock_secs = 960.0
 heavy_interval_secs = 180.0
 artillery_unlock_secs = 1560.0
 artillery_interval_secs = 300.0
+supply_interval_secs = 240.0
+max_supply_drones = 2
 ramp_per_minute = 0.03
 max_ramp_mult = 2.0
 advance_cooldown_secs = 14.0
@@ -1005,6 +1009,8 @@ heavy_unlock_secs = 360.0
 heavy_interval_secs = 60.0
 artillery_unlock_secs = 600.0
 artillery_interval_secs = 100.0
+supply_interval_secs = 120.0
+max_supply_drones = 4
 ramp_per_minute = 0.05
 max_ramp_mult = 2.2
 advance_cooldown_secs = 10.0
@@ -1017,6 +1023,8 @@ heavy_unlock_secs = 270.0
 heavy_interval_secs = 45.0
 artillery_unlock_secs = 450.0
 artillery_interval_secs = 75.0
+supply_interval_secs = 90.0
+max_supply_drones = 8
 ramp_per_minute = 0.06
 max_ramp_mult = 2.5
 advance_cooldown_secs = 7.5

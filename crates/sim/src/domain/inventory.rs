@@ -26,6 +26,9 @@ pub struct Inventory {
     /// Optional per-resource dedicated storage capacities. Resources with a positive entry
     /// occupy their own isolated bay and never compete with general cargo space.
     dedicated_caps: [f32; ResourceKind::COUNT],
+    /// When true, `take()` returns the requested amount (clamped to current stock) without
+    /// depleting stored inventory (used by spawner-test infinite Ammo Depots).
+    pub infinite_supply: bool,
 }
 
 impl Inventory {
@@ -40,6 +43,7 @@ impl Inventory {
             input_cap: None,
             output_cap: None,
             dedicated_caps: [0.0; ResourceKind::COUNT],
+            infinite_supply: false,
         }
     }
 
@@ -60,6 +64,7 @@ impl Inventory {
             input_cap: None,
             output_cap: None,
             dedicated_caps,
+            infinite_supply: false,
         }
     }
 
@@ -84,6 +89,7 @@ impl Inventory {
             input_cap: Some(ic),
             output_cap: Some(oc),
             dedicated_caps: [0.0; ResourceKind::COUNT],
+            infinite_supply: false,
         }
     }
 
@@ -263,7 +269,7 @@ impl Inventory {
         }
         let avail = self.amount(kind);
         let taken = sanitize_non_neg(amt.min(avail));
-        if taken > 0.0 {
+        if taken > 0.0 && !self.infinite_supply {
             let slot = &mut self.amounts[kind.index()];
             *slot = sanitize_non_neg(*slot - taken);
             if *slot <= 0.001 {

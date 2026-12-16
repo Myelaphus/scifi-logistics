@@ -315,6 +315,11 @@ fn fueling_station_refuels_up_to_four_bays_and_tanker_refuels_in_field() {
 #[test]
 fn hauler_aborts_cleanly_when_carried_unit_dies_in_transit() {
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(100),
@@ -393,6 +398,11 @@ fn hauler_aborts_cleanly_when_carried_unit_dies_in_transit() {
 #[test]
 fn two_constructors_finishing_demolition_despawn_and_refund_once() {
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(200),
@@ -525,6 +535,11 @@ fn fractional_hub_metal_deficit_does_not_freeze_transports_at_warehouse() {
     use sim::types::{FactoryRecipe, FactoryState, Inventory, ResourceKind};
 
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.set_error_handler(bevy::ecs::error::panic);
     // Use 60fps-like frame time (16ms -> xfer_budget = 0.4) to exercise streamed transfer edges
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
@@ -685,6 +700,11 @@ fn supply_drone_delivers_battery_packs_to_light_and_tanker_refuels_heavy() {
     use sim::types::{CombatUnit, FluidKind, FluidStorage, Fuel, Inventory, Power, ResourceKind};
 
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(100),
@@ -801,6 +821,11 @@ fn transport_delivers_metal_to_queued_construction_site_and_constructor_builds_i
     use sim::types::{Building, ConstructionSite, Inventory, ResourceKind};
 
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(50),
@@ -920,6 +945,11 @@ fn supply_drone_has_dedicated_battery_pack_storage_isolated_from_ammo() {
     use sim::types::{Inventory, ResourceKind};
 
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(100),
@@ -1008,6 +1038,11 @@ fn factory_evacuates_unused_resources_and_only_requests_current_recipe_inputs() 
     };
 
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(100),
@@ -1193,6 +1228,11 @@ fn assigned_miner_advances_to_next_tile_in_same_patch_when_first_tile_depletes()
     use sim::types::{MinerAssignment, OreDeposit};
 
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(100),
@@ -1279,6 +1319,11 @@ fn transport_line_snaps_charges_blocks_pushing_and_delivers_directed_warehouse_t
     use sim::types::{Inventory, Power, PowerStatus, ResourceKind, TransportAssignment};
 
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(50),
@@ -1515,6 +1560,11 @@ fn deployed_hub_works_as_both_startpoint_and_endpoint_for_transport_lines() {
     };
 
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(50),
@@ -1665,6 +1715,11 @@ fn demolition_evacuates_stored_resources_before_salvaging_and_depositing_to_ware
     use sim::types::{DemolitionOrder, Inventory, ResourceKind};
 
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(100),
@@ -1785,6 +1840,11 @@ fn demolition_pauses_to_deposit_when_constructor_inventory_fills_up() {
     use sim::types::{DemolitionOrder, Inventory, ResourceKind};
 
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(100),
@@ -1900,6 +1960,11 @@ fn cancelled_partial_construction_evacuates_delivered_metal_before_despawning() 
     use sim::types::{ConstructionSite, Inventory, ResourceKind};
 
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(100),
@@ -1993,6 +2058,11 @@ fn offline_transport_toggle_disables_unassigned_hauling_while_keeping_lines_acti
     use sim::types::{Inventory, ResourceKind, TransportAssignment};
 
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(100),
@@ -2147,6 +2217,11 @@ fn unpowered_line_transport_stops_for_worker_battery_pack_resupply_without_leavi
     };
 
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(50),
@@ -2334,6 +2409,11 @@ fn manual_mark_for_removal_self_drop_worker_pull_and_transporter_serviced_exclus
     };
 
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(50),
@@ -2634,6 +2714,11 @@ fn worker_focus_toggles_filter_harvest_transport_and_construction() {
     use sim::types::{ConstructionSite, Inventory, ResourceKind, WorkerFocus};
 
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(100),
@@ -2773,6 +2858,11 @@ fn worker_full_of_scrap_does_not_loop_fetching_metal_and_jettisons_marked_cargo_
     use sim::types::{Inventory, ResourceKind, ResourcePile, WorkerBehavior, WorkerTask};
 
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(100),
@@ -3075,6 +3165,11 @@ fn transporter_serviced_exclusion_is_per_resource_and_directional() {
     use sim::types::{Inventory, Power, ResourceKind, TransportAssignment, WorkerFocus};
 
     let mut app = common::build_sim_app();
+    app.world_mut()
+        .resource_mut::<GameConfig>()
+        .enemy_ai
+        .spawner
+        .blue_spawner_enabled = false;
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(50),

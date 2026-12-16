@@ -1,12 +1,13 @@
 use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
+use crate::battle_groups::BattleGroupMember;
 use crate::config::{DroneStats, GameConfig};
 use crate::logistics::dispatch::is_enemy_salvage_safe;
 use crate::logistics::lines::{TransportLineSnap, move_along_line};
 use crate::logistics::snapshot::{DeferredEffect, WorldSnapshot};
 use crate::map::spawn_resource_pile;
-use crate::nav::{NavGrid, NavPath, steer_with_nav};
+use crate::nav::{NavGrid, NavPath, steer_with_nav_filtered};
 use crate::territory::TerritoryState;
 use crate::types::*;
 
@@ -121,7 +122,11 @@ pub type CombatQuery<'w, 's> = Query<
         &'static mut CombatUnit,
         &'static MovementFlag,
         Option<&'static CarriedBy>,
-        (Has<MarkedForDecommission>, Has<OverCapDisabled>),
+        (
+            Has<MarkedForDecommission>,
+            Has<OverCapDisabled>,
+            Option<&'static BattleGroupMember>,
+        ),
     ),
     (
         Without<Building>,
@@ -155,6 +160,8 @@ pub type WorkerQuery<'w, 's> = Query<
             Has<RailSnapped>,
             Has<MarkedForDecommission>,
             Has<OverCapDisabled>,
+            Has<UnlimitedSupplies>,
+            Has<UnlimitedPower>,
         ),
     ),
     (
@@ -204,8 +211,31 @@ pub struct WorkerExecCtx<'a> {
     pub assigned_recycling: Option<Entity>,
 }
 
+/// Returns `true` if `pos` is inside territory currently known by `faction` to be enemy-controlled.
+#[inline]
+pub fn is_in_enemy_territory(faction: Faction, pos: Vec2, territory: &TerritoryState) -> bool {
+    territory.known_owner_at(faction, pos) == Some(faction.enemy())
+}
+
+/// Returns `true` if `pos` or a cardinal sample at distance `pad` lies inside known enemy territory.
+#[inline]
+fn is_near_enemy_territory(
+    faction: Faction,
+    pos: Vec2,
+    pad: f32,
+    territory: &TerritoryState,
+) -> bool {
+    is_in_enemy_territory(faction, pos, territory)
+        || is_in_enemy_territory(faction, pos + Vec2::new(pad, 0.0), territory)
+        || is_in_enemy_territory(faction, pos + Vec2::new(-pad, 0.0), territory)
+        || is_in_enemy_territory(faction, pos + Vec2::new(0.0, pad), territory)
+        || is_in_enemy_territory(faction, pos + Vec2::new(0.0, -pad), territory)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn move_toward(
+    faction: Faction,
+    territory: &TerritoryState,
     nav: &NavGrid,
     nav_path: &mut NavPath,
     pos: Vec2,
@@ -215,7 +245,42 @@ pub fn move_toward(
     cfg: &GameConfig,
     margin: f32,
 ) -> Vec2 {
-    steer_with_nav(nav, nav_path, pos, target, speed, dt, cfg, margin).0
+    let enemy_ver = match faction {
+        Faction::Blue => territory.blue_enemy_known_version,
+        Faction::Red => territory.red_enemy_known_version,
+    };
+    let constraint_hash =
+        0x574F_524B_0000_0000_u64 ^ ((enemy_ver << 1) | u64::from(faction == Faction::Red));
+    let escape_anchor = if !is_in_enemy_territory(faction, target, territory) {
+        target
+    } else {
+        territory.front(faction).hub_pos.unwrap_or(target)
+    };
+    let pad = (margin + 10.0).max(20.0);
+    let target_relax_sq = (pad + 28.0) * (pad + 28.0);
+    let is_forbidden = |p: Vec2| {
+        is_in_enemy_territory(faction, p, territory)
+            || (p.distance_squared(target) > target_relax_sq
+                && is_near_enemy_territory(faction, p, pad, territory))
+    };
+    let allow_retreat = |cur: Vec2, next: Vec2| {
+        let cur_forb = is_forbidden(cur);
+        cur_forb && next.distance_squared(escape_anchor) < cur.distance_squared(escape_anchor)
+    };
+    steer_with_nav_filtered(
+        nav,
+        nav_path,
+        pos,
+        target,
+        speed,
+        dt,
+        cfg,
+        margin,
+        constraint_hash,
+        &is_forbidden,
+        &allow_retreat,
+    )
+    .0
 }
 
 pub(crate) fn in_source_reach(
@@ -305,6 +370,8 @@ pub fn execute_worker_behavior(
             } else if let Some((spos, shalf, is_box)) = ctx.snap.source_pos_and_shape(source) {
                 if !in_source_reach(*pos, spos, shalf, is_box, ctx.stats.body_radius) {
                     *pos = move_toward(
+                        ctx.faction,
+                        ctx.territory,
                         ctx.nav,
                         nav_path,
                         *pos,
@@ -399,6 +466,8 @@ pub fn execute_worker_behavior(
             } else if let Some((spos, shalf, is_box)) = ctx.snap.source_pos_and_shape(source) {
                 if !in_source_reach(*pos, spos, shalf, is_box, ctx.stats.body_radius) {
                     *pos = move_toward(
+                        ctx.faction,
+                        ctx.territory,
                         ctx.nav,
                         nav_path,
                         *pos,
@@ -457,6 +526,8 @@ pub fn execute_worker_behavior(
                     .unwrap_or(spos);
                 if box_signed_distance(*pos, spos, shalf) > ctx.stats.body_radius + 18.0 {
                     *pos = move_toward(
+                        ctx.faction,
+                        ctx.territory,
                         ctx.nav,
                         nav_path,
                         *pos,
@@ -537,6 +608,8 @@ pub fn execute_worker_behavior(
                 let bhalf = bldg.kind.half_extents(ctx.cfg);
                 if box_signed_distance(*pos, bpos, bhalf) > ctx.stats.body_radius + 18.0 {
                     *pos = move_toward(
+                        ctx.faction,
+                        ctx.territory,
                         ctx.nav,
                         nav_path,
                         *pos,
@@ -620,12 +693,15 @@ pub fn execute_worker_behavior(
                 task.state = WorkerBehavior::Idle;
             } else if let Ok((_, otf, mut ore)) = ore_q.get_mut(ore_e) {
                 let opos = otf.translation.truncate();
-                if ore.remaining <= 0.05 {
+                if ore.remaining <= 0.05 || is_in_enemy_territory(ctx.faction, opos, ctx.territory)
+                {
                     task.state = WorkerBehavior::Idle;
                 } else if pos.distance(opos)
                     > ctx.cfg.map.ore_deposit_radius + ctx.stats.body_radius + 12.0
                 {
                     *pos = move_toward(
+                        ctx.faction,
+                        ctx.territory,
                         ctx.nav,
                         nav_path,
                         *pos,
@@ -669,12 +745,16 @@ pub fn execute_worker_behavior(
                 task.state = WorkerBehavior::Idle;
             } else if let Ok((_, stf, mut scrap)) = scrap_q.get_mut(scrap_e) {
                 let spos = stf.translation.truncate();
-                if scrap.remaining <= 0.05 {
+                if scrap.remaining <= 0.05
+                    || is_in_enemy_territory(ctx.faction, spos, ctx.territory)
+                {
                     task.state = WorkerBehavior::Idle;
                 } else if pos.distance(spos)
                     > ctx.cfg.map.scrap_heap_radius + ctx.stats.body_radius + 12.0
                 {
                     *pos = move_toward(
+                        ctx.faction,
+                        ctx.territory,
                         ctx.nav,
                         nav_path,
                         *pos,
@@ -718,12 +798,16 @@ pub fn execute_worker_behavior(
                 task.state = WorkerBehavior::Idle;
             } else if let Ok((_, ftf, mut forest)) = forest_q.get_mut(forest_e) {
                 let fpos = ftf.translation.truncate();
-                if forest.remaining <= 0.05 {
+                if forest.remaining <= 0.05
+                    || is_in_enemy_territory(ctx.faction, fpos, ctx.territory)
+                {
                     task.state = WorkerBehavior::Idle;
                 } else if pos.distance(fpos)
                     > ctx.cfg.map.forest_tile_radius + ctx.stats.body_radius + 12.0
                 {
                     *pos = move_toward(
+                        ctx.faction,
+                        ctx.territory,
                         ctx.nav,
                         nav_path,
                         *pos,
@@ -792,6 +876,8 @@ pub fn execute_worker_behavior(
                 let reach = ctx.stats.body_radius + ctx.cfg.map.build_grid_size * 0.55;
                 if pos.distance(target_pos) > reach {
                     *pos = move_toward(
+                        ctx.faction,
+                        ctx.territory,
                         ctx.nav,
                         nav_path,
                         *pos,
@@ -872,6 +958,8 @@ pub fn execute_worker_behavior(
                     BuildingKind::recycling_work_slots(btf.translation.truncate(), ctx.cfg)[slot];
                 if pos.distance(slot_pos) > 4.0 {
                     *pos = move_toward(
+                        ctx.faction,
+                        ctx.territory,
                         ctx.nav,
                         nav_path,
                         *pos,
@@ -942,6 +1030,8 @@ pub fn execute_worker_behavior(
             } else if let Some((spos, shalf, is_box)) = ctx.snap.source_pos_and_shape(src_e) {
                 if !in_source_reach(*pos, spos, shalf, is_box, ctx.stats.body_radius) {
                     *pos = move_toward(
+                        ctx.faction,
+                        ctx.territory,
                         ctx.nav,
                         nav_path,
                         *pos,
@@ -1072,6 +1162,8 @@ fn exec_raw_deposit(
                 return;
             }
             *pos = move_toward(
+                ctx.faction,
+                ctx.territory,
                 ctx.nav,
                 nav_path,
                 *pos,
@@ -1165,8 +1257,14 @@ fn exec_transport_pickup(
             task.state = WorkerBehavior::Idle;
             return;
         };
+        if is_in_enemy_territory(ctx.faction, spos, ctx.territory) {
+            task.state = WorkerBehavior::Idle;
+            return;
+        }
         if !in_source_reach(*pos, spos, shalf, is_box, ctx.stats.body_radius) {
             *pos = move_toward(
+                ctx.faction,
+                ctx.territory,
                 ctx.nav,
                 nav_path,
                 *pos,
@@ -1373,6 +1471,8 @@ fn exec_transport_deliver(
                 return;
             }
             *pos = move_toward(
+                ctx.faction,
+                ctx.territory,
                 ctx.nav,
                 nav_path,
                 *pos,
@@ -1412,6 +1512,8 @@ fn exec_transport_deliver(
             && box_signed_distance(*pos, dpos, hhalf) > ctx.stats.body_radius + 18.0
         {
             *pos = move_toward(
+                ctx.faction,
+                ctx.territory,
                 ctx.nav,
                 nav_path,
                 *pos,
@@ -1455,6 +1557,8 @@ fn exec_transport_deliver(
             && box_signed_distance(*pos, dpos, dhalf) > ctx.stats.body_radius + 18.0
         {
             *pos = move_toward(
+                ctx.faction,
+                ctx.territory,
                 ctx.nav,
                 nav_path,
                 *pos,
@@ -1528,6 +1632,8 @@ fn exec_tanker_load_field_diesel(
     let shalf = sbldg.kind.half_extents(ctx.cfg);
     if box_signed_distance(*pos, spos, shalf) > ctx.stats.body_radius + 18.0 {
         *pos = move_toward(
+            ctx.faction,
+            ctx.territory,
             ctx.nav,
             nav_path,
             *pos,
@@ -1579,12 +1685,18 @@ fn exec_refuel_unit(
         task.state = WorkerBehavior::Idle;
         return;
     };
-    if !u.kind.uses_diesel() || u.power_frac >= 0.96 || u.is_carried {
+    if !u.kind.uses_diesel()
+        || u.power_frac >= 0.96
+        || u.is_carried
+        || is_in_enemy_territory(ctx.faction, u.pos, ctx.territory)
+    {
         task.state = WorkerBehavior::Idle;
         return;
     }
     if pos.distance(u.pos) > ctx.stats.service_radius * 0.85 {
         *pos = move_toward(
+            ctx.faction,
+            ctx.territory,
             ctx.nav,
             nav_path,
             *pos,
@@ -1636,10 +1748,15 @@ fn exec_repair_target(
             task.state = WorkerBehavior::Idle;
             return;
         };
-        if !matches!(u.health_tier, DamageTier::Minor | DamageTier::Moderate) || u.is_carried {
+        if !matches!(u.health_tier, DamageTier::Minor | DamageTier::Moderate)
+            || u.is_carried
+            || is_in_enemy_territory(ctx.faction, u.pos, ctx.territory)
+        {
             task.state = WorkerBehavior::Idle;
         } else if pos.distance(u.pos) > ctx.stats.service_radius * 0.85 {
             *pos = move_toward(
+                ctx.faction,
+                ctx.territory,
                 ctx.nav,
                 nav_path,
                 *pos,
@@ -1678,6 +1795,8 @@ fn exec_repair_target(
             task.state = WorkerBehavior::Idle;
         } else if box_signed_distance(*pos, b.pos, b.half_extents) > ctx.stats.body_radius + 20.0 {
             *pos = move_toward(
+                ctx.faction,
+                ctx.territory,
                 ctx.nav,
                 nav_path,
                 *pos,
@@ -1742,6 +1861,8 @@ fn exec_refill_supply(
     };
     if !in_source_reach(*pos, spos, shalf, is_box, ctx.stats.body_radius) {
         *pos = move_toward(
+            ctx.faction,
+            ctx.territory,
             ctx.nav,
             nav_path,
             *pos,
@@ -1802,16 +1923,33 @@ fn exec_refill_supply(
                 }
             }
         }
-        for &ak in &allowed_ammo {
-            let want = inv.free_space_for(ak).min(budget);
-            if want <= 0.01 {
-                break;
-            }
-            let taken = take_from_source(src_e, ak, want, bldgs_q, hubs_q);
-            inv.add_unfiltered(ak, taken);
-            if taken > 0.001 {
-                budget -= taken;
-                total_taken += taken;
+        // Only overflow beyond the balanced per-type share if no other friendly ammo source
+        // stocks an accepted ammo type we are still below `target_per_type` on.
+        let other_missing_ammo_available =
+            allowed_ammo.iter().any(|&ak| {
+                inv.amount(ak) + 1.0 < target_per_type
+                    && (ctx.snap.bldgs.iter().any(|b| {
+                        b.faction == ctx.faction
+                            && b.entity != src_e
+                            && !b.has_demo
+                            && matches!(b.kind, BuildingKind::AmmoDepot | BuildingKind::SupplyCache)
+                            && b.amount(ak) >= 5.0
+                    }) || ctx.snap.hubs.iter().any(|h| {
+                        h.faction == ctx.faction && h.entity != src_e && h.amount(ak) >= 5.0
+                    }))
+            });
+        if !other_missing_ammo_available {
+            for &ak in &allowed_ammo {
+                let want = inv.free_space_for(ak).min(budget);
+                if want <= 0.01 {
+                    break;
+                }
+                let taken = take_from_source(src_e, ak, want, bldgs_q, hubs_q);
+                inv.add_unfiltered(ak, taken);
+                if taken > 0.001 {
+                    budget -= taken;
+                    total_taken += taken;
+                }
             }
         }
     }
@@ -1845,14 +1983,21 @@ fn exec_resupply_unit(
         task.state = WorkerBehavior::Idle;
         return;
     };
+    task.servicing_bg = u.battle_group;
+    task.last_resupply_pos = Some(u.pos);
     let can_give_battery = u.kind.uses_battery_packs()
         && u.power_frac < 0.65
         && inv.amount(ResourceKind::BatteryPack) >= 1.0;
-    let can_give_ammo = u.ammo_frac < 0.96 && u.ammo_kind.is_some_and(|ak| inv.amount(ak) > 0.05);
-    if (!can_give_battery && !can_give_ammo) || u.is_carried {
+    let can_give_ammo = u.ammo_frac < 0.99 && u.ammo_kind.is_some_and(|ak| inv.amount(ak) > 0.05);
+    if (!can_give_battery && !can_give_ammo)
+        || u.is_carried
+        || is_in_enemy_territory(ctx.faction, u.pos, ctx.territory)
+    {
         task.state = WorkerBehavior::Idle;
     } else if pos.distance(u.pos) > ctx.stats.service_radius * 0.85 {
         *pos = move_toward(
+            ctx.faction,
+            ctx.territory,
             ctx.nav,
             nav_path,
             *pos,
@@ -1872,14 +2017,21 @@ fn exec_resupply_unit(
                 effects.push(DeferredEffect::GiveBatteryPack { target: target_e });
             }
         }
+        let mut topped_off = !can_give_ammo;
         if can_give_ammo && let Some(ak) = u.ammo_kind {
-            let give = inv.take(ak, ctx.stats.service_rate * ctx.dt);
-            effects.push(DeferredEffect::GiveAmmo {
-                target: target_e,
-                amount: give,
-            });
+            let need = (u.ammo_max - u.ammo_current).max(0.0);
+            let give = inv.take(ak, (ctx.stats.service_rate * ctx.dt).min(need));
+            if give > 0.001 {
+                effects.push(DeferredEffect::GiveAmmo {
+                    target: target_e,
+                    amount: give,
+                });
+            }
+            if u.ammo_current + give >= u.ammo_max * 0.99 || inv.amount(ak) <= 0.05 {
+                topped_off = true;
+            }
         }
-        if !can_give_ammo {
+        if topped_off {
             task.state = WorkerBehavior::Idle;
         }
     }
@@ -1936,10 +2088,15 @@ fn exec_fetch_disabled(
         u.health_tier == DamageTier::Heavy && !u.is_carried && !u.is_airborne && !already_at_station
     };
 
-    if !valid || picked_up_this_tick.contains(&u_entity) {
+    if !valid
+        || picked_up_this_tick.contains(&u_entity)
+        || is_in_enemy_territory(ctx.faction, u.pos, ctx.territory)
+    {
         task.state = WorkerBehavior::Idle;
     } else if pos.distance(u.pos) > ctx.stats.body_radius + 18.0 {
         *pos = move_toward(
+            ctx.faction,
+            ctx.territory,
             ctx.nav,
             nav_path,
             *pos,
@@ -2033,6 +2190,8 @@ fn exec_deliver_disabled(
         let (bay_center, _) = BuildingKind::recycling_decommission_bay(st.pos, ctx.cfg);
         if pos.distance(bay_center) > 20.0 {
             *pos = move_toward(
+                ctx.faction,
+                ctx.territory,
                 ctx.nav,
                 nav_path,
                 *pos,
@@ -2064,6 +2223,8 @@ fn exec_deliver_disabled(
     let drop_dist = (st.radius + ctx.stats.body_radius + 16.0).min(st.service_radius * 0.90);
     if pos.distance(st.pos) > drop_dist {
         *pos = move_toward(
+            ctx.faction,
+            ctx.territory,
             ctx.nav,
             nav_path,
             *pos,
@@ -2166,6 +2327,8 @@ fn exec_pickup_from_drone(
     let reach = ctx.stats.body_radius + 26.0;
     if pos.distance(u.pos) > reach {
         *pos = move_toward(
+            ctx.faction,
+            ctx.territory,
             ctx.nav,
             nav_path,
             *pos,
@@ -2239,6 +2402,8 @@ fn exec_fetch_battery_for_worker(
     };
     if !in_source_reach(*pos, spos, shalf, is_box, ctx.stats.body_radius) {
         *pos = move_toward(
+            ctx.faction,
+            ctx.territory,
             ctx.nav,
             nav_path,
             *pos,
@@ -2295,6 +2460,8 @@ fn exec_deliver_battery_to_worker(
     };
     if pos.distance(u.pos) > reach {
         *pos = move_toward(
+            ctx.faction,
+            ctx.territory,
             ctx.nav,
             nav_path,
             *pos,
@@ -2344,6 +2511,8 @@ fn exec_tanker_pickup(
     };
     if !in_source_reach(*pos, spos, shalf, is_box, ctx.stats.body_radius) {
         *pos = move_toward(
+            ctx.faction,
+            ctx.territory,
             ctx.nav,
             nav_path,
             *pos,
@@ -2519,6 +2688,8 @@ fn exec_tanker_deliver(
     let dhalf = bldg.kind.half_extents(ctx.cfg);
     if box_signed_distance(*pos, dpos, dhalf) > ctx.stats.body_radius + 18.0 {
         *pos = move_toward(
+            ctx.faction,
+            ctx.territory,
             ctx.nav,
             nav_path,
             *pos,
