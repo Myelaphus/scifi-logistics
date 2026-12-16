@@ -5,6 +5,10 @@ use crate::config::GameConfig;
 
 /// Threshold below which a water tile or body is considered dried up.
 pub const WATER_DRY_EPS: f32 = 0.05;
+/// Upper `depth_fraction` bound for the shallowest non-crossing water tier.
+pub const WATER_SHALLOW_DEPTH_MAX: f32 = 0.30;
+/// Lower `depth_fraction` bound for the deepest water tier.
+pub const WATER_DEEP_DEPTH_MIN: f32 = 0.62;
 
 /// Per-tile component for a 1x1 build-grid cell belonging to a body of water.
 /// Ground units cannot traverse active water tiles (`remaining > WATER_DRY_EPS`),
@@ -221,6 +225,20 @@ pub fn compute_water_basin_profile(
     water_per_tile: f32,
     cfg: &GameConfig,
 ) -> WaterBasinProfile {
+    let no_crossings = HashSet::new();
+    compute_water_basin_profile_with_crossings(body_id, cells, &no_crossings, water_per_tile, cfg)
+}
+
+/// Like `compute_water_basin_profile`, additionally shaping a shallow riverbed shoal around every
+/// tile in `shallow_crossings` so crossings are always flanked by the shallowest water tier
+/// (`depth_fraction < WATER_SHALLOW_DEPTH_MAX`) and taper smoothly into mid and deep channels.
+pub fn compute_water_basin_profile_with_crossings(
+    body_id: u32,
+    cells: &[(i32, i32)],
+    shallow_crossings: &HashSet<(i32, i32)>,
+    water_per_tile: f32,
+    cfg: &GameConfig,
+) -> WaterBasinProfile {
     let g = cfg.map.build_grid_size.max(8.0);
     let cell_world = |gx: i32, gy: i32| Vec2::new((gx as f32 + 0.5) * g, (gy as f32 + 0.5) * g);
 
@@ -303,6 +321,97 @@ pub fn compute_water_basin_profile(
 
     // 4. Full water surface level leaves positive depth even at the shallowest shoreline
     let max_surface_level = max_elev + 0.65;
+
+    // 4b. Shape a gradual, V-tapered riverbed shoal around every shallow crossing:
+    //     - Crossing tiles (`cd == 0`) are the shallowest passable riverbed.
+    //     - All 8-connected flanking water tiles (`cd == 1`) are guaranteed in the shallowest
+    //       tier (`depth_fraction < WATER_SHALLOW_DEPTH_MAX`).
+    //     - Over the next ~6 tiles upstream and downstream (`cd == 2..=7`), depth tapers smoothly
+    //       as a function of BOTH distance from the crossing (`cd`) and distance from the banks
+    //       (`shore_dist`), so banks shallow out first and deep/mid channels narrow gradually into
+    //       the ford rather than cutting off in 1-tile flat bars.
+    if !shallow_crossings.is_empty() {
+        const DIRS_8: [(i32, i32); 8] = [
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+            (1, 1),
+            (1, -1),
+            (-1, 1),
+            (-1, -1),
+        ];
+        const MAX_SHOAL_RING: u32 = 7;
+        let mut cross_dist: HashMap<(i32, i32), u32> = HashMap::new();
+        let mut cqueue: VecDeque<(i32, i32)> = VecDeque::new();
+        for &c in cells {
+            if shallow_crossings.contains(&c) {
+                cross_dist.insert(c, 0);
+            }
+        }
+        // Ring 1: all 8-connected non-crossing water tiles flanking any crossing tile
+        let crossing_seeds: Vec<(i32, i32)> = cross_dist.keys().copied().collect();
+        for c in crossing_seeds {
+            for (dx, dy) in DIRS_8 {
+                let nb = (c.0 + dx, c.1 + dy);
+                if cell_set.contains(&nb) && !cross_dist.contains_key(&nb) {
+                    cross_dist.insert(nb, 1);
+                    cqueue.push_back(nb);
+                }
+            }
+        }
+        // Rings 2..=MAX_SHOAL_RING: 4-connected gradual taper into the main channel
+        while let Some(cur) = cqueue.pop_front() {
+            let d = cross_dist[&cur];
+            if d >= MAX_SHOAL_RING {
+                continue;
+            }
+            for (dx, dy) in DIRS {
+                let nb = (cur.0 + dx, cur.1 + dy);
+                if cell_set.contains(&nb) && !cross_dist.contains_key(&nb) {
+                    cross_dist.insert(nb, d + 1);
+                    cqueue.push_back(nb);
+                }
+            }
+        }
+
+        // Deterministic micro-jitter in `[-0.02, +0.02]` so outer shoal rings break up organically
+        let cell_jitter = |gx: i32, gy: i32| -> f32 {
+            let mut x = (gx as u32).wrapping_mul(0x9E37_79B1)
+                ^ (gy as u32).wrapping_mul(0x85EB_CA77)
+                ^ body_id.wrapping_mul(0xC2B2_AE3D);
+            x ^= x >> 16;
+            x = x.wrapping_mul(0x7FEB_352D);
+            x ^= x >> 15;
+            let u = (x & 0xFFFF) as f32 / 65535.0;
+            (u - 0.5) * 0.04
+        };
+
+        for (c, _, elev) in &mut elevations {
+            if let Some(&cd) = cross_dist.get(c) {
+                let sd = shore_dist.get(c).copied().unwrap_or(1);
+                let max_depth_frac = match cd {
+                    0 => 0.16,
+                    1 => 0.22,
+                    2 => {
+                        let bank = (sd.saturating_sub(1) as f32) * 0.11;
+                        (0.185 + bank).min(0.55)
+                    }
+                    _ => {
+                        let along = (cd as f32 - 1.0) * 0.075;
+                        let bank = (sd.saturating_sub(1) as f32) * 0.11;
+                        let cap = (0.11 + along + bank + cell_jitter(c.0, c.1)).clamp(0.18, 1.0);
+                        if cd == 3 { cap.min(0.58) } else { cap }
+                    }
+                };
+                let floor = max_surface_level * (1.0 - max_depth_frac);
+                if *elev < floor {
+                    *elev = floor;
+                }
+            }
+        }
+    }
+
     let full_depth_sum: f32 = elevations
         .iter()
         .map(|&(_, _, h)| (max_surface_level - h).max(0.0))

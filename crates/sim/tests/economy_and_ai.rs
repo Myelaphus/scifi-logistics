@@ -3056,7 +3056,8 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
             "Phase C: Southern Blue concentration with open north flank must trigger north FlankingHook, got {op_kind:?}"
         );
 
-        // Snap Hook BG 2 units into its assigned northern hook sector -> must pivot to TurnInward E/W facing South!
+        // Snap Hook BG 2 units spread cleanly along the friendly (east) side of its assigned
+        // northern hook sector -> must pivot to TurnInward E/W facing South!
         let hook_target_pos = {
             let bgs = app.world().resource::<BattleGroupsState>();
             let c = bgs.group(Faction::Red, 2).unwrap().hold_sector_line[0];
@@ -3066,13 +3067,22 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
             let world = app.world_mut();
             let mut q = world.query::<(
                 &Faction,
+                &sim::types::Drone,
                 &mut Transform,
                 &mut CombatUnit,
                 Option<&sim::battle_groups::BattleGroupMember>,
             )>();
-            for (f, mut tf, mut cu, mem) in q.iter_mut(world) {
+            let mut light_idx = 0usize;
+            for (f, d, mut tf, mut cu, mem) in q.iter_mut(world) {
                 if *f == Faction::Red && mem.is_some_and(|m| m.group_id == 2) {
-                    tf.translation = hook_target_pos.extend(2.0);
+                    let pos = if d.kind == DroneKind::Commander {
+                        hook_target_pos + Vec2::new(140.0, 0.0)
+                    } else {
+                        let dy = (light_idx as f32 - 7.0) * 28.0;
+                        light_idx += 1;
+                        hook_target_pos + Vec2::new(18.0, dy)
+                    };
+                    tf.translation = pos.extend(2.0);
                     cu.on_frontline = true;
                 }
             }

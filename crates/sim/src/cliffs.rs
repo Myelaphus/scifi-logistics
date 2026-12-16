@@ -415,7 +415,7 @@ pub fn generate_procedural_cliffs(
     let rows = terrain.rows;
     let total = cols * rows;
     let g = terrain.cell_size;
-    let coverage = cfg.map.cliff_coverage.clamp(0.05, 0.50);
+    let coverage = cfg.map.cliff_coverage.clamp(0.02, 0.50);
     let max_tiers = cfg.map.cliff_max_tiers.clamp(1, 2);
     let min_hub_dist = cfg.map.cliff_min_hub_dist.max(400.0);
     let hub_taper = 700.0_f32;

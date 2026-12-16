@@ -5,12 +5,12 @@
 
 [map]
 # World dimensions in pixels/world units (centered at 0,0)
-width = 10000.0
-height = 5000.0
+width = 20000.0
+height = 10000.0
 # Light brown terrain color (linear/sRGB 0.0..1.0)
 ground_color = [0.68, 0.56, 0.42]
 # Starting X offset from center for Blue (-X) and Red (+X) hubs (centered inside their home sectors)
-start_x_offset = 4160.0
+start_x_offset = 8530.0
 # Guaranteed starting scrap patch distance range from each player's Hub
 starting_scrap_min_dist = 150.0
 starting_scrap_max_dist = 230.0
@@ -91,7 +91,8 @@ cliff_spawn_chance = 0.70
 # Maximum plateau elevation tiers above lowland (1 = single plateau tier, 2 = stepped high plateaus)
 cliff_max_tiers = 2
 # Target fraction (0.0..=0.5) of eligible non-hub map area raised into plateaus
-cliff_coverage = 0.17
+# (scaled down for 20k x 10k map so total plateau/cliff feature count stays unchanged)
+cliff_coverage = 0.045
 # Width of carved passable ramps in build-grid tiles (3 = 120px, wide enough for mixed army traffic)
 cliff_ramp_width_tiles = 3
 # Minimum and maximum passable ramps carved per plateau perimeter
@@ -122,7 +123,7 @@ pixel_scroll_divisor = 60.0
 # Higher = snappier interpolation toward target zoom scale
 zoom_smoothing = 12.0
 min_zoom = 0.35
-max_zoom = 8.0
+max_zoom = 14.0
 initial_zoom = 1.25
 
 [fog_of_war]
@@ -163,8 +164,8 @@ trench_search_radius = 95.0
 # Seconds before a disconnected, undefended territory pocket decays
 pocket_decay_time = 2.0
 # Map sector grid divisions (visible while the Army menu is open; odd rows center Hubs inside a single sector)
-sector_grid_cols = 18
-sector_grid_rows = 9
+sector_grid_cols = 34
+sector_grid_rows = 17
 
 [logistics]
 # Rate (units/sec) at which worker drones stream resources while loading/unloading at buildings
@@ -964,7 +965,7 @@ anti_air = false
 
 [weapons.heavy_cannon]
 damage = 78.0
-range = 430.0
+range = 1150.0
 fire_rate = 0.25
 accuracy = 0.55
 projectile_speed = 320.0

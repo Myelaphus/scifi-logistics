@@ -398,12 +398,16 @@ fn run_worker_logistics(
             })
             .unwrap_or(0.0);
         let (energy_current, energy_max) = drone_energy(power.as_deref(), fuel.as_deref());
+        // Cap dynamic return-cost threshold below the 0.95 "full" exit threshold used by
+        // `SeekingRecharge` / `SeekingFuel` so a drone operating far from any battery/fuel source
+        // on large maps cannot thrash `SeekingRecharge -> Idle -> Job` every tick at 100% charge.
+        let effective_return_cost = return_cost.min(energy_max * 0.85);
         let bound_to_line = kind == DroneKind::Transport && active_line_id.is_some();
         let unlimited_energy = has_unlimited_supplies || has_unlimited_power;
         let needs_recharge = !unlimited_energy
             && !on_powered_line
             && !bound_to_line
-            && energy_current <= (energy_max * base_thresh).max(return_cost);
+            && energy_current <= (energy_max * base_thresh).max(effective_return_cost);
 
         if needs_recharge
             && !matches!(

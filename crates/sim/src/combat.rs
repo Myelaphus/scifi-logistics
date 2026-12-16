@@ -861,31 +861,56 @@ fn run_combat_firing(
         let can_hit_air = has_anti_air || weapon.anti_air || drone.kind.is_anti_air(&cfg);
 
         let chosen_aim: Option<Vec2> = if drone.kind == DroneKind::Artillery {
-            // Artillery fires at its designated sector when enemies are detected there OR continuous_fire is toggled (L122)
-            if let Some(sector_pos) = combat.artillery_sector_target {
-                let sector_radius = 160.0;
-                let enemy_detected = targets.iter().any(|t| {
+            // Artillery engages any visible enemy within its weapon range (covering the entirety
+            // of the next sector), prioritizing combat units near its designated sector; when
+            // `continuous_fire` is enabled with no visible target, it barrages `sector_pos`.
+            let best_target = targets
+                .iter()
+                .filter(|t| {
                     t.faction != my_faction
                         && !t.is_trench
                         && can_target_aerial_status(can_hit_air, t.is_aerial)
-                        && t.pos.distance(sector_pos) <= sector_radius
+                        && my_pos.distance(t.pos) <= weapon.range
                         && fog.is_visible(my_faction, t.pos)
+                })
+                .min_by(|a, b| {
+                    let prio = |t: &TargetSnap| -> u8 {
+                        if !t.is_structure && !t.is_disabled {
+                            0
+                        } else if t.is_structure {
+                            1
+                        } else {
+                            2
+                        }
+                    };
+                    let dist_key = |t: &TargetSnap| -> f32 {
+                        combat
+                            .artillery_sector_target
+                            .map(|sp| t.pos.distance(sp))
+                            .unwrap_or_else(|| my_pos.distance(t.pos))
+                    };
+                    prio(a)
+                        .cmp(&prio(b))
+                        .then_with(|| dist_key(a).total_cmp(&dist_key(b)))
                 });
-                if (enemy_detected || combat.continuous_fire)
-                    && my_pos.distance(sector_pos) <= weapon.range + 40.0
-                {
-                    let scatter = (1.0 - weapon.accuracy) * 110.0;
-                    let jitter = Vec2::new(
-                        rng.random_range(-scatter..=scatter),
-                        rng.random_range(-scatter..=scatter),
-                    );
-                    Some(clamp_to_map(sector_pos + jitter, &cfg, 16.0))
-                } else {
-                    None
-                }
+            let base_aim = if let Some(t) = best_target {
+                Some(t.pos)
+            } else if combat.continuous_fire
+                && let Some(sector_pos) = combat.artillery_sector_target
+                && my_pos.distance(sector_pos) <= weapon.range + 40.0
+            {
+                Some(sector_pos)
             } else {
                 None
-            }
+            };
+            base_aim.map(|aim| {
+                let scatter = (1.0 - weapon.accuracy) * 110.0;
+                let jitter = Vec2::new(
+                    rng.random_range(-scatter..=scatter),
+                    rng.random_range(-scatter..=scatter),
+                );
+                clamp_to_map(aim + jitter, &cfg, 16.0)
+            })
         } else {
             // Light & Heavy combat drones: prioritize combat-effective enemies, then structures (Heavy only), then disabled enemies (L76, L123)
             let best = targets

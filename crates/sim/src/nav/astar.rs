@@ -302,7 +302,11 @@ impl NavGrid {
                 } else {
                     0
                 };
-                let hostile_penalty = if next_forbidden { 25 } else { 0 };
+                let hostile_penalty = if next_forbidden {
+                    if cur_forbidden { 6 } else { 25 }
+                } else {
+                    0
+                };
                 let transit_penalty = if next_forbidden {
                     0
                 } else {

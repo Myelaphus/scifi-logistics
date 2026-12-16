@@ -166,7 +166,7 @@ fn default_cliff_max_tiers() -> u8 {
     2
 }
 fn default_cliff_coverage() -> f32 {
-    0.17
+    0.045
 }
 fn default_cliff_ramp_width_tiles() -> usize {
     3
@@ -224,10 +224,10 @@ pub struct TerritoryConfig {
 }
 
 fn default_sector_grid_cols() -> usize {
-    18
+    34
 }
 fn default_sector_grid_rows() -> usize {
-    9
+    17
 }
 fn default_commander_behind_artillery() -> f32 {
     48.0
@@ -1300,6 +1300,17 @@ mod tests {
                 heavy_range
             );
         }
+
+        // Artillery deployed behind a 2-row Light Combat line must reach the far corner of the
+        // entire next sector ahead of its Hold line.
+        let arty_far_x = cfg.territory.artillery_offset_behind + 38.0 + sector_sz.x * 1.5;
+        let arty_far_corner = Vec2::new(arty_far_x, sector_sz.y * 0.5).length();
+        assert!(
+            cfg.weapons.heavy_cannon.range >= arty_far_corner,
+            "Artillery range ({:.1}) must cover the entirety of the next sector (far corner={:.1})",
+            cfg.weapons.heavy_cannon.range,
+            arty_far_corner
+        );
     }
 
     #[test]

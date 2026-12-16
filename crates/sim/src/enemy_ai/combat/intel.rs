@@ -347,10 +347,10 @@ impl SectorIntelGrid {
         let mid_col = (blue_col + red_col) / 2;
         let cell_w = crate::battle_groups::sector_cell_size(cfg).x.max(100.0);
         // Keep Hub-defense radii physically consistent in world space across sector grid sizes
-        // (~1480u critical perimeter, ~2840u high-alert perimeter).
+        // (~1480u critical perimeter, ~3000u high-alert perimeter).
         let crit_r = (1480.0 / cell_w).clamp(2.2, 3.5);
         let near_r = (1590.0 / cell_w).clamp(2.4, 3.8);
-        let high_r = (2840.0 / cell_w).clamp(3.5, 6.5);
+        let high_r = (3000.0 / cell_w).clamp(3.5, 6.5);
         let scan_r = high_r + 0.25;
         let mut scored: Vec<(f32, f32, (usize, usize), f32)> = Vec::new();
         let mut has_critical = false;

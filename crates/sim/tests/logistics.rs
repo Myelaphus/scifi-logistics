@@ -3066,7 +3066,7 @@ fn harvester_stops_depositing_wood_when_running_power_plant_is_full() {
 
     let cfg = app.world().resource::<GameConfig>().clone();
     let base = Vec2::new(-cfg.map.start_x_offset + 420.0, 260.0);
-    common::clear_procedural_terrain_near(&mut app, base, 420.0);
+    common::clear_procedural_terrain_near(&mut app, base, 1100.0);
 
     // Build an active Power Plant (nearly full of Wood: 59.5/60) and a nearby Warehouse
     let pp = {
@@ -3203,6 +3203,7 @@ fn transporter_serviced_exclusion_is_per_resource_and_directional() {
     let rp_pos = Vec2::new(-18.0 * grid, -10.0 * grid);
     let wh_pos = Vec2::new(-10.5 * grid, -10.0 * grid);
     let depot_pos = Vec2::new(-18.0 * grid, -6.0 * grid);
+    common::clear_procedural_terrain_near(&mut app, Vec2::new(-14.0 * grid, -8.0 * grid), 600.0);
     let line_cells = [(-15, -10), (-14, -10), (-13, -10)];
     let tile_pts: Vec<Vec2> = line_cells
         .iter()

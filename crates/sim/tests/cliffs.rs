@@ -357,9 +357,12 @@ fn cliff_barriers_keep_bg_formation_on_near_side_and_mark_majority_cliff_sectors
     {
         let mut terrain = app.world_mut().resource_mut::<TerrainElevation>();
         *terrain = TerrainElevation::empty_for_config(&cfg);
-        // Fill >70% of `heavy_sector` with CliffFace tiles
-        for dy in -5..=5 {
-            for dx in -5..=5 {
+        // Fill >70% of `heavy_sector` with CliffFace tiles (scaled to current sector size)
+        let sz = sim::battle_groups::sector_cell_size(&cfg);
+        let half_x = ((sz.x * 0.44) / cfg.map.build_grid_size).ceil() as i32;
+        let half_y = ((sz.y * 0.44) / cfg.map.build_grid_size).ceil() as i32;
+        for dy in -half_y..=half_y {
+            for dx in -half_x..=half_x {
                 if let Some(idx) = terrain.cell_index(hc_cell.0 + dx, hc_cell.1 + dy) {
                     terrain.elevation[idx] = 1;
                     terrain.kind[idx] = CliffTileKind::CliffFace;

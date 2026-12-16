@@ -1747,3 +1747,198 @@ fn full_bg_with_two_row_lcds_stays_strictly_inside_assigned_sector() {
         "2-row LCD layering must remain Commander < Artillery < Heavy < Light: cmdr={cmdr_x:.1}, arty={arty_max_x:.1}, heavy={heavy_min_x:.1}, light_rear={light_min_x:.1}"
     );
 }
+
+#[test]
+fn doubled_map_keeps_resource_and_terrain_feature_counts_unchanged() {
+    use sim::cliffs::TerrainElevation;
+    use sim::types::*;
+    use std::collections::HashSet;
+
+    let mut app = common::build_sim_app_with_step(50);
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    assert_eq!(cfg.map.width, 20000.0);
+    assert_eq!(cfg.map.height, 10000.0);
+    assert_eq!(cfg.map.extra_scrap_heaps, 10);
+    assert_eq!(cfg.map.extra_ore_deposits, 5);
+    assert_eq!(cfg.map.forest_patches, 6);
+    assert_eq!(cfg.map.water_bodies, 3);
+    assert_eq!(cfg.map.oil_patches, 2);
+    assert_eq!(cfg.map.rivers_min, 1);
+    assert_eq!(cfg.map.rivers_max, 2);
+    assert!(
+        cfg.map.cliff_coverage <= 0.05,
+        "cliff_coverage should stay scaled for 4x map area, got {}",
+        cfg.map.cliff_coverage
+    );
+
+    let ore_patches: HashSet<u32> = app
+        .world_mut()
+        .query::<&OreDeposit>()
+        .iter(app.world())
+        .map(|o| o.patch_id)
+        .collect();
+    assert!(
+        ore_patches.len() <= cfg.map.extra_ore_deposits + 2,
+        "Ore patch count should not grow with doubled map dimensions (got {})",
+        ore_patches.len()
+    );
+
+    let oil_reservoirs = app.world().resource::<OilReservoirs>().reservoirs.len();
+    assert!(
+        oil_reservoirs <= cfg.map.oil_patches * 2,
+        "Oil reservoir count should stay at most 2 mirrored per configured pair (got {oil_reservoirs})"
+    );
+
+    let terrain = app.world().resource::<TerrainElevation>();
+    let total_tiles = (terrain.cols * terrain.rows).max(1);
+    let elevated_tiles = terrain.elevation.iter().filter(|&&e| e > 0).count();
+    let elevated_frac = elevated_tiles as f32 / total_tiles as f32;
+    assert!(
+        elevated_frac <= 0.09,
+        "Plateau area fraction on 20k x 10k map should remain scaled down (got {:.3})",
+        elevated_frac
+    );
+}
+
+#[test]
+fn artillery_engages_visible_enemy_across_entirety_of_next_sector() {
+    use sim::battle_groups::{
+        BattleGroupsState, sector_cell_center, sector_cell_for_pos, sector_cell_size,
+    };
+    use sim::config::EnemyAiMode;
+    use sim::types::*;
+
+    let mut app = common::build_sim_app_with_step(100);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+        cfg.map.cliffs_enabled = false;
+        cfg.map.rivers_enabled = false;
+    }
+    app.update();
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let blue_hub = app
+        .world()
+        .resource::<sim::territory::TerritoryState>()
+        .blue_front
+        .hub_pos
+        .expect("Blue Hub deployed");
+    let (hub_col, hub_row) = sector_cell_for_pos(blue_hub, &cfg);
+    let hold_cell = (hub_col + 3, hub_row);
+    let next_cell = (hub_col + 4, hub_row);
+    let hold_center = sector_cell_center(hold_cell, &cfg);
+    let next_center = sector_cell_center(next_cell, &cfg);
+    let sector_sz = sector_cell_size(&cfg);
+    common::clear_procedural_terrain_near(&mut app, (hold_center + next_center) * 0.5, 1600.0);
+    app.world_mut()
+        .resource_mut::<sim::fog::FogOfWar>()
+        .debug_reveal_all = true;
+
+    let spawn_ready = |app: &mut App, faction: Faction, kind: DroneKind, pos: Vec2| -> Entity {
+        let mut commands = app.world_mut().commands();
+        let e = sim::map::spawn_drone(&mut commands, &cfg, faction, kind, pos);
+        let mut cu = CombatUnit::new(kind, kind.stats(&cfg).storage_capacity);
+        cu.ammo = cu.max_ammo;
+        cu.ready_to_deploy = true;
+        commands.entity(e).try_insert((cu, UnlimitedSupplies));
+        e
+    };
+
+    // Deploy a 2-row-LCD Battle Group (Commander + 20 Lights + 2 Artillery) in `hold_cell`
+    let _cmdr = spawn_ready(
+        &mut app,
+        Faction::Blue,
+        DroneKind::Commander,
+        hold_center + Vec2::new(-200.0, 0.0),
+    );
+    for i in 0..20 {
+        let dy = (i as f32 - 9.5) * 24.0;
+        spawn_ready(
+            &mut app,
+            Faction::Blue,
+            DroneKind::LightCombat,
+            hold_center + Vec2::new(-10.0, dy),
+        );
+    }
+    let arty = spawn_ready(
+        &mut app,
+        Faction::Blue,
+        DroneKind::Artillery,
+        hold_center + Vec2::new(-165.0, 0.0),
+    );
+    app.world_mut().flush();
+    app.update();
+    app.update();
+
+    assert!(
+        app.world_mut()
+            .resource_mut::<BattleGroupsState>()
+            .set_group_hold_line(Faction::Blue, 1, vec![hold_cell], Some(blue_hub), &cfg)
+    );
+    for _ in 0..10 {
+        app.update();
+    }
+
+    // Snap Artillery onto its assigned 2-row-LCD rear slot inside `hold_cell`
+    let arty_slot = app
+        .world()
+        .get::<CombatUnit>(arty)
+        .unwrap()
+        .move_target
+        .expect("Artillery assigned a deployed rear slot");
+    app.world_mut()
+        .get_mut::<Transform>(arty)
+        .unwrap()
+        .translation = arty_slot.extend(2.0);
+
+    // Place a visible enemy Heavy at the FAR CORNER of the entire next sector `(c + 1, r)`
+    let far_corner = next_center + Vec2::new(sector_sz.x * 0.45, sector_sz.y * 0.45);
+    let enemy = {
+        let mut commands = app.world_mut().commands();
+        let e = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Red,
+            DroneKind::HeavyCombat,
+            far_corner,
+        );
+        // Keep enemy stationary with 0 ammo so it stays at the far corner under bombardment
+        let mut cu = CombatUnit::new(DroneKind::HeavyCombat, 20.0);
+        cu.ammo = 0.0;
+        cu.ready_to_deploy = false;
+        commands.entity(e).try_insert(cu);
+        e
+    };
+    app.world_mut().flush();
+    let initial_hp = app.world().get::<Health>(enemy).unwrap().current;
+
+    // Run ~12 seconds so Artillery fires and shells travel across the full next sector
+    for _ in 0..120 {
+        // Pin enemy at far corner so only artillery range is tested
+        if let Some(mut tf) = app.world_mut().get_mut::<Transform>(enemy) {
+            tf.translation = far_corner.extend(2.0);
+        }
+        app.update();
+    }
+
+    let enemy_damaged_or_destroyed = app
+        .world()
+        .get::<Health>(enemy)
+        .is_none_or(|h| h.current < initial_hp - 1.0);
+    assert!(
+        enemy_damaged_or_destroyed,
+        "Artillery at {arty_slot:?} (range={:.0}) must hit visible enemy at far corner of next sector {far_corner:?} (dist={:.1}, hp={:.1}/{:.1})",
+        cfg.weapons.heavy_cannon.range,
+        arty_slot.distance(far_corner),
+        app.world()
+            .get::<Health>(enemy)
+            .map(|h| h.current)
+            .unwrap_or(0.0),
+        initial_hp
+    );
+}

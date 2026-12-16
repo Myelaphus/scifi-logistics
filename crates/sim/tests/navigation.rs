@@ -1006,7 +1006,9 @@ fn procedural_rivers_snake_vary_width_connect_to_lakes_and_allow_shallow_crossin
         "Ground unit path from West bank to East bank should traverse the shallow crossing"
     );
 
-    // Verify full map generation keeps Blue Hub -> Red Hub navigable even when a dividing river spawns!
+    // Verify full map generation keeps Blue Hub -> Red Hub navigable AND every river crossing
+    // is flanked exclusively by the shallowest water tiles (`depth_fraction < WATER_SHALLOW_DEPTH_MAX`).
+    let mut checked_flank_tiles = 0usize;
     for seed in [7u64, 19, 42, 101, 2025] {
         let mut map_app = common::build_sim_app_with_step(50);
         {
@@ -1028,13 +1030,93 @@ fn procedural_rivers_snake_vary_width_connect_to_lakes_and_allow_shallow_crossin
             "Seed {seed}: Blue and Red Hubs must remain ground-navigable when procedural rivers spawn (end={:?})",
             route.back()
         );
-        let has_any_crossing = map_app
+
+        let all_tiles: std::collections::HashMap<(i32, i32), WaterTile> = map_app
             .world_mut()
             .query::<&WaterTile>()
             .iter(map_app.world())
-            .any(|w| w.is_shallow_crossing);
-        let _ = has_any_crossing;
+            .map(|w| (w.cell, *w))
+            .collect();
+        let mut flank_cells: HashSet<(i32, i32)> = HashSet::new();
+        for (&(gx, gy), tile) in &all_tiles {
+            if !tile.is_shallow_crossing {
+                continue;
+            }
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nb = (gx + dx, gy + dy);
+                    if let Some(nt) = all_tiles.get(&nb)
+                        && !nt.is_shallow_crossing
+                    {
+                        assert!(
+                            nt.depth_fraction < sim::types::WATER_SHALLOW_DEPTH_MAX
+                                && nt.remaining > sim::types::WATER_DRY_EPS,
+                            "Seed {seed}: River crossing at ({gx},{gy}) must be flanked by shallowest tiles (< {:.2}), got depth_fraction={:.3} at {nb:?}",
+                            sim::types::WATER_SHALLOW_DEPTH_MAX,
+                            nt.depth_fraction
+                        );
+                        flank_cells.insert(nb);
+                        checked_flank_tiles += 1;
+                    }
+                }
+            }
+        }
+        // Rings 2..=3 outside the shallow flanking band must transition gradually (never deep blue),
+        // and shoreline bank tiles in ring 2 must remain in the shallowest tier for a V-shaped taper.
+        let mut ring2_cells: HashSet<(i32, i32)> = HashSet::new();
+        for &(gx, gy) in &flank_cells {
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nb = (gx + dx, gy + dy);
+                if let Some(nt) = all_tiles.get(&nb)
+                    && !nt.is_shallow_crossing
+                    && !flank_cells.contains(&nb)
+                {
+                    assert!(
+                        nt.depth_fraction < sim::types::WATER_DEEP_DEPTH_MIN,
+                        "Seed {seed}: Ring-2 transition tile {nb:?} outside crossing flank must not jump directly to deep water (>= {:.2}), got {:.3}",
+                        sim::types::WATER_DEEP_DEPTH_MIN,
+                        nt.depth_fraction
+                    );
+                    let touches_land = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                        .iter()
+                        .any(|&(ox, oy)| !all_tiles.contains_key(&(nb.0 + ox, nb.1 + oy)));
+                    if touches_land {
+                        assert!(
+                            nt.depth_fraction < sim::types::WATER_SHALLOW_DEPTH_MAX,
+                            "Seed {seed}: Ring-2 shoreline bank tile {nb:?} should stay shallow (< {:.2}) for gradual taper, got {:.3}",
+                            sim::types::WATER_SHALLOW_DEPTH_MAX,
+                            nt.depth_fraction
+                        );
+                    }
+                    ring2_cells.insert(nb);
+                }
+            }
+        }
+        for &(gx, gy) in &ring2_cells {
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nb = (gx + dx, gy + dy);
+                if let Some(nt) = all_tiles.get(&nb)
+                    && !nt.is_shallow_crossing
+                    && !flank_cells.contains(&nb)
+                    && !ring2_cells.contains(&nb)
+                {
+                    assert!(
+                        nt.depth_fraction < sim::types::WATER_DEEP_DEPTH_MIN,
+                        "Seed {seed}: Ring-3 transition tile {nb:?} must continue gradual taper before deep water (< {:.2}), got {:.3}",
+                        sim::types::WATER_DEEP_DEPTH_MIN,
+                        nt.depth_fraction
+                    );
+                }
+            }
+        }
     }
+    assert!(
+        checked_flank_tiles > 0,
+        "Expected procedural river seeds to exercise crossing flanking depth checks"
+    );
 }
 
 #[test]
@@ -2083,7 +2165,8 @@ fn seed_1473249534_bg1_lights_and_heavies_cross_southern_ford_with_bg2_holding_w
             .truncate();
         let cu = app.world().get::<CombatUnit>(*e).unwrap();
         let np = app.world().get::<sim::nav::NavPath>(*e).unwrap();
-        let in_east = pos.x >= yellow_center.x - 195.0;
+        let sector_w = sim::battle_groups::sector_cell_size(&cfg).x;
+        let in_east = pos.x >= yellow_center.x - sector_w * 0.48;
         if in_east {
             match kind {
                 DroneKind::LightCombat => lights_in_yellow += 1,

@@ -368,7 +368,18 @@ impl HpaGraph {
             }
             let p_forb = is_forbidden(p.world_pos);
             if p_forb && !allow_retreat_step(start_w, p.world_pos) {
-                continue;
+                // A portal's `world_pos` is the midpoint of a 16-cell (320px) border span; when
+                // starting in forbidden space near a chunk corner, the midpoint may sit off-axis
+                // from the retreat normal even though crossing that same border directly from
+                // `start_w` is a valid retreat step.
+                let border_proj = if p.cell_a.1 == p.cell_b.1 {
+                    Vec2::new(p.world_pos.x, start_w.y)
+                } else {
+                    Vec2::new(start_w.x, p.world_pos.y)
+                };
+                if !(start_forb && allow_retreat_step(start_w, border_proj)) {
+                    continue;
+                }
             }
             if let Some(stamp) = s_forb_stamp {
                 let pc = portal_cell_in_chunk(p, s_cidx);

@@ -272,12 +272,18 @@ fn draw_world_overlays(
     let draw_tile_detail = view.scale < 3.0;
     let draw_micro_bars = view.scale < 3.6;
 
-    // 1. Map boundary outline
-    gizmos.rect_2d(
-        Isometry2d::IDENTITY,
-        Vec2::new(cfg.map.width, cfg.map.height),
-        Color::srgb(0.32, 0.25, 0.18),
-    );
+    // 1. Map boundary outline (drawn as `line_2d` segments so it shares the deterministic
+    //    `LineList` order with other world overlays instead of competing with `LineStrip` at z=0)
+    let map_half = Vec2::new(cfg.map.width * 0.5, cfg.map.height * 0.5);
+    let border_col = Color::srgb(0.32, 0.25, 0.18);
+    let bl = Vec2::new(-map_half.x, -map_half.y);
+    let br = Vec2::new(map_half.x, -map_half.y);
+    let tr = Vec2::new(map_half.x, map_half.y);
+    let tl = Vec2::new(-map_half.x, map_half.y);
+    gizmos.line_2d(bl, br, border_col);
+    gizmos.line_2d(br, tr, border_col);
+    gizmos.line_2d(tr, tl, border_col);
+    gizmos.line_2d(tl, bl, border_col);
 
     // 1b. Strategic Map Sector Grid (visible while Army menu is open)
     if control.open_menu == Some(RightMenu::Army) {
@@ -662,7 +668,15 @@ fn draw_world_overlays(
             } else {
                 border_col
             };
-            draw_patch_perimeter_edges(&mut gizmos, pos, cell, half, &active_ore_cells, edge_col);
+            draw_patch_perimeter_edges(
+                &mut gizmos,
+                pos,
+                cell,
+                half,
+                map_half,
+                &active_ore_cells,
+                edge_col,
+            );
 
             // Organic golden crystalline mineral veins inside the contiguous ore patch (zoom LOD)
             if draw_tile_detail {
@@ -750,7 +764,15 @@ fn draw_world_overlays(
             } else {
                 border_col
             };
-            draw_patch_perimeter_edges(&mut gizmos, pos, cell, half, &active_scrap_cells, edge_col);
+            draw_patch_perimeter_edges(
+                &mut gizmos,
+                pos,
+                cell,
+                half,
+                map_half,
+                &active_scrap_cells,
+                edge_col,
+            );
 
             // Overlapping wreckage girders & rusted metal shards spanning across the patch (zoom LOD)
             if draw_tile_detail {
@@ -838,6 +860,7 @@ fn draw_world_overlays(
                 pos,
                 cell,
                 half,
+                map_half,
                 &active_forest_cells,
                 edge_col,
             );
@@ -1182,6 +1205,7 @@ fn draw_world_overlays(
                 pos,
                 w.cell,
                 half,
+                map_half,
                 &active_water_cells,
                 edge_col,
             );
@@ -3827,32 +3851,36 @@ fn draw_patch_perimeter_edges(
     pos: Vec2,
     cell: (i32, i32),
     half: f32,
+    map_half: Vec2,
     active_cells: &HashSet<(i32, i32)>,
     edge_col: Color,
 ) {
+    // Skip edges flush with the outer map boundary (e.g. rivers flowing off the edge of the map)
+    // so patch shorelines never overlap and z-fight/flicker against the map boundary outline.
+    const EDGE_EPS: f32 = 0.5;
     let (gx, gy) = cell;
-    if !active_cells.contains(&(gx + 1, gy)) {
+    if pos.x + half < map_half.x - EDGE_EPS && !active_cells.contains(&(gx + 1, gy)) {
         gizmos.line_2d(
             pos + Vec2::new(half, -half),
             pos + Vec2::new(half, half),
             edge_col,
         );
     }
-    if !active_cells.contains(&(gx - 1, gy)) {
+    if pos.x - half > -map_half.x + EDGE_EPS && !active_cells.contains(&(gx - 1, gy)) {
         gizmos.line_2d(
             pos + Vec2::new(-half, -half),
             pos + Vec2::new(-half, half),
             edge_col,
         );
     }
-    if !active_cells.contains(&(gx, gy + 1)) {
+    if pos.y + half < map_half.y - EDGE_EPS && !active_cells.contains(&(gx, gy + 1)) {
         gizmos.line_2d(
             pos + Vec2::new(-half, half),
             pos + Vec2::new(half, half),
             edge_col,
         );
     }
-    if !active_cells.contains(&(gx, gy - 1)) {
+    if pos.y - half > -map_half.y + EDGE_EPS && !active_cells.contains(&(gx, gy - 1)) {
         gizmos.line_2d(
             pos + Vec2::new(-half, -half),
             pos + Vec2::new(half, -half),

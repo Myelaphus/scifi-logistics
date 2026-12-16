@@ -11,7 +11,7 @@ use crate::types::{
     BodyHalfExtents, BodyRadius, Building, BuildingKind, DamageTier, DemolitionOrder, Faction,
     FluidKind, FluidStorage, Health, Inventory, PipeNetworkState, PipeTile, PowerPlantState,
     ProductionPaused, PumpjackState, ResourceKind, WATER_DRY_EPS, WaterBodies, WaterPumpState,
-    WaterTile, compute_water_basin_profile,
+    WaterTile, compute_water_basin_profile_with_crossings,
 };
 
 pub struct WaterPlugin;
@@ -604,7 +604,13 @@ pub fn spawn_water_body_with_crossings(
         return 0;
     }
     let body_id = water_bodies.allocate_id();
-    let profile = compute_water_basin_profile(body_id, cells, water_per_tile, cfg);
+    let profile = compute_water_basin_profile_with_crossings(
+        body_id,
+        cells,
+        shallow_crossings,
+        water_per_tile,
+        cfg,
+    );
     let g = cfg.map.build_grid_size.max(8.0);
     let half = Vec2::splat(g * 0.5);
 

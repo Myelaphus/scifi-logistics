@@ -626,9 +626,9 @@ fn sync_resource_tile_materials(
 fn water_material_for_tile(assets: &VisualAssets, tile: &WaterTile) -> Handle<ColorMaterial> {
     if tile.is_shallow_crossing {
         assets.water_crossing_mat.clone()
-    } else if tile.depth_fraction >= 0.62 {
+    } else if tile.depth_fraction >= WATER_DEEP_DEPTH_MIN {
         assets.water_deep_mat.clone()
-    } else if tile.depth_fraction >= 0.30 {
+    } else if tile.depth_fraction >= WATER_SHALLOW_DEPTH_MAX {
         assets.water_mid_mat.clone()
     } else {
         assets.water_shallow_mat.clone()

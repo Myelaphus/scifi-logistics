@@ -395,6 +395,11 @@ impl NavGrid {
             };
 
         let win = self.padded_window_for_points(&win_pts, 14);
+        let first_limit = if portals.len() == 1 || is_forbidden(start_world) {
+            max_expansions.min(2_200)
+        } else {
+            max_expansions.min(1_200)
+        };
         let (mut local_wps, mut exp, reached) = self.find_path_windowed(
             start_world,
             local_target,
@@ -402,19 +407,20 @@ impl NavGrid {
             is_forbidden,
             allow_retreat_step,
             extra_cell_cost,
-            max_expansions.min(2_200),
+            first_limit,
             Some(win),
         );
 
         let mut used_idx = remaining_start_idx;
         if !reached {
-            // Curved obstacle/lake bulged past the tight 14-cell pad of the 2-portal span:
-            // fall back to a full-chunk-padded window to the immediate next portal `portals[0]`,
-            // which HPA* guarantees is reachable inside the adjacent chunk pair unless a local
-            // `is_forbidden` wall cuts through the chunk.
+            // Curved obstacle/lake or U-shaped river crossing bulged past the tight 14-cell pad
+            // of the 2-portal span: fall back to a full-chunk-padded window (+4 cell margin so a
+            // crossing at the far side of a 32-cell chunk is never clipped) to the immediate next
+            // portal `portals[0]`, with a fresh expansion budget so the failed 2-portal attempt
+            // cannot starve the guaranteed single-portal hop.
             let fallback_win =
-                self.padded_window_for_points(&[start_world, portals[0]], CHUNK_CELLS);
-            let rem = max_expansions.saturating_sub(exp).clamp(600, 2_500);
+                self.padded_window_for_points(&[start_world, portals[0]], CHUNK_CELLS + 4);
+            let rem = max_expansions.clamp(1_600, 3_000);
             let (fb_wps, fb_exp, fb_reached) = self.find_path_windowed(
                 start_world,
                 portals[0],
@@ -449,10 +455,11 @@ impl NavGrid {
                     return (VecDeque::new(), VecDeque::new(), exp, true);
                 }
                 local_wps = uw_wps;
+                used_idx = if uw_reached { 1 } else { 0 };
             } else {
                 local_wps = fb_wps;
+                used_idx = 1;
             }
-            used_idx = 1;
         }
 
         let mut tail = VecDeque::with_capacity(portals.len().saturating_sub(used_idx) + 1);

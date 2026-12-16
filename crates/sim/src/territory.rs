@@ -4672,8 +4672,10 @@ mod tests {
         // BG 1 (vertical 2-sector): [(c, r+2), (c, r+1)]
         // BG 2 (1-sector corner):   [(c, r)]
         // BG 3 (horizontal 2-sec):  [(c+1, r), (c+2, r)]
-        let c = 8usize;
-        let r = 2usize;
+        let blue_cell = crate::battle_groups::sector_cell_for_pos(blue_hub, &cfg);
+        let (_, rows) = crate::battle_groups::sector_grid_dims(&cfg);
+        let c = blue_cell.0 + 2;
+        let r = blue_cell.1.saturating_sub(2).min(rows.saturating_sub(4));
         let mut bgs = BattleGroupsState::new();
         bgs.blue_groups
             .push(crate::battle_groups::BattleGroup::new(1, Faction::Blue));
@@ -5107,8 +5109,10 @@ mod tests {
         // BG 2: vertical [(c, r+1)]
         // BG 3: L-corner [(c, r)]
         // BG 4: horizontal E/W [(c+1, r)]
-        let c = 8usize;
-        let r = 2usize;
+        let blue_cell = crate::battle_groups::sector_cell_for_pos(blue_hub, &cfg);
+        let (_, rows) = crate::battle_groups::sector_grid_dims(&cfg);
+        let c = blue_cell.0 + 2;
+        let r = blue_cell.1.saturating_sub(2).min(rows.saturating_sub(4));
         let mut bgs = BattleGroupsState::new();
         for id in 1..=4 {
             bgs.blue_groups.push(BattleGroup::new(id, Faction::Blue));
@@ -5221,8 +5225,10 @@ mod tests {
         let cfg = GameConfig::load_from_disk();
         let blue_hub = Vec2::new(-1800.0, 0.0);
         let red_hub = Vec2::new(1800.0, 0.0);
-        let c = 8usize;
-        let r = 2usize;
+        let blue_cell = crate::battle_groups::sector_cell_for_pos(blue_hub, &cfg);
+        let (_, rows) = crate::battle_groups::sector_grid_dims(&cfg);
+        let c = blue_cell.0 + 2;
+        let r = blue_cell.1.saturating_sub(2).min(rows.saturating_sub(4));
 
         // Exact screenshot layout:
         // BG 1 vertical [(c, r+2), (c, r+1)], BG 2 2-sec [(c, r), (c+1, r)], BG 3 1-sec N/S [(c+2, r)]
@@ -5457,10 +5463,15 @@ mod tests {
         // 2. Mostly submerged line (lake covering entire center of northern E/W sector facing South):
         //    Pullback must form an orderly dry shoreline contour on the friendly North side, with
         //    Heavies layered cleanly North behind Lights.
-        let cell_sub = (9usize, 7usize);
+        let (_, rows) = crate::battle_groups::sector_grid_dims(&cfg);
+        let sector_sz = crate::battle_groups::sector_cell_size(&cfg);
+        let cell_sub = (9usize, rows.saturating_sub(2));
         let center_s = sector_cell_center(cell_sub, &cfg);
+        let half_wx = (sector_sz.x * 0.48) as i32;
         let mut water_sub: Vec<(i32, i32)> = Vec::new();
-        for wx in ((center_s.x - 240.0) as i32..=(center_s.x + 240.0) as i32).step_by(g as usize) {
+        for wx in
+            ((center_s.x as i32 - half_wx)..=(center_s.x as i32 + half_wx)).step_by(g as usize)
+        {
             for wy in ((center_s.y - 120.0) as i32..=(center_s.y + 45.0) as i32).step_by(g as usize)
             {
                 water_sub.push(world_to_build_grid(Vec2::new(wx as f32, wy as f32), &cfg));
@@ -6746,8 +6757,11 @@ mod tests {
             cu.ready_to_deploy = true;
         }
 
-        // Simulate 25 seconds (500 ticks * 50ms)
-        for _ in 0..500 {
+        // Simulate enough time for the farthest NE drones (~1.5k+ on 20k map at light speed) to arrive
+        let travel_secs =
+            (ne_base.distance(bg1_center) + 280.0) / cfg.drones.light_combat.speed.max(1.0);
+        let sim_ticks = ((travel_secs + 8.0) * 20.0).ceil() as usize;
+        for _ in 0..sim_ticks.max(500) {
             app.world_mut()
                 .resource_mut::<Time>()
                 .advance_by(std::time::Duration::from_millis(50));

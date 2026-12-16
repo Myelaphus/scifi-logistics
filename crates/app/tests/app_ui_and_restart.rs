@@ -1586,6 +1586,7 @@ fn water_pump_pipe_and_power_line_interactive_drawing_and_overhead_wire_layer() 
             With<sim::types::ForestTile>,
             With<sim::types::OreDeposit>,
             With<sim::types::ScrapHeap>,
+            With<sim::types::OilWell>,
         )>>()
         .iter(app.world())
         .filter(|(_, tf)| tf.translation.truncate().distance(arena_center) < 700.0)
@@ -1593,6 +1594,12 @@ fn water_pump_pipe_and_power_line_interactive_drawing_and_overhead_wire_layer() 
         .collect();
     for e in clear_entities {
         app.world_mut().entity_mut(e).despawn();
+    }
+    if let Some(mut terrain) = app
+        .world_mut()
+        .get_resource_mut::<sim::cliffs::TerrainElevation>()
+    {
+        terrain.clear_near(arena_center, 700.0);
     }
     let mut lake_cells = Vec::new();
     for gx in 1..=3 {
