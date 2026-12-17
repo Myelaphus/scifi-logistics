@@ -304,7 +304,7 @@ pub(crate) fn move_combat_units(
                 if pos.distance(target) > stop_dist {
                     let stats = drone.kind.stats(&cfg);
                     let own_speed = stats.speed * health.mobility_multiplier(&cfg.health);
-                    let speed = if let Some(g) = bg_member
+                    let base_speed = if let Some(g) = bg_member
                         .and_then(|m| battle_groups.as_deref()?.group(*faction, m.group_id))
                         && combat.ready_to_deploy
                         && !combat.resupplying
@@ -327,6 +327,7 @@ pub(crate) fn move_combat_units(
                     } else {
                         own_speed
                     };
+                    let speed = base_speed * nav.ground_speed_multiplier_at(pos, &cfg);
                     let fnav = match *faction {
                         Faction::Blue => blue_nav,
                         Faction::Red => red_nav,
@@ -509,8 +510,19 @@ pub(crate) fn move_combat_units(
         } else {
             nav.nearest_clear_point(raw_target, stats.body_radius, Some(pos))
         };
+        let in_bg_transit = !combat.on_frontline
+            && bg_member
+                .and_then(|m| battle_groups.as_deref()?.group(*faction, m.group_id))
+                .is_some_and(|g| {
+                    g.commander_count > 0 && !g.awaiting_commander_arrival && combat.ready_to_deploy
+                });
+        let stop_dist = if in_bg_transit && drone.kind != DroneKind::Commander {
+            2.0
+        } else {
+            10.0
+        };
         let dist = pos.distance(target);
-        if dist <= 10.0 {
+        if dist <= stop_dist {
             nav_path.waypoints.clear();
             nav_path.stuck_timer = 0.0;
             nav_path.sidestep_timer = 0.0;
@@ -519,7 +531,12 @@ pub(crate) fn move_combat_units(
         // If we are already holding right beside our assigned slot and another friendly combat
         // drone sits closer on top of that spot (or ties symmetrically with a lower entity index),
         // settle calmly instead of shoving or spinning in a binary-star orbit.
-        if dist <= stats.body_radius * 3.0 {
+        let slot_occ_dist = if in_bg_transit && drone.kind != DroneKind::Commander {
+            10.0
+        } else {
+            stats.body_radius * 3.0
+        };
+        if dist <= slot_occ_dist {
             let slot_occupied = combat_positions.iter().any(|&(e2, f2, p2, r2)| {
                 if e2 == entity || f2 != *faction {
                     return false;
@@ -539,7 +556,7 @@ pub(crate) fn move_combat_units(
             }
         }
         let own_speed = stats.speed * health.mobility_multiplier(&cfg.health);
-        let speed = if let Some(g) =
+        let base_speed = if let Some(g) =
             bg_member.and_then(|m| battle_groups.as_deref()?.group(*faction, m.group_id))
             && combat.ready_to_deploy
             && !combat.resupplying
@@ -552,7 +569,7 @@ pub(crate) fn move_combat_units(
             if use_group_speed && g.group_move_speed.is_finite() {
                 let base = own_speed.min(g.group_move_speed);
                 if drone.kind == DroneKind::Commander {
-                    base * g.commander_cohesion_mult
+                    base * g.commander_cohesion_mult.min(g.commander_formation_mult)
                 } else {
                     base
                 }
@@ -562,6 +579,14 @@ pub(crate) fn move_combat_units(
         } else {
             own_speed
         };
+        if base_speed <= 0.05 {
+            // Commander paused briefly while escorts pull into crisp transit/column formation
+            nav_path.stuck_timer = 0.0;
+            nav_path.sidestep_timer = 0.0;
+            moved.moved = false;
+            continue;
+        }
+        let speed = base_speed * nav.ground_speed_multiplier_at(pos, &cfg);
         let enemy = faction.enemy();
         let target_in_enemy = territory
             .as_deref()
@@ -759,7 +784,7 @@ fn run_combat_firing(
     // Snapshot potential targets (units + buildings + hubs)
     let mut targets: Vec<TargetSnap> = Vec::new();
     for (_, f, b, tf, h) in bldg_targets_q.iter() {
-        if !h.is_destroyed() {
+        if !h.is_destroyed() && b.kind.has_health() {
             targets.push(TargetSnap {
                 faction: *f,
                 pos: tf.translation.truncate(),
@@ -1052,7 +1077,7 @@ fn update_projectiles_and_explosions(
                     }
                 });
                 spatial.for_each_building_near(ppos, rad + 8.0, |b| {
-                    if b.kind == BuildingKind::Trench {
+                    if b.kind == BuildingKind::Trench || !b.kind.has_health() {
                         return;
                     }
                     let edge_dist = box_signed_distance(ppos, b.pos, b.half_extents).max(0.0);
@@ -1105,7 +1130,11 @@ fn update_projectiles_and_explosions(
 
         if !hit && proj.can_hit_structures {
             spatial.for_each_building_near(ppos, proj.size + 4.0, |b| {
-                if hit || b.faction == proj.faction || b.kind == BuildingKind::Trench {
+                if hit
+                    || b.faction == proj.faction
+                    || b.kind == BuildingKind::Trench
+                    || !b.kind.has_health()
+                {
                     return;
                 }
                 if box_signed_distance(ppos, b.pos, b.half_extents) <= proj.size

@@ -78,6 +78,7 @@ pub struct VisualAssets {
     pub trench_mat: Handle<ColorMaterial>,
     pub transport_line_mat: Handle<ColorMaterial>,
     pub pipe_mat: Handle<ColorMaterial>,
+    pub road_mat: Handle<ColorMaterial>,
     pub wire_on_mat: Handle<ColorMaterial>,
     pub wire_off_mat: Handle<ColorMaterial>,
     pub shrouded_red_mat: Handle<ColorMaterial>,
@@ -258,6 +259,7 @@ fn init_visual_assets(
         trench_mat: materials.add(Color::srgb(0.36, 0.28, 0.19)),
         transport_line_mat: materials.add(Color::srgb(0.18, 0.24, 0.32)),
         pipe_mat: materials.add(Color::srgb(0.20, 0.30, 0.40)),
+        road_mat: materials.add(Color::srgb(0.24, 0.25, 0.28)),
         wire_on_mat: materials.add(Color::srgb(0.98, 0.88, 0.30)),
         wire_off_mat: materials.add(Color::srgb(0.38, 0.42, 0.48)),
         shrouded_red_mat: materials.add(Color::srgba(0.55, 0.28, 0.28, 0.65)),
@@ -328,6 +330,7 @@ pub fn building_mesh_and_mat(
         BuildingKind::Trench => (assets.trench_rect.clone(), assets.trench_mat.clone()),
         BuildingKind::TransportLine => (assets.rect.clone(), assets.transport_line_mat.clone()),
         BuildingKind::Pipe => (assets.rect.clone(), assets.pipe_mat.clone()),
+        BuildingKind::Road => (assets.rect.clone(), assets.road_mat.clone()),
         BuildingKind::PowerPole => (assets.circle.clone(), faction_material(assets, faction, 1)),
         BuildingKind::PowerPlant
         | BuildingKind::WaterPump
@@ -799,6 +802,7 @@ fn on_match_reset_visuals(
     control.transport_line_points.clear();
     control.extending_transport_line = None;
     control.pipe_points.clear();
+    control.road_points.clear();
     control.power_pole_points.clear();
     control.power_pole_anchor_existing = None;
     control.assigning_transport = None;
@@ -1370,8 +1374,13 @@ fn apply_fog_visibility(
             }
         } else if fog.blue_seen_buildings.contains(&entity) {
             vis.set_if_neq(Visibility::Visible);
-            if mat.0 != assets.shrouded_red_mat {
-                mat.0 = assets.shrouded_red_mat.clone();
+            let desired_mat = if building.kind == BuildingKind::Road {
+                &assets.road_mat
+            } else {
+                &assets.shrouded_red_mat
+            };
+            if mat.0 != *desired_mat {
+                mat.0 = desired_mat.clone();
             }
         } else {
             vis.set_if_neq(Visibility::Hidden);

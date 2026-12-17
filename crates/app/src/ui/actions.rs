@@ -154,9 +154,14 @@ pub(crate) fn process_pending_ui_actions(
                 state.control.transport_line_points.clear();
                 state.control.extending_transport_line = None;
                 state.control.pipe_points.clear();
+                state.control.road_points.clear();
                 state.control.power_pole_points.clear();
                 state.control.power_pole_anchor_existing = None;
                 state.control.placing = Some(kind);
+            }
+            UiAction::SetRoadChunkSize(size) => {
+                state.control.road_chunk_size = size;
+                state.control.road_points.clear();
             }
             UiAction::CancelPlacement => {
                 state.control.placing = None;
@@ -164,6 +169,7 @@ pub(crate) fn process_pending_ui_actions(
                 state.control.transport_line_points.clear();
                 state.control.extending_transport_line = None;
                 state.control.pipe_points.clear();
+                state.control.road_points.clear();
                 state.control.power_pole_points.clear();
                 state.control.power_pole_anchor_existing = None;
                 state.control.assigning_transport = None;
@@ -334,6 +340,7 @@ pub(crate) fn process_pending_ui_actions(
                     state.control.transport_line_points.clear();
                     state.control.extending_transport_line = None;
                     state.control.pipe_points.clear();
+                    state.control.road_points.clear();
                     state.control.power_pole_points.clear();
                     state.control.power_pole_anchor_existing = None;
                     state.control.assigning_transport = None;
@@ -363,6 +370,7 @@ pub(crate) fn process_pending_ui_actions(
                     state.control.transport_line_points.clear();
                     state.control.extending_transport_line = None;
                     state.control.pipe_points.clear();
+                    state.control.road_points.clear();
                     state.control.power_pole_points.clear();
                     state.control.power_pole_anchor_existing = None;
                     state.control.assigning_transport = None;
@@ -807,6 +815,7 @@ pub(crate) fn process_pending_ui_actions(
                     state.control.transport_line_points.clear();
                     state.control.extending_transport_line = None;
                     state.control.pipe_points.clear();
+                    state.control.road_points.clear();
                     state.control.power_pole_points.clear();
                     state.control.power_pole_anchor_existing = None;
                     state.control.assigning_transport = None;

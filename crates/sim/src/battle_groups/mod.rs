@@ -78,6 +78,18 @@ pub struct BattleGroup {
     /// Temporary speed multiplier (<= 1.0) applied to the Commander during transit when joined
     /// escorts lag far behind around obstacles so the group stays cohesive.
     pub commander_cohesion_mult: f32,
+    /// Dynamic formation-pacing multiplier (`0.0..=1.0`) applied to the Commander while in transit
+    /// so escorts can smoothly form up into crisp column or line rows and stay locked in their slots.
+    pub commander_formation_mult: f32,
+    /// True while this battle group is marching long-distance (`> bg_column_min_sectors`) in
+    /// narrow elongated column formation; transitions back to standard formation in the
+    /// penultimate sector before its destination.
+    pub in_column_march: bool,
+    /// Smoothed travel heading while in column march so turns wheel gradually instead of snapping.
+    pub column_heading: Option<Vec2>,
+    /// Stable slot ordering captured on column entry so units keep deterministic ranks/lanes
+    /// without swapping slots every tick.
+    pub column_slot_order: Vec<Entity>,
     /// Per-battle-group movement stance (`Hold` or `Retreat`).
     pub stance: MovementStance,
     /// Contiguous (non-diagonal) Hold sector line assigned to this battle group.
@@ -118,6 +130,10 @@ impl BattleGroup {
             awaiting_commander_arrival: false,
             group_move_speed: f32::INFINITY,
             commander_cohesion_mult: 1.0,
+            commander_formation_mult: 1.0,
+            in_column_march: false,
+            column_heading: None,
+            column_slot_order: Vec::new(),
             stance: MovementStance::Hold,
             hold_sector_line: Vec::new(),
             hold_single_orientation: SectorLineOrientation::NorthSouth,
@@ -429,6 +445,10 @@ impl BattleGroupsState {
                 g.retreat_sector_line.clear();
                 g.retreat_ew_face_north = None;
                 g.retreat_flip_facing = false;
+                g.in_column_march = false;
+                g.commander_formation_mult = 1.0;
+                g.column_heading = None;
+                g.column_slot_order.clear();
             }
             self.bump_layout_for(faction);
             return true;
@@ -448,6 +468,10 @@ impl BattleGroupsState {
             g.hold_sector_line = cells;
             g.hold_ew_face_north = None;
             g.hold_flip_facing = false;
+            g.in_column_march = false;
+            g.commander_formation_mult = 1.0;
+            g.column_heading = None;
+            g.column_slot_order.clear();
             if !g.retreat_sector_line.is_empty()
                 && hub_pos.is_none_or(|h| {
                     !is_valid_retreat_sector_line(
@@ -493,6 +517,10 @@ impl BattleGroupsState {
                 g.retreat_sector_line.clear();
                 g.retreat_ew_face_north = None;
                 g.retreat_flip_facing = false;
+                g.in_column_march = false;
+                g.commander_formation_mult = 1.0;
+                g.column_heading = None;
+                g.column_slot_order.clear();
             }
             self.bump_layout_for(faction);
             return true;
@@ -518,6 +546,10 @@ impl BattleGroupsState {
             g.retreat_sector_line = cells;
             g.retreat_ew_face_north = None;
             g.retreat_flip_facing = false;
+            g.in_column_march = false;
+            g.commander_formation_mult = 1.0;
+            g.column_heading = None;
+            g.column_slot_order.clear();
         }
         self.bump_layout_for(faction);
         true
@@ -754,6 +786,10 @@ impl BattleGroupsState {
             && g.stance != stance
         {
             g.stance = stance;
+            g.in_column_march = false;
+            g.commander_formation_mult = 1.0;
+            g.column_heading = None;
+            g.column_slot_order.clear();
             changed = true;
         }
         if changed {
@@ -1128,11 +1164,12 @@ pub fn sync_battle_groups(
                     };
                 let in_transit = !active_cells.is_empty()
                     && !active_cells.contains(&sector_cell_for_pos(cpos, &cfg));
+                let cohesion_dist = if g.in_column_march { 520.0 } else { 420.0 };
                 if in_transit
                     && let Some(members) = joined_member_positions.get(&(g.faction, g.id))
                     && members.iter().any(|&mp| {
                         let d = mp.distance(cpos);
-                        d > 420.0 && d < 950.0
+                        d > cohesion_dist && d < 950.0
                     })
                 {
                     g.commander_cohesion_mult = 0.45;

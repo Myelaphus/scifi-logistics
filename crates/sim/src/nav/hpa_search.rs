@@ -169,7 +169,10 @@ impl HpaGraph {
         goal_cell: (usize, usize),
         body_radius: f32,
         clearance: &[f32],
+        cell_cost_mul: &[u8],
+        default_cost_mul: u8,
         cols: usize,
+        rows: usize,
         cell_size: f32,
         map_width: f32,
         map_height: f32,
@@ -239,6 +242,28 @@ impl HpaGraph {
             let dmin = dx.min(dy);
             let dmax = dx.max(dy);
             ((dmin * 14.0) + (dmax - dmin) * 10.0) as u32
+        };
+
+        let sample_cost_mul = |p: Vec2| -> u32 {
+            if cell_cost_mul.is_empty() || cols == 0 || rows == 0 {
+                return default_cost_mul.max(10) as u32;
+            }
+            let cx = ((p.x + hw) / cell_size)
+                .round()
+                .clamp(0.0, (cols - 1) as f32) as usize;
+            let cy = ((p.y + hh) / cell_size)
+                .round()
+                .clamp(0.0, (rows - 1) as f32) as usize;
+            cell_cost_mul[cy * cols + cx].max(10) as u32
+        };
+
+        let weighted_octile = |a: Vec2, b: Vec2| -> u32 {
+            let base = octile_world(a, b);
+            let m = (sample_cost_mul(a.lerp(b, 0.25))
+                + sample_cost_mul(a.lerp(b, 0.5))
+                + sample_cost_mul(a.lerp(b, 0.75)))
+                / 3;
+            (base.saturating_mul(m) + 5) / 10
         };
 
         // Match fine-grid A* cost scaling (`extra_cell_cost` per cell traversed) by sampling
@@ -325,7 +350,7 @@ impl HpaGraph {
                 let idx = pid as usize;
                 scratch.goal_gen[idx] = gen_id;
                 has_goal_portal = true;
-                let g0 = octile_world(p.world_pos, goal_w)
+                let g0 = weighted_octile(p.world_pos, goal_w)
                     .saturating_add(segment_extra(goal_w, p.world_pos));
                 let h0 = octile_world(start_w, p.world_pos);
                 scratch.bwd_gen[idx] = gen_id;
@@ -390,7 +415,7 @@ impl HpaGraph {
                 }
             }
             let idx = pid as usize;
-            let g0 = octile_world(start_w, p.world_pos).saturating_add(if p_forb {
+            let g0 = weighted_octile(start_w, p.world_pos).saturating_add(if p_forb {
                 250
             } else {
                 segment_extra(start_w, p.world_pos)

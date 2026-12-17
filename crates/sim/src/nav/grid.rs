@@ -90,9 +90,24 @@ pub struct NavGrid {
     pub water_tile_count: usize,
     pub cliff_cells: Vec<bool>,
     pub cliff_tile_count: usize,
+    pub road_cells: Vec<bool>,
+    pub road_tile_count: usize,
+    pub ramp_cells: Vec<bool>,
+    pub ramp_tile_count: usize,
+    pub crossing_cells: Vec<bool>,
+    pub crossing_tile_count: usize,
     water_base_clearance: Vec<f32>,
     water_hash: u64,
     cliff_hash: u64,
+    road_hash: u64,
+    ramp_hash: u64,
+    crossing_hash: u64,
+    /// Per-HPA*-chunk flag: `true` if any cell in that chunk lies on a known road.
+    pub(crate) chunk_has_road: Vec<bool>,
+    /// Per-nav-cell travel cost multiplier (`10` = road 1.0x, `15` = default open ground when roads
+    /// exist, `20` = cliff ramp, `40` = river crossing).
+    pub(crate) cell_cost_mul: Vec<u8>,
+    pub(crate) default_cost_mul: u8,
     pub(crate) last_terrain_version: u64,
     obstacles_hash: u64,
     /// Per-chunk obstacle hashes & spatial obstacle buckets for O(1) dirty-chunk rebuilds & lookups.
@@ -159,9 +174,21 @@ impl NavGrid {
             water_tile_count: 0,
             cliff_cells: vec![false; water_cols * water_rows],
             cliff_tile_count: 0,
+            road_cells: vec![false; water_cols * water_rows],
+            road_tile_count: 0,
+            ramp_cells: vec![false; water_cols * water_rows],
+            ramp_tile_count: 0,
+            crossing_cells: vec![false; water_cols * water_rows],
+            crossing_tile_count: 0,
             water_base_clearance: base_clear,
             water_hash: 0,
             cliff_hash: 0,
+            road_hash: 0,
+            ramp_hash: 0,
+            crossing_hash: 0,
+            chunk_has_road: vec![false; num_chunks],
+            cell_cost_mul: vec![10u8; total],
+            default_cost_mul: 10,
             last_terrain_version: 0,
             obstacles_hash: 0,
             chunk_obs_hashes: vec![u64::MAX; num_chunks],
@@ -202,6 +229,178 @@ impl NavGrid {
     #[inline]
     pub fn hpa_portal_count(&self) -> usize {
         self.hpa.live_portal_count()
+    }
+
+    /// Updates passable surface layers (roads, cliff ramps, shallow river crossings) for terrain
+    /// speed lookup and road-preferring A*/HPA* routing. Incrementally dirties only affected chunks.
+    pub fn set_surface_layers(
+        &mut self,
+        road_grid_cells: &[(i32, i32)],
+        ramp_grid_cells: &[(i32, i32)],
+        crossing_grid_cells: &[(i32, i32)],
+    ) {
+        let new_road_hash = hash_water_cells(road_grid_cells);
+        let new_ramp_hash = hash_water_cells(ramp_grid_cells);
+        let new_crossing_hash = hash_water_cells(crossing_grid_cells);
+        if self.has_built
+            && new_road_hash == self.road_hash
+            && new_ramp_hash == self.ramp_hash
+            && new_crossing_hash == self.crossing_hash
+        {
+            return;
+        }
+
+        let prev_has_roads = self.road_tile_count > 0;
+        let hw = self.map_width * 0.5;
+        let hh = self.map_height * 0.5;
+        let g = self.build_grid_size;
+        let cols = self.cols;
+        let rows = self.rows;
+        let cell_size = self.cell_size;
+        let ccols = self.hpa.chunk_cols;
+        let crows = self.hpa.chunk_rows;
+        let num_chunks = ccols * crows;
+        let chunk_world = CHUNK_CELLS as f32 * cell_size;
+        let mut dirty_flags = vec![false; num_chunks];
+
+        let stamp_layer = |cells_in: &[(i32, i32)],
+                           old_bits: &mut Vec<bool>,
+                           old_count: &mut usize,
+                           dirty_flags: &mut [bool]| {
+            let mut new_bits = vec![false; old_bits.len()];
+            let mut new_count = 0usize;
+            for &(gx, gy) in cells_in {
+                let ux = gx + self.water_half_cols;
+                let uy = gy + self.water_half_rows;
+                if ux >= 0 && uy >= 0 && ux < self.water_cols as i32 && uy < self.water_rows as i32
+                {
+                    let idx = uy as usize * self.water_cols + ux as usize;
+                    if !new_bits[idx] {
+                        new_bits[idx] = true;
+                        new_count += 1;
+                    }
+                }
+            }
+            for uy in 0..self.water_rows {
+                let gy = uy as i32 - self.water_half_rows;
+                let row_off = uy * self.water_cols;
+                for ux in 0..self.water_cols {
+                    if new_bits[row_off + ux] != old_bits[row_off + ux] {
+                        let gx = ux as i32 - self.water_half_cols;
+                        let center = Vec2::new((gx as f32 + 0.5) * g, (gy as f32 + 0.5) * g);
+                        let pad = g * 0.6;
+                        let qx0 = (((center.x - pad + hw) / chunk_world).floor() as isize)
+                            .clamp(0, ccols as isize - 1)
+                            as usize;
+                        let qx1 = (((center.x + pad + hw) / chunk_world).floor() as isize)
+                            .clamp(0, ccols as isize - 1)
+                            as usize;
+                        let qy0 = (((center.y - pad + hh) / chunk_world).floor() as isize)
+                            .clamp(0, crows as isize - 1)
+                            as usize;
+                        let qy1 = (((center.y + pad + hh) / chunk_world).floor() as isize)
+                            .clamp(0, crows as isize - 1)
+                            as usize;
+                        for qy in qy0..=qy1 {
+                            for qx in qx0..=qx1 {
+                                dirty_flags[qy * ccols + qx] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            *old_bits = new_bits;
+            *old_count = new_count;
+        };
+
+        if new_road_hash != self.road_hash {
+            self.road_hash = new_road_hash;
+            stamp_layer(
+                road_grid_cells,
+                &mut self.road_cells,
+                &mut self.road_tile_count,
+                &mut dirty_flags,
+            );
+        }
+        if new_ramp_hash != self.ramp_hash {
+            self.ramp_hash = new_ramp_hash;
+            stamp_layer(
+                ramp_grid_cells,
+                &mut self.ramp_cells,
+                &mut self.ramp_tile_count,
+                &mut dirty_flags,
+            );
+        }
+        if new_crossing_hash != self.crossing_hash {
+            self.crossing_hash = new_crossing_hash;
+            stamp_layer(
+                crossing_grid_cells,
+                &mut self.crossing_cells,
+                &mut self.crossing_tile_count,
+                &mut dirty_flags,
+            );
+        }
+
+        let now_has_roads = self.road_tile_count > 0;
+        let new_default_mul: u8 = if now_has_roads { 15 } else { 10 };
+        let ramp_mul: u8 = if now_has_roads { 20 } else { 15 };
+        let crossing_mul: u8 = if now_has_roads { 40 } else { 30 };
+
+        if prev_has_roads != now_has_roads || new_default_mul != self.default_cost_mul {
+            dirty_flags.fill(true);
+        }
+        self.default_cost_mul = new_default_mul;
+
+        let mut dirty_chunks: Vec<(usize, usize)> = Vec::new();
+        for qy in 0..crows {
+            for qx in 0..ccols {
+                let cidx = qy * ccols + qx;
+                if !dirty_flags[cidx] {
+                    continue;
+                }
+                dirty_chunks.push((qx, qy));
+                let cx0 = qx * CHUNK_CELLS;
+                let cy0 = qy * CHUNK_CELLS;
+                let cx1 = (cx0 + CHUNK_CELLS).min(cols) - 1;
+                let cy1 = (cy0 + CHUNK_CELLS).min(rows) - 1;
+                let mut has_road = false;
+                for cy in cy0..=cy1 {
+                    let wy = cy as f32 * cell_size - hh;
+                    let gy = (wy / g).floor() as i32;
+                    let r_off = cy * cols;
+                    for cx in cx0..=cx1 {
+                        let wx = cx as f32 * cell_size - hw;
+                        let gx = (wx / g).floor() as i32;
+                        let mul = if self.is_road_cell(gx, gy) {
+                            has_road = true;
+                            10
+                        } else if self.is_crossing_cell(gx, gy) {
+                            crossing_mul
+                        } else if self.is_ramp_cell(gx, gy) {
+                            ramp_mul
+                        } else {
+                            new_default_mul
+                        };
+                        self.cell_cost_mul[r_off + cx] = mul;
+                    }
+                }
+                self.chunk_has_road[cidx] = has_road;
+            }
+        }
+
+        if self.has_built && !dirty_chunks.is_empty() {
+            self.hpa.rebuild_dirty_chunks(
+                &self.clearance,
+                &self.cell_cost_mul,
+                self.default_cost_mul,
+                cols,
+                cell_size,
+                self.map_width,
+                self.map_height,
+                &dirty_chunks,
+            );
+            self.version = self.version.wrapping_add(1);
+        }
     }
 
     pub fn rebuild_from_obstacles(&mut self, obstacles: &[(Vec2, f32)]) {
@@ -729,6 +928,8 @@ impl NavGrid {
         if !macro_dirty_chunks.is_empty() {
             self.hpa.rebuild_dirty_chunks(
                 &self.clearance,
+                &self.cell_cost_mul,
+                self.default_cost_mul,
                 cols,
                 cell_size,
                 self.map_width,

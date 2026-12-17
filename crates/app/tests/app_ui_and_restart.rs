@@ -3224,3 +3224,127 @@ fn perf_profiler_instruments_modules_detects_fps_drops_and_writes_log_file() {
         "Log file must record match restart summary:\n{log_contents}"
     );
 }
+
+#[test]
+fn interactive_road_2x2_and_4x4_chunk_placement_and_seamless_join_work() {
+    use sim::map::build_grid_to_world;
+    use sim::types::{ConstructionSite, RoadChunkSize};
+
+    let mut app = build_app_headless();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(50),
+    ));
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    // Clear any procedural terrain near (0, 0) so our road clicks are guaranteed clear
+    let mut to_despawn = Vec::new();
+    for e in app
+        .world_mut()
+        .query_filtered::<(Entity, &Transform), Or<(
+            With<sim::types::WaterTile>,
+            With<sim::types::ForestTile>,
+            With<sim::types::OreDeposit>,
+            With<sim::types::ScrapHeap>,
+            With<sim::types::OilWell>,
+        )>>()
+        .iter(app.world())
+        .filter(|(_, tf)| tf.translation.truncate().length() < 900.0)
+        .map(|(e, _)| e)
+    {
+        to_despawn.push(e);
+    }
+    for e in to_despawn {
+        app.world_mut().entity_mut(e).despawn();
+    }
+    if let Some(mut terrain) = app
+        .world_mut()
+        .get_resource_mut::<sim::cliffs::TerrainElevation>()
+    {
+        terrain.clear_near(Vec2::ZERO, 900.0);
+    }
+    app.update();
+
+    let left_click = |app: &mut App, world_pos: Vec2| {
+        {
+            let mut ctrl = app.world_mut().resource_mut::<PlayerControl>();
+            ctrl.pointer_over_ui = false;
+            ctrl.cursor_world = Some(world_pos);
+        }
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        let mut mb = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+        mb.clear_just_pressed(MouseButton::Left);
+        mb.release(MouseButton::Left);
+        app.update();
+    };
+
+    // 1. Select Road via hotkey [K], verify default 2x2 chunk size, and draw 2 adjacent 2x2 chunks
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyK);
+    app.update();
+    {
+        let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        kb.clear_just_pressed(KeyCode::KeyK);
+        kb.release(KeyCode::KeyK);
+    }
+    assert_eq!(
+        app.world().resource::<PlayerControl>().placing,
+        Some(BuildingKind::Road)
+    );
+    assert_eq!(
+        app.world().resource::<PlayerControl>().road_chunk_size,
+        RoadChunkSize::TwoByTwo
+    );
+
+    // Click chunk origin (0, 0), then chunk origin (2, 0), then terminus (2, 0) to commit -> 2 chunks = 8 tiles
+    left_click(&mut app, build_grid_to_world(0, 0, &cfg));
+    left_click(&mut app, build_grid_to_world(2, 0, &cfg));
+    left_click(&mut app, build_grid_to_world(2, 0, &cfg));
+
+    let road_sites_2x2 = app
+        .world_mut()
+        .query::<&ConstructionSite>()
+        .iter(app.world())
+        .filter(|s| s.kind == BuildingKind::Road)
+        .count();
+    assert_eq!(
+        road_sites_2x2, 8,
+        "2 adjacent 2x2 road chunks must queue exactly 8 Road construction sites"
+    );
+
+    // 2. Select Road again, press [R] at start of build process to toggle to 4x4, and draw 1 chunk
+    //    overlapping the existing 2x2 road at (0, 0) -> 16 - 8 = 8 NEW tiles (no duplicates!)
+    app.world_mut().resource_mut::<PlayerControl>().placing = Some(BuildingKind::Road);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyR);
+    app.update();
+    {
+        let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        kb.clear_just_pressed(KeyCode::KeyR);
+        kb.release(KeyCode::KeyR);
+    }
+    assert_eq!(
+        app.world().resource::<PlayerControl>().road_chunk_size,
+        RoadChunkSize::FourByFour,
+        "Pressing [R] at start of Road build must toggle chunk size to 4x4"
+    );
+
+    left_click(&mut app, build_grid_to_world(0, 0, &cfg));
+    left_click(&mut app, build_grid_to_world(0, 0, &cfg));
+
+    let total_road_sites = app
+        .world_mut()
+        .query::<&ConstructionSite>()
+        .iter(app.world())
+        .filter(|s| s.kind == BuildingKind::Road)
+        .count();
+    assert_eq!(
+        total_road_sites, 16,
+        "4x4 chunk overlapping existing 8-tile 2x2 road must seamlessly add only the 8 missing tiles (total 16)"
+    );
+}

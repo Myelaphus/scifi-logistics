@@ -117,7 +117,10 @@ pub fn build_transport_line_snaps(
 
         for b in bldgs {
             if b.faction != faction
-                || matches!(b.kind, BuildingKind::Trench | BuildingKind::TransportLine)
+                || matches!(
+                    b.kind,
+                    BuildingKind::Trench | BuildingKind::TransportLine | BuildingKind::Road
+                )
             {
                 continue;
             }
@@ -363,7 +366,8 @@ fn receiver_demand(
             | BuildingKind::StorageTank
             | BuildingKind::OilRefinery
             | BuildingKind::FuelingStation
-            | BuildingKind::LaunchStation => return None,
+            | BuildingKind::LaunchStation
+            | BuildingKind::Road => return None,
         };
         return Some((tier, space));
     }

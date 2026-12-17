@@ -10,6 +10,8 @@ pub struct GameConfig {
     pub fog_of_war: FogConfig,
     pub territory: TerritoryConfig,
     #[serde(default)]
+    pub terrain_speed: TerrainSpeedConfig,
+    #[serde(default)]
     pub battle_groups: BattleGroupsConfig,
     pub logistics: LogisticsConfig,
     pub power: PowerConfig,
@@ -221,6 +223,8 @@ pub struct TerritoryConfig {
     pub sector_grid_cols: usize,
     #[serde(default = "default_sector_grid_rows")]
     pub sector_grid_rows: usize,
+    #[serde(default = "default_bg_column_min_sectors")]
+    pub bg_column_min_sectors: usize,
 }
 
 fn default_sector_grid_cols() -> usize {
@@ -229,8 +233,30 @@ fn default_sector_grid_cols() -> usize {
 fn default_sector_grid_rows() -> usize {
     17
 }
+fn default_bg_column_min_sectors() -> usize {
+    3
+}
 fn default_commander_behind_artillery() -> f32 {
     48.0
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct TerrainSpeedConfig {
+    pub default_mult: f32,
+    pub road_mult: f32,
+    pub cliff_ramp_mult: f32,
+    pub river_crossing_mult: f32,
+}
+
+impl Default for TerrainSpeedConfig {
+    fn default() -> Self {
+        Self {
+            default_mult: 0.75,
+            road_mult: 1.00,
+            cliff_ramp_mult: 0.50,
+            river_crossing_mult: 0.25,
+        }
+    }
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -537,6 +563,7 @@ pub struct BuildingsConfig {
     pub fueling_station: BuildingStats,
     pub launch_station: BuildingStats,
     pub drone_center: BuildingStats,
+    pub road: BuildingStats,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -1311,6 +1338,19 @@ mod tests {
             cfg.weapons.heavy_cannon.range,
             arty_far_corner
         );
+
+        // Terrain speed & Road invariants
+        assert!((0.05..=1.0).contains(&cfg.terrain_speed.default_mult));
+        assert!((0.05..=1.5).contains(&cfg.terrain_speed.road_mult));
+        assert!((0.05..=1.0).contains(&cfg.terrain_speed.cliff_ramp_mult));
+        assert!((0.05..=1.0).contains(&cfg.terrain_speed.river_crossing_mult));
+        assert!(cfg.terrain_speed.road_mult > cfg.terrain_speed.default_mult);
+        assert!(cfg.terrain_speed.default_mult > cfg.terrain_speed.cliff_ramp_mult);
+        assert!(cfg.terrain_speed.cliff_ramp_mult > cfg.terrain_speed.river_crossing_mult);
+        assert!(cfg.buildings.road.metal_cost > 0.0);
+        assert_eq!(cfg.buildings.road.grid_w, 1);
+        assert_eq!(cfg.buildings.road.grid_h, 1);
+        assert!(cfg.territory.bg_column_min_sectors >= 1);
     }
 
     #[test]

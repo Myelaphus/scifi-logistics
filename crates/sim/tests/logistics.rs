@@ -647,8 +647,8 @@ fn fractional_hub_metal_deficit_does_not_freeze_transports_at_warehouse() {
         fs.active = Some(FactoryRecipe::Drone(DroneKind::Transport));
     }
 
-    // Run ~20 seconds of 60fps ticks (generalist Workers move slower and carry 20 per trip)
-    for _ in 0..1250 {
+    // Run ~28 seconds of 60fps ticks (generalist Workers move at 75% open-terrain speed and carry 20 per trip)
+    for _ in 0..1700 {
         app.update();
     }
 
@@ -2839,7 +2839,7 @@ fn worker_focus_toggles_filter_harvest_transport_and_construction() {
         transport: false,
         construction: true,
     };
-    for _ in 0..140 {
+    for _ in 0..200 {
         app.update();
     }
     assert!(
@@ -3287,7 +3287,7 @@ fn transporter_serviced_exclusion_is_per_resource_and_directional() {
         rp_inv.add_unfiltered(ResourceKind::CopperWire, 25.0);
     }
 
-    for _ in 0..140 {
+    for _ in 0..200 {
         app.update();
     }
 
@@ -3335,7 +3335,7 @@ fn transporter_serviced_exclusion_is_per_resource_and_directional() {
         .unwrap()
         .add_unfiltered(ResourceKind::Metal, 20.0);
 
-    for _ in 0..140 {
+    for _ in 0..200 {
         app.update();
     }
     let site_metal = app

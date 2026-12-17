@@ -249,13 +249,18 @@ fn run_worker_logistics(
         let kind = drone.kind;
         let stats = kind.stats(&cfg);
         let mut pos = tf.translation.truncate();
-        let speed = stats.speed
+        let base_speed = stats.speed
             * health.mobility_multiplier(&cfg.health)
             * if task.carrying_unit.is_some() {
                 stats.carry_speed_mult.max(0.5)
             } else {
                 1.0
             };
+        let terrain_speed_mult = if kind.is_ground_unit() {
+            global_nav.ground_speed_multiplier_at(pos, &cfg)
+        } else {
+            1.0
+        };
 
         // Self-driving decommissioning: marked worker/support drones drop all assignments and
         // drive directly to an open Recycling Plant decommissioning bay (or queue outside if busy).
@@ -303,7 +308,7 @@ fn run_worker_logistics(
                         &mut nav_path,
                         pos,
                         target,
-                        speed,
+                        base_speed * terrain_speed_mult,
                         dt,
                         &cfg,
                         stats.body_radius,
@@ -359,6 +364,16 @@ fn run_worker_logistics(
         } else if !snapped_to_line && has_rail_snapped {
             commands.entity(w_entity).try_remove::<RailSnapped>();
         }
+        let speed = if snapped_to_line {
+            base_speed
+        } else {
+            base_speed * terrain_speed_mult
+        };
+        let nominal_return_speed = if snapped_to_line || !kind.is_ground_unit() {
+            base_speed
+        } else {
+            base_speed * cfg.terrain_speed.default_mult
+        };
 
         // Transport Drones must stop while a Worker is resupplying them or removing marked items
         if kind == DroneKind::Transport && halted_transporters.contains(&w_entity) {
@@ -392,7 +407,7 @@ fn run_worker_logistics(
             .or_else(|| preferred_charger.map(|(_, p, _)| p));
         let return_cost = refuel_dest_pos
             .map(|cp| {
-                (pos.distance(cp) / speed.max(1.0))
+                (pos.distance(cp) / nominal_return_speed.max(1.0))
                     * stats.move_power_drain
                     * cfg.power.return_power_safety_margin
             })

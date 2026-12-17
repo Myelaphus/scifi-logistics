@@ -1942,3 +1942,317 @@ fn artillery_engages_visible_enemy_across_entirety_of_next_sector() {
         initial_hp
     );
 }
+
+#[test]
+fn bg_short_move_uses_standard_formation_long_move_uses_column_and_transitions_in_penultimate_sector()
+ {
+    use sim::battle_groups::{BattleGroupMember, BattleGroupsState, sector_cell_center};
+    use sim::fog::FogOfWar;
+    use sim::map::spawn_drone;
+    use sim::nav::NavGrid;
+    use sim::types::*;
+
+    let mut app = common::build_sim_app();
+    for _ in 0..2 {
+        app.update();
+    }
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let start_cell = (6usize, 8usize);
+    let short_dest = (9usize, 8usize); // 3 sectors away (<= bg_column_min_sectors = 3)
+    let long_dest = (12usize, 8usize); // 6 sectors away (> 3)
+    let mid_cell = (10usize, 8usize); // 2 sectors away from long_dest
+    let penult_cell = (11usize, 8usize); // 1 sector away from long_dest (penultimate!)
+
+    // Clear terrain across the entire march corridor
+    for col in 5..=13 {
+        common::clear_procedural_terrain_near(&mut app, sector_cell_center((col, 8), &cfg), 420.0);
+    }
+    app.world_mut().resource_mut::<FogOfWar>().debug_reveal_all = true;
+    app.world_mut().resource_mut::<NavGrid>().refresh_timer = 999.0;
+    for _ in 0..3 {
+        app.update();
+    }
+
+    // Spawn a full-composition Blue Battle Group anchored at `start_cell`
+    let anchor = sector_cell_center(start_cell, &cfg);
+    let mut lights = Vec::new();
+    let mut heavies = Vec::new();
+    let mut artys = Vec::new();
+    let cmdr_e = {
+        let mut commands = app.world_mut().commands();
+        let cmdr_e = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Commander,
+            anchor,
+        );
+        commands.entity(cmdr_e).insert((
+            UnlimitedSupplies,
+            UnlimitedPower,
+            BattleGroupMember { group_id: 1 },
+        ));
+        for i in 0..12 {
+            let off = Vec2::new(140.0, (i as f32 - 5.5) * 32.0);
+            let e = spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Blue,
+                DroneKind::LightCombat,
+                anchor + off,
+            );
+            commands.entity(e).insert((
+                UnlimitedSupplies,
+                UnlimitedPower,
+                BattleGroupMember { group_id: 1 },
+            ));
+            lights.push(e);
+        }
+        for i in 0..4 {
+            let off = Vec2::new(80.0, (i as f32 - 1.5) * 44.0);
+            let e = spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Blue,
+                DroneKind::HeavyCombat,
+                anchor + off,
+            );
+            commands.entity(e).insert((
+                UnlimitedSupplies,
+                UnlimitedPower,
+                BattleGroupMember { group_id: 1 },
+            ));
+            heavies.push(e);
+        }
+        for i in 0..2 {
+            let off = Vec2::new(40.0, (i as f32 - 0.5) * 48.0);
+            let e = spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Blue,
+                DroneKind::Artillery,
+                anchor + off,
+            );
+            commands.entity(e).insert((
+                UnlimitedSupplies,
+                UnlimitedPower,
+                BattleGroupMember { group_id: 1 },
+            ));
+            artys.push(e);
+        }
+        cmdr_e
+    };
+
+    // Ensure BG 1 exists and all units start ready & joined
+    {
+        let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+        if bgs.group(Faction::Blue, 1).is_none() {
+            bgs.assign_unit_to_group(Faction::Blue, DroneKind::Commander, &cfg);
+        }
+    }
+    app.update();
+    for &e in std::iter::once(&cmdr_e)
+        .chain(lights.iter())
+        .chain(heavies.iter())
+        .chain(artys.iter())
+    {
+        if let Some(mut cu) = app.world_mut().get_mut::<CombatUnit>(e) {
+            cu.ready_to_deploy = true;
+            cu.joined_bg_formation = true;
+        }
+    }
+    for _ in 0..2 {
+        app.update();
+    }
+
+    let measure_targets = |app: &App, units: &[Entity]| -> (f32, f32, f32) {
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut sum_x = 0.0_f32;
+        let mut cnt = 0usize;
+        for &e in units {
+            if let Some(t) = app.world().get::<CombatUnit>(e).and_then(|c| c.move_target) {
+                min_y = min_y.min(t.y);
+                max_y = max_y.max(t.y);
+                sum_x += t.x;
+                cnt += 1;
+            }
+        }
+        let span_y = if cnt > 0 { max_y - min_y } else { 0.0 };
+        let avg_x = if cnt > 0 { sum_x / cnt as f32 } else { 0.0 };
+        (span_y, avg_x, cnt as f32)
+    };
+
+    // 1. Short move (3 sectors away -> standard formation, NOT column)
+    {
+        let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+        assert!(bgs.set_group_hold_line(Faction::Blue, 1, vec![short_dest], None, &cfg));
+    }
+    for _ in 0..3 {
+        app.update();
+    }
+    {
+        let g = app
+            .world()
+            .resource::<BattleGroupsState>()
+            .group(Faction::Blue, 1)
+            .unwrap();
+        assert!(
+            !g.in_column_march,
+            "Short move (3 sectors <= bg_column_min_sectors) must stay in standard formation"
+        );
+        let (light_y_span, _, _) = measure_targets(&app, &lights);
+        assert!(
+            light_y_span > 160.0,
+            "Standard transit formation should stay wide (light_y_span={light_y_span:.1})"
+        );
+    }
+
+    // 2. Long move (6 sectors away -> narrow elongated column with Light > Heavy > Artillery > Commander)
+    //    Start from a tight disorganized clump right around the Commander (worst-case staging blob)
+    //    and simulate 260 ticks (13s) of real movement & collisions to verify actual unit positions
+    //    form and hold a neat ordered column while advancing!
+    let clump_center = app
+        .world()
+        .get::<Transform>(cmdr_e)
+        .unwrap()
+        .translation
+        .truncate();
+    for (idx, &e) in lights
+        .iter()
+        .chain(heavies.iter())
+        .chain(artys.iter())
+        .enumerate()
+    {
+        let ang = (idx as f32) * 0.7;
+        let rad = 22.0 + (idx % 3) as f32 * 14.0;
+        let p = clump_center + Vec2::from_angle(ang) * rad;
+        app.world_mut().get_mut::<Transform>(e).unwrap().translation = p.extend(2.0);
+    }
+    let start_cmdr_x = clump_center.x;
+    {
+        let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+        assert!(bgs.set_group_hold_line(Faction::Blue, 1, vec![long_dest], None, &cfg));
+    }
+    for _ in 0..260 {
+        app.update();
+    }
+    {
+        let g = app
+            .world()
+            .resource::<BattleGroupsState>()
+            .group(Faction::Blue, 1)
+            .unwrap();
+        assert!(
+            g.in_column_march,
+            "Long move (6 sectors > bg_column_min_sectors) must enter column formation"
+        );
+        let measure_actual = |units: &[Entity]| -> (f32, f32, f32, f32) {
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut sum_x = 0.0_f32;
+            let mut max_slot_err = 0.0_f32;
+            for &e in units {
+                let p = app
+                    .world()
+                    .get::<Transform>(e)
+                    .unwrap()
+                    .translation
+                    .truncate();
+                min_y = min_y.min(p.y);
+                max_y = max_y.max(p.y);
+                min_x = min_x.min(p.x);
+                max_x = max_x.max(p.x);
+                sum_x += p.x;
+                if let Some(t) = app.world().get::<CombatUnit>(e).and_then(|c| c.move_target) {
+                    max_slot_err = max_slot_err.max(p.distance(t));
+                }
+            }
+            (
+                max_y - min_y,
+                max_x - min_x,
+                sum_x / units.len() as f32,
+                max_slot_err,
+            )
+        };
+        let (light_y_span, light_x_span, light_avg_x, light_err) = measure_actual(&lights);
+        let (heavy_y_span, _, heavy_avg_x, heavy_err) = measure_actual(&heavies);
+        let (arty_y_span, _, arty_avg_x, arty_err) = measure_actual(&artys);
+        let cmdr_x = app.world().get::<Transform>(cmdr_e).unwrap().translation.x;
+
+        assert!(
+            cmdr_x > start_cmdr_x + 40.0,
+            "Formed column must actively advance forward toward destination (start_x={start_cmdr_x:.1}, cmdr_x={cmdr_x:.1})"
+        );
+        assert!(
+            light_err < 25.0 && heavy_err < 25.0 && arty_err < 25.0,
+            "Units must stay locked into their crisp column slots rather than clumping (err: L={light_err:.1}, H={heavy_err:.1}, A={arty_err:.1}, form_mult={:.2}, col_hdg={:?}, cmdr_x={cmdr_x:.1})",
+            g.commander_formation_mult,
+            g.column_heading,
+        );
+        assert!(
+            light_y_span < 95.0 && heavy_y_span < 95.0 && arty_y_span < 95.0,
+            "Actual column formation must stay narrow (light_y={light_y_span:.1}, heavy_y={heavy_y_span:.1}, arty_y={arty_y_span:.1})"
+        );
+        assert!(
+            light_x_span > 80.0,
+            "12 Lights in 3-abreast column should stretch longitudinally across 4 neat rows (light_x_span={light_x_span:.1})"
+        );
+        assert!(
+            light_avg_x > heavy_avg_x + 45.0
+                && heavy_avg_x > arty_avg_x + 45.0
+                && arty_avg_x > cmdr_x + 35.0,
+            "Actual column positions must maintain strict front-to-back order Light ({light_avg_x:.1}) > Heavy ({heavy_avg_x:.1}) > Artillery ({arty_avg_x:.1}) > Commander ({cmdr_x:.1})"
+        );
+    }
+
+    // 3. Mid-march (2 sectors away from destination -> STILL in column)
+    let mid_pos = sector_cell_center(mid_cell, &cfg);
+    app.world_mut()
+        .get_mut::<Transform>(cmdr_e)
+        .unwrap()
+        .translation = mid_pos.extend(2.0);
+    for _ in 0..2 {
+        app.update();
+    }
+    {
+        let g = app
+            .world()
+            .resource::<BattleGroupsState>()
+            .group(Faction::Blue, 1)
+            .unwrap();
+        assert!(
+            g.in_column_march,
+            "BG at 2 sectors away must remain in column march until reaching penultimate sector"
+        );
+    }
+
+    // 4. Penultimate sector (1 sector away -> transitions back to standard wide formation!)
+    let penult_pos = sector_cell_center(penult_cell, &cfg);
+    app.world_mut()
+        .get_mut::<Transform>(cmdr_e)
+        .unwrap()
+        .translation = penult_pos.extend(2.0);
+    for _ in 0..2 {
+        app.update();
+    }
+    {
+        let g = app
+            .world()
+            .resource::<BattleGroupsState>()
+            .group(Faction::Blue, 1)
+            .unwrap();
+        assert!(
+            !g.in_column_march,
+            "BG entering penultimate sector must transition back to standard formation"
+        );
+        let (light_y_span, _, _) = measure_targets(&app, &lights);
+        assert!(
+            light_y_span > 160.0,
+            "After penultimate transition, BG should expand back to wide standard formation (light_y_span={light_y_span:.1})"
+        );
+    }
+}

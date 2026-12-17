@@ -98,6 +98,7 @@ pub(crate) enum UiAction {
     ToggleRightMenu(RightMenu),
     CloseRightMenu,
     SelectBuild(BuildingKind),
+    SetRoadChunkSize(RoadChunkSize),
     CancelPlacement,
     TogglePause,
     CycleSpeed,

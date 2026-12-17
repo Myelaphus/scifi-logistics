@@ -148,10 +148,16 @@ impl NavGrid {
         window: Option<(usize, usize, usize, usize)>,
     ) -> (VecDeque<Vec2>, usize, bool) {
         let mut result = VecDeque::new();
-        if self.line_of_sight_clear_filtered(start_world, goal_world, body_radius, &|p| {
-            is_forbidden(p)
-                || (p.distance_squared(start_world) > 28.0 * 28.0 && extra_cell_cost(p) > 0)
-        }) {
+        let skip_los_for_road = self.road_tile_count > 0
+            && start_world.distance_squared(goal_world) > 100.0 * 100.0
+            && self.has_road_near_segment(start_world, goal_world, 1)
+            && !self.segment_mostly_on_road(start_world, goal_world);
+        if !skip_los_for_road
+            && self.line_of_sight_clear_filtered(start_world, goal_world, body_radius, &|p| {
+                is_forbidden(p)
+                    || (p.distance_squared(start_world) > 28.0 * 28.0 && extra_cell_cost(p) > 0)
+            })
+        {
             result.push_back(goal_world);
             return (result, 0, true);
         }
@@ -297,6 +303,7 @@ impl NavGrid {
                     }
                 }
                 let g_idx = uy * self.cols + ux;
+                let terrain_step = (step_cost * self.cell_cost_mul[g_idx] as u32) / 10;
                 let wall_penalty = if self.clearance[g_idx] < body_radius + 10.0 {
                     4
                 } else {
@@ -312,7 +319,8 @@ impl NavGrid {
                 } else {
                     extra_cell_cost(next_w)
                 };
-                let ng = cur.g_cost + step_cost + wall_penalty + hostile_penalty + transit_penalty;
+                let ng =
+                    cur.g_cost + terrain_step + wall_penalty + hostile_penalty + transit_penalty;
                 let n_l = to_local(ux, uy);
                 let prev_g = if visited_gen[n_l] == gen_id {
                     g_scores[n_l]
@@ -374,10 +382,24 @@ impl NavGrid {
         while i < raw.len() {
             let mut farthest = i;
             let anchor_penalized = extra_cell_cost(anchor) > 0;
+            let anchor_on_road = self.road_tile_count > 0 && self.is_road_at(anchor);
+            let mut saw_road = anchor_on_road;
             for (j, &cand) in raw.iter().enumerate().skip(i + 1) {
+                if self.road_tile_count > 0 && self.is_road_at(raw[j - 1]) {
+                    saw_road = true;
+                }
+                let cand_on_road = self.road_tile_count > 0 && self.is_road_at(cand);
+                // Preserve road entry & exit waypoints so LOS smoothing never collapses an A* road
+                // detour back into a straight shortcut over slower off-road terrain.
+                if saw_road && (!anchor_on_road || !cand_on_road) {
+                    break;
+                }
                 let avoid_transit = !anchor_penalized && extra_cell_cost(cand) == 0;
+                let keep_on_road = anchor_on_road && cand_on_road;
                 if self.line_of_sight_clear_filtered(anchor, cand, body_radius, &|p| {
-                    is_forbidden(p) || (avoid_transit && extra_cell_cost(p) > 0)
+                    is_forbidden(p)
+                        || (avoid_transit && extra_cell_cost(p) > 0)
+                        || (keep_on_road && !self.is_road_at(p))
                 }) {
                     farthest = j;
                 } else {
@@ -494,7 +516,10 @@ impl NavGrid {
             goal_cell,
             body_radius,
             &self.clearance,
+            &self.cell_cost_mul,
+            self.default_cost_mul,
             self.cols,
+            self.rows,
             self.cell_size,
             self.map_width,
             self.map_height,

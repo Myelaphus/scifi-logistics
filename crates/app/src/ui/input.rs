@@ -11,11 +11,13 @@ use sim::flight::{dispatch_surveillance_mission, resolve_aerial_return_pos};
 use sim::fluids::{NetFluid, PipeFluidPreview, fixed_building_fluid, resolve_pumpjack_placement};
 use sim::fog::FogOfWar;
 use sim::map::{
-    build_grid_to_world, build_transport_line_cells, compute_best_transport_line_segment,
-    compute_trench_line, is_trench_cell_blocked, overlaps_box_footprint, snap_building_to_grid,
-    snap_to_build_grid, spawn_construction_site, spawn_construction_site_with_rotation,
-    spawn_pipe_site, spawn_power_pole_site, spawn_pumpjack_site, spawn_transport_line_site,
-    spawn_water_pump_site, world_to_build_grid,
+    build_grid_to_world, build_road_cells, build_transport_line_cells,
+    compute_best_road_chunk_segment, compute_best_transport_line_segment, compute_trench_line,
+    expand_road_chunk_cells, is_trench_cell_blocked, overlaps_box_footprint, snap_building_to_grid,
+    snap_cell_to_road_chunk, snap_to_build_grid, spawn_construction_site,
+    spawn_construction_site_with_rotation, spawn_pipe_site, spawn_power_pole_site,
+    spawn_pumpjack_site, spawn_road_site, spawn_transport_line_site, spawn_water_pump_site,
+    world_to_build_grid,
 };
 use sim::nav::NavGrid;
 use sim::perf::{PerfCollector, PerfScope};
@@ -41,6 +43,7 @@ pub(crate) fn handle_hotkeys(
             || !control.transport_line_points.is_empty()
             || control.extending_transport_line.is_some()
             || !control.pipe_points.is_empty()
+            || !control.road_points.is_empty()
             || !control.power_pole_points.is_empty()
             || control.power_pole_anchor_existing.is_some()
             || control.assigning_transport.is_some()
@@ -54,6 +57,7 @@ pub(crate) fn handle_hotkeys(
             control.transport_line_points.clear();
             control.extending_transport_line = None;
             control.pipe_points.clear();
+            control.road_points.clear();
             control.power_pole_points.clear();
             control.power_pole_anchor_existing = None;
             control.assigning_transport = None;
@@ -97,6 +101,12 @@ pub(crate) fn handle_hotkeys(
         }
         control.single_sector_orientation = control.single_sector_orientation.toggle();
     }
+    if keys.just_pressed(KeyCode::KeyR)
+        && control.placing == Some(BuildingKind::Road)
+        && control.road_points.is_empty()
+    {
+        control.road_chunk_size = control.road_chunk_size.toggle();
+    }
     if keys.just_pressed(KeyCode::KeyF) && control.assigning_sector.is_some() {
         control.sector_flip_facing = !control.sector_flip_facing;
     }
@@ -135,6 +145,7 @@ pub(crate) fn handle_hotkeys(
         (KeyCode::KeyU, BuildingKind::FuelingStation),
         (KeyCode::KeyL, BuildingKind::LaunchStation),
         (KeyCode::KeyN, BuildingKind::DroneCenter),
+        (KeyCode::KeyK, BuildingKind::Road),
     ];
     for (kc, kind) in build_keys {
         if keys.just_pressed(kc) {
@@ -143,6 +154,7 @@ pub(crate) fn handle_hotkeys(
             control.transport_line_points.clear();
             control.extending_transport_line = None;
             control.pipe_points.clear();
+            control.road_points.clear();
             control.power_pole_points.clear();
             control.power_pole_anchor_existing = None;
             control.assigning_transport = None;
@@ -901,6 +913,177 @@ pub(crate) fn handle_world_mouse_input(
                         control.pipe_points.push(elbow);
                     }
                     control.pipe_points.push(clicked_cell);
+                }
+            }
+        }
+        return;
+    }
+
+    // Interactive Road drawing controls (2x2 or 4x4 chunks; connects seamlessly across consecutive chunks/branches):
+    if control.placing == Some(BuildingKind::Road) {
+        if mouse.just_pressed(MouseButton::Right) {
+            control.road_points.clear();
+            control.placing = None;
+            return;
+        }
+        let chunk_size = control.road_chunk_size.tiles();
+        let half = BuildingKind::Road.half_extents(&cfg);
+        let hub_half = hub_half_extents(&cfg);
+        let water_half = Vec2::splat(cfg.map.build_grid_size * 0.5);
+        let circle_obstacles: Vec<(Vec2, f32)> = nodes
+            .ores_q
+            .iter()
+            .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.ore_deposit_radius))
+            .chain(
+                nodes
+                    .scraps_q
+                    .iter()
+                    .map(|(_, tf, _)| (tf.translation.truncate(), cfg.map.scrap_heap_radius)),
+            )
+            .chain(
+                nodes
+                    .forests_q
+                    .iter()
+                    .filter(|(_, _, _, f)| f.remaining > 0.05)
+                    .map(|(_, tf, _, _)| (tf.translation.truncate(), cfg.map.forest_tile_radius)),
+            )
+            .chain(
+                nodes
+                    .oil_wells_q
+                    .iter()
+                    .map(|(_, tf, _, _)| (tf.translation.truncate(), cfg.map.oil_well_radius)),
+            )
+            .collect();
+        let mut existing_roads: HashSet<(i32, i32)> = HashSet::new();
+        for (_, _, b, tf, ..) in bldgs_q.iter() {
+            if b.kind == BuildingKind::Road {
+                existing_roads.insert(world_to_build_grid(tf.translation.truncate(), &cfg));
+            }
+        }
+        for (_, _, s, tf, ..) in sites_q.iter() {
+            if s.kind == BuildingKind::Road {
+                existing_roads.insert(world_to_build_grid(tf.translation.truncate(), &cfg));
+            }
+        }
+        let box_obstacles: Vec<(Vec2, Vec2)> = bldgs_q
+            .iter()
+            .filter(|(_, _, b, ..)| b.kind != BuildingKind::Road)
+            .map(|(_, _, b, tf, _, half_opt, ..)| {
+                (
+                    tf.translation.truncate(),
+                    half_opt
+                        .map(|h| h.0)
+                        .unwrap_or_else(|| b.kind.half_extents(&cfg)),
+                )
+            })
+            .chain(
+                sites_q
+                    .iter()
+                    .filter(|(_, _, s, ..)| s.kind != BuildingKind::Road)
+                    .map(|(_, _, s, tf, _, half_opt, ..)| {
+                        (
+                            tf.translation.truncate(),
+                            half_opt
+                                .map(|h| h.0)
+                                .unwrap_or_else(|| s.kind.half_extents(&cfg)),
+                        )
+                    }),
+            )
+            .chain(
+                nodes
+                    .waters_q
+                    .iter()
+                    .filter(|(_, _, w)| w.remaining > WATER_DRY_EPS && !w.is_shallow_crossing)
+                    .map(|(_, tf, _)| (tf.translation.truncate(), water_half)),
+            )
+            .chain(hubs_q.iter().filter_map(|(_, _, tf, _, hs)| {
+                if hs.mode == HubMode::Building {
+                    Some((tf.translation.truncate(), hub_half))
+                } else {
+                    None
+                }
+            }))
+            .collect();
+        let hw = cfg.map.width * 0.5;
+        let hh = cfg.map.height * 0.5;
+        let is_cell_blocked = |cell: (i32, i32)| -> bool {
+            let pos = build_grid_to_world(cell.0, cell.1, &cfg);
+            if pos.x - half.x < -hw
+                || pos.x + half.x > hw
+                || pos.y - half.y < -hh
+                || pos.y + half.y > hh
+            {
+                return true;
+            }
+            nodes
+                .terrain
+                .as_deref()
+                .is_some_and(|t| t.is_cliff_cell(cell.0, cell.1))
+                || overlaps_box_footprint(
+                    pos,
+                    half,
+                    circle_obstacles.iter().copied(),
+                    box_obstacles.iter().copied(),
+                )
+        };
+        let is_chunk_blocked = |origin: (i32, i32)| -> bool {
+            expand_road_chunk_cells(origin, chunk_size)
+                .into_iter()
+                .any(is_cell_blocked)
+        };
+        let finalize_roads = |points: &[(i32, i32)],
+                              control: &mut PlayerControl,
+                              commands: &mut Commands,
+                              queue_counter: &mut BuildQueueCounter| {
+            let cells = build_road_cells(points, None, chunk_size);
+            for cell in cells {
+                if !existing_roads.contains(&cell) && !is_cell_blocked(cell) {
+                    spawn_road_site(commands, &cfg, queue_counter, Faction::Blue, cell);
+                }
+            }
+            control.road_points.clear();
+            let keep_placing =
+                keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+            if !keep_placing {
+                control.placing = None;
+            }
+        };
+
+        if (keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter))
+            && !control.road_points.is_empty()
+        {
+            let pts = control.road_points.clone();
+            finalize_roads(&pts, &mut control, &mut commands, &mut queue_counter);
+            return;
+        }
+        if control.pointer_over_ui {
+            return;
+        }
+        let Some(wpos) = control.cursor_world else {
+            return;
+        };
+        if mouse.just_pressed(MouseButton::Left) {
+            let clicked_origin =
+                snap_cell_to_road_chunk(world_to_build_grid(wpos, &cfg), chunk_size);
+            if control.road_points.is_empty() {
+                if !is_chunk_blocked(clicked_origin) {
+                    control.road_points.push(clicked_origin);
+                }
+            } else if control.road_points.last() == Some(&clicked_origin) {
+                let pts = control.road_points.clone();
+                finalize_roads(&pts, &mut control, &mut commands, &mut queue_counter);
+            } else if let Some(&last) = control.road_points.last() {
+                let (seg, elbow_opt) = compute_best_road_chunk_segment(
+                    last,
+                    clicked_origin,
+                    chunk_size,
+                    is_cell_blocked,
+                );
+                if !seg.is_empty() && seg.iter().all(|&c| !is_chunk_blocked(c)) {
+                    if let Some(elbow) = elbow_opt {
+                        control.road_points.push(elbow);
+                    }
+                    control.road_points.push(clicked_origin);
                 }
             }
         }
@@ -1822,7 +2005,10 @@ pub(crate) fn handle_world_mouse_input(
                 if box_signed_distance(wpos, pos, half) <= 8.0 {
                     let tier = if matches!(
                         b.kind,
-                        BuildingKind::TransportLine | BuildingKind::Trench | BuildingKind::Pipe
+                        BuildingKind::TransportLine
+                            | BuildingKind::Trench
+                            | BuildingKind::Pipe
+                            | BuildingKind::Road
                     ) {
                         2
                     } else {
@@ -1841,7 +2027,10 @@ pub(crate) fn handle_world_mouse_input(
                 if box_signed_distance(wpos, pos, half) <= 8.0 {
                     let tier = if matches!(
                         s.kind,
-                        BuildingKind::TransportLine | BuildingKind::Trench | BuildingKind::Pipe
+                        BuildingKind::TransportLine
+                            | BuildingKind::Trench
+                            | BuildingKind::Pipe
+                            | BuildingKind::Road
                     ) {
                         2
                     } else {

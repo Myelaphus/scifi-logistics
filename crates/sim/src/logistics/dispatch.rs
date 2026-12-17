@@ -1060,6 +1060,7 @@ pub fn pick_constructor_job(
         .filter(|b| {
             b.faction == faction
                 && b.kind != BuildingKind::Trench
+                && b.kind.has_health()
                 && !b.has_demo
                 && b.health < b.max_health - 2.0
                 && !claimed_repair.contains(&b.entity)

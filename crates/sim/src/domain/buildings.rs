@@ -30,10 +30,11 @@ pub enum BuildingKind {
     FuelingStation,
     LaunchStation,
     DroneCenter,
+    Road,
 }
 
 impl BuildingKind {
-    pub const ALL: [BuildingKind; 21] = [
+    pub const ALL: [BuildingKind; 22] = [
         BuildingKind::Warehouse,
         BuildingKind::Smelter,
         BuildingKind::Factory,
@@ -55,6 +56,7 @@ impl BuildingKind {
         BuildingKind::FuelingStation,
         BuildingKind::LaunchStation,
         BuildingKind::DroneCenter,
+        BuildingKind::Road,
     ];
 
     pub fn label(self) -> &'static str {
@@ -80,6 +82,7 @@ impl BuildingKind {
             BuildingKind::FuelingStation => "Fueling Station",
             BuildingKind::LaunchStation => "Launch Station",
             BuildingKind::DroneCenter => "Drone Center",
+            BuildingKind::Road => "Road",
         }
     }
 
@@ -106,7 +109,14 @@ impl BuildingKind {
             BuildingKind::FuelingStation => "FS",
             BuildingKind::LaunchStation => "LS",
             BuildingKind::DroneCenter => "DC",
+            BuildingKind::Road => "RD",
         }
+    }
+
+    /// Returns `true` if this structure has health and can be targeted/damaged/repaired.
+    #[inline]
+    pub fn has_health(self) -> bool {
+        !matches!(self, BuildingKind::Road)
     }
 
     pub fn requires_power(self) -> bool {
@@ -125,6 +135,7 @@ impl BuildingKind {
                 | BuildingKind::StorageTank
                 | BuildingKind::FuelingStation
                 | BuildingKind::LaunchStation
+                | BuildingKind::Road
         )
     }
 
@@ -151,6 +162,7 @@ impl BuildingKind {
             BuildingKind::FuelingStation => &cfg.buildings.fueling_station,
             BuildingKind::LaunchStation => &cfg.buildings.launch_station,
             BuildingKind::DroneCenter => &cfg.buildings.drone_center,
+            BuildingKind::Road => &cfg.buildings.road,
         }
     }
 
@@ -774,6 +786,47 @@ impl WaterPumpState {
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PipeTile {
     pub cell: (i32, i32),
+}
+
+/// Identifies a 1x1 `BuildingKind::Road` grid tile (present on both sites and completed roads).
+/// Roads are built in selectable 2x2 or 4x4 chunks and connect seamlessly across adjacent tiles.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoadTile {
+    pub cell: (i32, i32),
+}
+
+/// Selectable chunk width/height (in build-grid tiles) when drawing roads.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum RoadChunkSize {
+    #[default]
+    TwoByTwo,
+    FourByFour,
+}
+
+impl RoadChunkSize {
+    #[inline]
+    pub fn tiles(self) -> i32 {
+        match self {
+            Self::TwoByTwo => 2,
+            Self::FourByFour => 4,
+        }
+    }
+
+    #[inline]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TwoByTwo => "2x2",
+            Self::FourByFour => "4x4",
+        }
+    }
+
+    #[inline]
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::TwoByTwo => Self::FourByFour,
+            Self::FourByFour => Self::TwoByTwo,
+        }
+    }
 }
 
 /// Live fuel, water, brine byproduct, and generation state for a completed `BuildingKind::PowerPlant`.

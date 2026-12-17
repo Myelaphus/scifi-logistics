@@ -53,6 +53,140 @@ impl NavGrid {
         self.is_cliff_cell(gx, gy)
     }
 
+    /// True if build-grid cell `(gx, gy)` is a completed road tile.
+    #[inline]
+    pub fn is_road_cell(&self, gx: i32, gy: i32) -> bool {
+        if self.road_tile_count == 0 {
+            return false;
+        }
+        let ux = gx + self.water_half_cols;
+        let uy = gy + self.water_half_rows;
+        if ux < 0 || uy < 0 || ux >= self.water_cols as i32 || uy >= self.water_rows as i32 {
+            return false;
+        }
+        self.road_cells[uy as usize * self.water_cols + ux as usize]
+    }
+
+    /// True if world position `pos` lies on a completed road tile.
+    #[inline]
+    pub fn is_road_at(&self, pos: Vec2) -> bool {
+        if self.road_tile_count == 0 {
+            return false;
+        }
+        let gx = (pos.x / self.build_grid_size).floor() as i32;
+        let gy = (pos.y / self.build_grid_size).floor() as i32;
+        self.is_road_cell(gx, gy)
+    }
+
+    /// True if build-grid cell `(gx, gy)` is a cliff ramp tile.
+    #[inline]
+    pub fn is_ramp_cell(&self, gx: i32, gy: i32) -> bool {
+        if self.ramp_tile_count == 0 {
+            return false;
+        }
+        let ux = gx + self.water_half_cols;
+        let uy = gy + self.water_half_rows;
+        if ux < 0 || uy < 0 || ux >= self.water_cols as i32 || uy >= self.water_rows as i32 {
+            return false;
+        }
+        self.ramp_cells[uy as usize * self.water_cols + ux as usize]
+    }
+
+    /// True if world position `pos` lies on a cliff ramp tile.
+    #[inline]
+    pub fn is_ramp_at(&self, pos: Vec2) -> bool {
+        if self.ramp_tile_count == 0 {
+            return false;
+        }
+        let gx = (pos.x / self.build_grid_size).floor() as i32;
+        let gy = (pos.y / self.build_grid_size).floor() as i32;
+        self.is_ramp_cell(gx, gy)
+    }
+
+    /// True if build-grid cell `(gx, gy)` is a passable shallow river crossing tile.
+    #[inline]
+    pub fn is_crossing_cell(&self, gx: i32, gy: i32) -> bool {
+        if self.crossing_tile_count == 0 {
+            return false;
+        }
+        let ux = gx + self.water_half_cols;
+        let uy = gy + self.water_half_rows;
+        if ux < 0 || uy < 0 || ux >= self.water_cols as i32 || uy >= self.water_rows as i32 {
+            return false;
+        }
+        self.crossing_cells[uy as usize * self.water_cols + ux as usize]
+    }
+
+    /// True if world position `pos` lies on a shallow river crossing tile.
+    #[inline]
+    pub fn is_crossing_at(&self, pos: Vec2) -> bool {
+        if self.crossing_tile_count == 0 {
+            return false;
+        }
+        let gx = (pos.x / self.build_grid_size).floor() as i32;
+        let gy = (pos.y / self.build_grid_size).floor() as i32;
+        self.is_crossing_cell(gx, gy)
+    }
+
+    /// Returns the ground movement speed multiplier at `pos` (road > river crossing > cliff ramp > default).
+    #[inline]
+    pub fn ground_speed_multiplier_at(&self, pos: Vec2, cfg: &crate::config::GameConfig) -> f32 {
+        let gx = (pos.x / self.build_grid_size).floor() as i32;
+        let gy = (pos.y / self.build_grid_size).floor() as i32;
+        if self.is_road_cell(gx, gy) {
+            cfg.terrain_speed.road_mult
+        } else if self.is_crossing_cell(gx, gy) {
+            cfg.terrain_speed.river_crossing_mult
+        } else if self.is_ramp_cell(gx, gy) {
+            cfg.terrain_speed.cliff_ramp_mult
+        } else {
+            cfg.terrain_speed.default_mult
+        }
+    }
+
+    /// O(1) check whether any HPA* chunk overlapping the padded bounding box of `a..=b` contains a road.
+    #[inline]
+    pub(crate) fn has_road_near_segment(&self, a: Vec2, b: Vec2, pad_chunks: usize) -> bool {
+        if self.road_tile_count == 0 {
+            return false;
+        }
+        let (acx, acy) = self.world_to_cell(a);
+        let (bcx, bcy) = self.world_to_cell(b);
+        let (aqx, aqy) = self.hpa.cell_to_chunk(acx, acy);
+        let (bqx, bqy) = self.hpa.cell_to_chunk(bcx, bcy);
+        let qx0 = aqx.min(bqx).saturating_sub(pad_chunks);
+        let qx1 = (aqx.max(bqx) + pad_chunks).min(self.hpa.chunk_cols.saturating_sub(1));
+        let qy0 = aqy.min(bqy).saturating_sub(pad_chunks);
+        let qy1 = (aqy.max(bqy) + pad_chunks).min(self.hpa.chunk_rows.saturating_sub(1));
+        for qy in qy0..=qy1 {
+            let row = qy * self.hpa.chunk_cols;
+            for qx in qx0..=qx1 {
+                if self.chunk_has_road[row + qx] {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// True if every sampled point along `a -> b` (except short endpoints) already rides on a road.
+    #[inline]
+    pub(crate) fn segment_mostly_on_road(&self, a: Vec2, b: Vec2) -> bool {
+        if self.road_tile_count == 0 {
+            return false;
+        }
+        let dist = a.distance(b);
+        let steps = ((dist / self.build_grid_size).ceil() as usize).clamp(2, 24);
+        let mut on_road = 0usize;
+        for i in 1..steps {
+            let t = i as f32 / steps as f32;
+            if self.is_road_at(a.lerp(b, t)) {
+                on_road += 1;
+            }
+        }
+        on_road * 5 >= (steps - 1) * 4
+    }
+
     /// True if build-grid cell `(gx, gy)` is impassable terrain (deep water OR cliff face).
     #[inline]
     pub fn is_impassable_terrain_cell(&self, gx: i32, gy: i32) -> bool {

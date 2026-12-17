@@ -728,13 +728,20 @@ pub(crate) fn sync_selection_panel(
         } else {
             bldg.kind.label().to_string()
         };
-        let mut lines = format!(
-            "HP: {:.0}/{:.0} ({})\nPower Eff: {:.0}%",
-            health.current,
-            health.max,
-            health.tier(&cfg.health).label(),
-            pstatus.efficiency * 100.0,
-        );
+        let mut lines = if bldg.kind == BuildingKind::Road {
+            format!(
+                "Surface: Paved Road ({:.0}% ground speed)\nHealth: None (Untargetable)",
+                cfg.terrain_speed.road_mult * 100.0,
+            )
+        } else {
+            format!(
+                "HP: {:.0}/{:.0} ({})\nPower Eff: {:.0}%",
+                health.current,
+                health.max,
+                health.tier(&cfg.health).label(),
+                pstatus.efficiency * 100.0,
+            )
+        };
         if let (Some(in_cap), Some(out_cap)) = (inv.input_cap, inv.output_cap) {
             let in_used = inv.input_used();
             let out_used = inv.output_used();

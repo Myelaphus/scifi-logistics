@@ -196,7 +196,12 @@ impl NavGrid {
         extra_cell_cost: &impl Fn(Vec2) -> u32,
         max_expansions: usize,
     ) -> (VecDeque<Vec2>, VecDeque<Vec2>, usize, bool) {
-        if start_world.distance_squared(goal_world) <= 900.0 * 900.0
+        let skip_los_for_road = self.road_tile_count > 0
+            && start_world.distance_squared(goal_world) > 100.0 * 100.0
+            && self.has_road_near_segment(start_world, goal_world, 1)
+            && !self.segment_mostly_on_road(start_world, goal_world);
+        if !skip_los_for_road
+            && start_world.distance_squared(goal_world) <= 900.0 * 900.0
             && self.line_of_sight_clear_filtered(start_world, goal_world, body_radius, &|p| {
                 is_forbidden(p)
                     || (p.distance_squared(start_world) > 28.0 * 28.0 && extra_cell_cost(p) > 0)
@@ -679,10 +684,15 @@ pub fn steer_with_nav_budgeted(
     }
     let force_repath = stuck_detected && path.repath_timer <= 0.0;
 
-    // Only check direct LOS when within 900u of `goal`; avoids wasting cross-map raycasts on
-    // distant paths where Chunked HPA* + Corridor Cache resolves the route in microseconds.
+    // Only check direct LOS when within 900u of `goal` and no nearby off-segment road offers a
+    // faster corridor; avoids wasting cross-map raycasts while letting A*/HPA* detour onto roads.
     let dist_goal_sq = pos.distance_squared(goal);
-    let direct_los_clear = dist_goal_sq <= 900.0 * 900.0
+    let skip_los_for_road = nav.road_tile_count > 0
+        && dist_goal_sq > 100.0 * 100.0
+        && nav.has_road_near_segment(pos, goal, 1)
+        && !nav.segment_mostly_on_road(pos, goal);
+    let direct_los_clear = !skip_los_for_road
+        && dist_goal_sq <= 900.0 * 900.0
         && nav.line_of_sight_clear_filtered(pos, goal, body_radius, &|p| {
             is_forbidden(p) || (p.distance_squared(pos) > 28.0 * 28.0 && extra_cell_cost(p) > 0)
         });
@@ -697,7 +707,8 @@ pub fn steer_with_nav_budgeted(
         path.unreachable = false;
         let delta = goal - pos;
         let dist = delta.length();
-        let dir = delta / dist;
+        let dir =
+            apply_right_hand_road_bias(nav, pos, delta / dist, goal, body_radius, is_forbidden);
         let step = (speed * dt).min(dist);
         return (clamp_to_map(pos + dir * step, cfg, body_radius + 4.0), dir);
     }
@@ -948,6 +959,8 @@ pub fn steer_with_nav_budgeted(
         } else {
             path.sidestep_timer = 0.0;
         }
+    } else {
+        dir = apply_right_hand_road_bias(nav, pos, dir, goal, body_radius, is_forbidden);
     }
 
     let step = (speed * dt).min(dist.max(speed * dt * 0.5));
@@ -960,4 +973,66 @@ pub fn steer_with_nav_budgeted(
         dir = Vec2::ZERO;
     }
     (next_pos, dir)
+}
+
+/// Applies gentle right-hand-side lane discipline for ground traffic traveling along a road:
+/// probes perpendicular to travel direction (`right = (dir.y, -dir.x)`) to locate the local road
+/// curbs and biases movement toward the center of the right-hand lane without stepping off-road.
+fn apply_right_hand_road_bias(
+    nav: &NavGrid,
+    pos: Vec2,
+    dir: Vec2,
+    goal: Vec2,
+    body_radius: f32,
+    is_forbidden: &impl Fn(Vec2) -> bool,
+) -> Vec2 {
+    if nav.road_tile_count == 0
+        || !nav.is_road_at(pos)
+        || pos.distance_squared(goal) <= 72.0 * 72.0
+        || dir.length_squared() < 0.001
+    {
+        return dir;
+    }
+    let right = Vec2::new(dir.y, -dir.x);
+    let probe_step = 8.0_f32;
+    let max_probe = 168.0_f32;
+    let probe_side = |side_dir: Vec2| -> f32 {
+        let mut d = 0.0_f32;
+        while d < max_probe {
+            let next_d = d + probe_step;
+            if !nav.is_road_at(pos + side_dir * next_d) {
+                return d;
+            }
+            d = next_d;
+        }
+        max_probe
+    };
+    let d_right = probe_side(right);
+    let d_left = probe_side(-right);
+    // Inside a wide open intersection (both curbs exceed probe reach), hold straight heading
+    if d_right >= max_probe - 1.0 && d_left >= max_probe - 1.0 {
+        return dir;
+    }
+    let road_w = d_left + d_right;
+    if road_w < 56.0 {
+        return dir;
+    }
+    let capped_w = road_w.min(180.0);
+    let center_off = (d_right - d_left) * 0.5;
+    let desired_lane = (capped_w * 0.25)
+        .min((capped_w * 0.5 - body_radius - 5.0).max(0.0))
+        .max(0.0);
+    let lat_err = center_off + desired_lane;
+    if lat_err.abs() <= 3.0 {
+        return dir;
+    }
+    let lat_bias = (lat_err / 24.0).clamp(-0.50, 0.50);
+    let cand_dir = (dir + right * lat_bias).normalize_or_zero();
+    let look = pos + cand_dir * (body_radius + 10.0);
+    if nav.is_road_at(look) && !is_forbidden(look) && nav.exact_clearance(look) >= body_radius + 1.5
+    {
+        cand_dir
+    } else {
+        dir
+    }
 }

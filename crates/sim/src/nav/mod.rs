@@ -148,15 +148,23 @@ pub(crate) fn update_nav_grid(
     waters_q: Query<&WaterTile>,
     changed_water: Query<(), Changed<WaterTile>>,
     mut removed_water: RemovedComponents<WaterTile>,
+    changed_roads: Query<(), Changed<RoadTile>>,
+    mut removed_roads: RemovedComponents<RoadTile>,
     terrain: Option<Res<TerrainElevation>>,
 ) {
     let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimNavGrid));
     let water_changed = !changed_water.is_empty() || removed_water.read().next().is_some();
+    let roads_changed = !changed_roads.is_empty() || removed_roads.read().next().is_some();
     let terrain_changed = terrain
         .as_deref()
         .is_some_and(|t| t.version != nav.last_terrain_version);
     nav.refresh_timer += time.delta_secs();
-    if !water_changed && !terrain_changed && nav.has_built && nav.refresh_timer < 0.20 {
+    if !water_changed
+        && !roads_changed
+        && !terrain_changed
+        && nav.has_built
+        && nav.refresh_timer < 0.20
+    {
         return;
     }
     nav.refresh_timer = 0.0;
@@ -164,11 +172,19 @@ pub(crate) fn update_nav_grid(
     let mut static_circle_obstacles: Vec<(Vec2, f32)> = Vec::new();
     let mut dynamic_circle_obstacles: Vec<(Vec2, f32)> = Vec::new();
     let mut box_obstacles: Vec<(Vec2, Vec2)> = Vec::new();
+    let mut road_cells_vec: Vec<(i32, i32)> = Vec::new();
     for (bldg, tf, br, half_opt) in bldgs_q.iter() {
-        // Trenches, Transport Lines, and Pipes are passable ground structures, not solid walls.
+        // Trenches, Transport Lines, Pipes, and Roads are passable ground structures, not solid walls.
         // RecyclingPlants and FuelingStations have a solid impassable 2x2 left structure
         // and 4 passable 1x1 bays on the right; LaunchStations have a solid impassable 1x2
         // left structure and 6 passable 1x1 launch pads on the right.
+        if bldg.kind == BuildingKind::Road {
+            road_cells_vec.push(crate::map::world_to_build_grid(
+                tf.translation.truncate(),
+                &cfg,
+            ));
+            continue;
+        }
         if bldg.kind == BuildingKind::RecyclingPlant {
             box_obstacles.push(BuildingKind::recycling_solid_box(
                 tf.translation.truncate(),
@@ -186,7 +202,10 @@ pub(crate) fn update_nav_grid(
             ));
         } else if !matches!(
             bldg.kind,
-            BuildingKind::Trench | BuildingKind::TransportLine | BuildingKind::Pipe
+            BuildingKind::Trench
+                | BuildingKind::TransportLine
+                | BuildingKind::Pipe
+                | BuildingKind::Road
         ) {
             if let Some(half) = half_opt {
                 box_obstacles.push((tf.translation.truncate(), half.0));
@@ -243,6 +262,12 @@ pub(crate) fn update_nav_grid(
     } else {
         None
     };
+    let crossing_cells_vec: Vec<(i32, i32)> = waters_q
+        .iter()
+        .filter(|w| w.remaining > WATER_DRY_EPS && w.is_shallow_crossing)
+        .map(|w| w.cell)
+        .collect();
+    let ramp_slice: &[(i32, i32)] = terrain.as_deref().map_or(&[], |t| &t.ramp_cells);
     nav.rebuild_from_shapes_with_dynamic_and_terrain(
         &static_circle_obstacles,
         &box_obstacles,
@@ -250,6 +275,7 @@ pub(crate) fn update_nav_grid(
         water_cells_vec.as_deref(),
         cliff_slice,
     );
+    nav.set_surface_layers(&road_cells_vec, ramp_slice, &crossing_cells_vec);
 }
 
 type FactionNavBuildingQuery<'w, 's> = Query<
@@ -345,7 +371,13 @@ pub(crate) fn update_faction_nav_grids(
     } else {
         Vec::new()
     };
+    let all_crossings: Vec<(i32, i32)> = waters_q
+        .iter()
+        .filter(|w| w.remaining > WATER_DRY_EPS && w.is_shallow_crossing)
+        .map(|w| w.cell)
+        .collect();
     let all_cliffs: &[(i32, i32)] = terrain.as_deref().map_or(&[], |t| &t.cliff_cells);
+    let all_ramps: &[(i32, i32)] = terrain.as_deref().map_or(&[], |t| &t.ramp_cells);
 
     for faction in [Faction::Blue, Faction::Red] {
         let need_terrain = match faction {
@@ -358,10 +390,15 @@ pub(crate) fn update_faction_nav_grids(
         let mut static_circles: Vec<(Vec2, f32)> = Vec::new();
         let mut dynamic_circles: Vec<(Vec2, f32)> = Vec::new();
         let mut boxes: Vec<(Vec2, Vec2)> = Vec::new();
+        let mut known_roads: Vec<(i32, i32)> = Vec::new();
 
         for (bf, bldg, tf, br, half_opt) in bldgs_q.iter() {
             let pos = tf.translation.truncate();
             if *bf != faction && !is_known(pos) {
+                continue;
+            }
+            if bldg.kind == BuildingKind::Road {
+                known_roads.push(crate::map::world_to_build_grid(pos, &cfg));
                 continue;
             }
             if bldg.kind == BuildingKind::RecyclingPlant {
@@ -372,7 +409,10 @@ pub(crate) fn update_faction_nav_grids(
                 boxes.push(BuildingKind::launch_station_solid_box(pos, &cfg));
             } else if !matches!(
                 bldg.kind,
-                BuildingKind::Trench | BuildingKind::TransportLine | BuildingKind::Pipe
+                BuildingKind::Trench
+                    | BuildingKind::TransportLine
+                    | BuildingKind::Pipe
+                    | BuildingKind::Road
             ) {
                 if let Some(half) = half_opt {
                     boxes.push((pos, half.0));
@@ -434,15 +474,26 @@ pub(crate) fn update_faction_nav_grids(
             None
         };
 
-        faction_nav
-            .for_faction_mut(faction)
-            .rebuild_from_shapes_with_dynamic_and_terrain(
-                &static_circles,
-                &boxes,
-                &dynamic_circles,
-                revealed_water.as_deref(),
-                revealed_cliffs.as_deref(),
-            );
+        let revealed_ramps: Vec<(i32, i32)> = all_ramps
+            .iter()
+            .copied()
+            .filter(|&(gx, gy)| is_known(build_grid_to_world(gx, gy, &cfg)))
+            .collect();
+        let revealed_crossings: Vec<(i32, i32)> = all_crossings
+            .iter()
+            .copied()
+            .filter(|&(gx, gy)| is_known(build_grid_to_world(gx, gy, &cfg)))
+            .collect();
+
+        let fnav = faction_nav.for_faction_mut(faction);
+        fnav.rebuild_from_shapes_with_dynamic_and_terrain(
+            &static_circles,
+            &boxes,
+            &dynamic_circles,
+            revealed_water.as_deref(),
+            revealed_cliffs.as_deref(),
+        );
+        fnav.set_surface_layers(&known_roads, &revealed_ramps, &revealed_crossings);
     }
 
     faction_nav.last_blue_explored = fog.blue_explored_version;
@@ -522,7 +573,10 @@ pub(crate) fn resolve_collisions(
             ));
         } else if !matches!(
             bldg.kind,
-            BuildingKind::Trench | BuildingKind::TransportLine | BuildingKind::Pipe
+            BuildingKind::Trench
+                | BuildingKind::TransportLine
+                | BuildingKind::Pipe
+                | BuildingKind::Road
         ) {
             if let Some(half) = half_opt {
                 solid_boxes.push((tf.translation.truncate(), half.0));

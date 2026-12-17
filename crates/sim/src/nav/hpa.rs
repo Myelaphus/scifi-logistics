@@ -384,9 +384,12 @@ impl HpaGraph {
 
     /// Incrementally updates connected components, border portals, and intra-chunk edges ONLY
     /// for `dirty_chunks` (and the shared edges touching them).
+    #[allow(clippy::too_many_arguments)]
     pub fn rebuild_dirty_chunks(
         &mut self,
         clearance: &[f32],
+        cell_cost_mul: &[u8],
+        default_cost_mul: u8,
         cols: usize,
         cell_size: f32,
         map_width: f32,
@@ -412,7 +415,13 @@ impl HpaGraph {
         for &(qx, qy) in dirty_chunks {
             let cidx = self.chunk_index(qx, qy);
             need_edges[cidx] = true;
-            compute_chunk_regions(&mut self.chunks[cidx], clearance, cols);
+            compute_chunk_regions(
+                &mut self.chunks[cidx],
+                clearance,
+                cell_cost_mul,
+                default_cost_mul,
+                cols,
+            );
 
             if qx + 1 < self.chunk_cols {
                 vert_edges_dirty.push((qx, qy));
@@ -466,10 +475,19 @@ impl HpaGraph {
             });
             let mut candidates: Vec<PortalNode> = Vec::with_capacity(spans.len());
             for (s0, s1) in spans {
-                let best_off = pick_best_anchor(s0, s1, |off| {
-                    let cy = y0 + off;
-                    clearance[cy * cols + x_a].min(clearance[cy * cols + x_b])
-                });
+                let best_off = pick_best_anchor(
+                    s0,
+                    s1,
+                    |off| {
+                        let cy = y0 + off;
+                        clearance[cy * cols + x_a].min(clearance[cy * cols + x_b])
+                    },
+                    |off| {
+                        let cy = y0 + off;
+                        cell_cost_mul[cy * cols + x_a] < default_cost_mul
+                            && cell_cost_mul[cy * cols + x_b] < default_cost_mul
+                    },
+                );
                 let cy = y0 + best_off;
                 let clear = clearance[cy * cols + x_a].min(clearance[cy * cols + x_b]);
                 let wp = (cell_world(x_a, cy) + cell_world(x_b, cy)) * 0.5;
@@ -524,10 +542,19 @@ impl HpaGraph {
             });
             let mut candidates: Vec<PortalNode> = Vec::with_capacity(spans.len());
             for (s0, s1) in spans {
-                let best_off = pick_best_anchor(s0, s1, |off| {
-                    let cx = x0 + off;
-                    clearance[y_a * cols + cx].min(clearance[y_b * cols + cx])
-                });
+                let best_off = pick_best_anchor(
+                    s0,
+                    s1,
+                    |off| {
+                        let cx = x0 + off;
+                        clearance[y_a * cols + cx].min(clearance[y_b * cols + cx])
+                    },
+                    |off| {
+                        let cx = x0 + off;
+                        cell_cost_mul[y_a * cols + cx] < default_cost_mul
+                            && cell_cost_mul[y_b * cols + cx] < default_cost_mul
+                    },
+                );
                 let cx = x0 + best_off;
                 let clear = clearance[y_a * cols + cx].min(clearance[y_b * cols + cx]);
                 let wp = (cell_world(cx, y_a) + cell_world(cx, y_b)) * 0.5;
@@ -600,8 +627,9 @@ impl HpaGraph {
                 local_coords.push((pid, cell.0 - chunk.cx0, cell.1 - chunk.cy0, rs, rh));
             }
 
-            // O(1) analytic fast path for obstacle-free chunks!
+            // O(1) analytic fast path for obstacle-free, uniform-cost chunks!
             if chunk.uniformly_clear {
+                let dmul = default_cost_mul as u32;
                 for i in 0..local_coords.len() {
                     let (pid_i, sx, sy, _, _) = local_coords[i];
                     for &(pid_j, tx, ty, _, _) in &local_coords[(i + 1)..] {
@@ -609,7 +637,7 @@ impl HpaGraph {
                         let dy = sy.abs_diff(ty) as u32;
                         let diag = dx.min(dy);
                         let straight = dx.max(dy) - diag;
-                        let d = diag * 14 + straight * 10 + 10;
+                        let d = ((diag * 14 + straight * 10 + 10) * dmul) / 10;
                         self.adj[pid_i as usize].push(IntraEdge {
                             target: pid_j,
                             cost_small: d,
@@ -663,6 +691,7 @@ impl HpaGraph {
                     w,
                     h,
                     clearance,
+                    cell_cost_mul,
                     cols,
                     CLEAR_TIER_SMALL,
                     &target_stamp,
@@ -697,6 +726,7 @@ impl HpaGraph {
                         w,
                         h,
                         clearance,
+                        cell_cost_mul,
                         cols,
                         CLEAR_TIER_HEAVY,
                         &target_stamp,
@@ -796,7 +826,12 @@ fn extract_border_spans(len: usize, clearance_at: impl Fn(usize) -> f32) -> Vec<
     out
 }
 
-fn pick_best_anchor(s0: usize, s1: usize, clearance_at: impl Fn(usize) -> f32) -> usize {
+fn pick_best_anchor(
+    s0: usize,
+    s1: usize,
+    clearance_at: impl Fn(usize) -> f32,
+    is_road_at: impl Fn(usize) -> bool,
+) -> usize {
     let mid = (s0 + s1) as f32 * 0.5;
     let mut best_off = (s0 + s1) / 2;
     let mut best_score = f32::NEG_INFINITY;
@@ -804,7 +839,8 @@ fn pick_best_anchor(s0: usize, s1: usize, clearance_at: impl Fn(usize) -> f32) -
         let c = clearance_at(off).min(60.0);
         let dist_mid = (off as f32 - mid).abs();
         let heavy_bonus = if c >= CLEAR_TIER_HEAVY { 25.0 } else { 0.0 };
-        let score = c + heavy_bonus - dist_mid * 0.35;
+        let road_bonus = if is_road_at(off) { 40.0 } else { 0.0 };
+        let score = c + heavy_bonus + road_bonus - dist_mid * 0.35;
         if score > best_score {
             best_score = score;
             best_off = off;
@@ -813,20 +849,28 @@ fn pick_best_anchor(s0: usize, s1: usize, clearance_at: impl Fn(usize) -> f32) -
     best_off
 }
 
-fn compute_chunk_regions(chunk: &mut ChunkData, clearance: &[f32], cols: usize) {
-    // Fast check: if every cell in this chunk has `clearance >= CLEAR_TIER_HEAVY`, skip both
-    // flood fills and mark `uniformly_clear = true` (instant O(1) regions & portal edges!).
-    let mut all_heavy = true;
+fn compute_chunk_regions(
+    chunk: &mut ChunkData,
+    clearance: &[f32],
+    cell_cost_mul: &[u8],
+    default_cost_mul: u8,
+    cols: usize,
+) {
+    // Fast check: if every cell in this chunk has `clearance >= CLEAR_TIER_HEAVY` AND uniform
+    // surface travel cost, skip both flood fills and mark `uniformly_clear = true` (instant O(1)
+    // regions & analytic portal edges!).
+    let mut all_heavy_and_uniform = true;
     'scan: for ly in 0..chunk.h {
         let row = (chunk.cy0 + ly) * cols + chunk.cx0;
         for lx in 0..chunk.w {
-            if clearance[row + lx] < CLEAR_TIER_HEAVY {
-                all_heavy = false;
+            if clearance[row + lx] < CLEAR_TIER_HEAVY || cell_cost_mul[row + lx] != default_cost_mul
+            {
+                all_heavy_and_uniform = false;
                 break 'scan;
             }
         }
     }
-    if all_heavy {
+    if all_heavy_and_uniform {
         chunk.uniformly_clear = true;
         chunk.max_reg_small = 1;
         chunk.max_reg_heavy = 1;
@@ -921,6 +965,7 @@ fn intra_chunk_dijkstra(
     w: usize,
     h: usize,
     clearance: &[f32],
+    cell_cost_mul: &[u8],
     cols: usize,
     min_clear: f32,
     target_stamp: &[u32],
@@ -983,7 +1028,9 @@ fn intra_chunk_dijkstra(
                     continue;
                 }
             }
-            let nd = cur.dist + step;
+            let g_idx = (cy0 + uy) * cols + (cx0 + ux);
+            let weighted_step = (step * cell_cost_mul[g_idx] as u32) / 10;
+            let nd = cur.dist + weighted_step;
             let n_idx = uy * w + ux;
             if nd < dist_buf[n_idx] {
                 dist_buf[n_idx] = nd;

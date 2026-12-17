@@ -15,7 +15,7 @@ use crate::{PlayerControl, RightMenu, SectorAssignMode};
 
 const BUILD_HOTKEYS: [&str; BuildingKind::ALL.len()] = [
     "1", "2", "3", "4", "6", "7", "8", "9", "0", "-", "=", "[", "]", "P", "J", "T", "O", "C", "U",
-    "L", "N",
+    "L", "N", "K",
 ];
 
 type ArmyDroneQuery<'w, 's> = Query<
@@ -114,6 +114,8 @@ pub(crate) fn sync_right_menu_panel(
     let sig: u64 = match menu {
         RightMenu::Buildings => {
             100 + control.placing.map(|k| k as u64 + 1).unwrap_or(0)
+                + (control.road_chunk_size as u64).wrapping_mul(53)
+                + (control.road_points.is_empty() as u64).wrapping_mul(97)
                 + (cfg.buildings.warehouse.metal_cost as u64).wrapping_mul(17)
         }
         RightMenu::Army => {
@@ -216,6 +218,9 @@ pub(crate) fn sync_right_menu_panel(
                     BuildingKind::Pipe => {
                         "LMB: start/lock waypoints | LMB terminus or Enter: build | RMB: cancel"
                     }
+                    BuildingKind::Road => {
+                        "LMB: start/lock chunks | LMB terminus or Enter: build | [R]: 2x2/4x4 | RMB: cancel"
+                    }
                     BuildingKind::PowerPole => {
                         "LMB: place poles within wire range | LMB last or Enter: build | RMB: cancel"
                     }
@@ -233,12 +238,37 @@ pub(crate) fn sync_right_menu_panel(
                 body.0 = format!("Placing: {} ({})\n{}", kind.label(), cost_str, hint);
             } else {
                 body.0 =
-                    "Select a structure to place (1-9, 0, -, =, [, ], P, J, T, O, C, U, L, N)."
+                    "Select a structure to place (1-9, 0, -, =, [, ], P, J, T, O, C, U, L, N, K)."
                         .into();
             }
 
             if needs_rebuild {
                 commands.entity(content_root).with_children(|root| {
+                    if control.placing == Some(BuildingKind::Road) {
+                        spawn_section_label(
+                            root,
+                            "Road Chunk Size (select at start [R]):",
+                            Color::srgb(0.84, 0.88, 0.96),
+                        );
+                        root.spawn(Node {
+                            flex_direction: FlexDirection::Row,
+                            column_gap: Val::Px(6.0),
+                            width: Val::Percent(100.0),
+                            margin: UiRect::bottom(Val::Px(4.0)),
+                            ..default()
+                        })
+                        .with_children(|row| {
+                            for sz in [RoadChunkSize::TwoByTwo, RoadChunkSize::FourByFour] {
+                                let active = control.road_chunk_size == sz;
+                                spawn_styled_button(
+                                    row,
+                                    &format!("{} Chunk", sz.label()),
+                                    UiAction::SetRoadChunkSize(sz),
+                                    active,
+                                );
+                            }
+                        });
+                    }
                     for (idx, &kind) in BuildingKind::ALL.iter().enumerate() {
                         let hotkey = BUILD_HOTKEYS.get(idx).copied().unwrap_or("?");
                         let stats = kind.stats(&cfg);

@@ -3134,6 +3134,16 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
             6,
             siege_pos,
         );
+        {
+            let mut commands = app.world_mut().commands();
+            sim::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Red,
+                DroneKind::Surveillance,
+                siege_pos,
+            );
+        }
         for _ in 0..6 {
             app.update();
         }

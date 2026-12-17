@@ -1275,6 +1275,9 @@ pub fn spawn_construction_site_with_rotation(
         Vec3::splat(stats.radius)
     } else if kind == BuildingKind::PowerPole {
         Vec3::splat(stats.radius.min(half.x - 4.0).max(6.0))
+    } else if kind == BuildingKind::Road {
+        // Exact full 1x1 cell scale so consecutive road tiles butt flush with zero dark seams
+        Vec3::new(half.x, half.y, 1.0)
     } else {
         Vec3::new((half.x - 2.0).max(4.0), (half.y - 2.0).max(4.0), 1.0)
     };
@@ -1459,6 +1462,46 @@ pub fn spawn_completed_pipe(
     e
 }
 
+pub fn spawn_road_site(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    queue_counter: &mut BuildQueueCounter,
+    faction: Faction,
+    cell: (i32, i32),
+) -> Entity {
+    let pos = build_grid_to_world(cell.0, cell.1, cfg);
+    let e = spawn_construction_site_with_rotation(
+        commands,
+        cfg,
+        queue_counter,
+        faction,
+        BuildingKind::Road,
+        pos,
+        0.0,
+    );
+    commands.entity(e).try_insert(RoadTile { cell });
+    e
+}
+
+pub fn spawn_completed_road(
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    faction: Faction,
+    cell: (i32, i32),
+) -> Entity {
+    let pos = build_grid_to_world(cell.0, cell.1, cfg);
+    let e = spawn_completed_building_with_rotation(
+        commands,
+        cfg,
+        faction,
+        BuildingKind::Road,
+        pos,
+        0.0,
+    );
+    commands.entity(e).try_insert(RoadTile { cell });
+    e
+}
+
 pub fn spawn_power_pole_site(
     commands: &mut Commands,
     cfg: &GameConfig,
@@ -1560,6 +1603,7 @@ pub fn spawn_completed_building_with_rotation(
     let stats = kind.stats(cfg);
     let half = kind.half_extents(cfg);
     let z = match kind {
+        BuildingKind::Road => 0.35,
         BuildingKind::Trench => 1.0,
         BuildingKind::Pipe => 1.05,
         BuildingKind::TransportLine => 1.1,
@@ -1570,6 +1614,9 @@ pub fn spawn_completed_building_with_rotation(
         Vec3::splat(stats.radius)
     } else if kind == BuildingKind::PowerPole {
         Vec3::splat(stats.radius.min(half.x - 4.0).max(6.0))
+    } else if kind == BuildingKind::Road {
+        // Exact full 1x1 cell scale so consecutive road tiles butt flush with zero dark seams
+        Vec3::new(half.x, half.y, 1.0)
     } else {
         Vec3::new((half.x - 2.0).max(4.0), (half.y - 2.0).max(4.0), 1.0)
     };
@@ -1699,6 +1746,11 @@ pub fn spawn_completed_building_with_rotation(
         }
         BuildingKind::Pipe => {
             cmd.insert(PipeTile {
+                cell: world_to_build_grid(pos, cfg),
+            });
+        }
+        BuildingKind::Road => {
+            cmd.insert(RoadTile {
                 cell: world_to_build_grid(pos, cfg),
             });
         }
@@ -1970,6 +2022,76 @@ pub fn build_transport_line_cells(
     {
         for c in compute_transport_line_segment(last, end) {
             push_unique(c);
+        }
+    }
+    cells
+}
+
+/// Snaps an arbitrary build-grid cell to the bottom-left origin of its aligned
+/// `chunk_size x chunk_size` road chunk (`2` for 2x2 roads, `4` for 4x4 roads).
+pub fn snap_cell_to_road_chunk(cell: GridCell, chunk_size: i32) -> GridCell {
+    let s = chunk_size.max(1);
+    (cell.0.div_euclid(s) * s, cell.1.div_euclid(s) * s)
+}
+
+/// Expands a single `chunk_size x chunk_size` road chunk rooted at `origin` into its 1x1 grid cells.
+pub fn expand_road_chunk_cells(origin: GridCell, chunk_size: i32) -> Vec<GridCell> {
+    let s = chunk_size.max(1);
+    let mut out = Vec::with_capacity((s * s) as usize);
+    for dy in 0..s {
+        for dx in 0..s {
+            out.push((origin.0 + dx, origin.1 + dy));
+        }
+    }
+    out
+}
+
+/// Computes the best orthogonal L-segment of `chunk_size x chunk_size` road chunk origins from
+/// `from_origin` to `to_origin`, automatically picking the alternate bend if the primary bend hits
+/// a blocked cell while the alternate bend is clear.
+pub fn compute_best_road_chunk_segment(
+    from_origin: GridCell,
+    to_origin: GridCell,
+    chunk_size: i32,
+    is_cell_blocked: impl Fn(GridCell) -> bool,
+) -> (Vec<GridCell>, Option<GridCell>) {
+    let s = chunk_size.max(1);
+    let q_from = (from_origin.0.div_euclid(s), from_origin.1.div_euclid(s));
+    let q_to = (to_origin.0.div_euclid(s), to_origin.1.div_euclid(s));
+    let (seg_q, elbow_q) = compute_best_transport_line_segment(q_from, q_to, |qc| {
+        let orig = (qc.0 * s, qc.1 * s);
+        expand_road_chunk_cells(orig, s)
+            .into_iter()
+            .any(&is_cell_blocked)
+    });
+    let origins = seg_q.into_iter().map(|qc| (qc.0 * s, qc.1 * s)).collect();
+    let elbow = elbow_q.map(|qc| (qc.0 * s, qc.1 * s));
+    (origins, elbow)
+}
+
+/// Expands a sequence of locked road chunk origins (plus an optional live cursor chunk origin)
+/// into a deduplicated, ordered list of 1x1 build-grid cells covering all seamless `chunk_size x chunk_size`
+/// chunks along the drawn road.
+pub fn build_road_cells(
+    chunk_waypoints: &[GridCell],
+    preview_chunk_end: Option<GridCell>,
+    chunk_size: i32,
+) -> Vec<GridCell> {
+    let s = chunk_size.max(1);
+    let q_wps: Vec<GridCell> = chunk_waypoints
+        .iter()
+        .map(|&(x, y)| (x.div_euclid(s), y.div_euclid(s)))
+        .collect();
+    let q_end = preview_chunk_end.map(|(x, y)| (x.div_euclid(s), y.div_euclid(s)));
+    let chunk_coords = build_transport_line_cells(&q_wps, q_end);
+    let mut cells = Vec::with_capacity(chunk_coords.len() * (s * s) as usize);
+    let mut seen: HashSet<GridCell> = HashSet::new();
+    for qc in chunk_coords {
+        let origin = (qc.0 * s, qc.1 * s);
+        for c in expand_road_chunk_cells(origin, s) {
+            if seen.insert(c) {
+                cells.push(c);
+            }
         }
     }
     cells

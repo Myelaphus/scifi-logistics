@@ -166,6 +166,15 @@ pocket_decay_time = 2.0
 # Map sector grid divisions (visible while the Army menu is open; odd rows center Hubs inside a single sector)
 sector_grid_cols = 34
 sector_grid_rows = 17
+# Maximum sector distance for standard battle-line transit; moves farther than this assume column formation
+bg_column_min_sectors = 3
+
+[terrain_speed]
+# Ground unit movement speed multipliers by terrain surface (fraction of theoretical speed)
+default_mult = 0.75
+road_mult = 1.00
+cliff_ramp_mult = 0.50
+river_crossing_mult = 0.25
 
 [logistics]
 # Rate (units/sec) at which worker drones stream resources while loading/unloading at buildings
@@ -639,6 +648,21 @@ module_build_time = 8.0
 module_demolish_time = 5.0
 module_refund_fraction = 0.50
 module_power_draw = 10.0
+
+[buildings.road]
+# Temporary metal cost per 1x1 road tile (built in 2x2 or 4x4 chunks; will switch to a dedicated resource later)
+metal_cost = 2.0
+build_time = 0.6
+# Roads currently have no health and cannot be targeted or damaged
+max_health = 1.0
+storage_capacity = 0.0
+power_draw = 0.0
+grid_w = 1
+grid_h = 1
+radius = 20.0
+vision_radius = 80.0
+service_radius = 0.0
+production_time = 0.0
 
 # ==============================================================================
 # Drone Caps (Base Hub Caps & Drone Center Module Bonuses)

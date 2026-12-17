@@ -227,7 +227,8 @@ impl BuildingSnap {
             | BuildingKind::StorageTank
             | BuildingKind::OilRefinery
             | BuildingKind::FuelingStation
-            | BuildingKind::LaunchStation => false,
+            | BuildingKind::LaunchStation
+            | BuildingKind::Road => false,
         }
     }
 
@@ -265,7 +266,8 @@ impl BuildingSnap {
             | BuildingKind::StorageTank
             | BuildingKind::OilRefinery
             | BuildingKind::FuelingStation
-            | BuildingKind::LaunchStation => false,
+            | BuildingKind::LaunchStation
+            | BuildingKind::Road => false,
         }
     }
 
@@ -321,7 +323,8 @@ impl BuildingSnap {
             | BuildingKind::StorageTank
             | BuildingKind::FuelingStation
             | BuildingKind::LaunchStation
-            | BuildingKind::DroneCenter => false,
+            | BuildingKind::DroneCenter
+            | BuildingKind::Road => false,
         }
     }
 
@@ -366,7 +369,8 @@ impl BuildingSnap {
             | BuildingKind::StorageTank
             | BuildingKind::FuelingStation
             | BuildingKind::LaunchStation
-            | BuildingKind::DroneCenter => false,
+            | BuildingKind::DroneCenter
+            | BuildingKind::Road => false,
         }
     }
 }

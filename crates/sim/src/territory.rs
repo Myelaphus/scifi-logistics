@@ -13,7 +13,7 @@ use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimSet};
 use crate::fog::{FogCellState, FogOfWar};
 use crate::map::clamp_to_map;
-use crate::nav::{FactionNavGrids, NavGrid};
+use crate::nav::{FactionNavGrids, NavGrid, NavPath};
 use crate::perf::{PerfCollector, PerfScope};
 use crate::types::*;
 
@@ -1258,6 +1258,15 @@ struct CachedBgFormation {
     arty_slots: Vec<(Vec2, Vec2)>,
 }
 
+struct BgTransitUpdate {
+    faction: Faction,
+    gid: u32,
+    in_column_march: bool,
+    commander_formation_mult: f32,
+    column_heading: Option<Vec2>,
+    column_slot_order: Option<Vec<Entity>>,
+}
+
 #[derive(Default)]
 struct CombatSlotCache {
     entries: std::collections::HashMap<(Faction, u32), CachedBgFormation>,
@@ -1268,7 +1277,7 @@ fn assign_combat_positions(
     cfg: Res<GameConfig>,
     perf: Option<Res<PerfCollector>>,
     territory: Res<TerritoryState>,
-    battle_groups: Option<Res<BattleGroupsState>>,
+    mut battle_groups: Option<ResMut<BattleGroupsState>>,
     global_nav: Res<NavGrid>,
     faction_nav: Option<Res<FactionNavGrids>>,
     mut slot_cache: Local<CombatSlotCache>,
@@ -1278,11 +1287,13 @@ fn assign_combat_positions(
         Without<CombatUnit>,
     >,
     depots_q: DepotSupplyQuery,
+    cmdr_nav_q: Query<&NavPath, With<CombatUnit>>,
     mut combat_q: TerritoryCombatQuery,
 ) {
     let _perf = perf
         .as_deref()
         .map(|p| p.scope(PerfScope::SimCombatPositions));
+    let mut transit_updates: Vec<BgTransitUpdate> = Vec::new();
     // Prune dead/disabled occupants from trenches
     let mut active_combat_set: HashSet<Entity> = HashSet::new();
     for (e, _, _, _, h, _, _, carried, _, (marked_decomm, over_cap, _)) in combat_q.iter() {
@@ -1805,24 +1816,89 @@ fn assign_combat_positions(
                                 c.on_frontline = false;
                                 c.move_target = Some(cmdr_hub_slot);
                             }
-                            assign_anchored_transit_formation(
-                                cpos,
-                                cmdr_hub_slot,
-                                fwd,
-                                360.0,
-                                desired_behind,
-                                &mut joined_l,
-                                &mut joined_h,
-                                &mut joined_a,
-                                light_r,
-                                heavy_r,
-                                arty_r,
-                                nav,
-                                &is_hostile,
-                                &cfg,
-                                &mut combat_q,
-                            );
+                            let hub_cell = [sector_cell_for_pos(hub_pos, &cfg)];
+                            let was_col = group_opt.is_some_and(|g| g.in_column_march);
+                            let prev_form_mult =
+                                group_opt.map_or(1.0, |g| g.commander_formation_mult);
+                            let use_col = should_use_column_march(was_col, cpos, &hub_cell, &cfg);
+                            if use_col {
+                                let raw_fwd = column_heading_from_path(
+                                    cpos,
+                                    cmdr_hub_slot,
+                                    cmdr_nav_q.get(ce).ok(),
+                                    fwd,
+                                );
+                                let col_fwd = smooth_column_heading(
+                                    group_opt.and_then(|g| g.column_heading),
+                                    raw_fwd,
+                                );
+                                let existing_order = group_opt
+                                    .map(|g| g.column_slot_order.as_slice())
+                                    .unwrap_or(&[]);
+                                let (form_mult, new_order) = assign_anchored_column_formation(
+                                    cpos,
+                                    cmdr_hub_slot,
+                                    col_fwd,
+                                    desired_behind,
+                                    prev_form_mult,
+                                    existing_order,
+                                    &mut joined_l,
+                                    &mut joined_h,
+                                    &mut joined_a,
+                                    light_r,
+                                    heavy_r,
+                                    arty_r,
+                                    nav,
+                                    &is_hostile,
+                                    &cfg,
+                                    &mut combat_q,
+                                );
+                                transit_updates.push(BgTransitUpdate {
+                                    faction,
+                                    gid,
+                                    in_column_march: true,
+                                    commander_formation_mult: form_mult,
+                                    column_heading: Some(col_fwd),
+                                    column_slot_order: Some(new_order),
+                                });
+                            } else {
+                                let form_mult = assign_anchored_transit_formation(
+                                    cpos,
+                                    cmdr_hub_slot,
+                                    fwd,
+                                    360.0,
+                                    desired_behind,
+                                    prev_form_mult,
+                                    &mut joined_l,
+                                    &mut joined_h,
+                                    &mut joined_a,
+                                    light_r,
+                                    heavy_r,
+                                    arty_r,
+                                    nav,
+                                    &is_hostile,
+                                    &cfg,
+                                    &mut combat_q,
+                                );
+                                transit_updates.push(BgTransitUpdate {
+                                    faction,
+                                    gid,
+                                    in_column_march: false,
+                                    commander_formation_mult: form_mult,
+                                    column_heading: None,
+                                    column_slot_order: Some(Vec::new()),
+                                });
+                            }
                             continue;
+                        } else {
+                            transit_updates.push(BgTransitUpdate {
+                                faction,
+                                gid,
+                                in_column_march: false,
+                                commander_formation_mult: 1.0,
+                                column_heading: None,
+                                column_slot_order: Some(Vec::new()),
+                            });
                         }
                     }
 
@@ -2125,6 +2201,9 @@ fn assign_combat_positions(
                     let cmdr_at_deploy =
                         cmdr_in_active_sector || cpos.distance(est_cmdr_dest) <= 190.0;
                     if !cmdr_at_deploy {
+                        let was_col = group_opt.is_some_and(|g| g.in_column_march);
+                        let prev_form_mult = group_opt.map_or(1.0, |g| g.commander_formation_mult);
+                        let use_col = should_use_column_march(was_col, cpos, active_cells, &cfg);
                         if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(ce) {
                             c.on_frontline = false;
                             c.move_target = Some(est_cmdr_dest);
@@ -2143,24 +2222,84 @@ fn assign_combat_positions(
                             grp_heavies.into_iter().map(|(e, p, _, _)| (e, p)).collect();
                         let mut transit_a: Vec<(Entity, Vec2)> =
                             grp_artys.into_iter().map(|(e, p, _, _)| (e, p)).collect();
-                        assign_anchored_transit_formation(
-                            cpos,
-                            est_cmdr_dest,
-                            dest_form_fwd,
-                            transit_span_width,
-                            desired_behind,
-                            &mut transit_l,
-                            &mut transit_h,
-                            &mut transit_a,
-                            light_r,
-                            heavy_r,
-                            arty_r,
-                            nav,
-                            &is_hostile,
-                            &cfg,
-                            &mut combat_q,
-                        );
+                        if use_col {
+                            let raw_fwd = column_heading_from_path(
+                                cpos,
+                                est_cmdr_dest,
+                                cmdr_nav_q.get(ce).ok(),
+                                dest_form_fwd,
+                            );
+                            let col_fwd = smooth_column_heading(
+                                group_opt.and_then(|g| g.column_heading),
+                                raw_fwd,
+                            );
+                            let existing_order = group_opt
+                                .map(|g| g.column_slot_order.as_slice())
+                                .unwrap_or(&[]);
+                            let (form_mult, new_order) = assign_anchored_column_formation(
+                                cpos,
+                                est_cmdr_dest,
+                                col_fwd,
+                                desired_behind,
+                                prev_form_mult,
+                                existing_order,
+                                &mut transit_l,
+                                &mut transit_h,
+                                &mut transit_a,
+                                light_r,
+                                heavy_r,
+                                arty_r,
+                                nav,
+                                &is_hostile,
+                                &cfg,
+                                &mut combat_q,
+                            );
+                            transit_updates.push(BgTransitUpdate {
+                                faction,
+                                gid,
+                                in_column_march: true,
+                                commander_formation_mult: form_mult,
+                                column_heading: Some(col_fwd),
+                                column_slot_order: Some(new_order),
+                            });
+                        } else {
+                            let form_mult = assign_anchored_transit_formation(
+                                cpos,
+                                est_cmdr_dest,
+                                dest_form_fwd,
+                                transit_span_width,
+                                desired_behind,
+                                prev_form_mult,
+                                &mut transit_l,
+                                &mut transit_h,
+                                &mut transit_a,
+                                light_r,
+                                heavy_r,
+                                arty_r,
+                                nav,
+                                &is_hostile,
+                                &cfg,
+                                &mut combat_q,
+                            );
+                            transit_updates.push(BgTransitUpdate {
+                                faction,
+                                gid,
+                                in_column_march: false,
+                                commander_formation_mult: form_mult,
+                                column_heading: None,
+                                column_slot_order: Some(Vec::new()),
+                            });
+                        }
                         continue;
+                    } else {
+                        transit_updates.push(BgTransitUpdate {
+                            faction,
+                            gid,
+                            in_column_march: false,
+                            commander_formation_mult: 1.0,
+                            column_heading: None,
+                            column_slot_order: Some(Vec::new()),
+                        });
                     }
                 }
 
@@ -2911,6 +3050,19 @@ fn assign_combat_positions(
             }
         }
     }
+
+    if let Some(bgs) = battle_groups.as_deref_mut() {
+        for upd in transit_updates {
+            if let Some(g) = bgs.group_mut(upd.faction, upd.gid) {
+                g.in_column_march = upd.in_column_march;
+                g.commander_formation_mult = upd.commander_formation_mult;
+                g.column_heading = upd.column_heading;
+                if let Some(order) = upd.column_slot_order {
+                    g.column_slot_order = order;
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3084,6 +3236,7 @@ fn assign_anchored_transit_formation(
     form_fwd_raw: Vec2,
     span_width: f32,
     desired_arty_behind: f32,
+    prev_formation_mult: f32,
     lights: &mut [(Entity, Vec2)],
     heavies: &mut [(Entity, Vec2)],
     artys: &mut [(Entity, Vec2)],
@@ -3094,7 +3247,7 @@ fn assign_anchored_transit_formation(
     is_hostile: &impl Fn(Vec2) -> bool,
     cfg: &GameConfig,
     combat_q: &mut TerritoryCombatQuery,
-) {
+) -> f32 {
     let form_fwd = if form_fwd_raw.length_squared() > 0.001 {
         form_fwd_raw.normalize()
     } else {
@@ -3102,8 +3255,9 @@ fn assign_anchored_transit_formation(
     };
     let form_perp = Vec2::new(-form_fwd.y, form_fwd.x);
     let delta = cmdr_dest - cmdr_pos;
-    let march_lead = if delta.length_squared() > 30.0 * 30.0 {
-        delta.normalize() * 12.0
+    let lead_scale = prev_formation_mult.clamp(0.0, 1.0);
+    let march_lead = if delta.length_squared() > 30.0 * 30.0 && lead_scale > 0.05 {
+        delta.normalize() * (12.0 * lead_scale)
     } else {
         Vec2::ZERO
     };
@@ -3153,8 +3307,12 @@ fn assign_anchored_transit_formation(
         )
     };
 
-    // Helper: assign a unit class into balanced front-to-back ranks while preserving each unit's
-    // current front-to-back and lateral order so units never cross paths or collapse into a clump.
+    let mut max_err = 0.0_f32;
+    let mut sum_err = 0.0_f32;
+    let mut err_cnt = 0usize;
+
+    // Helper: assign a unit class into balanced front-to-back ranks using 2-opt non-crossing
+    // slot matching so units never cross paths or collapse into a clump during transit.
     let mut assign_ranked_class = |units: &mut [(Entity, Vec2)],
                                    num_ranks: usize,
                                    front_ahead: f32,
@@ -3167,47 +3325,46 @@ fn assign_anchored_transit_formation(
         if n == 0 || num_ranks == 0 {
             return;
         }
-        if num_ranks > 1 {
-            // Keep units already further forward in the front ranks
-            units.sort_by(|a, b| {
-                let fa = (a.1 - cmdr_pos).dot(form_fwd);
-                let fb = (b.1 - cmdr_pos).dot(form_fwd);
-                fb.total_cmp(&fa)
-                    .then_with(|| a.0.index().cmp(&b.0.index()))
-            });
-        }
         let base = n / num_ranks;
         let rem = n % num_ranks;
-        let mut offset = 0usize;
+        let mut raw_slots: Vec<Vec2> = Vec::with_capacity(n);
+        let mut slots: Vec<Vec2> = Vec::with_capacity(n);
         for r in 0..num_ranks {
             let cnt = base + usize::from(r < rem);
-            let slice = &mut units[offset..offset + cnt];
-            offset += cnt;
-            // Sort within each rank by lateral projection so left/top stays left/top
-            slice.sort_by(|a, b| {
-                let la = (a.1 - cmdr_pos).dot(form_perp);
-                let lb = (b.1 - cmdr_pos).dot(form_perp);
-                la.total_cmp(&lb)
-                    .then_with(|| a.0.index().cmp(&b.0.index()))
-            });
             let ahead = (front_ahead - r as f32 * rank_step).max(32.0);
-            for (col, &(e, _pos)) in slice.iter().enumerate() {
+            for col in 0..cnt {
                 let lat = ((col as f32 + 0.5) / cnt as f32 - 0.5) * span_width;
-                let slot = snap_transit_slot(ahead, lat, body_r, margin);
-                if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
-                    c.on_frontline = false;
-                    if is_light {
-                        c.trench = None;
-                    }
-                    c.move_target = Some(slot);
-                    if is_arty {
-                        let aim = clamp_to_map(
-                            slot + form_fwd * (desired_arty_behind + 150.0),
-                            cfg,
-                            24.0,
-                        );
-                        c.artillery_sector_target = Some(aim);
-                    }
+                raw_slots.push(clamp_to_map(
+                    cmdr_pos + march_lead + form_fwd * ahead + form_perp * lat,
+                    cfg,
+                    margin,
+                ));
+                slots.push(snap_transit_slot(ahead, lat, body_r, margin));
+            }
+        }
+        let empty_order = std::collections::HashMap::new();
+        match_units_to_slots_non_crossing(units, &slots, &empty_order);
+
+        for idx in 0..n {
+            let (e, u_pos) = units[idx];
+            let slot = slots[idx];
+            let raw = raw_slots[idx];
+            if u_pos.distance(cmdr_pos) <= 520.0 && slot.distance(raw) <= 60.0 {
+                let err = u_pos.distance(slot);
+                max_err = max_err.max(err);
+                sum_err += err;
+                err_cnt += 1;
+            }
+            if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
+                c.on_frontline = false;
+                if is_light {
+                    c.trench = None;
+                }
+                c.move_target = Some(slot);
+                if is_arty {
+                    let aim =
+                        clamp_to_map(slot + form_fwd * (desired_arty_behind + 150.0), cfg, 24.0);
+                    c.artillery_sector_target = Some(aim);
                 }
             }
         }
@@ -3243,6 +3400,409 @@ fn assign_anchored_transit_formation(
         true,
         false,
     );
+
+    if err_cnt == 0 {
+        1.0
+    } else {
+        compute_commander_formation_mult(max_err, sum_err / err_cnt as f32, false)
+    }
+}
+
+/// Computes the Commander's transit pacing multiplier so escorts pull cleanly into their ordered
+/// formation slots while the Commander continues advancing steadily (never halting to `0.0`, which
+/// could stall near lakes or violate slowest-member march speed).
+fn compute_commander_formation_mult(max_err: f32, avg_err: f32, is_column: bool) -> f32 {
+    if is_column {
+        // Column march: ease Commander down to 0.15 while escorts fan out into crisp ordered rows
+        // (giving escorts up to +85% relative closing speed without ever stalling to 0.0), then
+        // cruise smoothly at 0.94..0.97 once every rank is locked in.
+        if max_err > 56.0 || avg_err > 24.0 {
+            0.15
+        } else if max_err > 16.0 {
+            (0.15 + (56.0 - max_err) / 40.0 * 0.77).clamp(0.15, 0.92)
+        } else if max_err > 8.0 {
+            0.94
+        } else {
+            0.97
+        }
+    } else {
+        // Standard battle-line transit: keep Commander >= 0.60 so short moves stay brisk while
+        // still giving escorts up to +40% relative speed to hold crisp ranks without clumping.
+        if max_err > 95.0 || avg_err > 50.0 {
+            0.60
+        } else if max_err > 28.0 {
+            (0.60 + (95.0 - max_err) / 67.0 * 0.34).clamp(0.60, 0.94)
+        } else if max_err > 14.0 {
+            0.96
+        } else {
+            0.98
+        }
+    }
+}
+
+/// Smoothly rotates the column march heading toward `desired` (capped at ~0.045 rad per tick)
+/// so the front of a long column wheels smoothly around corners instead of snapping sideways.
+fn smooth_column_heading(prev: Option<Vec2>, desired: Vec2) -> Vec2 {
+    let target = desired.normalize_or_zero();
+    if target.length_squared() < 0.01 {
+        return prev.unwrap_or(Vec2::X);
+    }
+    let Some(p_raw) = prev else {
+        return target;
+    };
+    let p = p_raw.normalize_or_zero();
+    if p.length_squared() < 0.01 {
+        return target;
+    }
+    let cur_ang = p.y.atan2(p.x);
+    let tgt_ang = target.y.atan2(target.x);
+    let mut diff = tgt_ang - cur_ang;
+    while diff > std::f32::consts::PI {
+        diff -= std::f32::consts::TAU;
+    }
+    while diff < -std::f32::consts::PI {
+        diff += std::f32::consts::TAU;
+    }
+    let max_step = 0.045_f32;
+    let next_ang = cur_ang + diff.clamp(-max_step, max_step);
+    Vec2::from_angle(next_ang)
+}
+
+/// Assigns `units` to `slots` starting from `prev_order` (temporal stability) and running 2-opt
+/// Euclidean squared-distance swaps with hysteresis so crossing paths uncross immediately without
+/// oscillating once units are aligned.
+fn match_units_to_slots_non_crossing(
+    units: &mut [(Entity, Vec2)],
+    slots: &[Vec2],
+    prev_order: &std::collections::HashMap<Entity, usize>,
+) {
+    let n = units.len().min(slots.len());
+    if n <= 1 {
+        return;
+    }
+    if !prev_order.is_empty() {
+        units[..n]
+            .sort_by_key(|&(e, _)| (prev_order.get(&e).copied().unwrap_or(usize::MAX), e.index()));
+    }
+    const SWAP_HYSTERESIS_SQ: f32 = 220.0;
+    for _pass in 0..4 {
+        let mut swapped = false;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let pi = units[i].1;
+                let pj = units[j].1;
+                let si = slots[i];
+                let sj = slots[j];
+                let cur = pi.distance_squared(si) + pj.distance_squared(sj);
+                let alt = pi.distance_squared(sj) + pj.distance_squared(si);
+                if alt + SWAP_HYSTERESIS_SQ < cur {
+                    units.swap(i, j);
+                    swapped = true;
+                }
+            }
+        }
+        if !swapped {
+            break;
+        }
+    }
+}
+
+/// Determines whether a transiting battle group should march in narrow long-distance column
+/// formation (`> bg_column_min_sectors` away from destination) or standard battle-line formation
+/// (short moves `<= bg_column_min_sectors`, or once entering the penultimate sector `cheb <= 1`).
+fn should_use_column_march(
+    was_in_column: bool,
+    cpos: Vec2,
+    target_cells: &[(usize, usize)],
+    cfg: &GameConfig,
+) -> bool {
+    if target_cells.is_empty() {
+        return false;
+    }
+    let cmdr_cell = sector_cell_for_pos(cpos, cfg);
+    let mut min_cheb = usize::MAX;
+    let mut min_euclid = f32::INFINITY;
+    for &(c, r) in target_cells {
+        let dc = cmdr_cell.0.abs_diff(c);
+        let dr = cmdr_cell.1.abs_diff(r);
+        min_cheb = min_cheb.min(dc.max(dr));
+        min_euclid = min_euclid.min(((dc * dc + dr * dr) as f32).sqrt());
+    }
+    if min_cheb <= 1 {
+        return false;
+    }
+    if was_in_column {
+        return true;
+    }
+    min_euclid > cfg.territory.bg_column_min_sectors as f32 + 0.05
+}
+
+/// Computes a smooth travel heading for a column-marching battle group from the Commander's active
+/// navigation path (looking ~96u ahead along waypoints/portals), falling back to direct destination.
+fn column_heading_from_path(
+    cpos: Vec2,
+    dest: Vec2,
+    nav_path: Option<&NavPath>,
+    fallback_fwd: Vec2,
+) -> Vec2 {
+    if let Some(np) = nav_path {
+        let mut fallback_wp = None;
+        for &wp in np.waypoints.iter().chain(np.macro_portals.iter()) {
+            let d_sq = wp.distance_squared(cpos);
+            if d_sq >= 96.0 * 96.0 {
+                return (wp - cpos).normalize();
+            }
+            if d_sq >= 18.0 * 18.0 {
+                fallback_wp = Some(wp);
+            }
+        }
+        if let Some(wp) = fallback_wp {
+            let v = wp - cpos;
+            if v.length_squared() > 0.01 {
+                return v.normalize();
+            }
+        }
+    }
+    let to_dest = dest - cpos;
+    if to_dest.length_squared() > 16.0 {
+        to_dest.normalize()
+    } else if fallback_fwd.length_squared() > 0.001 {
+        fallback_fwd.normalize()
+    } else {
+        Vec2::X
+    }
+}
+
+/// Narrow, elongated road-friendly travel column anchored on the Commander at the rear.
+/// Preserves the standard front-to-back unit-type order:
+/// Light Combat (front) -> Heavy Combat -> Artillery -> Commander (rear anchor).
+///
+/// Uses persistent slot ordering (`existing_slot_order`) so units never swap slots mid-march,
+/// generous collision-free grid spacing (`32..48u`), and returns `(commander_formation_mult,
+/// updated_slot_order)` so the Commander holds briefly while escorts lock into neat rows.
+#[allow(clippy::too_many_arguments)]
+fn assign_anchored_column_formation(
+    cmdr_pos: Vec2,
+    cmdr_dest: Vec2,
+    col_fwd_raw: Vec2,
+    desired_arty_behind: f32,
+    prev_formation_mult: f32,
+    existing_slot_order: &[Entity],
+    lights: &mut [(Entity, Vec2)],
+    heavies: &mut [(Entity, Vec2)],
+    artys: &mut [(Entity, Vec2)],
+    light_r: f32,
+    heavy_r: f32,
+    arty_r: f32,
+    nav: &NavGrid,
+    is_hostile: &impl Fn(Vec2) -> bool,
+    cfg: &GameConfig,
+    combat_q: &mut TerritoryCombatQuery,
+) -> (f32, Vec<Entity>) {
+    let col_fwd = if col_fwd_raw.length_squared() > 0.001 {
+        col_fwd_raw.normalize()
+    } else {
+        Vec2::X
+    };
+    let col_perp = Vec2::new(-col_fwd.y, col_fwd.x);
+    let delta = cmdr_dest - cmdr_pos;
+    let lead_scale = prev_formation_mult.clamp(0.0, 1.0);
+    // Keep slots stationary (lead = 0) while the Commander pauses to let the column form up;
+    // add a small forward lead once the column is cruising smoothly.
+    let march_lead = if delta.length_squared() > 30.0 * 30.0 && lead_scale > 0.05 {
+        col_fwd * (14.0 * lead_scale)
+    } else {
+        Vec2::ZERO
+    };
+
+    // Crisp collision-free spacing (~10px clear air gap between neighboring bodies) in a compact narrow column
+    let arty_max_abreast = 2usize;
+    let heavy_max_abreast = 2usize;
+    let light_max_abreast = 3usize;
+    let arty_lat_step = (arty_r * 2.65).max(42.0);
+    let heavy_lat_step = (heavy_r * 2.75).max(38.0);
+    let light_lat_step = (light_r * 3.0).max(30.0);
+    let arty_rank_step = 42.0_f32;
+    let heavy_rank_step = 38.0_f32;
+    let light_rank_step = 30.0_f32;
+
+    let arty_ranks = artys.len().div_ceil(arty_max_abreast);
+    let heavy_ranks = heavies.len().div_ceil(heavy_max_abreast);
+    let light_ranks = lights.len().div_ceil(light_max_abreast);
+
+    let arty_back_ahead = 38.0_f32;
+    let arty_front_ahead = if arty_ranks > 0 {
+        arty_back_ahead + (arty_ranks - 1) as f32 * arty_rank_step
+    } else {
+        arty_back_ahead
+    };
+    let heavy_back_ahead = if arty_ranks > 0 {
+        arty_front_ahead + 40.0
+    } else {
+        40.0
+    };
+    let heavy_front_ahead = if heavy_ranks > 0 {
+        heavy_back_ahead + (heavy_ranks - 1) as f32 * heavy_rank_step
+    } else {
+        heavy_back_ahead
+    };
+    let light_back_ahead = if heavy_ranks > 0 {
+        heavy_front_ahead + 36.0
+    } else if arty_ranks > 0 {
+        arty_front_ahead + 36.0
+    } else {
+        36.0
+    };
+    let light_front_ahead = if light_ranks > 0 {
+        light_back_ahead + (light_ranks - 1) as f32 * light_rank_step
+    } else {
+        light_back_ahead
+    };
+    let total_col_len = light_front_ahead + 32.0;
+
+    let snap_col_slot = |ahead: f32, lat: f32, body_r: f32, margin: f32| -> Vec2 {
+        let mut raw = clamp_to_map(
+            cmdr_pos + march_lead + col_fwd * ahead + col_perp * lat,
+            cfg,
+            margin,
+        );
+        if is_hostile(raw) {
+            let max_steps = ((total_col_len + 48.0) / 16.0).ceil() as usize;
+            for step in 1..=max_steps {
+                let cand = clamp_to_map(raw - col_fwd * (step as f32 * 16.0), cfg, margin);
+                if !is_hostile(cand) {
+                    raw = cand;
+                    break;
+                }
+            }
+        }
+        let lane_bias = clamp_to_map(raw - col_fwd * 32.0, cfg, margin);
+        clamp_to_map(
+            nav.nearest_clear_point_filtered(raw, body_r, Some(lane_bias), is_hostile),
+            cfg,
+            margin,
+        )
+    };
+
+    let order_index: std::collections::HashMap<Entity, usize> = existing_slot_order
+        .iter()
+        .enumerate()
+        .map(|(i, &e)| (e, i))
+        .collect();
+    let mut new_slot_order: Vec<Entity> =
+        Vec::with_capacity(artys.len() + heavies.len() + lights.len());
+    let mut max_err = 0.0_f32;
+    let mut sum_err = 0.0_f32;
+    let mut err_cnt = 0usize;
+
+    let mut assign_col_class = |units: &mut [(Entity, Vec2)],
+                                num_ranks: usize,
+                                max_abreast: usize,
+                                front_ahead: f32,
+                                rank_step: f32,
+                                lat_step: f32,
+                                body_r: f32,
+                                margin: f32,
+                                is_light: bool,
+                                is_arty: bool| {
+        let n = units.len();
+        if n == 0 || num_ranks == 0 {
+            return;
+        }
+        // Build the exact rectangular column slot list first (full `max_abreast` rows from front,
+        // partial remainder centered cleanly in the last row of that class).
+        let mut raw_slots: Vec<Vec2> = Vec::with_capacity(n);
+        let mut slots: Vec<Vec2> = Vec::with_capacity(n);
+        let mut offset = 0usize;
+        for r in 0..num_ranks {
+            let cnt = (n - offset).min(max_abreast);
+            offset += cnt;
+            let ahead = (front_ahead - r as f32 * rank_step).max(36.0);
+            for col in 0..cnt {
+                let lat = (col as f32 - (cnt as f32 - 1.0) * 0.5) * lat_step;
+                let raw = clamp_to_map(
+                    cmdr_pos + march_lead + col_fwd * ahead + col_perp * lat,
+                    cfg,
+                    margin,
+                );
+                raw_slots.push(raw);
+                slots.push(snap_col_slot(ahead, lat, body_r, margin));
+            }
+        }
+
+        // Match units to slots with 2-opt Euclidean uncrossing + hysteresis:
+        // zero head-on crossing paths when forming up from a clump, zero mid-march flickering!
+        match_units_to_slots_non_crossing(units, &slots, &order_index);
+
+        for idx in 0..n {
+            let (e, u_pos) = units[idx];
+            let slot = slots[idx];
+            let raw = raw_slots[idx];
+            new_slot_order.push(e);
+            if u_pos.distance(cmdr_pos) <= 560.0 && slot.distance(raw) <= 60.0 {
+                let err = u_pos.distance(slot);
+                max_err = max_err.max(err);
+                sum_err += err;
+                err_cnt += 1;
+            }
+            if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
+                c.on_frontline = false;
+                if is_light {
+                    c.trench = None;
+                }
+                c.move_target = Some(slot);
+                if is_arty {
+                    let aim =
+                        clamp_to_map(slot + col_fwd * (desired_arty_behind + 150.0), cfg, 24.0);
+                    c.artillery_sector_target = Some(aim);
+                }
+            }
+        }
+    };
+
+    assign_col_class(
+        artys,
+        arty_ranks,
+        arty_max_abreast,
+        arty_front_ahead,
+        arty_rank_step,
+        arty_lat_step,
+        arty_r,
+        34.0,
+        false,
+        true,
+    );
+    assign_col_class(
+        heavies,
+        heavy_ranks,
+        heavy_max_abreast,
+        heavy_front_ahead,
+        heavy_rank_step,
+        heavy_lat_step,
+        heavy_r,
+        30.0,
+        false,
+        false,
+    );
+    assign_col_class(
+        lights,
+        light_ranks,
+        light_max_abreast,
+        light_front_ahead,
+        light_rank_step,
+        light_lat_step,
+        light_r,
+        24.0,
+        true,
+        false,
+    );
+
+    let mult = if err_cnt == 0 {
+        1.0
+    } else {
+        compute_commander_formation_mult(max_err, sum_err / err_cnt as f32, true)
+    };
+    (mult, new_slot_order)
 }
 
 /// Maps linear slot index `idx` into `(ring_index, slot_in_ring, slots_in_that_ring)`.

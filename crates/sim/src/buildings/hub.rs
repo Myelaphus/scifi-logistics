@@ -61,7 +61,9 @@ pub fn update_hub_vehicle_and_production(
                         hub.move_target = None;
                         nav_path.waypoints.clear();
                     } else {
-                        let speed = hub_stats.speed * health.mobility_multiplier(&cfg.health);
+                        let speed = hub_stats.speed
+                            * health.mobility_multiplier(&cfg.health)
+                            * nav.ground_speed_multiplier_at(pos, &cfg);
                         let (next, _) = steer_with_nav(
                             &nav,
                             &mut nav_path,

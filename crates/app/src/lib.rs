@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bevy::prelude::*;
 use sim::battle_groups::SectorLineOrientation;
-use sim::types::BuildingKind;
+use sim::types::{BuildingKind, RoadChunkSize};
 
 use crate::camera::CameraPlugin;
 use crate::perf::AppPerfPlugin;
@@ -108,6 +108,10 @@ pub struct PlayerControl {
     pub extending_transport_line: Option<TransportLineExtend>,
     /// Locked grid waypoints while drawing a multi-segment Pipe run.
     pub pipe_points: Vec<(i32, i32)>,
+    /// Locked chunk origins while drawing a multi-segment Road (2x2 or 4x4 chunks).
+    pub road_points: Vec<(i32, i32)>,
+    /// Selected chunk size (`2x2` or `4x4`) chosen at the start of Road placement.
+    pub road_chunk_size: RoadChunkSize,
     /// Locked grid pole positions while drawing a Power Line chain (constrained by `wire_max_distance`).
     pub power_pole_points: Vec<(i32, i32)>,
     /// Optional existing Power Pole or Power Plant cell anchoring the start of a Power Line chain.

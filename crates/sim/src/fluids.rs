@@ -80,7 +80,8 @@ pub fn fixed_building_fluid(
         | BuildingKind::OilRefinery
         | BuildingKind::ChemicalPlant
         | BuildingKind::LaunchStation
-        | BuildingKind::DroneCenter => None,
+        | BuildingKind::DroneCenter
+        | BuildingKind::Road => None,
     }
 }
 
