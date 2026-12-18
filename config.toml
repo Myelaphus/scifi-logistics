@@ -10,7 +10,7 @@ height = 10000.0
 # Light brown terrain color (linear/sRGB 0.0..1.0)
 ground_color = [0.68, 0.56, 0.42]
 # Starting X offset from center for Blue (-X) and Red (+X) hubs (centered inside their home sectors)
-start_x_offset = 8530.0
+start_x_offset = 8840.0
 # Guaranteed starting scrap patch distance range from each player's Hub
 starting_scrap_min_dist = 150.0
 starting_scrap_max_dist = 230.0
@@ -138,7 +138,7 @@ cell_size = 64.0
 # Seconds between territory grid & frontline recomputations
 update_interval = 0.25
 # Initial circular territory radius claimed once when a Hub enters building mode
-hub_initial_radius = 290.0
+hub_initial_radius = 580.0
 # Legacy Hub exertion parameter (initial Hub territory is now claimed once on deploy)
 hub_exertion = 1.2
 # Territory exertion projected by each combat-effective Light Combat Drone
@@ -164,8 +164,8 @@ trench_search_radius = 95.0
 # Seconds before a disconnected, undefended territory pocket decays
 pocket_decay_time = 2.0
 # Map sector grid divisions (visible while the Army menu is open; odd rows center Hubs inside a single sector)
-sector_grid_cols = 34
-sector_grid_rows = 17
+sector_grid_cols = 26
+sector_grid_rows = 13
 # Maximum sector distance for standard battle-line transit; moves farther than this assume column formation
 bg_column_min_sectors = 3
 
@@ -686,7 +686,7 @@ max_health = 1200.0
 max_power = 500.0
 move_power_drain = 0.6
 idle_power_drain = 0.025
-vision_radius = 340.0
+vision_radius = 680.0
 metal_cost = 0.0
 build_time = 0.0
 storage_capacity = 500.0
@@ -989,7 +989,7 @@ anti_air = false
 
 [weapons.heavy_cannon]
 damage = 78.0
-range = 1150.0
+range = 1400.0
 fire_rate = 0.25
 accuracy = 0.55
 projectile_speed = 320.0
@@ -1084,7 +1084,7 @@ aggressiveness = 0.72
 max_groups = 8
 # Maximum combat units per class inside a single battle group
 max_commanders = 1
-max_light_combat = 20
+max_light_combat = 32
 max_heavy_combat = 5
 max_artillery = 2
 # Soft fill threshold for balancing Light Combat reinforcements across existing battle groups

@@ -1,8 +1,10 @@
+mod flex_line;
 mod geometry;
 mod hold_front;
 mod obstacle_line;
 mod sector_grid;
 
+pub use flex_line::*;
 pub use geometry::*;
 pub use hold_front::*;
 pub use obstacle_line::*;
@@ -711,6 +713,44 @@ impl BattleGroupsState {
         resolve_line_in_faction(&lines, group_id, enemy_hub_pos, default_front_dir, cfg)
     }
 
+    /// Like `resolve_group_line`, additionally flexing interior segments around discovered
+    /// impassable terrain (cliffs/water) in `nav` strictly inside the group's assigned sectors
+    /// while pinning connected endpoints so adjacent lines remain seamlessly joined.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_group_line_with_nav(
+        &self,
+        faction: Faction,
+        group_id: u32,
+        is_retreat: bool,
+        enemy_hub_pos: Option<Vec2>,
+        default_front_dir: Vec2,
+        nav: Option<&NavGrid>,
+        cfg: &GameConfig,
+    ) -> Option<ResolvedSectorLine> {
+        let base = self.resolve_group_line(
+            faction,
+            group_id,
+            is_retreat,
+            enemy_hub_pos,
+            default_front_dir,
+            cfg,
+        )?;
+        let Some(nav) = nav else {
+            return Some(base);
+        };
+        let cells = self
+            .group(faction, group_id)
+            .map(|g| {
+                if is_retreat {
+                    g.retreat_sector_line.as_slice()
+                } else {
+                    g.hold_sector_line.as_slice()
+                }
+            })
+            .unwrap_or(&[]);
+        Some(flex_resolved_line_around_obstacles(&base, cells, nav, cfg))
+    }
+
     /// Resolves what `group_id`'s Hold (`is_retreat = false`) or Retreat (`is_retreat = true`)
     /// line will look like if committed with `draft_cells`, `single_orient`, `ew_face_north`, and
     /// `flip_facing`, including neighbor L-corners and exact enemy-facing normals.
@@ -776,6 +816,46 @@ impl BattleGroupsState {
         resolve_line_in_faction(&lines, group_id, enemy_hub_pos, default_front_dir, cfg)
     }
 
+    /// Like `preview_group_line`, additionally flexing the preview line around discovered
+    /// impassable terrain in `nav` strictly inside `draft_cells`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_group_line_with_nav(
+        &self,
+        faction: Faction,
+        group_id: u32,
+        is_retreat: bool,
+        draft_cells: &[(usize, usize)],
+        single_orient: SectorLineOrientation,
+        ew_face_north: Option<bool>,
+        flip_facing: bool,
+        enemy_hub_pos: Option<Vec2>,
+        default_front_dir: Vec2,
+        nav: Option<&NavGrid>,
+        cfg: &GameConfig,
+    ) -> Option<ResolvedSectorLine> {
+        let base = self.preview_group_line(
+            faction,
+            group_id,
+            is_retreat,
+            draft_cells,
+            single_orient,
+            ew_face_north,
+            flip_facing,
+            enemy_hub_pos,
+            default_front_dir,
+            cfg,
+        )?;
+        let Some(nav) = nav else {
+            return Some(base);
+        };
+        Some(flex_resolved_line_around_obstacles(
+            &base,
+            draft_cells,
+            nav,
+            cfg,
+        ))
+    }
+
     /// Sets the per-battle-group `MovementStance` (`Hold` or `Retreat`) and bumps `layout_version`.
     pub fn set_group_stance(&mut self, faction: Faction, group_id: u32, stance: MovementStance) {
         if !self.can_receive_orders(faction, group_id) {
@@ -839,6 +919,19 @@ impl BattleGroupsState {
         default_front_dir: Vec2,
         cfg: &GameConfig,
     ) -> Option<FactionHoldFront> {
+        self.build_faction_hold_front_with_nav(faction, enemy_hub_pos, default_front_dir, None, cfg)
+    }
+
+    /// Like `build_faction_hold_front`, flexing each battle group's Hold line around discovered
+    /// impassable terrain in `nav` strictly inside its assigned sectors.
+    pub fn build_faction_hold_front_with_nav(
+        &self,
+        faction: Faction,
+        enemy_hub_pos: Option<Vec2>,
+        default_front_dir: Vec2,
+        nav: Option<&NavGrid>,
+        cfg: &GameConfig,
+    ) -> Option<FactionHoldFront> {
         let lines: Vec<GroupLineRef<'_>> = self
             .groups(faction)
             .iter()
@@ -862,7 +955,13 @@ impl BattleGroupsState {
         let resolved: Vec<ResolvedSectorLine> = lines
             .iter()
             .filter_map(|l| {
-                resolve_line_in_faction(&lines, l.id, enemy_hub_pos, default_front_dir, cfg)
+                let base =
+                    resolve_line_in_faction(&lines, l.id, enemy_hub_pos, default_front_dir, cfg)?;
+                Some(if let Some(ng) = nav {
+                    flex_resolved_line_around_obstacles(&base, l.cells, ng, cfg)
+                } else {
+                    base
+                })
             })
             .collect();
         FactionHoldFront::from_resolved_lines(&resolved, default_front_dir)
@@ -870,6 +969,17 @@ impl BattleGroupsState {
 
     /// Deterministic hash representing the faction-wide Hold front for nav path cache invalidation.
     pub fn faction_hold_constraint_hash(&self, faction: Faction) -> u64 {
+        self.faction_hold_constraint_hash_with_terrain(faction, 0)
+    }
+
+    /// Like `faction_hold_constraint_hash`, additionally mixing in `terrain_sig` (e.g. discovered
+    /// impassable terrain count) so Hold-front nav masks refresh when newly revealed cliffs or
+    /// water flex a Hold line.
+    pub fn faction_hold_constraint_hash_with_terrain(
+        &self,
+        faction: Faction,
+        terrain_sig: u64,
+    ) -> u64 {
         let has_active_hold = self.groups(faction).iter().any(|g| {
             !g.hold_sector_line.is_empty()
                 && matches!(g.stance, MovementStance::Hold | MovementStance::Retreat)
@@ -878,8 +988,9 @@ impl BattleGroupsState {
             return 0;
         }
         let fac_ver = self.faction_layout_version(faction);
-        let h =
-            ((faction as u64).wrapping_add(1) << 56) ^ fac_ver.wrapping_mul(0x517C_C1B7_2722_0A95);
+        let h = ((faction as u64).wrapping_add(1) << 56)
+            ^ fac_ver.wrapping_mul(0x517C_C1B7_2722_0A95)
+            ^ terrain_sig.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h.max(1)
     }
 }

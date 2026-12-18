@@ -624,18 +624,24 @@ fn hold_line_on_hostile_ramp_only_plateau_pulls_back_to_friendly_cliff_base_with
     // is a solid cliff wall facing Red Hub.
     let (p_col, p_row) = sector_cell_for_pos(Vec2::new(-682.0, 0.0), &cfg);
     let hold_cells = vec![(p_col, p_row), (p_col, p_row + 1)];
+    let sector_sz = sim::battle_groups::sector_cell_size(&cfg);
     let sector_cx = sim::battle_groups::sector_cell_center((p_col, p_row), &cfg).x;
     let cx_gx = (sector_cx / cfg.map.build_grid_size).round() as i32;
     let gx_west = cx_gx - 9;
     let gx_east = cx_gx + 10;
+    let y_lo = sim::battle_groups::sector_cell_center((p_col, p_row), &cfg).y - sector_sz.y * 0.55;
+    let y_hi =
+        sim::battle_groups::sector_cell_center((p_col, p_row + 1), &cfg).y + sector_sz.y * 0.55;
+    let gy_south = (y_lo / cfg.map.build_grid_size).floor() as i32;
+    let gy_north = (y_hi / cfg.map.build_grid_size).ceil() as i32;
     {
         let mut terrain = app.world_mut().resource_mut::<TerrainElevation>();
         *terrain = TerrainElevation::empty_for_config(&cfg);
-        for gy in -22..=22 {
+        for gy in gy_south..=gy_north {
             for gx in gx_west..=gx_east {
                 if let Some(idx) = terrain.cell_index(gx, gy) {
                     terrain.elevation[idx] = 1;
-                    if gx == gx_west || gx == gx_east || gy == -22 || gy == 22 {
+                    if gx == gx_west || gx == gx_east || gy == gy_south || gy == gy_north {
                         terrain.kind[idx] = CliffTileKind::CliffFace;
                     }
                 }
@@ -742,5 +748,356 @@ fn hold_line_on_hostile_ramp_only_plateau_pulls_back_to_friendly_cliff_base_with
     assert_eq!(
         budget_second, 6_000,
         "Cached unreachable path must consume 0 A* budget until goal, constraint, or nav changes"
+    );
+}
+
+#[test]
+fn seed_1488508016_bg1_flexes_hold_line_around_cliff_and_all_lights_settle_without_oscillating() {
+    let mut app = common::build_sim_app_with_step(50);
+    app.insert_resource(SimRng::from_seed(1488508016));
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = sim::config::EnemyAiMode::Disabled;
+    }
+    app.update();
+    app.update();
+    {
+        let mut fog = app.world_mut().resource_mut::<FogOfWar>();
+        fog.blue.fill(FogCellState::Visible);
+        fog.blue_explored_version += 1;
+    }
+    app.world_mut().resource_mut::<NavGrid>().refresh_timer = 999.0;
+    for _ in 0..6 {
+        app.update();
+    }
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let blue_hub = Vec2::new(-effective_start_x_offset(&cfg), 0.0);
+    let hold_cells = vec![(5usize, 7usize), (5usize, 8usize)];
+
+    // Spawn BG 1 (C:1, L:14, H:4, A:2) starting west of the (5,7)-(5,8) diagonal cliff ridge
+    let start_c = sector_cell_center((4, 7), &cfg);
+    let mut bg1_lights = Vec::new();
+    {
+        let mut commands = app.world_mut().commands();
+        spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Commander,
+            start_c + Vec2::new(100.0, 0.0),
+        );
+        for i in 0..14 {
+            let p = start_c + Vec2::new(160.0 + (i % 2) as f32 * 30.0, -250.0 + i as f32 * 55.0);
+            let e = spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Blue,
+                DroneKind::LightCombat,
+                p,
+            );
+            bg1_lights.push(e);
+        }
+        for i in 0..4 {
+            let p = start_c + Vec2::new(60.0, -120.0 + i as f32 * 80.0);
+            spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Blue,
+                DroneKind::HeavyCombat,
+                p,
+            );
+        }
+        for i in 0..2 {
+            let p = start_c + Vec2::new(0.0, -60.0 + i as f32 * 120.0);
+            spawn_drone(&mut commands, &cfg, Faction::Blue, DroneKind::Artillery, p);
+        }
+    }
+    app.world_mut().flush();
+    let all_combat: Vec<Entity> = app
+        .world_mut()
+        .query_filtered::<Entity, With<CombatUnit>>()
+        .iter(app.world())
+        .collect();
+    for e in all_combat {
+        app.world_mut().entity_mut(e).insert((
+            sim::types::UnlimitedSupplies,
+            sim::battle_groups::BattleGroupMember { group_id: 1 },
+        ));
+        if let Some(mut cu) = app.world_mut().entity_mut(e).get_mut::<CombatUnit>() {
+            cu.ammo = cu.max_ammo;
+            cu.ready_to_deploy = true;
+            cu.joined_bg_formation = true;
+        }
+    }
+    {
+        let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+        bgs.blue_groups.clear();
+        let mut g1 = BattleGroup::new(1, Faction::Blue);
+        g1.had_commander = true;
+        bgs.blue_groups.push(g1);
+        assert!(bgs.set_group_hold_line(
+            Faction::Blue,
+            1,
+            hold_cells.clone(),
+            Some(blue_hub),
+            &cfg
+        ));
+        // Add an adjacent BG 2 directly south in (5, 6) to verify seamless connected endpoints
+        let mut g2 = BattleGroup::new(2, Faction::Blue);
+        g2.had_commander = true;
+        bgs.blue_groups.push(g2);
+        assert!(bgs.set_group_hold_line(Faction::Blue, 2, vec![(5, 6)], Some(blue_hub), &cfg));
+    }
+
+    // 1. Verify flexible Hold line geometry: curves east around the cliff inside (5,7)-(5,8),
+    //    never exits its assigned sectors, and stays seamlessly joined to BG 2 in (5,6).
+    let flexed_1 = {
+        let bgs = app.world().resource::<BattleGroupsState>();
+        let fnav = app.world().resource::<FactionNavGrids>();
+        bgs.resolve_group_line_with_nav(
+            Faction::Blue,
+            1,
+            false,
+            None,
+            Vec2::X,
+            Some(&fnav.blue),
+            &cfg,
+        )
+        .expect("BG 1 flexed Hold line must resolve")
+    };
+    let flexed_2 = {
+        let bgs = app.world().resource::<BattleGroupsState>();
+        let fnav = app.world().resource::<FactionNavGrids>();
+        bgs.resolve_group_line_with_nav(
+            Faction::Blue,
+            2,
+            false,
+            None,
+            Vec2::X,
+            Some(&fnav.blue),
+            &cfg,
+        )
+        .expect("BG 2 flexed Hold line must resolve")
+    };
+    let base_hold_x = sector_cell_center((5, 8), &cfg).x;
+    let max_flex_x = flexed_1
+        .points
+        .iter()
+        .map(|p| p.x)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        max_flex_x > base_hold_x + 100.0,
+        "Hold line must flex east around the rear cliff ridge to open formation depth (max_flex_x={max_flex_x:.1}, base_x={base_hold_x:.1})"
+    );
+    for &pt in &flexed_1.points {
+        assert!(
+            sim::battle_groups::point_inside_sector_line(pt, &hold_cells, 0.0, &cfg),
+            "Flexed Hold vertex {pt:?} must never exit its assigned sectors"
+        );
+    }
+    let join_dist = flexed_1
+        .points
+        .first()
+        .unwrap()
+        .distance(*flexed_2.points.last().unwrap())
+        .min(
+            flexed_1
+                .points
+                .first()
+                .unwrap()
+                .distance(*flexed_2.points.first().unwrap()),
+        );
+    assert!(
+        join_dist <= 0.5,
+        "Flexed Hold line must stay seamlessly connected to adjacent BG 2 line (gap={join_dist:.2}u)"
+    );
+
+    // 2. Run 1600 ticks (80s) and verify every single LCD reaches the flexed Hold line and settles
+    //    calmly with zero frontline/target oscillation in the final 200 ticks.
+    let mut prev_tgt: Vec<Option<Vec2>> = vec![None; bg1_lights.len()];
+    let mut prev_fl = vec![false; bg1_lights.len()];
+    let mut late_tgt_jumps = vec![0usize; bg1_lights.len()];
+    let mut late_fl_flips = vec![0usize; bg1_lights.len()];
+    let mut pos_at_1400 = vec![Vec2::ZERO; bg1_lights.len()];
+
+    for tick in 0..1600 {
+        app.update();
+        for (i, &e) in bg1_lights.iter().enumerate() {
+            let p = app
+                .world()
+                .get::<Transform>(e)
+                .unwrap()
+                .translation
+                .truncate();
+            let cu = app.world().get::<CombatUnit>(e).unwrap();
+            if tick == 1400 {
+                pos_at_1400[i] = p;
+            }
+            if tick > 1400 {
+                if let (Some(pt), Some(nt)) = (prev_tgt[i], cu.move_target)
+                    && pt.distance(nt) > 30.0
+                {
+                    late_tgt_jumps[i] += 1;
+                }
+                if prev_fl[i] != cu.on_frontline {
+                    late_fl_flips[i] += 1;
+                }
+            }
+            prev_tgt[i] = cu.move_target;
+            prev_fl[i] = cu.on_frontline;
+        }
+    }
+
+    for (i, &e) in bg1_lights.iter().enumerate() {
+        let p = app
+            .world()
+            .get::<Transform>(e)
+            .unwrap()
+            .translation
+            .truncate();
+        let cu = app.world().get::<CombatUnit>(e).unwrap();
+        let dist_line = flexed_1
+            .points
+            .windows(2)
+            .map(|seg| {
+                let ab = seg[1] - seg[0];
+                let t = if ab.length_squared() > 0.001 {
+                    ((p - seg[0]).dot(ab) / ab.length_squared()).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                p.distance(seg[0] + ab * t)
+            })
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            cu.on_frontline && dist_line <= 40.0,
+            "LCD {i} must arrive on the flexed Hold line around the cliff (pos={p:?}, dist={dist_line:.1}, fl={})",
+            cu.on_frontline
+        );
+        assert_eq!(
+            late_fl_flips[i], 0,
+            "Settled LCD {i} must not flip on_frontline during ticks 1400..1600"
+        );
+        assert_eq!(
+            late_tgt_jumps[i], 0,
+            "Settled LCD {i} must not oscillate move_target during ticks 1400..1600"
+        );
+        assert!(
+            p.distance(pos_at_1400[i]) <= 12.0,
+            "Settled LCD {i} drifted {:.1}u during ticks 1400..1600",
+            p.distance(pos_at_1400[i])
+        );
+    }
+}
+
+#[test]
+fn flexible_hold_line_curves_backward_around_centerline_obstacle_stays_in_sector_and_pins_l_corner()
+{
+    let mut app = common::build_sim_app_with_step(50);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.map.cliffs_enabled = false;
+        cfg.map.rivers_enabled = false;
+        cfg.enemy_ai.mode = sim::config::EnemyAiMode::Disabled;
+    }
+    app.update();
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let mid_row = cfg.territory.sector_grid_rows / 2;
+    let c0 = (10usize, mid_row);
+    let c1 = (10usize, mid_row + 1);
+    let c_neighbor = vec![(8usize, mid_row + 1), (9usize, mid_row + 1)];
+    let center_mid = sector_cell_center(c0, &cfg);
+    common::clear_procedural_terrain_near(&mut app, center_mid, 2500.0);
+    app.update();
+
+    // Place a solid cliff obstacle directly straddling the centerline of `c0`
+    let g = cfg.map.build_grid_size;
+    let cx = (center_mid.x / g).round() as i32;
+    let cy = (center_mid.y / g).round() as i32;
+    {
+        let mut terrain = app.world_mut().resource_mut::<TerrainElevation>();
+        *terrain = TerrainElevation::empty_for_config(&cfg);
+        for gy in (cy - 3)..=(cy + 3) {
+            for gx in (cx - 1)..=(cx + 3) {
+                if let Some(idx) = terrain.cell_index(gx, gy) {
+                    terrain.elevation[idx] = 1;
+                    terrain.kind[idx] = CliffTileKind::CliffFace;
+                }
+            }
+        }
+        terrain.rebuild_caches();
+    }
+    {
+        let mut fog = app.world_mut().resource_mut::<FogOfWar>();
+        fog.blue.fill(FogCellState::Visible);
+        fog.blue_explored_version += 1;
+    }
+    app.world_mut().resource_mut::<NavGrid>().refresh_timer = 999.0;
+    for _ in 0..6 {
+        app.update();
+    }
+
+    let blue_hub = Vec2::new(-effective_start_x_offset(&cfg), 0.0);
+    let red_hub = Vec2::new(effective_start_x_offset(&cfg), 0.0);
+    let mut bgs = BattleGroupsState::new();
+    bgs.blue_groups.push(BattleGroup::new(1, Faction::Blue));
+    bgs.blue_groups.push(BattleGroup::new(2, Faction::Blue));
+    assert!(bgs.set_group_hold_line(Faction::Blue, 1, vec![c0, c1], Some(blue_hub), &cfg));
+    assert!(bgs.set_group_hold_line(Faction::Blue, 2, c_neighbor, Some(blue_hub), &cfg));
+
+    let fnav = app.world().resource::<FactionNavGrids>();
+    let res1 = bgs
+        .resolve_group_line_with_nav(
+            Faction::Blue,
+            1,
+            false,
+            Some(red_hub),
+            Vec2::X,
+            Some(&fnav.blue),
+            &cfg,
+        )
+        .expect("BG 1 flexed line should resolve");
+    let res2 = bgs
+        .resolve_group_line_with_nav(
+            Faction::Blue,
+            2,
+            false,
+            Some(red_hub),
+            Vec2::X,
+            Some(&fnav.blue),
+            &cfg,
+        )
+        .expect("BG 2 neighbor line should resolve");
+
+    // Interior near the centerline cliff in `c0` must flex BACKWARD (west) around the obstacle
+    let min_x = res1
+        .points
+        .iter()
+        .map(|p| p.x)
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        min_x < center_mid.x - 45.0,
+        "Hold line must flex backward (west) around a centerline obstacle (min_x={min_x:.1}, center_x={:.1})",
+        center_mid.x
+    );
+    // Every vertex must remain strictly inside BG 1's assigned sectors [c0, c1]
+    for &pt in &res1.points {
+        assert!(
+            sim::battle_groups::point_inside_sector_line(pt, &[c0, c1], 0.0, &cfg),
+            "Flexed Hold vertex {pt:?} must never cross into another sector"
+        );
+    }
+    // Connected L-corner endpoint between BG 1 and BG 2 must stay seamlessly joined
+    let end1 = *res1.points.last().unwrap();
+    let conn_dist = res2
+        .points
+        .first()
+        .unwrap()
+        .distance(end1)
+        .min(res2.points.last().unwrap().distance(end1));
+    assert!(
+        conn_dist <= 0.5,
+        "Flexed Hold line must preserve seamless L-corner connection to neighbor BG 2 (gap={conn_dist:.2}u)"
     );
 }

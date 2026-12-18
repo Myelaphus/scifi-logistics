@@ -840,10 +840,11 @@ pub fn sample_ranked_slots_from_spans(
 
         for (span, &sc) in spans.iter().zip(&span_counts) {
             for k in 0..sc {
-                let mut t = (k as f32 + 0.5) / sc as f32;
-                if r_idx % 2 == 1 && sc >= 2 {
-                    t = (t + 0.25 / sc as f32).clamp(0.06, 0.94);
-                }
+                let t = if r_idx % 2 == 1 && sc >= 2 {
+                    (k as f32 + 0.75) / (sc as f32 + 0.5)
+                } else {
+                    (k as f32 + 0.5) / sc as f32
+                };
                 let (p, n) = span.sample_at(t * span.length);
                 let raw = clamp_to_map(p - n * back_offset, cfg, margin);
                 let raw_in_water =

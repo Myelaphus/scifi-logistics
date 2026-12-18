@@ -17,7 +17,7 @@ use sim::map::{
     expand_road_chunk_cells, is_trench_cell_blocked, overlaps_box_footprint, snap_building_to_grid,
     snap_cell_to_road_chunk, snap_to_build_grid, world_to_build_grid,
 };
-use sim::nav::NavGrid;
+use sim::nav::{FactionNavGrids, NavGrid};
 use sim::perf::{PerfCollector, PerfScope};
 use sim::territory::TerritoryState;
 use sim::types::*;
@@ -144,6 +144,7 @@ struct RenderWorldNodes<'w, 's> {
     bldg_extras_q: RenderBuildingExtrasQuery<'w, 's>,
     pipe_net: Res<'w, PipeNetworkState>,
     terrain: Option<Res<'w, sim::cliffs::TerrainElevation>>,
+    faction_nav: Option<Res<'w, FactionNavGrids>>,
     camera_q: Query<'w, 's, (&'static GlobalTransform, &'static Projection), With<Camera2d>>,
     perf: Option<Res<'w, PerfCollector>>,
 }
@@ -390,8 +391,14 @@ fn draw_world_overlays(
                     gizmos.line_2d(p0, p1, col);
                 }
                 // Small enemy-facing tick(s) along dry portions of each segment so N/S, E/W,
-                // and L-corner facing direction is immediately readable on the map.
-                let ticks = ((seg_len / 160.0).round() as usize).clamp(1, 3);
+                // flexed curves, and L-corner facing direction stay crisp without crowding.
+                let ticks = if resolved.points.len() <= 3 {
+                    ((seg_len / 160.0).round() as usize).clamp(1, 3)
+                } else if seg_len >= 85.0 {
+                    ((seg_len / 180.0).round() as usize).clamp(1, 3)
+                } else {
+                    0
+                };
                 let tangent = (b - a).normalize_or_zero();
                 for t_idx in 0..ticks {
                     let frac = (t_idx as f32 + 0.5) / ticks as f32;
@@ -413,6 +420,11 @@ fn draw_world_overlays(
         // matching all other selected entities so both its Hold and Retreat sectors stand out.
         let blue_fwd = territory.blue_front.normalized_front_dir();
         let enemy_hub = territory.red_front.hub_pos;
+        let blue_nav: Option<&NavGrid> = nodes
+            .faction_nav
+            .as_deref()
+            .map(|fnv| &fnv.blue)
+            .or(nav.as_deref());
         let active_gid = control
             .assigning_sector
             .map(|(gid, _)| gid)
@@ -428,12 +440,13 @@ fn draw_world_overlays(
                 } else {
                     0.42
                 };
-                if let Some(hold_res) = battle_groups.resolve_group_line(
+                if let Some(hold_res) = battle_groups.resolve_group_line_with_nav(
                     Faction::Blue,
                     g.id,
                     false,
                     enemy_hub,
                     blue_fwd,
+                    blue_nav,
                     &cfg,
                 ) {
                     let (box_col, line_col) = if is_active {
@@ -456,12 +469,13 @@ fn draw_world_overlays(
                         6.0,
                     );
                 }
-                if let Some(ret_res) = battle_groups.resolve_group_line(
+                if let Some(ret_res) = battle_groups.resolve_group_line_with_nav(
                     Faction::Blue,
                     g.id,
                     true,
                     enemy_hub,
                     blue_fwd,
+                    blue_nav,
                     &cfg,
                 ) {
                     let (box_col, line_col) = if is_active {
@@ -498,7 +512,7 @@ fn draw_world_overlays(
                 enemy_hub,
                 &cfg,
             );
-            if let Some(draft_res) = battle_groups.preview_group_line(
+            if let Some(draft_res) = battle_groups.preview_group_line_with_nav(
                 Faction::Blue,
                 gid,
                 is_retreat,
@@ -508,6 +522,7 @@ fn draw_world_overlays(
                 control.sector_flip_facing,
                 enemy_hub,
                 blue_fwd,
+                blue_nav,
                 &cfg,
             ) {
                 draw_resolved_line(

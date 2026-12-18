@@ -2146,8 +2146,8 @@ fn seed_1473249534_bg1_lights_and_heavies_cross_southern_ford_with_bg2_holding_w
         }
     }
 
-    // Run 45 seconds of full headless sim (900 ticks @ 50ms; scaled for light/arty group speed)
-    for _ in 0..900 {
+    // Run 85 seconds of full headless sim (1700 ticks @ 50ms; scaled for 25% river-ford speed and 769u sectors)
+    for _ in 0..1700 {
         app.update();
     }
 

@@ -1608,9 +1608,9 @@ fn assign_combat_positions(
                 trench_list.iter().map(|&(e, _, c)| (e, c)).collect();
             let max_occ = cfg.buildings.trench.max_occupancy.max(1);
 
-            let faction_hold_front = battle_groups
-                .as_deref()
-                .and_then(|bgs| bgs.build_faction_hold_front(faction, enemy_hub_pos, fwd, &cfg));
+            let faction_hold_front = battle_groups.as_deref().and_then(|bgs| {
+                bgs.build_faction_hold_front_with_nav(faction, enemy_hub_pos, fwd, Some(nav), &cfg)
+            });
 
             for (gid, (mut grp_lights, mut grp_heavies, mut grp_artys, grp_commander)) in
                 group_buckets
@@ -1683,12 +1683,13 @@ fn assign_combat_positions(
                     if let Some((ce, cpos, _)) = grp_commander {
                         let replace_dest = if !active_cells.is_empty()
                             && let Some(bgs) = battle_groups.as_deref()
-                            && let Some(res) = bgs.resolve_group_line(
+                            && let Some(res) = bgs.resolve_group_line_with_nav(
                                 faction,
                                 gid,
                                 stance == MovementStance::Retreat,
                                 enemy_hub_pos,
                                 fwd,
+                                Some(nav),
                                 &cfg,
                             ) {
                             let (lspans, pulled) = resolve_effective_spans(
@@ -1977,12 +1978,13 @@ fn assign_combat_positions(
                         (MovementStance::Retreat, Some(g), Some(bgs))
                             if g.has_retreat_sector_line() =>
                         {
-                            let Some(res) = bgs.resolve_group_line(
+                            let Some(res) = bgs.resolve_group_line_with_nav(
                                 faction,
                                 gid,
                                 true,
                                 enemy_hub_pos,
                                 fwd,
+                                Some(nav),
                                 &cfg,
                             ) else {
                                 continue;
@@ -1990,12 +1992,13 @@ fn assign_combat_positions(
                             res
                         }
                         (MovementStance::Hold, Some(g), Some(bgs)) if g.has_hold_sector_line() => {
-                            let Some(res) = bgs.resolve_group_line(
+                            let Some(res) = bgs.resolve_group_line_with_nav(
                                 faction,
                                 gid,
                                 false,
                                 enemy_hub_pos,
                                 fwd,
+                                Some(nav),
                                 &cfg,
                             ) else {
                                 continue;
@@ -2317,12 +2320,19 @@ fn assign_combat_positions(
                         let on_wrong_side = is_hostile(pos)
                             || (pos - nearest_pt).dot(cached.active_res.nearest_normal(pos))
                                 > crate::battle_groups::HOLD_HOSTILE_MARGIN;
-                        let in_sector = !on_wrong_side
-                            && active_cells.contains(&sector_cell_for_pos(pos, &cfg));
-                        if in_sector
-                            || (!on_wrong_side && dist_eff <= join_thresh)
-                            || (!on_wrong_side && was_on_fl && dist_eff <= FRONTLINE_JOIN_DIST)
-                        {
+                        if is_unit_arrived_at_line(
+                            pos,
+                            nearest_pt,
+                            dist_eff,
+                            was_on_fl,
+                            on_wrong_side,
+                            join_thresh,
+                            light_r,
+                            active_cells,
+                            nav,
+                            &is_hostile,
+                            &cfg,
+                        ) {
                             arrived_lights.push((e, pos, cur_trench));
                         } else {
                             enroute_lights.push((e, pos, cur_trench));
@@ -2330,8 +2340,8 @@ fn assign_combat_positions(
                     }
 
                     // Spread en-route Lights across distinct evenly-spaced dry entry targets along
-                    // the line (rather than funneling every incoming drone into a single endpoint
-                    // pixel where they collide and spin against each other).
+                    // the line, pinning each en-route unit to its valid target so detours around
+                    // cliffs/lakes never reset A* or oscillate when sibling counts change.
                     if !enroute_lights.is_empty() {
                         enroute_lights.sort_by(|a, b| {
                             polyline_arc_param(a.1, &cached.active_res.points)
@@ -2346,44 +2356,63 @@ fn assign_combat_positions(
                             {
                                 ts.occupants.retain(|&u| u != e);
                             }
-                            let desired_pt = if total_span_len > 1.0 && n_enroute > 1 {
-                                let target_s =
-                                    ((idx as f32 + 0.5) / n_enroute as f32) * total_span_len;
-                                let mut acc = 0.0_f32;
-                                let mut picked = cached.light_spans[0].sample_at(0.0).0;
-                                for span in &cached.light_spans {
-                                    if target_s <= acc + span.length {
-                                        picked = span.sample_at(target_s - acc).0;
-                                        break;
-                                    }
-                                    acc += span.length;
-                                    picked = span.sample_at(span.length).0;
-                                }
-                                picked
+                            let is_unreach = cmdr_nav_q.get(e).is_ok_and(|np| np.unreachable);
+                            let existing_valid = combat_q
+                                .get(e)
+                                .ok()
+                                .and_then(|(_, _, _, _, _, _, c, _, _, _)| c.move_target)
+                                .filter(|&t| {
+                                    is_valid_pinned_enroute_target(
+                                        t,
+                                        &cached.light_spans,
+                                        light_r,
+                                        nav,
+                                        &is_hostile,
+                                        is_unreach,
+                                    )
+                                });
+                            let clear = if let Some(pinned) = existing_valid {
+                                pinned
                             } else {
-                                nearest_point_on_spans(pos, &cached.light_spans)
-                                    .unwrap_or_else(|| {
-                                        nearest_point_on_polyline(
-                                            pos,
-                                            &cached.active_res.points,
-                                            false,
-                                        )
-                                    })
-                                    .0
+                                let desired_pt = if total_span_len > 1.0 && n_enroute > 1 {
+                                    let target_s =
+                                        ((idx as f32 + 0.5) / n_enroute as f32) * total_span_len;
+                                    let mut acc = 0.0_f32;
+                                    let mut picked = cached.light_spans[0].sample_at(0.0).0;
+                                    for span in &cached.light_spans {
+                                        if target_s <= acc + span.length {
+                                            picked = span.sample_at(target_s - acc).0;
+                                            break;
+                                        }
+                                        acc += span.length;
+                                        picked = span.sample_at(span.length).0;
+                                    }
+                                    picked
+                                } else {
+                                    nearest_point_on_spans(pos, &cached.light_spans)
+                                        .unwrap_or_else(|| {
+                                            nearest_point_on_polyline(
+                                                pos,
+                                                &cached.active_res.points,
+                                                false,
+                                            )
+                                        })
+                                        .0
+                                };
+                                let clamped = clamp_to_map(desired_pt, &cfg, 24.0);
+                                let friendly_bias =
+                                    clamped - cached.active_res.nearest_normal(clamped) * 45.0;
+                                clamp_to_map(
+                                    nav.nearest_clear_point_filtered(
+                                        clamped,
+                                        light_r,
+                                        Some(friendly_bias),
+                                        &is_hostile,
+                                    ),
+                                    &cfg,
+                                    24.0,
+                                )
                             };
-                            let clamped = clamp_to_map(desired_pt, &cfg, 24.0);
-                            let friendly_bias =
-                                clamped - cached.active_res.nearest_normal(clamped) * 45.0;
-                            let clear = clamp_to_map(
-                                nav.nearest_clear_point_filtered(
-                                    clamped,
-                                    light_r,
-                                    Some(friendly_bias),
-                                    &is_hostile,
-                                ),
-                                &cfg,
-                                24.0,
-                            );
                             if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
                                 c.on_frontline = false;
                                 c.trench = None;
@@ -2672,27 +2701,53 @@ fn assign_combat_positions(
                         let on_wrong_side = is_hostile(pos)
                             || (pos - line_pt).dot(cached.active_res.nearest_normal(pos))
                                 > crate::battle_groups::HOLD_HOSTILE_MARGIN;
-                        let in_sector = !on_wrong_side
-                            && active_cells.contains(&sector_cell_for_pos(pos, &cfg));
-                        if in_sector
-                            || (!on_wrong_side && dist_eff <= join_thresh)
-                            || (!on_wrong_side && was_on_fl && dist_eff <= FRONTLINE_JOIN_DIST)
-                        {
+                        if is_unit_arrived_at_line(
+                            pos,
+                            nearest_pt,
+                            dist_eff,
+                            was_on_fl,
+                            on_wrong_side,
+                            join_thresh,
+                            heavy_r,
+                            active_cells,
+                            nav,
+                            &is_hostile,
+                            &cfg,
+                        ) {
                             arrived_heavies.push((e, pos));
                         } else {
-                            let clamped = clamp_to_map(nearest_pt, &cfg, 30.0);
-                            let friendly_bias =
-                                clamped - cached.active_res.nearest_normal(clamped) * 45.0;
-                            let clear = clamp_to_map(
-                                nav.nearest_clear_point_filtered(
-                                    clamped,
-                                    heavy_r,
-                                    Some(friendly_bias),
-                                    &is_hostile,
-                                ),
-                                &cfg,
-                                30.0,
-                            );
+                            let is_unreach = cmdr_nav_q.get(e).is_ok_and(|np| np.unreachable);
+                            let existing_valid = combat_q
+                                .get(e)
+                                .ok()
+                                .and_then(|(_, _, _, _, _, _, c, _, _, _)| c.move_target)
+                                .filter(|&t| {
+                                    is_valid_pinned_enroute_target(
+                                        t,
+                                        &cached.heavy_spans,
+                                        heavy_r,
+                                        nav,
+                                        &is_hostile,
+                                        is_unreach,
+                                    )
+                                });
+                            let clear = if let Some(pinned) = existing_valid {
+                                pinned
+                            } else {
+                                let clamped = clamp_to_map(nearest_pt, &cfg, 30.0);
+                                let friendly_bias =
+                                    clamped - cached.active_res.nearest_normal(clamped) * 45.0;
+                                clamp_to_map(
+                                    nav.nearest_clear_point_filtered(
+                                        clamped,
+                                        heavy_r,
+                                        Some(friendly_bias),
+                                        &is_hostile,
+                                    ),
+                                    &cfg,
+                                    30.0,
+                                )
+                            };
                             enroute_heavies.push((e, clear));
                         }
                     }
@@ -2895,27 +2950,53 @@ fn assign_combat_positions(
                         let on_wrong_side = is_hostile(pos)
                             || (pos - line_pt).dot(cached.active_res.nearest_normal(pos))
                                 > crate::battle_groups::HOLD_HOSTILE_MARGIN;
-                        let in_sector = !on_wrong_side
-                            && active_cells.contains(&sector_cell_for_pos(pos, &cfg));
-                        if in_sector
-                            || (!on_wrong_side && dist_eff <= join_thresh)
-                            || (!on_wrong_side && was_on_fl && dist_eff <= FRONTLINE_JOIN_DIST)
-                        {
+                        if is_unit_arrived_at_line(
+                            pos,
+                            nearest_pt,
+                            dist_eff,
+                            was_on_fl,
+                            on_wrong_side,
+                            join_thresh,
+                            arty_r,
+                            active_cells,
+                            nav,
+                            &is_hostile,
+                            &cfg,
+                        ) {
                             arrived_artys.push((e, pos));
                         } else {
-                            let clamped = clamp_to_map(nearest_pt, &cfg, 34.0);
-                            let friendly_bias =
-                                clamped - cached.active_res.nearest_normal(clamped) * 45.0;
-                            let clear = clamp_to_map(
-                                nav.nearest_clear_point_filtered(
-                                    clamped,
-                                    arty_r,
-                                    Some(friendly_bias),
-                                    &is_hostile,
-                                ),
-                                &cfg,
-                                34.0,
-                            );
+                            let is_unreach = cmdr_nav_q.get(e).is_ok_and(|np| np.unreachable);
+                            let existing_valid = combat_q
+                                .get(e)
+                                .ok()
+                                .and_then(|(_, _, _, _, _, _, c, _, _, _)| c.move_target)
+                                .filter(|&t| {
+                                    is_valid_pinned_enroute_target(
+                                        t,
+                                        &cached.arty_spans,
+                                        arty_r,
+                                        nav,
+                                        &is_hostile,
+                                        is_unreach,
+                                    )
+                                });
+                            let clear = if let Some(pinned) = existing_valid {
+                                pinned
+                            } else {
+                                let clamped = clamp_to_map(nearest_pt, &cfg, 34.0);
+                                let friendly_bias =
+                                    clamped - cached.active_res.nearest_normal(clamped) * 45.0;
+                                clamp_to_map(
+                                    nav.nearest_clear_point_filtered(
+                                        clamped,
+                                        arty_r,
+                                        Some(friendly_bias),
+                                        &is_hostile,
+                                    ),
+                                    &cfg,
+                                    34.0,
+                                )
+                            };
                             let (aim_pt, _) =
                                 nearest_point_on_polyline(clear, &cached.aim_poly, false);
                             enroute_artys.push((e, clear, clamp_to_map(aim_pt, &cfg, 24.0)));
@@ -3063,6 +3144,85 @@ fn assign_combat_positions(
             }
         }
     }
+}
+
+/// Returns `true` if the straight segment `from -> to` does not pass through impassable terrain
+/// (cliffs or deep water).
+fn terrain_los_clear(from: Vec2, to: Vec2, nav: &NavGrid, body_r: f32) -> bool {
+    if nav.impassable_terrain_tile_count() == 0 {
+        return true;
+    }
+    let dist = from.distance(to);
+    if dist <= 12.0 {
+        return true;
+    }
+    let req = body_r + 1.5;
+    let steps = (dist / 16.0).ceil().clamp(2.0, 64.0) as usize;
+    for s in 1..steps {
+        let p = from.lerp(to, s as f32 / steps as f32);
+        if nav.terrain_clearance(p, 1) < req {
+            return false;
+        }
+    }
+    true
+}
+
+/// Determines whether a combat unit should be folded into its battle group's arrived formation
+/// slots (`true`) or remain en route (`false`), using:
+/// - unobstructed terrain line-of-sight to the line (so units still behind a cliff/lake never
+///   prematurely steal Hold slots and disturb holding troops), and
+/// - a 72u sector-boundary hysteresis band (`+24u` inset to enter, `-48u` outset to leave) so
+///   units routing near a sector border never flip-flop between `enroute` and `arrived`.
+#[allow(clippy::too_many_arguments)]
+fn is_unit_arrived_at_line(
+    pos: Vec2,
+    nearest_pt: Vec2,
+    dist_eff: f32,
+    was_on_fl: bool,
+    on_wrong_side: bool,
+    join_thresh: f32,
+    body_r: f32,
+    active_cells: &[(usize, usize)],
+    nav: &NavGrid,
+    is_hostile: &impl Fn(Vec2) -> bool,
+    cfg: &GameConfig,
+) -> bool {
+    if on_wrong_side {
+        return false;
+    }
+    if dist_eff <= join_thresh {
+        return true;
+    }
+    if was_on_fl {
+        let terrain_clear = dist_eff <= 65.0 || terrain_los_clear(pos, nearest_pt, nav, body_r);
+        (dist_eff <= FRONTLINE_JOIN_DIST && terrain_clear)
+            || (!active_cells.is_empty()
+                && point_inside_sector_line(pos, active_cells, -48.0, cfg)
+                && terrain_clear)
+    } else {
+        let los_clear = dist_eff <= 65.0
+            || nav.line_of_sight_clear_filtered(pos, nearest_pt, body_r, is_hostile);
+        !active_cells.is_empty()
+            && point_inside_sector_line(pos, active_cells, 24.0, cfg)
+            && los_clear
+    }
+}
+
+/// Returns `true` if an en-route unit's existing `move_target` is still a valid, reachable, clear
+/// point on/near `spans`, allowing the unit to finish detouring around cliffs/lakes without its
+/// goal jumping every time sibling en-route counts change.
+fn is_valid_pinned_enroute_target(
+    tgt: Vec2,
+    spans: &[PassableSpan],
+    body_r: f32,
+    nav: &NavGrid,
+    is_hostile: &impl Fn(Vec2) -> bool,
+    is_unreachable: bool,
+) -> bool {
+    if is_unreachable || is_hostile(tgt) || nav.exact_clearance(tgt) < body_r + 1.5 {
+        return false;
+    }
+    nearest_point_on_spans(tgt, spans).is_some_and(|(_, d)| d <= 48.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4019,11 +4179,9 @@ mod tests {
                 }
                 for cx in 0..cols {
                     let wx = (cx as f32 + 0.5) * cell - hw;
-                    if wx >= blue_hub.x && wx <= probe.x {
+                    if wx >= blue_hub.x && wx <= probe.x - cell {
                         let idx = cy * cols + cx;
-                        if ts.owners[idx].is_none() {
-                            ts.owners[idx] = Some(Faction::Blue);
-                        }
+                        ts.owners[idx] = Some(Faction::Blue);
                     }
                 }
             }
@@ -4347,9 +4505,12 @@ mod tests {
         );
         assert_eq!(bgs.blue_groups.len(), 1);
 
-        // First 20 Lights fill BG 1 up to max_light_combat; excess Lights do NOT create BG 2!
+        // First `max_light_combat` Lights fill BG 1 up to cap; excess Lights do NOT create BG 2!
         let light_thresh = cfg.battle_groups.light_threshold_count();
-        assert_eq!(light_thresh, 15);
+        let expected_thresh = ((cfg.battle_groups.max_light_combat as f32)
+            * cfg.battle_groups.spawn_new_group_threshold)
+            .ceil() as usize;
+        assert_eq!(light_thresh, expected_thresh);
         for _ in 0..cfg.battle_groups.max_light_combat {
             assert_eq!(
                 bgs.assign_unit_to_group(Faction::Blue, DroneKind::LightCombat, &cfg),
@@ -5221,8 +5382,8 @@ mod tests {
         let mut app = App::new();
         app.insert_resource(cfg.clone());
         app.insert_resource(NavGrid::new(&cfg));
-        let blue_hub = Vec2::new(-1400.0, 0.0);
-        let red_hub = Vec2::new(1400.0, 0.0);
+        let blue_hub = Vec2::new(-3200.0, 0.0);
+        let red_hub = Vec2::new(3200.0, 0.0);
         let mut terr = TerritoryState::new(&cfg);
         terr.blue_front.init(blue_hub, Faction::Blue, &cfg);
         terr.red_front.init(red_hub, Faction::Red, &cfg);
@@ -5520,8 +5681,8 @@ mod tests {
         ));
         app.insert_resource(SimRng::from_seed(7));
         app.insert_resource(FogOfWar::new(&cfg));
-        let blue_hub = Vec2::new(-1400.0, 0.0);
-        let red_hub = Vec2::new(1400.0, 0.0);
+        let blue_hub = Vec2::new(-3200.0, 0.0);
+        let red_hub = Vec2::new(3200.0, 0.0);
         let mut terr = TerritoryState::new(&cfg);
         terr.blue_front.init(blue_hub, Faction::Blue, &cfg);
         terr.red_front.init(red_hub, Faction::Red, &cfg);
@@ -5879,12 +6040,13 @@ mod tests {
         //    shoreline clumping.
         let cell_partial = (9usize, 2usize);
         let center_p = sector_cell_center(cell_partial, &cfg);
+        let sector_sz = sector_cell_size(&cfg);
         let mut water_cells: Vec<(i32, i32)> = Vec::new();
         let east_lake_start_x = center_p.x + 50.0;
-        for wx in (east_lake_start_x as i32..=(center_p.x + 260.0) as i32).step_by(g as usize) {
-            for wy in
-                ((center_p.y - 200.0) as i32..=(center_p.y + 120.0) as i32).step_by(g as usize)
-            {
+        let east_lake_end_x = center_p.x + sector_sz.x * 0.48;
+        let east_lake_south_y = center_p.y - sector_sz.y * 0.48;
+        for wx in (east_lake_start_x as i32..=east_lake_end_x as i32).step_by(g as usize) {
+            for wy in (east_lake_south_y as i32..=(center_p.y + 120.0) as i32).step_by(g as usize) {
                 water_cells.push(world_to_build_grid(Vec2::new(wx as f32, wy as f32), &cfg));
             }
         }
@@ -7206,11 +7368,13 @@ mod tests {
             resolved_rear.ns_normal
         );
 
-        // 3. High threat (5 sectors from Red's Hub) commits majority (2 of 3) to defend/counterattack,
-        //    whereas distant Blue force near Blue's Hub (`HubThreatLevel::None`) leaves full offensive priority.
+        // 3. High threat (inside ~3000u high-alert perimeter, outside ~1480u critical perimeter)
+        //    commits majority (2 of 3) to defend/counterattack, whereas distant Blue force near
+        //    Blue's Hub (`HubThreatLevel::None`) leaves full offensive priority.
         let mut intel_high = SectorIntelGrid::default();
         intel_high.ensure_dims(&cfg);
-        let high_cell = (red_col - 5, red_row);
+        let high_offset = ((3000.0 / sector_cell_size(&cfg).x).floor() as usize).clamp(3, 5);
+        let high_cell = (red_col - high_offset, red_row);
         intel_high.cells[high_cell.1 * cols + high_cell.0].observed_blue_power = 14.0;
         let high_threat = intel_high.assess_hub_threat(red_col, red_row, blue_col, &terr, &cfg);
         assert_eq!(high_threat.level, HubThreatLevel::High);
@@ -7919,15 +8083,17 @@ mod tests {
             e
         };
 
-        // 16 Light Combat + 3 Heavy Combat + 2 Artillery on a single wide-open N/S sector
-        let lights: Vec<Entity> = (0..16)
+        // Full BG Light Combat (`max_light_combat`) + 3 Heavy Combat + 2 Artillery on a single wide-open N/S sector
+        let n_lights = cfg.battle_groups.max_light_combat;
+        let half_lights = n_lights / 2;
+        let lights: Vec<Entity> = (0..n_lights)
             .map(|i| {
-                let col = i / 8;
-                let row = i % 8;
+                let col = i / half_lights.max(1);
+                let row = i % half_lights.max(1);
                 spawn_unit(
                     &mut app,
                     DroneKind::LightCombat,
-                    center + Vec2::new(-10.0 - col as f32 * 38.0, -140.0 + row as f32 * 40.0),
+                    center + Vec2::new(-10.0 - col as f32 * 38.0, -220.0 + row as f32 * 40.0),
                 )
             })
             .collect();
@@ -7964,7 +8130,8 @@ mod tests {
         let heavy_slots: Vec<Vec2> = heavies.iter().map(|&e| slot_of(e)).collect();
         let arty_slots: Vec<Vec2> = artys.iter().map(|&e| slot_of(e)).collect();
 
-        // 1. 16 Lights on a 1-sector line (~382u) must split into 2 balanced rows (8 + 8)
+        // 1. Full BG Lights (`max_light_combat` = 24) on a 1-sector line must split into 2 balanced rows
+        let expected_per_row = lights.len() / 2;
         let front_row: Vec<Vec2> = light_slots
             .iter()
             .copied()
@@ -7977,14 +8144,15 @@ mod tests {
             .collect();
         assert_eq!(
             front_row.len(),
-            8,
-            "Expected 8 Lights in front row on 1-sector hold, got {} (slots={light_slots:?})",
+            expected_per_row,
+            "Expected {expected_per_row} Lights in front row on 1-sector hold, got {} (slots={light_slots:?})",
             front_row.len()
         );
         assert_eq!(
             back_row.len(),
-            8,
-            "Expected 8 Lights in 2nd row on 1-sector hold, got {} (slots={light_slots:?})",
+            lights.len() - expected_per_row,
+            "Expected {} Lights in 2nd row on 1-sector hold, got {} (slots={light_slots:?})",
+            lights.len() - expected_per_row,
             back_row.len()
         );
 

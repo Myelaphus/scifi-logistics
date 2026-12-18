@@ -160,25 +160,33 @@ pub(crate) fn move_combat_units(
         }
     }
 
+    let blue_nav: &NavGrid = faction_nav.as_deref().map_or(&*nav, |fnv| &fnv.blue);
+    let red_nav: &NavGrid = faction_nav.as_deref().map_or(&*nav, |fnv| &fnv.red);
+
     // Build unified faction-wide Hold fronts once per tick so every unit whose battle group is
     // in Hold/Retreat stance respects ALL holding friendly battle groups' Hold lines (never
     // cutting across a neighboring group's line into enemy fire) and transits cleanly behind them.
-    let build_front = |fac: Faction| -> Option<(FactionHoldFront, u64)> {
+    let build_front = |fac: Faction, fnav: &NavGrid| -> Option<(FactionHoldFront, u64)> {
         let terr = territory.as_deref()?;
         let bgs = battle_groups.as_deref()?;
         let front = terr.front(fac);
         let enemy_hub_pos = terr.front(fac.enemy()).hub_pos;
-        let hold_front =
-            bgs.build_faction_hold_front(fac, enemy_hub_pos, front.normalized_front_dir(), &cfg)?;
-        let c_hash = bgs.faction_hold_constraint_hash(fac);
+        let hold_front = bgs.build_faction_hold_front_with_nav(
+            fac,
+            enemy_hub_pos,
+            front.normalized_front_dir(),
+            Some(fnav),
+            &cfg,
+        )?;
+        let c_hash = bgs.faction_hold_constraint_hash_with_terrain(
+            fac,
+            fnav.impassable_terrain_tile_count() as u64,
+        );
         Some((hold_front, c_hash))
     };
-    let blue_hold_front = build_front(Faction::Blue);
-    let red_hold_front = build_front(Faction::Red);
+    let blue_hold_front = build_front(Faction::Blue, blue_nav);
+    let red_hold_front = build_front(Faction::Red, red_nav);
     let rear_clearance = cfg.territory.heavy_offset_behind + 38.0;
-
-    let blue_nav: &NavGrid = faction_nav.as_deref().map_or(&*nav, |fnv| &fnv.blue);
-    let red_nav: &NavGrid = faction_nav.as_deref().map_or(&*nav, |fnv| &fnv.red);
 
     if let Some(t) = territory.as_deref() {
         let cur_vers = (t.blue_enemy_known_version, t.red_enemy_known_version);

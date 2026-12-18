@@ -228,10 +228,10 @@ pub struct TerritoryConfig {
 }
 
 fn default_sector_grid_cols() -> usize {
-    34
+    26
 }
 fn default_sector_grid_rows() -> usize {
-    17
+    13
 }
 fn default_bg_column_min_sectors() -> usize {
     3
@@ -1318,8 +1318,11 @@ mod tests {
                 delta.x < sector_sz.x * 0.15 && delta.y < sector_sz.y * 0.15,
                 "Hub at {hub:?} must sit near center {center:?} of sector {cell:?} (sector_sz={sector_sz:?})"
             );
-            // Worst-case Heavy on the Hub-sector Hold line (offset behind centerline, near sector edge)
-            let worst_heavy = Vec2::new(center.x - heavy_offset, center.y + sector_sz.y * 0.42);
+            // Outermost centered Heavy on a full Hub-sector Hold line (centered `(i+0.5)/n` along 84% span)
+            let n_heavy = cfg.battle_groups.max_heavy_combat.max(1) as f32;
+            let outer_frac = ((n_heavy - 0.5) / n_heavy - 0.5) * 0.84;
+            let worst_heavy =
+                Vec2::new(center.x - heavy_offset, center.y + sector_sz.y * outer_frac);
             assert!(
                 worst_heavy.distance(hub) < heavy_range,
                 "Heavies holding the Hub sector must reach the Hub from their line (dist={:.1} >= range={:.1})",

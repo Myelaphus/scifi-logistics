@@ -1958,15 +1958,21 @@ fn bg_short_move_uses_standard_formation_long_move_uses_column_and_transitions_i
     }
 
     let cfg = app.world().resource::<GameConfig>().clone();
-    let start_cell = (6usize, 8usize);
-    let short_dest = (9usize, 8usize); // 3 sectors away (<= bg_column_min_sectors = 3)
-    let long_dest = (12usize, 8usize); // 6 sectors away (> 3)
-    let mid_cell = (10usize, 8usize); // 2 sectors away from long_dest
-    let penult_cell = (11usize, 8usize); // 1 sector away from long_dest (penultimate!)
+    let mid_row = cfg.territory.sector_grid_rows / 2;
+    let start_cell = (6usize, mid_row);
+    let short_dest = (9usize, mid_row); // 3 sectors away (<= bg_column_min_sectors = 3)
+    let long_dest = (12usize, mid_row); // 6 sectors away (> 3)
+    let mid_cell = (10usize, mid_row); // 2 sectors away from long_dest
+    let penult_cell = (11usize, mid_row); // 1 sector away from long_dest (penultimate!)
 
     // Clear terrain across the entire march corridor
+    let clear_r = sim::battle_groups::sector_cell_size(&cfg).x * 0.72;
     for col in 5..=13 {
-        common::clear_procedural_terrain_near(&mut app, sector_cell_center((col, 8), &cfg), 420.0);
+        common::clear_procedural_terrain_near(
+            &mut app,
+            sector_cell_center((col, mid_row), &cfg),
+            clear_r,
+        );
     }
     app.world_mut().resource_mut::<FogOfWar>().debug_reveal_all = true;
     app.world_mut().resource_mut::<NavGrid>().refresh_timer = 999.0;
