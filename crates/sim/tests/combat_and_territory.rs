@@ -2729,3 +2729,182 @@ fn carrier_disabled_dismounts_lcds_safely_while_carrier_destroyed_destroys_embar
         );
     }
 }
+
+#[test]
+fn formation_rows_have_generous_spacing_and_staggered_backline_columns() {
+    use sim::battle_groups::{
+        BattleGroupsState, point_inside_sector_line, sector_cell_center, sector_cell_for_pos,
+    };
+    use sim::config::EnemyAiMode;
+    use sim::types::*;
+
+    for (n_ifv, n_heavy, n_arty) in [(3usize, 3usize, 1usize), (4usize, 5usize, 2usize)] {
+        let mut app = common::build_sim_app_with_step(50);
+        {
+            let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+            cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+            cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+            cfg.map.rivers_enabled = false;
+            cfg.map.cliffs_enabled = false;
+        }
+        app.update();
+        app.update();
+
+        let cfg = app.world().resource::<GameConfig>().clone();
+        let blue_hub = app
+            .world()
+            .resource::<sim::territory::TerritoryState>()
+            .blue_front
+            .hub_pos
+            .expect("Blue Hub deployed");
+        let (hub_col, hub_row) = sector_cell_for_pos(blue_hub, &cfg);
+        let hold_cell = (hub_col + 3, hub_row);
+        let hold_center = sector_cell_center(hold_cell, &cfg);
+        common::clear_procedural_terrain_near(&mut app, hold_center, 900.0);
+
+        let spawn_armed = |app: &mut App, kind: DroneKind, pos: Vec2| -> Entity {
+            let mut commands = app.world_mut().commands();
+            let e = sim::map::spawn_drone(&mut commands, &cfg, Faction::Blue, kind, pos);
+            let mut cu = CombatUnit::new(kind, kind.stats(&cfg).storage_capacity);
+            cu.ammo = cu.max_ammo;
+            cu.ready_to_deploy = true;
+            cu.joined_bg_formation = true;
+            commands.entity(e).try_insert((cu, UnlimitedSupplies));
+            e
+        };
+
+        let cmdr = spawn_armed(
+            &mut app,
+            DroneKind::Commander,
+            hold_center + Vec2::new(-280.0, 0.0),
+        );
+        let lights: Vec<Entity> = (0..12)
+            .map(|i| {
+                spawn_armed(
+                    &mut app,
+                    DroneKind::LightCombat,
+                    hold_center + Vec2::new(-4.0, (i as f32 - 5.5) * 45.0),
+                )
+            })
+            .collect();
+        let ifvs: Vec<Entity> = (0..n_ifv)
+            .map(|i| {
+                spawn_armed(
+                    &mut app,
+                    DroneKind::Ifv,
+                    hold_center + Vec2::new(-66.0, (i as f32 - (n_ifv as f32 - 1.0) * 0.5) * 90.0),
+                )
+            })
+            .collect();
+        let heavies: Vec<Entity> = (0..n_heavy)
+            .map(|i| {
+                spawn_armed(
+                    &mut app,
+                    DroneKind::HeavyCombat,
+                    hold_center
+                        + Vec2::new(-136.0, (i as f32 - (n_heavy as f32 - 1.0) * 0.5) * 80.0),
+                )
+            })
+            .collect();
+        let artys: Vec<Entity> = (0..n_arty)
+            .map(|i| {
+                spawn_armed(
+                    &mut app,
+                    DroneKind::Artillery,
+                    hold_center
+                        + Vec2::new(-210.0, (i as f32 - (n_arty as f32 - 1.0) * 0.5) * 100.0),
+                )
+            })
+            .collect();
+        app.world_mut().flush();
+        app.update();
+
+        assert!(
+            app.world_mut()
+                .resource_mut::<BattleGroupsState>()
+                .set_group_hold_line(Faction::Blue, 1, vec![hold_cell], Some(blue_hub), &cfg)
+        );
+        for _ in 0..8 {
+            app.update();
+        }
+
+        let slot = |e: Entity| -> Vec2 {
+            app.world()
+                .get::<CombatUnit>(e)
+                .unwrap()
+                .move_target
+                .expect("unit must have Hold formation slot")
+        };
+        let light_slots: Vec<Vec2> = lights.iter().map(|&e| slot(e)).collect();
+        let ifv_slots: Vec<Vec2> = ifvs.iter().map(|&e| slot(e)).collect();
+        let heavy_slots: Vec<Vec2> = heavies.iter().map(|&e| slot(e)).collect();
+        let arty_slots: Vec<Vec2> = artys.iter().map(|&e| slot(e)).collect();
+        let cmdr_slot = slot(cmdr);
+
+        // 1. Generous row-to-row depth separation (>= 60u center-to-center between every adjacent class)
+        let light_x = light_slots
+            .iter()
+            .map(|p| p.x)
+            .fold(f32::INFINITY, f32::min);
+        let ifv_x = ifv_slots.iter().map(|p| p.x).sum::<f32>() / ifv_slots.len() as f32;
+        let heavy_x = heavy_slots.iter().map(|p| p.x).sum::<f32>() / heavy_slots.len() as f32;
+        let arty_x = arty_slots.iter().map(|p| p.x).sum::<f32>() / arty_slots.len() as f32;
+        assert!(
+            light_x - ifv_x >= 60.0,
+            "IFV row must sit >= 60u behind Lights (gap={:.1})",
+            light_x - ifv_x
+        );
+        assert!(
+            ifv_x - heavy_x >= 60.0,
+            "Heavy row must sit >= 60u behind IFVs (gap={:.1})",
+            ifv_x - heavy_x
+        );
+        assert!(
+            heavy_x - arty_x >= 60.0,
+            "Artillery row must sit >= 60u behind Heavies (gap={:.1})",
+            heavy_x - arty_x
+        );
+        assert!(
+            arty_x - cmdr_slot.x >= 60.0,
+            "Commander must sit >= 60u behind Artillery (gap={:.1})",
+            arty_x - cmdr_slot.x
+        );
+        assert!(
+            point_inside_sector_line(
+                cmdr_slot,
+                &[hold_cell],
+                cfg.drones.commander.body_radius + 8.0,
+                &cfg
+            ),
+            "Commander slot {cmdr_slot:?} must remain strictly inside assigned sector"
+        );
+
+        // 2. Staggered backline columns: no Heavy directly behind any IFV, no Artillery directly
+        //    behind any Heavy, and Commander not directly behind any Artillery.
+        for &hp in &heavy_slots {
+            for &ip in &ifv_slots {
+                assert!(
+                    (hp.y - ip.y).abs() >= 30.0,
+                    "({n_ifv}I/{n_heavy}H/{n_arty}A): Heavy {hp:?} must not align directly behind IFV {ip:?} (dy={:.1})",
+                    (hp.y - ip.y).abs()
+                );
+            }
+        }
+        for &ap in &arty_slots {
+            for &hp in &heavy_slots {
+                assert!(
+                    (ap.y - hp.y).abs() >= 30.0,
+                    "({n_ifv}I/{n_heavy}H/{n_arty}A): Artillery {ap:?} must not align directly behind Heavy {hp:?} (dy={:.1})",
+                    (ap.y - hp.y).abs()
+                );
+            }
+        }
+        for &ap in &arty_slots {
+            assert!(
+                (cmdr_slot.y - ap.y).abs() >= 30.0,
+                "({n_ifv}I/{n_heavy}H/{n_arty}A): Commander {cmdr_slot:?} must not align directly behind Artillery {ap:?} (dy={:.1})",
+                (cmdr_slot.y - ap.y).abs()
+            );
+        }
+    }
+}

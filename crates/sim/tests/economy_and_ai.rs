@@ -3949,3 +3949,388 @@ fn medium_ai_commits_and_advances_forward_before_fifteen_minutes() {
         "Medium Red AI must actively advance at least 2 columns West by 15:00 instead of stalling on its home column (start_col={start_col}, end_col={end_col})"
     );
 }
+
+#[test]
+fn red_ai_forms_complete_row_coverage_across_front_and_during_operations() {
+    use sim::battle_groups::{BattleGroupsState, sector_cell_center, sector_grid_dims};
+    use sim::config::{EnemyAiDifficulty, EnemyAiMode};
+    use sim::core::SimRng;
+    use sim::enemy_ai::EnemyAiState;
+    use sim::enemy_ai::combat::operations::OperationKind;
+    use sim::types::{CombatUnit, UnlimitedSupplies};
+    use std::collections::HashSet;
+
+    let mut app = common::build_sim_app_with_step(200);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.map.cliffs_enabled = false;
+        cfg.map.rivers_enabled = false;
+        cfg.enemy_ai.mode = EnemyAiMode::Spawner;
+        cfg.enemy_ai.difficulty = EnemyAiDifficulty::Hard;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+        cfg.enemy_ai.spawner.hard.grace_period_secs = 9999.0;
+        cfg.enemy_ai.spawner.hard.advance_cooldown_secs = 10.0;
+    }
+    app.insert_resource(SimRng::from_seed(424242));
+    for _ in 0..4 {
+        app.update();
+    }
+    // Clear lakes near Red's initial frontline so every row is dry and testable
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let red_hub = app
+        .world()
+        .resource::<sim::territory::TerritoryState>()
+        .red_front
+        .hub_pos
+        .expect("Red Hub should be deployed");
+    let (_, rows) = sector_grid_dims(&cfg);
+    common::clear_procedural_terrain_near(&mut app, red_hub + Vec2::new(-900.0, 0.0), 7500.0);
+    app.update();
+
+    // Spawn 6 full-strength Red BGs (6 Commanders + 6 * 22 Lights)
+    let lights_per_bg = 22usize;
+    {
+        let mut commands = app.world_mut().commands();
+        for i in 0..6 {
+            let base = red_hub + Vec2::new(-180.0, (i as f32 - 2.5) * 90.0);
+            let ce = sim::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Red,
+                DroneKind::Commander,
+                base,
+            );
+            let mut ccu =
+                CombatUnit::new(DroneKind::Commander, cfg.drones.commander.storage_capacity);
+            ccu.ammo = ccu.max_ammo;
+            ccu.ready_to_deploy = true;
+            commands.entity(ce).try_insert((ccu, UnlimitedSupplies));
+
+            for j in 0..lights_per_bg {
+                let le = sim::map::spawn_drone(
+                    &mut commands,
+                    &cfg,
+                    Faction::Red,
+                    DroneKind::LightCombat,
+                    base + Vec2::new(-40.0, (j as f32 - 11.0) * 6.0),
+                );
+                let mut lcu = CombatUnit::new(
+                    DroneKind::LightCombat,
+                    cfg.drones.light_combat.storage_capacity,
+                );
+                lcu.ammo = lcu.max_ammo;
+                lcu.ready_to_deploy = true;
+                commands.entity(le).try_insert((lcu, UnlimitedSupplies));
+            }
+        }
+    }
+    for _ in 0..12 {
+        app.update();
+    }
+
+    // 1. In BroadFront with 6 ready BGs on a 12-row map, EVERY single row 0..rows must be
+    //    covered by a distinct BG with zero gaps and zero duplicate row stacking!
+    let (covered_rows, row_hits) = {
+        let bgs = app.world().resource::<BattleGroupsState>();
+        let mut covered = HashSet::new();
+        let mut hits = vec![0usize; rows];
+        for g in bgs.groups(Faction::Red) {
+            assert!(
+                g.has_hold_sector_line(),
+                "Ready Red BG {} must have a Hold line",
+                g.id
+            );
+            let mut local_rows = HashSet::new();
+            for &(_, r) in &g.hold_sector_line {
+                covered.insert(r);
+                if local_rows.insert(r) {
+                    hits[r] += 1;
+                }
+            }
+        }
+        (covered, hits)
+    };
+    assert_eq!(
+        covered_rows.len(),
+        rows,
+        "6 ready Red BGs must cover all {rows} sector rows with no gaps (covered={covered_rows:?})"
+    );
+    assert!(
+        row_hits.iter().all(|&h| h == 1),
+        "6 ready Red BGs on a {rows}-row front must not stack behind each other leaving gaps (row_hits={row_hits:?})"
+    );
+
+    // 2. Even during an active FlankingHook offensive operation with 6 ready BGs, the non-hook
+    //    screen BGs must keep the rest of the front sealed instead of abandoning the interior!
+    let front_col = app
+        .world()
+        .resource::<EnemyAiState>()
+        .red_front_col
+        .expect("red_front_col active");
+    {
+        let mut ai = app.world_mut().resource_mut::<EnemyAiState>();
+        ai.operation.switch_to(OperationKind::FlankingHook {
+            hook_north: true,
+            hook_col: front_col.saturating_sub(1),
+            turn_inward: false,
+        });
+    }
+    // Snap a small Blue force in center so FlankingHook stays active
+    let center_pos = sector_cell_center((front_col.saturating_sub(1), rows / 2), &cfg);
+    {
+        let mut commands = app.world_mut().commands();
+        for i in 0..8 {
+            let e = sim::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Blue,
+                DroneKind::LightCombat,
+                center_pos + Vec2::new(0.0, (i as f32 - 3.5) * 14.0),
+            );
+            let mut cu = CombatUnit::new(
+                DroneKind::LightCombat,
+                cfg.drones.light_combat.storage_capacity,
+            );
+            cu.ammo = cu.max_ammo;
+            cu.ready_to_deploy = true;
+            commands.entity(e).try_insert((cu, UnlimitedSupplies));
+        }
+    }
+    for _ in 0..6 {
+        app.update();
+    }
+    let op_covered: HashSet<usize> = app
+        .world()
+        .resource::<BattleGroupsState>()
+        .groups(Faction::Red)
+        .iter()
+        .flat_map(|g| g.hold_sector_line.iter().map(|&(_, r)| r))
+        .collect();
+    assert!(
+        op_covered.len() >= rows.saturating_sub(1),
+        "During a 6-BG FlankingHook, screen BGs must still cover the interior front instead of leaving giant gaps (covered {}/{rows}: {op_covered:?})",
+        op_covered.len()
+    );
+}
+
+#[test]
+fn red_ai_brings_trailing_bgs_forward_into_neutral_territory_behind_a_push() {
+    use sim::battle_groups::{BattleGroupsState, sector_cell_center, sector_grid_dims};
+    use sim::config::{EnemyAiDifficulty, EnemyAiMode};
+    use sim::core::SimRng;
+    use sim::enemy_ai::EnemyAiState;
+    use sim::types::{CombatUnit, UnlimitedSupplies};
+
+    let mut app = common::build_sim_app_with_step(200);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.map.cliffs_enabled = false;
+        cfg.map.rivers_enabled = false;
+        cfg.enemy_ai.mode = EnemyAiMode::Spawner;
+        cfg.enemy_ai.difficulty = EnemyAiDifficulty::Hard;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+        cfg.enemy_ai.spawner.hard.grace_period_secs = 9999.0;
+        cfg.enemy_ai.spawner.hard.advance_cooldown_secs = 4.0;
+    }
+    app.insert_resource(SimRng::from_seed(9001));
+    for _ in 0..4 {
+        app.update();
+    }
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let red_hub = app
+        .world()
+        .resource::<sim::territory::TerritoryState>()
+        .red_front
+        .hub_pos
+        .expect("Red Hub deployed");
+    let (_, rows) = sector_grid_dims(&cfg);
+    common::clear_procedural_terrain_near(&mut app, red_hub + Vec2::new(-1200.0, 0.0), 7500.0);
+    app.update();
+
+    // Spawn 4 ready Red BGs (covering all 12 rows at 3 rows each)
+    {
+        let mut commands = app.world_mut().commands();
+        for i in 0..4 {
+            let base = red_hub + Vec2::new(-180.0, (i as f32 - 1.5) * 100.0);
+            let ce = sim::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Red,
+                DroneKind::Commander,
+                base,
+            );
+            let mut ccu =
+                CombatUnit::new(DroneKind::Commander, cfg.drones.commander.storage_capacity);
+            ccu.ammo = ccu.max_ammo;
+            ccu.ready_to_deploy = true;
+            commands.entity(ce).try_insert((ccu, UnlimitedSupplies));
+
+            for j in 0..22 {
+                let le = sim::map::spawn_drone(
+                    &mut commands,
+                    &cfg,
+                    Faction::Red,
+                    DroneKind::LightCombat,
+                    base + Vec2::new(-35.0, (j as f32 - 10.0) * 6.0),
+                );
+                let mut lcu = CombatUnit::new(
+                    DroneKind::LightCombat,
+                    cfg.drones.light_combat.storage_capacity,
+                );
+                lcu.ammo = lcu.max_ammo;
+                lcu.ready_to_deploy = true;
+                commands.entity(le).try_insert((lcu, UnlimitedSupplies));
+            }
+        }
+    }
+    for _ in 0..10 {
+        app.update();
+    }
+
+    // Push BG 1 two columns West into neutral territory while leaving BGs 2..=4 back on `start_col`
+    let start_col = app
+        .world()
+        .resource::<EnemyAiState>()
+        .red_front_col
+        .expect("red_front_col active");
+    let lead_col = start_col.saturating_sub(2);
+    {
+        let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+        let bg1_rows: Vec<usize> = bgs
+            .group(Faction::Red, 1)
+            .unwrap()
+            .hold_sector_line
+            .iter()
+            .map(|&(_, r)| r)
+            .collect();
+        let pushed_cells: Vec<(usize, usize)> = bg1_rows.iter().map(|&r| (lead_col, r)).collect();
+        bgs.set_group_hold_line(Faction::Red, 1, pushed_cells, Some(red_hub), &cfg);
+    }
+
+    // Snap trailing BGs 2..=4 spread cleanly along their Hold lines (with Commanders behind)
+    // so they count as arrived on the next AI decision tick, while BG 1 stays en-route.
+    {
+        let hold_lines: std::collections::HashMap<u32, Vec<(usize, usize)>> = app
+            .world()
+            .resource::<BattleGroupsState>()
+            .groups(Faction::Red)
+            .iter()
+            .filter(|g| g.id != 1)
+            .map(|g| (g.id, g.hold_sector_line.clone()))
+            .collect();
+        let mut light_counts: std::collections::HashMap<u32, usize> =
+            std::collections::HashMap::new();
+        let world = app.world_mut();
+        let mut q = world.query::<(
+            &Faction,
+            &sim::types::Drone,
+            &mut Transform,
+            &mut CombatUnit,
+            Option<&sim::battle_groups::BattleGroupMember>,
+        )>();
+        for (f, d, mut tf, mut cu, mem) in q.iter_mut(world) {
+            if *f == Faction::Red
+                && let Some(m) = mem
+                && let Some(cells) = hold_lines.get(&m.group_id)
+                && !cells.is_empty()
+            {
+                let first_p = sector_cell_center(cells[0], &cfg);
+                let last_p = sector_cell_center(*cells.last().unwrap(), &cfg);
+                let pos = if d.kind == DroneKind::Commander {
+                    (first_p + last_p) * 0.5 + Vec2::new(140.0, 0.0)
+                } else {
+                    let idx = light_counts.entry(m.group_id).or_insert(0);
+                    let t = (*idx as f32 + 0.5) / 22.0;
+                    *idx += 1;
+                    first_p.lerp(last_p, t)
+                };
+                tf.translation = pos.extend(2.0);
+                cu.on_frontline = true;
+            }
+        }
+    }
+    // Keep red_advance_cooldown high so neutral-territory catch-up (not just quorum) brings them up,
+    // and trigger the AI decision tick immediately!
+    {
+        let mut ai = app.world_mut().resource_mut::<EnemyAiState>();
+        ai.red_advance_cooldown = 30.0;
+        ai.front_strategy.catchup_cooldown = 0.0;
+        ai.combat_ai_timer = 1.0;
+    }
+
+    for _ in 0..4 {
+        app.update();
+    }
+
+    let bg_summary: Vec<_> = app
+        .world()
+        .resource::<BattleGroupsState>()
+        .groups(Faction::Red)
+        .iter()
+        .map(|g| {
+            (
+                g.id,
+                g.hold_sector_line.clone(),
+                g.retreat_sector_line.clone(),
+            )
+        })
+        .collect();
+    let trailing_advanced = app
+        .world()
+        .resource::<BattleGroupsState>()
+        .groups(Faction::Red)
+        .iter()
+        .filter(|g| g.id != 1)
+        .filter(|g| {
+            g.hold_sector_line
+                .first()
+                .is_some_and(|&(c, _)| c < start_col)
+        })
+        .count();
+    assert_eq!(
+        trailing_advanced, 3,
+        "All 3 trailing Red BGs behind a push into neutral territory must be brought forward (advanced={trailing_advanced}/3, start_col={start_col}, rows={rows}, bgs={bg_summary:?})"
+    );
+}
+
+#[test]
+fn red_ai_varies_front_strategy_and_early_row_priorities_across_matches() {
+    use sim::battle_groups::sector_grid_dims;
+    use sim::core::SimRng;
+    use sim::enemy_ai::combat::frontline::{FrontAdvanceStyle, FrontStrategy};
+    use std::collections::HashSet;
+
+    let cfg = GameConfig::load_from_disk();
+    let (_, rows) = sector_grid_dims(&cfg);
+    let center_row = rows / 2;
+
+    let mut seen_styles: HashSet<FrontAdvanceStyle> = HashSet::new();
+    let mut seen_opening_priorities: HashSet<Vec<usize>> = HashSet::new();
+    let mut seen_push_rows: HashSet<usize> = HashSet::new();
+
+    for seed in 1..=48u64 {
+        let mut rng = SimRng::from_seed(seed * 7919 + 13);
+        let mut strat = FrontStrategy::default();
+        strat.ensure_initialized(rows, center_row, &mut rng);
+        seen_styles.insert(strat.style);
+        seen_opening_priorities.insert(strat.row_priority.iter().take(4).copied().collect());
+        seen_push_rows.insert(strat.active_push_row);
+    }
+
+    assert_eq!(
+        seen_styles.len(),
+        FrontAdvanceStyle::ALL.len(),
+        "Match seeds must sample all {} FrontAdvanceStyle variants, got {seen_styles:?}",
+        FrontAdvanceStyle::ALL.len()
+    );
+    assert!(
+        seen_opening_priorities.len() >= 16,
+        "Early-game row priorities must vary substantially across matches (got only {} distinct openings)",
+        seen_opening_priorities.len()
+    );
+    assert!(
+        seen_push_rows.len() >= (rows / 2).max(4),
+        "Active push row focus must vary across the vertical front from match to match (got {seen_push_rows:?})"
+    );
+}

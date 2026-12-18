@@ -148,13 +148,13 @@ light_drone_exertion_radius = 155.0
 # Desired spacing between Light Combat Drones along the perimeter
 light_perimeter_spacing = 52.0
 # Distance behind the light perimeter where IFV Drones position
-ifv_offset_behind = 44.0
+ifv_offset_behind = 66.0
 # Distance behind the light perimeter where Heavy Combat Drones position
-heavy_offset_behind = 84.0
+heavy_offset_behind = 136.0
 # Distance behind the light perimeter where Artillery Drones position
-artillery_offset_behind = 138.0
+artillery_offset_behind = 210.0
 # Additional distance behind Artillery Drones where Commander Drones anchor a Battle Group
-commander_behind_artillery = 48.0
+commander_behind_artillery = 74.0
 # Minimum enemy-to-friendly pressure ratio in a sector to trigger coordinated retreat
 retreat_pressure_ratio = 2.0
 # Distance (world units) a sector retreats toward its Hub when overwhelmed
@@ -1098,7 +1098,7 @@ anti_air = false
 
 [weapons.light_cannon]
 damage = 52.0
-range = 275.0
+range = 340.0
 fire_rate = 0.55
 accuracy = 0.82
 projectile_speed = 420.0
@@ -1109,7 +1109,7 @@ anti_air = false
 
 [weapons.heavy_cannon]
 damage = 78.0
-range = 1400.0
+range = 1500.0
 fire_rate = 0.25
 accuracy = 0.55
 projectile_speed = 320.0

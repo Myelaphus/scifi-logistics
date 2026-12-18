@@ -1,3 +1,4 @@
+pub mod frontline;
 pub mod intel;
 pub mod operations;
 pub mod tactics;
@@ -12,6 +13,10 @@ use crate::battle_groups::{
 use crate::config::{EnemyAiMode, GameConfig};
 use crate::core::SimRng;
 use crate::enemy_ai::EnemyAiState;
+use crate::enemy_ai::combat::frontline::{
+    advance_trailing_neutral_and_echelon_probes, partition_rows_for_groups, pick_band_column_cells,
+    reconcile_unified_front_coverage, sort_groups_south_to_north,
+};
 use crate::enemy_ai::combat::intel::{HubThreatLevel, SectorIntelGrid};
 use crate::enemy_ai::combat::operations::{
     OperationKind, apply_coordinated_operation, update_operation_plan,
@@ -85,7 +90,7 @@ pub(crate) fn run_red_battle_group_ai(
     faction_nav: Option<Res<FactionNavGrids>>,
     fog: Res<FogOfWar>,
     territory: Res<TerritoryState>,
-    sim_rng: Option<Res<SimRng>>,
+    mut sim_rng: Option<ResMut<SimRng>>,
     mut ai: ResMut<EnemyAiState>,
     mut bgs: ResMut<BattleGroupsState>,
     combat_q: CombatAiUnitQuery,
@@ -137,6 +142,35 @@ pub(crate) fn run_red_battle_group_ai(
         .max(blue_col)
         .min(held_front_col);
     let mut front_col = (*ai.red_front_col.get_or_insert(initial_front)).min(hub_shield_col);
+
+    // Initialize and tick match-variable FrontStrategy using `SimRng` so Red varies its front
+    // shaping, early-game row priorities, and push axes from match to match.
+    {
+        let mut fallback_rng = SimRng::from_seed(seed);
+        let rng: &mut SimRng = match sim_rng.as_deref_mut() {
+            Some(r) => r,
+            None => &mut fallback_rng,
+        };
+        let EnemyAiState {
+            ref intel,
+            ref mut front_strategy,
+            ..
+        } = *ai;
+        front_strategy.ensure_initialized(rows, center_row, rng);
+        front_strategy.tick_dynamic_focus(
+            step_dt,
+            rows,
+            center_row,
+            front_col,
+            blue_col,
+            red_hub_pos,
+            intel,
+            nav,
+            &territory,
+            rng,
+            &cfg,
+        );
+    }
 
     // 1. Collect fog-fair Blue observations, Blue trenches, and live Red combat rosters
     let mut group_total_lights: HashMap<u32, usize> = HashMap::new();
@@ -560,6 +594,7 @@ pub(crate) fn run_red_battle_group_ai(
     let EnemyAiState {
         ref intel,
         ref mut operation,
+        ref front_strategy,
         ..
     } = *ai;
     update_operation_plan(
@@ -577,6 +612,7 @@ pub(crate) fn run_red_battle_group_ai(
         intel,
         nav,
         &territory,
+        front_strategy,
         aggr,
         &cfg,
     );
@@ -604,6 +640,7 @@ pub(crate) fn run_red_battle_group_ai(
         &territory,
         &hub_threat,
         intel,
+        front_strategy,
         aggr,
         &cfg,
     );
@@ -612,52 +649,50 @@ pub(crate) fn run_red_battle_group_ai(
         return;
     }
 
-    // 6. BroadFront default: align ready BGs on `front_col` (without pulling back BGs that
-    //    already pushed 1-2 columns ahead on an open flank), advance the whole line once the
-    //    quorum arrives, AND allow unopposed flank BGs to probe west independently even when the
-    //    center is pinned!
+    // 6. Unified BroadFront:
+    //    (a) Reconcile ready BGs onto disjoint vertical bands that cover EVERY sector row once
+    //        enough BGs exist (or prioritize rows variably per match in the early game), with
+    //        lake-resilient column offsets so obstacles never leave gaping holes.
+    //    (b) Advance trailing BGs into neutral territory behind forward pushes and allow
+    //        style-driven variable echelon probes (capped by `max_salient_lead`).
+    //    (c) Advance the whole front in concert when the arrival quorum is reached.
+    {
+        let EnemyAiState {
+            ref intel,
+            ref mut front_strategy,
+            ..
+        } = *ai;
+        let _ = reconcile_unified_front_coverage(
+            &mut bgs,
+            &ready_groups,
+            front_col,
+            hub_shield_col,
+            blue_col,
+            cols,
+            rows,
+            red_row,
+            center_row,
+            red_hub_pos,
+            blue_hub_pos,
+            front_strategy,
+            intel,
+            nav,
+            &territory,
+            &cfg,
+        );
+    }
+
     let mut aligned_and_arrived = 0usize;
-    let min_probe_col = front_col.saturating_sub(2).max(blue_col);
-    for &(gid, slot_idx) in &ready_groups {
+    let min_probe_col = front_col
+        .saturating_sub(ai.front_strategy.max_salient_lead)
+        .max(blue_col);
+    for &(gid, _) in &ready_groups {
         let cur_col = bgs
             .group(Faction::Red, gid)
             .and_then(|g| g.hold_sector_line.first().map(|&(c, _)| c));
-        let in_forward_band = cur_col.is_some_and(|c| c <= front_col && c >= min_probe_col);
-        if !in_forward_band {
-            if let Some(cells) = pick_advance_lane_cells(
-                &bgs,
-                gid,
-                front_col,
-                hub_shield_col,
-                blue_col,
-                blue_row,
-                cols,
-                &bands,
-                slot_idx,
-                group_origin(gid),
-                nav,
-                &territory,
-                &ai.intel,
-                aggr,
-                &cfg,
-            ) {
-                assign_hold_with_retreat(
-                    &mut bgs,
-                    gid,
-                    cells,
-                    SectorLineOrientation::NorthSouth,
-                    None,
-                    hub_shield_col,
-                    cols,
-                    red_hub_pos,
-                    blue_hub_pos,
-                    nav,
-                    &cfg,
-                );
-            }
-            continue;
-        }
-        if group_arrived.get(&gid).copied().unwrap_or(false) {
+        let in_forward_band =
+            cur_col.is_some_and(|c| c <= front_col.saturating_add(1) && c >= min_probe_col);
+        if in_forward_band && group_arrived.get(&gid).copied().unwrap_or(false) {
             aligned_and_arrived += 1;
         }
     }
@@ -668,9 +703,38 @@ pub(crate) fn run_red_battle_group_ai(
     let quorum_frac = 1.0 + (0.50 - 1.0) * aggr;
     let required_arrived = ((ready_groups.len() as f32) * quorum_frac).ceil().max(1.0) as usize;
     if aligned_and_arrived < required_arrived {
-        // When part of the front is engaged/contested by Blue or stalled for >= 12s (rather than
-        // mid-transit on an uncontested opening march), let any arrived flank BG facing a wide-open,
-        // dry, uncontested sector directly to its west probe 1 column ahead independently!
+        // Bring trailing BGs forward into neutral territory behind any forward push, and allow
+        // style-driven variable echelon probes while waiting for full-front quorum.
+        let EnemyAiState {
+            ref intel,
+            ref mut front_strategy,
+            ..
+        } = *ai;
+        let stepped = advance_trailing_neutral_and_echelon_probes(
+            &mut bgs,
+            &ready_groups,
+            &group_arrived,
+            &mut front_col,
+            hub_shield_col,
+            blue_col,
+            cols,
+            rows,
+            center_row,
+            red_hub_pos,
+            blue_hub_pos,
+            advance_cooldown,
+            front_strategy,
+            intel,
+            nav,
+            &territory,
+            &cfg,
+        );
+        ai.red_front_col = Some(front_col);
+        if stepped {
+            return;
+        }
+
+        // Fallback unopposed flank probe when part of the front is engaged/contested by Blue
         let front_contested = ai.intel.column_blue_power(front_col) >= 2.0
             || ai.intel.column_blue_power(front_col.saturating_sub(1)) >= 2.0
             || ai.operation.elapsed_secs >= 12.0;
@@ -746,6 +810,33 @@ pub(crate) fn run_red_battle_group_ai(
     // arrived on the line (never ticking down during cross-sector transit), then advance 1 column.
     ai.red_advance_cooldown = (ai.red_advance_cooldown - step_dt).max(0.0);
     if ai.red_advance_cooldown > 0.0 {
+        // While holding `red_advance_cooldown`, still let trailing BGs behind a spearhead catch
+        // up into neutral territory so the entire front stays unified!
+        let EnemyAiState {
+            ref intel,
+            ref mut front_strategy,
+            ..
+        } = *ai;
+        let _ = advance_trailing_neutral_and_echelon_probes(
+            &mut bgs,
+            &ready_groups,
+            &group_arrived,
+            &mut front_col,
+            hub_shield_col,
+            blue_col,
+            cols,
+            rows,
+            center_row,
+            red_hub_pos,
+            blue_hub_pos,
+            advance_cooldown,
+            front_strategy,
+            intel,
+            nav,
+            &territory,
+            &cfg,
+        );
+        ai.red_front_col = Some(front_col);
         return;
     }
 
@@ -755,7 +846,21 @@ pub(crate) fn run_red_battle_group_ai(
             return;
         }
         ai.red_front_col = Some(next_col);
-        for &(gid, slot_idx) in &ready_groups {
+        let ready_ids: Vec<u32> = ready_groups.iter().map(|&(id, _)| id).collect();
+        let all_rows: Vec<usize> = (0..rows).collect();
+        let target_bands = partition_rows_for_groups(
+            &all_rows,
+            ready_ids.len(),
+            rows,
+            center_row,
+            next_col,
+            &ai.front_strategy,
+            &ai.intel,
+            &territory,
+            &cfg,
+        );
+        let ordered_gids = sort_groups_south_to_north(&bgs, &ready_ids, red_row);
+        for (idx, (gid, band)) in ordered_gids.into_iter().zip(target_bands).enumerate() {
             // Preserve a flank BG that is ALREADY further west than `next_col` instead of pulling
             // it backwards!
             let cur_col = bgs
@@ -764,23 +869,40 @@ pub(crate) fn run_red_battle_group_ai(
             if cur_col.is_some_and(|c| c < next_col) {
                 continue;
             }
-            if let Some(cells) = pick_advance_lane_cells(
+            let picked = pick_band_column_cells(
                 &bgs,
                 gid,
+                &band,
                 next_col,
                 hub_shield_col,
                 blue_col,
-                blue_row,
                 cols,
-                &bands,
-                slot_idx,
                 group_origin(gid),
                 nav,
                 &territory,
                 &ai.intel,
-                aggr,
                 &cfg,
-            ) {
+            )
+            .or_else(|| {
+                pick_advance_lane_cells(
+                    &bgs,
+                    gid,
+                    next_col,
+                    hub_shield_col,
+                    blue_col,
+                    blue_row,
+                    cols,
+                    &bands,
+                    idx,
+                    group_origin(gid),
+                    nav,
+                    &territory,
+                    &ai.intel,
+                    aggr,
+                    &cfg,
+                )
+            });
+            if let Some(cells) = picked {
                 assign_hold_with_retreat(
                     &mut bgs,
                     gid,
@@ -796,6 +918,7 @@ pub(crate) fn run_red_battle_group_ai(
                 );
             }
         }
+        ai.front_strategy.last_reconciled_ready_count = ready_groups.len();
         ai.red_advance_cooldown = advance_cooldown;
     }
 }

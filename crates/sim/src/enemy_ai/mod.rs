@@ -95,6 +95,8 @@ pub struct EnemyAiState {
     pub operation: combat::operations::OperationState,
     /// Seeded opening/BroadFront lane doctrine (rotates across seeds so Red doesn't always stack center).
     pub lane_doctrine: Option<combat::tactics::LaneDoctrine>,
+    /// Match-variable unified front strategy, randomized row priorities, and dynamic push focus.
+    pub front_strategy: combat::frontline::FrontStrategy,
 }
 
 pub struct EnemyAiPlugin;

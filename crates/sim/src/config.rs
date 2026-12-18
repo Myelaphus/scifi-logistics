@@ -239,10 +239,10 @@ fn default_bg_column_min_sectors() -> usize {
     3
 }
 fn default_commander_behind_artillery() -> f32 {
-    48.0
+    74.0
 }
 fn default_ifv_offset_behind() -> f32 {
-    44.0
+    66.0
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -1547,7 +1547,7 @@ mod tests {
 
         // Artillery deployed behind a 2-row Light Combat line must reach the far corner of the
         // entire next sector ahead of its Hold line.
-        let arty_far_x = cfg.territory.artillery_offset_behind + 38.0 + sector_sz.x * 1.5;
+        let arty_far_x = cfg.territory.artillery_offset_behind + 48.0 + sector_sz.x * 1.5;
         let arty_far_corner = Vec2::new(arty_far_x, sector_sz.y * 0.5).length();
         assert!(
             cfg.weapons.heavy_cannon.range >= arty_far_corner,

@@ -599,6 +599,22 @@ pub(crate) fn pick_advance_lane_cells(
     let a = aggressiveness.clamp(0.0, 1.0);
     let occupied = occupied_by_other_red_groups(bgs, gid);
     let max_col = hub_shield_col.min(cols.saturating_sub(1));
+    // Track rows already covered by OTHER Red BGs across ALL columns so we strongly prefer
+    // sealing uncovered rows instead of stacking multiple BGs behind each other on the same row.
+    let rows_total = crate::battle_groups::sector_grid_dims(cfg).1;
+    let mut other_row_hits = vec![0usize; rows_total];
+    for g in bgs.groups(Faction::Red) {
+        if g.id == gid {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        for &(_, r) in &g.hold_sector_line {
+            if r < rows_total && seen.insert(r) {
+                other_row_hits[r] += 1;
+            }
+        }
+    }
+    let has_any_uncovered_row = other_row_hits.contains(&0);
     let my_power = bgs
         .group(Faction::Red, gid)
         .map(bg_combat_power)
@@ -666,6 +682,15 @@ pub(crate) fn pick_advance_lane_cells(
                 -80.0 + dry * 50.0
             };
             score += backing_red_frac * 35.0 + red_frac * 25.0;
+            if has_any_uncovered_row {
+                let uncovered_in_band = band
+                    .iter()
+                    .filter(|&&r| other_row_hits.get(r).copied().unwrap_or(0) == 0)
+                    .count();
+                let duplicated_in_band = band.len().saturating_sub(uncovered_in_band);
+                score += uncovered_in_band as f32 * 24.0;
+                score -= duplicated_in_band as f32 * 30.0;
+            }
             if !current_lane_rows.is_empty() {
                 let overlap = band
                     .iter()

@@ -195,7 +195,7 @@ pub(crate) fn move_combat_units(
     };
     let blue_hold_front = build_front(Faction::Blue, blue_nav);
     let red_hold_front = build_front(Faction::Red, red_nav);
-    let rear_clearance = cfg.territory.heavy_offset_behind + 38.0;
+    let rear_clearance = cfg.territory.heavy_offset_behind + 48.0;
 
     if let Some(t) = territory.as_deref() {
         let cur_vers = (t.blue_enemy_known_version, t.red_enemy_known_version);
@@ -726,6 +726,28 @@ pub(crate) fn move_combat_units(
                 false
             }
         };
+        let cmdr_anchoring_column = drone.kind == DroneKind::Commander
+            && bg_member.is_some_and(|m| {
+                battle_groups
+                    .as_deref()
+                    .and_then(|bgs| bgs.group(*faction, m.group_id))
+                    .is_some_and(|g| g.in_column_march)
+            });
+        // While a Commander is intentionally pacing slowly (`commander_formation_mult < 0.85`)
+        // to let its escorts form up, suppress NavPath's low-speed stuck/sidestep detector so
+        // it never falsely sidesteps sideways off its march corridor.
+        let cmdr_pacing_formation = drone.kind == DroneKind::Commander
+            && bg_member.is_some_and(|m| {
+                battle_groups
+                    .as_deref()
+                    .and_then(|bgs| bgs.group(*faction, m.group_id))
+                    .is_some_and(|g| g.commander_formation_mult < 0.85)
+            });
+        if cmdr_pacing_formation {
+            nav_path.stuck_timer = 0.0;
+            nav_path.sidestep_timer = 0.0;
+            nav_path.last_check_pos = pos;
+        }
         let (raw_next, nav_dir) = if let Some((hold_front, c_hash)) = hold_constraint {
             let approach_r = match drone.kind {
                 DroneKind::LightCombat => rear_clearance + 18.0,
@@ -786,7 +808,11 @@ pub(crate) fn move_combat_units(
             )
         };
         if let (Some(kin), Some(prop)) = (kin_opt.as_deref_mut(), drone.kind.propulsion()) {
-            let (avoid_dir, avoid_scale) = if nav_dir.length_squared() > 0.001
+            // While a Commander is anchoring a column march, its own tethered Artillery/Heavy
+            // ranks ride directly in front of its nose; keep its heading steady along `nav_dir`
+            // (paced by `commander_formation_mult`) instead of swerving sideways to flank them.
+            let (avoid_dir, avoid_scale) = if !cmdr_anchoring_column
+                && nav_dir.length_squared() > 0.001
                 && let Some(sp) = spatial.as_deref()
             {
                 compute_unit_avoidance(

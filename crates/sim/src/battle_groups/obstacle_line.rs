@@ -792,6 +792,111 @@ fn allocate_counts_across_spans(spans: &[PassableSpan], total: usize) -> Vec<usi
 /// exceeds single-rank comfortable spacing (`3.4 * unit_r`).
 /// When multiple ranks are needed, units are balanced across ranks (front ranks taking any
 /// remainder) so Rank 0 is never jammed shoulder-to-shoulder while Rank 1 holds a single straggler.
+/// Computes evenly-spaced lateral parameters `t in (0.0, 1.0)` for `count` units in a backline
+/// formation row, staggering them laterally off the columns occupied by the immediately preceding
+/// row (`avoid_prev`) and second preceding row (`avoid_prev2`) so Artillery, Heavy, IFV, and
+/// Commander units do not line up directly behind one another.
+pub fn compute_staggered_row_ts(
+    count: usize,
+    avoid_prev: &[f32],
+    avoid_prev2: &[f32],
+    default_shift: f32,
+) -> Vec<f32> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if count == 1 {
+        if avoid_prev.is_empty() && avoid_prev2.is_empty() {
+            return vec![(0.50 + default_shift).clamp(0.22, 0.78)];
+        }
+        let mut best_t = (0.50 + default_shift).clamp(0.22, 0.78);
+        let mut best_score = f32::NEG_INFINITY;
+        for step in 0..=28 {
+            let t = 0.22 + step as f32 * 0.02;
+            let d_prev = avoid_prev
+                .iter()
+                .map(|&a| (t - a).abs())
+                .fold(0.25_f32, f32::min);
+            let d_prev2 = avoid_prev2
+                .iter()
+                .map(|&a| (t - a).abs())
+                .fold(0.25_f32, f32::min);
+            let score = d_prev.min(0.18) * 5.0 + d_prev2.min(0.14) * 1.8
+                - (t - (0.50 + default_shift)).abs() * 0.75;
+            if score > best_score {
+                best_score = score;
+                best_t = t;
+            }
+        }
+        return vec![best_t];
+    }
+
+    if avoid_prev.is_empty() && avoid_prev2.is_empty() {
+        let span_frac = 0.90_f32;
+        return (0..count)
+            .map(|k| {
+                (0.5 + ((k as f32 + 0.5) / count as f32 - 0.5) * span_frac + default_shift)
+                    .clamp(0.05, 0.95)
+            })
+            .collect();
+    }
+
+    let mut best_ts: Vec<f32> = (0..count)
+        .map(|k| (k as f32 + 0.5) / count as f32)
+        .collect();
+    let mut best_score = f32::NEG_INFINITY;
+    let span_fracs = [0.76_f32, 0.84, 0.92, 1.00];
+    let mut cand: Vec<f32> = Vec::with_capacity(count);
+
+    for &span_frac in &span_fracs {
+        for s_idx in -6..=6 {
+            let shift = s_idx as f32 * 0.02;
+            cand.clear();
+            let mut valid = true;
+            for k in 0..count {
+                let t = 0.5 + ((k as f32 + 0.5) / count as f32 - 0.5) * span_frac + shift;
+                if !(0.04..=0.96).contains(&t) {
+                    valid = false;
+                    break;
+                }
+                cand.push(t);
+            }
+            if !valid {
+                continue;
+            }
+            let mut min_prev = 0.25_f32;
+            let mut sum_prev = 0.0_f32;
+            let mut min_prev2 = 0.25_f32;
+            for &t in &cand {
+                let dp = avoid_prev
+                    .iter()
+                    .map(|&a| (t - a).abs())
+                    .fold(0.25_f32, f32::min);
+                let dp2 = avoid_prev2
+                    .iter()
+                    .map(|&a| (t - a).abs())
+                    .fold(0.25_f32, f32::min);
+                min_prev = min_prev.min(dp);
+                sum_prev += dp.min(0.16);
+                min_prev2 = min_prev2.min(dp2);
+            }
+            let avg_prev = sum_prev / count as f32;
+            let score = min_prev.min(0.16) * 5.5
+                + avg_prev * 2.2
+                + min_prev2.min(0.14) * 1.6
+                + span_frac * 0.10
+                - (shift - default_shift).abs() * 0.25;
+            if score > best_score {
+                best_score = score;
+                best_ts.clear();
+                best_ts.extend_from_slice(&cand);
+            }
+        }
+    }
+
+    best_ts
+}
+
 /// Returns a `Vec` of ranks (`ranks[0]` = front rank, `ranks[1]` = staggered 2nd rank, etc.),
 /// each item being `(world_slot_pos, unit_enemy_normal)`.
 #[allow(clippy::too_many_arguments)]
@@ -801,6 +906,40 @@ pub fn sample_ranked_slots_from_spans(
     unit_r: f32,
     rank_spacing: f32,
     allow_multi_rank: bool,
+    nav: &NavGrid,
+    is_hostile: &impl Fn(Vec2) -> bool,
+    margin: f32,
+    cfg: &GameConfig,
+) -> Vec<Vec<(Vec2, Vec2)>> {
+    sample_ranked_slots_from_spans_staggered(
+        spans,
+        total_count,
+        unit_r,
+        rank_spacing,
+        allow_multi_rank,
+        &[],
+        &[],
+        0.0,
+        nav,
+        is_hostile,
+        margin,
+        cfg,
+    )
+}
+
+/// Like `sample_ranked_slots_from_spans`, but staggers lateral slot positions away from
+/// `avoid_prev` and `avoid_prev2` (normalized `0..1` fractions along the total span length) so
+/// backline rows do not line up in the same columns.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_ranked_slots_from_spans_staggered(
+    spans: &[PassableSpan],
+    total_count: usize,
+    unit_r: f32,
+    rank_spacing: f32,
+    allow_multi_rank: bool,
+    avoid_prev: &[f32],
+    avoid_prev2: &[f32],
+    default_shift: f32,
     nav: &NavGrid,
     is_hostile: &impl Fn(Vec2) -> bool,
     margin: f32,
@@ -829,6 +968,7 @@ pub fn sample_ranked_slots_from_spans(
             .collect()
     };
 
+    let use_stagger = !avoid_prev.is_empty() || !avoid_prev2.is_empty() || default_shift != 0.0;
     let min_sep_sq = (unit_r * 2.0 + 3.0).powi(2);
     let mut chosen_all: Vec<Vec2> = Vec::with_capacity(total_count);
     let mut ranks: Vec<Vec<(Vec2, Vec2)>> = Vec::with_capacity(rank_sizes.len());
@@ -838,9 +978,39 @@ pub fn sample_ranked_slots_from_spans(
         let span_counts = allocate_counts_across_spans(spans, r_count);
         let mut rank_slots: Vec<(Vec2, Vec2)> = Vec::with_capacity(r_count);
 
+        let mut acc_len = 0.0_f32;
         for (span, &sc) in spans.iter().zip(&span_counts) {
+            let span_ts: Option<Vec<f32>> = if use_stagger && sc > 0 && total_len > 1e-3 {
+                let s0 = acc_len / total_len;
+                let s_w = (span.length / total_len).max(1e-4);
+                let map_local = |src: &[f32]| -> Vec<f32> {
+                    src.iter()
+                        .map(|&gt| (gt - s0) / s_w)
+                        .filter(|&lt| (-0.15..=1.15).contains(&lt))
+                        .collect()
+                };
+                let local_prev = map_local(avoid_prev);
+                let local_prev2 = map_local(avoid_prev2);
+                let shift = if r_idx % 2 == 1 {
+                    -default_shift
+                } else {
+                    default_shift
+                };
+                Some(compute_staggered_row_ts(
+                    sc,
+                    &local_prev,
+                    &local_prev2,
+                    shift,
+                ))
+            } else {
+                None
+            };
+            acc_len += span.length;
+
             for k in 0..sc {
-                let t = if r_idx % 2 == 1 && sc >= 2 {
+                let t = if let Some(ref ts) = span_ts {
+                    ts[k]
+                } else if r_idx % 2 == 1 && sc >= 2 {
                     (k as f32 + 0.75) / (sc as f32 + 0.5)
                 } else {
                     (k as f32 + 0.5) / sc as f32

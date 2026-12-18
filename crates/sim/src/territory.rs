@@ -3,11 +3,12 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use crate::battle_groups::{
     BattleGroupMember, BattleGroupsState, PassableSpan, ResolvedSectorLine,
-    abandon_revealed_majority_lake_orders, clamp_point_to_sector_line,
+    abandon_revealed_majority_lake_orders, clamp_point_to_sector_line, compute_staggered_row_ts,
     exceeds_column_sector_distance, filter_spans_to_anchor_bank, filter_spans_to_single_river_bank,
     init_battle_groups_resource, nearest_point_on_spans, offset_passable_spans,
     offset_resolved_line, on_match_reset_battle_groups, point_inside_sector_line,
-    resolve_effective_spans, sample_ranked_slots_from_spans, sector_cell_for_pos, sector_cell_size,
+    resolve_effective_spans, sample_ranked_slots_from_spans,
+    sample_ranked_slots_from_spans_staggered, sector_cell_for_pos, sector_cell_size,
     sync_battle_groups,
 };
 use crate::config::GameConfig;
@@ -29,8 +30,19 @@ fn sample_polyline_centered_slots(pts: &[Vec2], count: usize) -> Vec<Vec2> {
     if count == 0 || pts.is_empty() {
         return Vec::new();
     }
+    let ts: Vec<f32> = (0..count)
+        .map(|i| (i as f32 + 0.5) / count as f32)
+        .collect();
+    sample_polyline_at_ts(pts, &ts)
+}
+
+/// Samples points along an open polyline at explicit normalized arc-length fractions `t in 0..=1`.
+fn sample_polyline_at_ts(pts: &[Vec2], ts: &[f32]) -> Vec<Vec2> {
+    if ts.is_empty() || pts.is_empty() {
+        return Vec::new();
+    }
     if pts.len() == 1 {
-        return vec![pts[0]; count];
+        return vec![pts[0]; ts.len()];
     }
     let mut seg_lens = Vec::with_capacity(pts.len() - 1);
     let mut total_len = 0.0_f32;
@@ -40,13 +52,25 @@ fn sample_polyline_centered_slots(pts: &[Vec2], count: usize) -> Vec<Vec2> {
         total_len += len;
     }
     if total_len <= 0.001 {
-        return vec![pts[0]; count];
+        return vec![pts[0]; ts.len()];
     }
-    (0..count)
-        .map(|i| {
-            let t = (i as f32 + 0.5) / count as f32;
-            sample_polyline_at(pts, &seg_lens, false, t * total_len)
-        })
+    ts.iter()
+        .map(|&t| sample_polyline_at(pts, &seg_lens, false, t.clamp(0.0, 1.0) * total_len))
+        .collect()
+}
+
+/// Returns normalized `0..=1` arc-length fractions for `slots` projected onto `pts`.
+fn normalized_slot_ts(slots: &[Vec2], pts: &[Vec2]) -> Vec<f32> {
+    if slots.is_empty() || pts.len() < 2 {
+        return Vec::new();
+    }
+    let total_len: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+    if total_len <= 0.001 {
+        return Vec::new();
+    }
+    slots
+        .iter()
+        .map(|&p| (polyline_arc_param(p, pts) / total_len).clamp(0.0, 1.0))
         .collect()
 }
 
@@ -1270,18 +1294,21 @@ struct CachedBgFormation {
     ifv_slots_n: usize,
     ifv_rank_count: usize,
     ifv_slots: Vec<Vec2>,
+    ifv_slot_ts: Vec<f32>,
     heavy_extra_back_q: i32,
     heavy_poly: Vec<Vec2>,
     heavy_spans: Vec<PassableSpan>,
     heavy_slots_n: usize,
     heavy_rank_count: usize,
     heavy_slots: Vec<Vec2>,
+    heavy_slot_ts: Vec<f32>,
     arty_extra_back_q: i32,
     arty_poly: Vec<Vec2>,
     aim_poly: Vec<Vec2>,
     arty_spans: Vec<PassableSpan>,
     arty_slots_n: usize,
     arty_slots: Vec<(Vec2, Vec2)>,
+    arty_slot_ts: Vec<f32>,
 }
 
 struct BgTransitUpdate {
@@ -1833,6 +1860,7 @@ fn assign_combat_positions(
                                 pulled,
                                 bank_anchor,
                                 desired_behind + cfg.territory.commander_behind_artillery,
+                                0.5,
                                 cmdr_r,
                                 nav,
                                 &is_hostile,
@@ -2250,18 +2278,21 @@ fn assign_combat_positions(
                             ifv_slots_n: 0,
                             ifv_rank_count: 0,
                             ifv_slots: Vec::new(),
+                            ifv_slot_ts: Vec::new(),
                             heavy_extra_back_q: i32::MIN,
                             heavy_poly: Vec::new(),
                             heavy_spans: Vec::new(),
                             heavy_slots_n: 0,
                             heavy_rank_count: 0,
                             heavy_slots: Vec::new(),
+                            heavy_slot_ts: Vec::new(),
                             arty_extra_back_q: i32::MIN,
                             arty_poly: Vec::new(),
                             aim_poly: Vec::new(),
                             arty_spans: Vec::new(),
                             arty_slots_n: 0,
                             arty_slots: Vec::new(),
+                            arty_slot_ts: Vec::new(),
                         },
                     );
                 }
@@ -2496,8 +2527,8 @@ fn assign_combat_positions(
                             (heavy_r * 3.4).max(52.0),
                         )
                     };
-                    let est_extra_light = est_light_ranks.saturating_sub(1) as f32 * 38.0;
-                    let est_extra_heavy = est_heavy_ranks.saturating_sub(1) as f32 * 44.0;
+                    let est_extra_light = est_light_ranks.saturating_sub(1) as f32 * 48.0;
+                    let est_extra_heavy = est_heavy_ranks.saturating_sub(1) as f32 * 56.0;
                     let est_cmdr_behind = (desired_behind
                         + est_extra_light
                         + est_extra_heavy
@@ -2510,6 +2541,7 @@ fn assign_combat_positions(
                         cached.used_pullback,
                         light_bank_anchor,
                         est_cmdr_behind,
+                        0.5,
                         cmdr_r,
                         nav,
                         &is_hostile,
@@ -2826,7 +2858,7 @@ fn assign_combat_positions(
                     }
 
                     if !arrived_lights.is_empty() {
-                        let rank_spacing = 38.0;
+                        let rank_spacing = 48.0;
                         if cached.light_ranks_n != arrived_lights.len() {
                             let mut light_ranks = sample_ranked_slots_from_spans(
                                 &cached.light_spans,
@@ -3053,7 +3085,15 @@ fn assign_combat_positions(
 
                 // IFV Drones: dedicated row behind Light Combat and ahead of Heavy Combat
                 let mut extra_ifv_rank_back = 0.0_f32;
-                let ifv_rank_spacing = 42.0_f32;
+                let ifv_rank_spacing = 52.0_f32;
+                if grp_ifvs.is_empty() && cached.ifv_slots_n != 0 {
+                    cached.ifv_slots_n = 0;
+                    cached.ifv_rank_count = 0;
+                    cached.ifv_slots.clear();
+                    cached.ifv_slot_ts.clear();
+                    cached.heavy_slots_n = 0;
+                    cached.arty_slots_n = 0;
+                }
                 if !grp_ifvs.is_empty() {
                     if cached.ifv_extra_back_q != extra_back_q {
                         let eff_ifv_offset =
@@ -3214,12 +3254,15 @@ fn assign_combat_positions(
 
                     if !arrived_ifvs.is_empty() {
                         if cached.ifv_slots_n != arrived_ifvs.len() {
-                            let ifv_ranks = sample_ranked_slots_from_spans(
+                            let ifv_ranks = sample_ranked_slots_from_spans_staggered(
                                 &cached.ifv_spans,
                                 arrived_ifvs.len(),
                                 ifv_r,
                                 ifv_rank_spacing,
                                 true,
+                                &[],
+                                &[],
+                                -0.04,
                                 nav,
                                 &is_forbidden_ifv,
                                 30.0,
@@ -3229,10 +3272,10 @@ fn assign_combat_positions(
                             let mut slots: Vec<Vec2> =
                                 ifv_ranks.into_iter().flatten().map(|(p, _)| p).collect();
                             if slots.is_empty() {
-                                let raw_slots = sample_polyline_centered_slots(
-                                    &cached.ifv_poly,
-                                    arrived_ifvs.len(),
-                                );
+                                let fallback_ts =
+                                    compute_staggered_row_ts(arrived_ifvs.len(), &[], &[], -0.04);
+                                let raw_slots =
+                                    sample_polyline_at_ts(&cached.ifv_poly, &fallback_ts);
                                 let min_sep_sq = (ifv_r * 2.0 + 3.0).powi(2);
                                 for raw_pt in raw_slots {
                                     let clamped = clamp_point_to_sector_line(
@@ -3266,9 +3309,13 @@ fn assign_combat_positions(
                                 polyline_arc_param(*a, &cached.ifv_poly)
                                     .total_cmp(&polyline_arc_param(*b, &cached.ifv_poly))
                             });
+                            cached.ifv_slot_ts = normalized_slot_ts(&slots, &cached.ifv_poly);
                             cached.ifv_slots_n = arrived_ifvs.len();
                             cached.ifv_rank_count = i_rank_count.max(1);
                             cached.ifv_slots = slots;
+                            // Re-stagger downstream backlines against the updated IFV columns
+                            cached.heavy_slots_n = 0;
+                            cached.arty_slots_n = 0;
                         }
                         extra_ifv_rank_back =
                             cached.ifv_rank_count.saturating_sub(1) as f32 * ifv_rank_spacing;
@@ -3295,7 +3342,14 @@ fn assign_combat_positions(
 
                 // Heavy Combat: spread cleanly across dry rear spans behind Light & IFV ranks
                 let mut extra_heavy_rank_back = 0.0_f32;
-                let heavy_rank_spacing = 44.0_f32;
+                let heavy_rank_spacing = 56.0_f32;
+                if grp_heavies.is_empty() && cached.heavy_slots_n != 0 {
+                    cached.heavy_slots_n = 0;
+                    cached.heavy_rank_count = 0;
+                    cached.heavy_slots.clear();
+                    cached.heavy_slot_ts.clear();
+                    cached.arty_slots_n = 0;
+                }
                 if !grp_heavies.is_empty() {
                     if cached.heavy_extra_back_q != heavy_extra_back_q {
                         let eff_heavy_offset =
@@ -3457,12 +3511,15 @@ fn assign_combat_positions(
 
                     if !arrived_heavies.is_empty() {
                         if cached.heavy_slots_n != arrived_heavies.len() {
-                            let heavy_ranks = sample_ranked_slots_from_spans(
+                            let heavy_ranks = sample_ranked_slots_from_spans_staggered(
                                 &cached.heavy_spans,
                                 arrived_heavies.len(),
                                 heavy_r,
                                 heavy_rank_spacing,
                                 true,
+                                &cached.ifv_slot_ts,
+                                &[],
+                                0.04,
                                 nav,
                                 &is_forbidden_heavy,
                                 30.0,
@@ -3472,10 +3529,14 @@ fn assign_combat_positions(
                             let mut slots: Vec<Vec2> =
                                 heavy_ranks.into_iter().flatten().map(|(p, _)| p).collect();
                             if slots.is_empty() {
-                                let raw_slots = sample_polyline_centered_slots(
-                                    &cached.heavy_poly,
+                                let fallback_ts = compute_staggered_row_ts(
                                     arrived_heavies.len(),
+                                    &cached.ifv_slot_ts,
+                                    &[],
+                                    0.04,
                                 );
+                                let raw_slots =
+                                    sample_polyline_at_ts(&cached.heavy_poly, &fallback_ts);
                                 let min_sep_sq = (heavy_r * 2.0 + 3.0).powi(2);
                                 for raw_pt in raw_slots {
                                     let clamped = clamp_point_to_sector_line(
@@ -3509,9 +3570,12 @@ fn assign_combat_positions(
                                 polyline_arc_param(*a, &cached.heavy_poly)
                                     .total_cmp(&polyline_arc_param(*b, &cached.heavy_poly))
                             });
+                            cached.heavy_slot_ts = normalized_slot_ts(&slots, &cached.heavy_poly);
                             cached.heavy_slots_n = arrived_heavies.len();
                             cached.heavy_rank_count = h_rank_count.max(1);
                             cached.heavy_slots = slots;
+                            // Re-stagger Artillery against the updated Heavy columns
+                            cached.arty_slots_n = 0;
                         }
                         extra_heavy_rank_back =
                             cached.heavy_rank_count.saturating_sub(1) as f32 * heavy_rank_spacing;
@@ -3546,6 +3610,11 @@ fn assign_combat_positions(
                         1.0
                     };
                 let eff_arty_behind = (desired_behind + total_arty_extra_back) * backline_scale;
+                if grp_artys.is_empty() && cached.arty_slots_n != 0 {
+                    cached.arty_slots_n = 0;
+                    cached.arty_slots.clear();
+                    cached.arty_slot_ts.clear();
+                }
                 if !grp_artys.is_empty() {
                     let arty_extra_back_q = (eff_arty_behind * 2.0).round() as i32;
                     if cached.arty_extra_back_q != arty_extra_back_q {
@@ -3710,12 +3779,15 @@ fn assign_combat_positions(
 
                     if !arrived_artys.is_empty() {
                         if cached.arty_slots_n != arrived_artys.len() {
-                            let arty_ranks = sample_ranked_slots_from_spans(
+                            let arty_ranks = sample_ranked_slots_from_spans_staggered(
                                 &cached.arty_spans,
                                 arrived_artys.len(),
                                 arty_r,
-                                46.0,
+                                58.0,
                                 false,
+                                &cached.heavy_slot_ts,
+                                &cached.ifv_slot_ts,
+                                -0.06,
                                 nav,
                                 &is_forbidden_arty,
                                 34.0,
@@ -3734,14 +3806,15 @@ fn assign_combat_positions(
                                 })
                                 .collect();
                             if slots.is_empty() {
-                                let raw_pos = sample_polyline_centered_slots(
-                                    &cached.arty_poly,
+                                let fallback_ts = compute_staggered_row_ts(
                                     arrived_artys.len(),
+                                    &cached.heavy_slot_ts,
+                                    &cached.ifv_slot_ts,
+                                    -0.06,
                                 );
-                                let raw_aim = sample_polyline_centered_slots(
-                                    &cached.aim_poly,
-                                    arrived_artys.len(),
-                                );
+                                let raw_pos =
+                                    sample_polyline_at_ts(&cached.arty_poly, &fallback_ts);
+                                let raw_aim = sample_polyline_at_ts(&cached.aim_poly, &fallback_ts);
                                 let min_sep_sq = (arty_r * 2.0 + 3.0).powi(2);
                                 let mut chosen_pos: Vec<Vec2> = Vec::with_capacity(raw_pos.len());
                                 for (rp, ra) in raw_pos.into_iter().zip(raw_aim) {
@@ -3781,6 +3854,9 @@ fn assign_combat_positions(
                                 polyline_arc_param(a.0, &cached.arty_poly)
                                     .total_cmp(&polyline_arc_param(b.0, &cached.arty_poly))
                             });
+                            let arty_positions: Vec<Vec2> = slots.iter().map(|&(p, _)| p).collect();
+                            cached.arty_slot_ts =
+                                normalized_slot_ts(&arty_positions, &cached.arty_poly);
                             cached.arty_slots_n = arrived_artys.len();
                             cached.arty_slots = slots;
                         }
@@ -3803,10 +3879,20 @@ fn assign_combat_positions(
                     }
                 }
 
-                // Commander: anchor strictly behind Artillery inside the assigned sector(s)
+                // Commander: anchor strictly behind Artillery inside the assigned sector(s),
+                // staggered laterally off Artillery and Heavy columns.
                 if let Some((ce, _cpos, _)) = grp_commander {
                     let eff_cmdr_behind =
                         (nominal_cmdr_behind * backline_scale).min(max_rear_depth);
+                    let cmdr_t = compute_staggered_row_ts(
+                        1,
+                        &cached.arty_slot_ts,
+                        &cached.heavy_slot_ts,
+                        0.06,
+                    )
+                    .into_iter()
+                    .next()
+                    .unwrap_or(0.5);
                     let final_cmdr_dest = compute_commander_dest(
                         &cached.active_res,
                         active_cells,
@@ -3814,6 +3900,7 @@ fn assign_combat_positions(
                         cached.used_pullback,
                         light_bank_anchor,
                         eff_cmdr_behind,
+                        cmdr_t,
                         cmdr_r,
                         nav,
                         &is_hostile,
@@ -3932,6 +4019,7 @@ fn compute_commander_dest(
     used_pullback: bool,
     light_bank_anchor: Vec2,
     eff_cmdr_behind: f32,
+    lateral_t: f32,
     cmdr_r: f32,
     nav: &NavGrid,
     is_hostile: &impl Fn(Vec2) -> bool,
@@ -4010,14 +4098,15 @@ fn compute_commander_dest(
         )
     };
 
+    let clamped_t = lateral_t.clamp(0.15, 0.85);
     let raw_pt = if !cmdr_spans.is_empty() {
         let total_len: f32 = cmdr_spans.iter().map(|s| s.length).sum();
-        let half = total_len * 0.5;
+        let target_s = total_len * clamped_t;
         let mut acc = 0.0_f32;
         let mut mid = cmdr_spans[0].sample_at(0.0).0;
         for span in &cmdr_spans {
-            if half <= acc + span.length {
-                mid = span.sample_at(half - acc).0;
+            if target_s <= acc + span.length {
+                mid = span.sample_at(target_s - acc).0;
                 break;
             }
             acc += span.length;
@@ -4025,7 +4114,7 @@ fn compute_commander_dest(
         }
         mid
     } else {
-        sample_polyline_centered_slots(&cmdr_poly, 1)
+        sample_polyline_at_ts(&cmdr_poly, &[clamped_t])
             .into_iter()
             .next()
             .unwrap_or(light_bank_anchor)
@@ -4347,9 +4436,9 @@ fn assign_anchored_transit_formation(
         Vec2::ZERO
     };
 
-    let light_rank_spacing = 38.0_f32;
-    let ifv_rank_spacing = 42.0_f32;
-    let heavy_rank_spacing = 44.0_f32;
+    let light_rank_spacing = 48.0_f32;
+    let ifv_rank_spacing = 52.0_f32;
+    let heavy_rank_spacing = 56.0_f32;
     let min_light_sp = (light_r * 3.4).max(36.0);
     let min_ifv_sp = (ifv_r * 3.4).max(50.0);
     let min_heavy_sp = (heavy_r * 3.4).max(52.0);
@@ -4406,27 +4495,40 @@ fn assign_anchored_transit_formation(
     let mut err_cnt = 0usize;
 
     // Helper: assign a unit class into balanced front-to-back ranks using 2-opt non-crossing
-    // slot matching so units never cross paths or collapse into a clump during transit.
+    // slot matching and staggered lateral columns so backline classes do not stack in the same
+    // columns during battle-line transit. Returns the normalized `0..1` lateral fractions used.
     let mut assign_ranked_class = |units: &mut [(Entity, Vec2)],
                                    num_ranks: usize,
                                    front_ahead: f32,
                                    rank_step: f32,
                                    body_r: f32,
                                    margin: f32,
-                                   is_arty: bool| {
+                                   is_arty: bool,
+                                   avoid_prev: &[f32],
+                                   avoid_prev2: &[f32],
+                                   default_shift: f32|
+     -> Vec<f32> {
         let n = units.len();
         if n == 0 || num_ranks == 0 {
-            return;
+            return Vec::new();
         }
         let base = n / num_ranks;
         let rem = n % num_ranks;
         let mut raw_slots: Vec<Vec2> = Vec::with_capacity(n);
         let mut slots: Vec<Vec2> = Vec::with_capacity(n);
+        let mut used_ts: Vec<f32> = Vec::with_capacity(n);
         for r in 0..num_ranks {
             let cnt = base + usize::from(r < rem);
             let ahead = (front_ahead - r as f32 * rank_step).max(32.0);
-            for col in 0..cnt {
-                let lat = ((col as f32 + 0.5) / cnt as f32 - 0.5) * span_width;
+            let shift = if r % 2 == 1 {
+                -default_shift
+            } else {
+                default_shift
+            };
+            let rank_ts = compute_staggered_row_ts(cnt, avoid_prev, avoid_prev2, shift);
+            for &t in &rank_ts {
+                used_ts.push(t);
+                let lat = (t - 0.5) * span_width;
                 raw_slots.push(clamp_to_map(
                     cmdr_pos + march_lead + form_fwd * ahead + form_perp * lat,
                     cfg,
@@ -4458,27 +4560,10 @@ fn assign_anchored_transit_formation(
                 }
             }
         }
+        used_ts
     };
 
-    assign_ranked_class(
-        artys,
-        arty_ranks,
-        cmdr_behind_arty,
-        46.0,
-        arty_r,
-        34.0,
-        true,
-    );
-    assign_ranked_class(
-        heavies,
-        heavy_ranks,
-        heavy_front_ahead,
-        heavy_rank_spacing,
-        heavy_r,
-        30.0,
-        false,
-    );
-    assign_ranked_class(
+    let ifv_ts = assign_ranked_class(
         ifvs,
         ifv_ranks,
         ifv_front_ahead,
@@ -4486,6 +4571,33 @@ fn assign_anchored_transit_formation(
         ifv_r,
         30.0,
         false,
+        &[],
+        &[],
+        -0.04,
+    );
+    let heavy_ts = assign_ranked_class(
+        heavies,
+        heavy_ranks,
+        heavy_front_ahead,
+        heavy_rank_spacing,
+        heavy_r,
+        30.0,
+        false,
+        &ifv_ts,
+        &[],
+        0.04,
+    );
+    let _arty_ts = assign_ranked_class(
+        artys,
+        arty_ranks,
+        cmdr_behind_arty,
+        58.0,
+        arty_r,
+        34.0,
+        true,
+        &heavy_ts,
+        &ifv_ts,
+        -0.06,
     );
 
     // Light Combat: keep each 8-unit squad grouped together in contiguous lateral slices
@@ -8037,6 +8149,7 @@ mod tests {
     #[test]
     fn red_ai_flanks_center_wall_double_envelops_and_breaks_out_of_contain_thrust() {
         use crate::battle_groups::{BattleGroup, BattleGroupsState, sector_grid_dims};
+        use crate::enemy_ai::combat::frontline::FrontStrategy;
         use crate::enemy_ai::combat::intel::SectorIntelGrid;
         use crate::enemy_ai::combat::operations::{
             OperationKind, OperationState, apply_coordinated_operation, update_operation_plan,
@@ -8100,6 +8213,7 @@ mod tests {
             &intel,
             &nav,
             &terr,
+            &FrontStrategy::default(),
             0.85,
             &cfg,
         );
@@ -8137,6 +8251,7 @@ mod tests {
             &terr,
             &no_hub_threat,
             &intel,
+            &FrontStrategy::default(),
             0.85,
             &cfg,
         );
@@ -8187,6 +8302,7 @@ mod tests {
             &terr,
             &mid_threat,
             &intel,
+            &FrontStrategy::default(),
             0.85,
             &cfg,
         );
@@ -8213,6 +8329,7 @@ mod tests {
             &intel,
             &nav,
             &terr,
+            &FrontStrategy::default(),
             0.85,
             &cfg,
         );
@@ -8233,6 +8350,7 @@ mod tests {
             BattleGroup, BattleGroupsState, SectorLineOrientation, sector_cell_for_pos,
             sector_grid_dims,
         };
+        use crate::enemy_ai::combat::frontline::FrontStrategy;
         use crate::enemy_ai::combat::intel::{HubThreatLevel, SectorIntelGrid};
         use crate::enemy_ai::combat::operations::{
             OperationKind, OperationState, apply_coordinated_operation, update_operation_plan,
@@ -8308,6 +8426,7 @@ mod tests {
             &intel,
             &nav,
             &terr,
+            &FrontStrategy::default(),
             0.85,
             &cfg,
         );
@@ -8350,6 +8469,7 @@ mod tests {
             &terr,
             &threat,
             &intel,
+            &FrontStrategy::default(),
             0.85,
             &cfg,
         ));
@@ -8392,6 +8512,7 @@ mod tests {
             &intel_rear,
             &nav,
             &terr,
+            &FrontStrategy::default(),
             0.70,
             &cfg,
         );
@@ -8419,6 +8540,7 @@ mod tests {
             &terr,
             &rear_threat,
             &intel_rear,
+            &FrontStrategy::default(),
             0.70,
             &cfg,
         );
@@ -9246,7 +9368,7 @@ mod tests {
 
         // 3. Backline (Heavies and Artillery) must shift back behind Rank 1 of Lights
         let back_light_x = back_row.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
-        let expected_heavy_x = center.x - cfg.territory.heavy_offset_behind - 38.0;
+        let expected_heavy_x = center.x - cfg.territory.heavy_offset_behind - 48.0;
         for &hp in &heavy_slots {
             assert!(
                 hp.x <= expected_heavy_x + 4.0 && hp.x < back_light_x - 60.0,

@@ -99,7 +99,7 @@ pub fn flex_resolved_line_around_obstacles(
         let rear_need = (cfg.territory.artillery_offset_behind
             + cfg.territory.commander_behind_artillery
             + cmdr_r)
-            .min(half_sector * 0.58);
+            .min(half_sector * 0.78);
 
         let m = (run_len / sample_step).ceil().max(2.0) as usize;
         let step_len = run_len / m as f32;
