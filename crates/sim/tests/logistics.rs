@@ -3731,3 +3731,278 @@ fn apc_ferries_distant_multi_squad_lcds_for_one_bg_per_trip_with_batch_wait_and_
         "APC must fire its defensive Light Cannon using LightShell (before={ammo_before}, after={ammo_after})"
     );
 }
+
+#[test]
+fn apc_returns_to_hub_general_area_after_dropping_off_units() {
+    use sim::battle_groups::{BattleGroupMember, BattleGroupsState, sector_cell_center};
+    use sim::fog::FogOfWar;
+    use sim::map::spawn_drone;
+    use sim::nav::NavGrid;
+    use sim::types::*;
+
+    let mut app = common::build_sim_app();
+    for _ in 0..2 {
+        app.update();
+    }
+    let cfg = app.world().resource::<GameConfig>().clone();
+    app.world_mut().resource_mut::<FogOfWar>().debug_reveal_all = true;
+
+    let blue_hub = app
+        .world_mut()
+        .query::<(&Faction, &Drone, &Transform)>()
+        .iter(app.world())
+        .find(|(f, d, _)| **f == Faction::Blue && d.kind == DroneKind::Hub)
+        .map(|(_, _, tf)| tf.translation.truncate())
+        .expect("Blue Hub must exist");
+
+    let hub_cell = sim::battle_groups::sector_cell_for_pos(blue_hub, &cfg);
+    let col_min = cfg.territory.bg_column_min_sectors;
+    let far_cell = (hub_cell.0 + col_min + 1, hub_cell.1);
+    let far_pos = sector_cell_center(far_cell, &cfg);
+
+    let clear_r = sim::battle_groups::sector_cell_size(&cfg).x * 0.72;
+    for c in hub_cell.0..=far_cell.0 {
+        common::clear_procedural_terrain_near(
+            &mut app,
+            sector_cell_center((c, hub_cell.1), &cfg),
+            clear_r,
+        );
+    }
+    app.world_mut().resource_mut::<NavGrid>().refresh_timer = 999.0;
+    for _ in 0..3 {
+        app.update();
+    }
+
+    // Create a distant BG with 1 Commander holding `far_cell`
+    let bg_id = {
+        let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+        let id = bgs
+            .assign_unit_to_group(Faction::Blue, DroneKind::Commander, &cfg)
+            .expect("Commander should create BG 1");
+        assert!(bgs.set_group_hold_line(Faction::Blue, id, vec![far_cell], Some(blue_hub), &cfg));
+        id
+    };
+
+    let (apc, lcds) = {
+        let mut commands = app.world_mut().commands();
+        let cmdr = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Commander,
+            far_pos,
+        );
+        commands.entity(cmdr).insert((
+            UnlimitedSupplies,
+            UnlimitedPower,
+            BattleGroupMember { group_id: bg_id },
+        ));
+
+        let apc = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Apc,
+            blue_hub + Vec2::new(140.0, 0.0),
+        );
+        let mut mw = MountedWeapon::new(ResourceKind::LightShell, cfg.drones.apc.storage_capacity);
+        mw.ammo = mw.max_ammo;
+        commands
+            .entity(apc)
+            .insert((mw, UnlimitedSupplies, UnlimitedPower));
+
+        let mut lcds = Vec::new();
+        for i in 0..3 {
+            let e = spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Blue,
+                DroneKind::LightCombat,
+                blue_hub + Vec2::new(160.0 + i as f32 * 14.0, 10.0),
+            );
+            commands.entity(e).insert((
+                UnlimitedSupplies,
+                UnlimitedPower,
+                BattleGroupMember { group_id: bg_id },
+            ));
+            lcds.push(e);
+        }
+        (apc, lcds)
+    };
+    app.world_mut().flush();
+
+    for &e in &lcds {
+        let mut cu = app.world_mut().get_mut::<CombatUnit>(e).unwrap();
+        cu.ready_to_deploy = true;
+        cu.squad_id = Some(0);
+        cu.awaiting_apc_pickup = true;
+    }
+
+    // Wait for APC to pick up and deliver all 3 LCDs to the distant sector
+    let mut delivered = false;
+    let mut saw_returning = false;
+    for _ in 0..1400 {
+        app.update();
+        let all_dismounted = lcds.iter().all(|&e| {
+            app.world().get::<EmbarkedIn>(e).is_none()
+                && !app
+                    .world()
+                    .get::<CombatUnit>(e)
+                    .unwrap()
+                    .awaiting_apc_pickup
+                && app
+                    .world()
+                    .get::<Transform>(e)
+                    .unwrap()
+                    .translation
+                    .truncate()
+                    .distance(far_pos)
+                    < 500.0
+        });
+        if all_dismounted {
+            delivered = true;
+            if matches!(
+                app.world().get::<WorkerTask>(apc).unwrap().state,
+                WorkerBehavior::ApcReturningToHub
+            ) {
+                saw_returning = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        delivered,
+        "APC must deliver all 3 LCDs to distant BG sector"
+    );
+    assert!(
+        saw_returning,
+        "APC must enter ApcReturningToHub after dropping off its passengers (got {:?})",
+        app.world().get::<WorkerTask>(apc).unwrap().state
+    );
+
+    // Step until APC returns to the Hub's general area and settles back to Idle
+    let mut returned_to_hub = false;
+    for _ in 0..1400 {
+        app.update();
+        let apc_pos = app
+            .world()
+            .get::<Transform>(apc)
+            .unwrap()
+            .translation
+            .truncate();
+        let state = app.world().get::<WorkerTask>(apc).unwrap().state.clone();
+        if apc_pos.distance(blue_hub) <= 260.0 && matches!(state, WorkerBehavior::Idle) {
+            returned_to_hub = true;
+            break;
+        }
+    }
+    let final_pos = app
+        .world()
+        .get::<Transform>(apc)
+        .unwrap()
+        .translation
+        .truncate();
+    assert!(
+        returned_to_hub,
+        "APC must drive back to Hub's general area and settle to Idle (dist={:.1}, state={:?})",
+        final_pos.distance(blue_hub),
+        app.world().get::<WorkerTask>(apc).unwrap().state
+    );
+}
+
+#[test]
+fn supply_drone_resupplies_battery_packs_to_worker_type_drones() {
+    use sim::map::spawn_drone;
+    use sim::types::*;
+
+    let mut app = common::build_sim_app();
+    for _ in 0..2 {
+        app.update();
+    }
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let origin = Vec2::new(-500.0, 600.0);
+    common::clear_procedural_terrain_near(&mut app, origin, 420.0);
+
+    // Drain Blue Hub's BatteryPacks so neither worker can self-recharge at the Hub —
+    // ONLY the Supply Drone carrying BatteryPacks can resupply them!
+    let blue_hub = app
+        .world_mut()
+        .query::<(Entity, &Faction, &Drone)>()
+        .iter(app.world())
+        .find(|(_, f, d)| **f == Faction::Blue && d.kind == DroneKind::Hub)
+        .map(|(e, _, _)| e)
+        .expect("Blue Hub must exist");
+    app.world_mut()
+        .get_mut::<Inventory>(blue_hub)
+        .unwrap()
+        .take(ResourceKind::BatteryPack, 1000.0);
+
+    let (supply, miner, offline_worker) = {
+        let mut commands = app.world_mut().commands();
+        let s = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Supply,
+            origin,
+        );
+        commands.entity(s).insert(UnlimitedPower);
+
+        let m = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Miner,
+            origin + Vec2::new(140.0, 0.0),
+        );
+        let w = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Worker,
+            origin + Vec2::new(-140.0, 40.0),
+        );
+        (s, m, w)
+    };
+    app.world_mut().flush();
+
+    // Load Supply Drone with 4 Battery Packs
+    app.world_mut()
+        .get_mut::<Inventory>(supply)
+        .unwrap()
+        .add_unfiltered(ResourceKind::BatteryPack, 4.0);
+    // Miner is low on battery (20%), Worker is completely offline (0%)
+    {
+        let mut mp = app.world_mut().get_mut::<Power>(miner).unwrap();
+        mp.current = mp.max * 0.20;
+    }
+    {
+        let mut wp = app.world_mut().get_mut::<Power>(offline_worker).unwrap();
+        wp.current = 0.0;
+    }
+
+    for _ in 0..320 {
+        app.update();
+    }
+
+    let miner_frac = app.world().get::<Power>(miner).unwrap().fraction();
+    let worker_frac = app.world().get::<Power>(offline_worker).unwrap().fraction();
+    let packs_left = app
+        .world()
+        .get::<Inventory>(supply)
+        .unwrap()
+        .amount(ResourceKind::BatteryPack);
+
+    assert!(
+        miner_frac >= 0.90,
+        "Supply Drone must resupply low-battery Miner with a BatteryPack (frac={miner_frac:.2})"
+    );
+    assert!(
+        worker_frac >= 0.90,
+        "Supply Drone must resupply offline Worker with a BatteryPack (frac={worker_frac:.2})"
+    );
+    assert!(
+        packs_left <= 2.05,
+        "Supply Drone should have consumed 2 BatteryPacks (left={packs_left:.1})"
+    );
+}

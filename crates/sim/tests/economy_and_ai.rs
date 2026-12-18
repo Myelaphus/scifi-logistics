@@ -467,6 +467,11 @@ fn unified_factory_retool_penalties_armor_plates_and_red_arc_default() {
 #[test]
 fn destroyed_and_finished_construction_site_does_not_double_despawn() {
     let mut app = common::build_sim_app();
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = sim::config::EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+    }
     app.set_error_handler(bevy::ecs::error::panic);
     app.update();
 
@@ -673,6 +678,11 @@ fn scrap_economy_harvester_recycling_smelter_and_light_combat_battery_requiremen
     use sim::types::{FactoryRecipe, FactoryState, Inventory, ResourceKind, ScrapHeap};
 
     let mut app = common::build_sim_app();
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = sim::config::EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+    }
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(100),
@@ -1156,6 +1166,11 @@ fn procedural_forest_patches_spawn_large_clusters_and_workers_and_harvesters_gat
     use std::collections::HashMap;
 
     let mut app = common::build_sim_app();
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = sim::config::EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+    }
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(100),
@@ -1733,6 +1748,11 @@ fn copper_wire_recovered_from_scrap_and_required_for_power_lines() {
 
     // 1. Recycling Plant recovers Copper Wire from Scrap at ~20% chance
     let mut app = common::build_sim_app();
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = sim::config::EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+    }
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(100),
@@ -1997,6 +2017,11 @@ fn recycling_plant_unpowered_drone_staffing_speed_and_partial_passability() {
     use sim::types::{Inventory, RecyclingAssignment, RecyclingPlantState, ResourceKind};
 
     let mut app = common::build_sim_app();
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = sim::config::EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+    }
     app.set_error_handler(bevy::ecs::error::panic);
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::from_millis(100),
@@ -3856,4 +3881,71 @@ fn spawner_spawns_ifvs_and_capped_fuel_free_apcs_for_both_factions() {
             "{faction:?} spawner must spawn APC support drones capped at max_apc_drones=2 (got {apc_count})"
         );
     }
+}
+
+#[test]
+fn medium_ai_commits_and_advances_forward_before_fifteen_minutes() {
+    use sim::battle_groups::{BattleGroupsState, sector_cell_for_pos};
+    use sim::config::{EnemyAiDifficulty, EnemyAiMode};
+    use sim::core::SimRng;
+    use sim::enemy_ai::EnemyAiState;
+    use sim::territory::TerritoryState;
+
+    let mut app = common::build_sim_app_with_step(200);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Spawner;
+        cfg.enemy_ai.difficulty = EnemyAiDifficulty::Medium;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+        cfg.map.cliffs_enabled = false;
+        cfg.map.rivers_enabled = false;
+    }
+    app.insert_resource(SimRng::from_seed(1332717750));
+    for _ in 0..4 {
+        app.update();
+    }
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let red_hub = app
+        .world()
+        .resource::<TerritoryState>()
+        .red_front
+        .hub_pos
+        .expect("Red Hub should be deployed");
+    let (red_hub_col, _) = sector_cell_for_pos(red_hub, &cfg);
+
+    // Run 15 full minutes (900s = 4500 ticks * 200ms) on Medium:
+    // Red must NOT dilute its Lights across 7-8 half-empty BGs and stall on its home column;
+    // it must commit BG 1, spawn BG 2 once BG 1 is ready, and advance its frontline multiple
+    // columns West well before 15 minutes!
+    let mut initial_front_col: Option<usize> = None;
+    for _ in 0..4500 {
+        app.update();
+        if initial_front_col.is_none() {
+            initial_front_col = app.world().resource::<EnemyAiState>().red_front_col;
+        }
+    }
+
+    let ai = app.world().resource::<EnemyAiState>();
+    let bgs = app.world().resource::<BattleGroupsState>();
+    let start_col = initial_front_col.unwrap_or(red_hub_col.saturating_sub(1));
+    let end_col = ai
+        .red_front_col
+        .expect("Medium Red AI must have an active red_front_col");
+    assert!(
+        !ai.committed_groups.is_empty(),
+        "Medium Red AI must commit at least one Battle Group well before 15:00 (groups={:?})",
+        bgs.groups(Faction::Red)
+            .iter()
+            .map(|g| (g.id, g.light_count))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        bgs.groups(Faction::Red).len() >= 2,
+        "Medium Red AI should form BG 2 after BG 1 reaches commit strength"
+    );
+    assert!(
+        end_col + 2 <= start_col,
+        "Medium Red AI must actively advance at least 2 columns West by 15:00 instead of stalling on its home column (start_col={start_col}, end_col={end_col})"
+    );
 }

@@ -30,6 +30,17 @@ use crate::types::*;
 
 const COMBAT_AI_DECISION_INTERVAL: f32 = 0.5;
 
+/// Minimum Light Combat drones required in a Battle Group before the Enemy AI commits it
+/// from rear staging to the active frontline (scales from 75% at aggressiveness 0.0 down
+/// to 50% at aggressiveness 1.0).
+pub(crate) fn base_commit_lights(aggr: f32, cfg: &GameConfig) -> usize {
+    let aggr = aggr.clamp(0.0, 1.0);
+    let base_commit_frac = 0.75 + (0.50 - 0.75) * aggr;
+    ((cfg.battle_groups.max_light_combat.max(1) as f32) * base_commit_frac)
+        .ceil()
+        .max(1.0) as usize
+}
+
 type CombatAiUnitQuery<'w, 's> = Query<
     'w,
     's,
@@ -341,17 +352,16 @@ pub(crate) fn run_red_battle_group_ai(
         .assess_hub_threat(red_col, red_row, blue_col, &territory, &cfg);
 
     let aggr = cfg.enemy_ai.effective_aggressiveness();
-    // Commit threshold scales from 80% Lights (passive) down to 55% Lights (relentless), dropping
+    // Commit threshold scales from 75% Lights (passive) down to 50% Lights (relentless), dropping
     // to 50% during a Critical Hub emergency so nearby forming BGs rally to save the Hub.
-    let base_commit_frac = 0.80 + (0.55 - 0.80) * aggr;
-    let commit_frac = if hub_threat.level == HubThreatLevel::Critical {
-        base_commit_frac.min(0.50)
+    let min_commit_lights = if hub_threat.level == HubThreatLevel::Critical {
+        let base_commit_frac = 0.75 + (0.50 - 0.75) * aggr;
+        ((cfg.battle_groups.max_light_combat.max(1) as f32) * base_commit_frac.min(0.50))
+            .ceil()
+            .max(1.0) as usize
     } else {
-        base_commit_frac
+        base_commit_lights(aggr, &cfg)
     };
-    let min_commit_lights = ((cfg.battle_groups.max_light_combat.max(1) as f32) * commit_frac)
-        .ceil()
-        .max(1.0) as usize;
 
     // 2. Snapshot group states & evaluate Phase A Elastic Defense / Shattered Rebuild
     //    Deploy-vs-withdraw hysteresis:

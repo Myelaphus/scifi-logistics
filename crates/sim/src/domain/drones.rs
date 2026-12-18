@@ -672,6 +672,8 @@ pub enum WorkerBehavior {
     ApcDelivering {
         bg_id: u32,
     },
+    /// APC returning to its friendly Hub's general area after dropping off troops.
+    ApcReturningToHub,
 }
 
 #[derive(Component, Clone, Debug)]

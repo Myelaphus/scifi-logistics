@@ -1125,7 +1125,7 @@ anti_air = false
 # "disabled" | "spawner" | "full_economy"
 mode = "spawner"
 # Difficulty preset for "spawner" mode: "easy" | "medium" | "hard"
-difficulty = "medium"
+difficulty = "hard"
 # Base aggressiveness (0.0 = very cautious, 1.0 = relentlessly aggressive) used in "full_economy" mode
 aggressiveness = 0.55
 # Seconds between full-economy AI strategic decision ticks (used when mode = "full_economy")
@@ -1186,8 +1186,8 @@ apc_interval_secs = 120.0
 max_apc_drones = 4
 ramp_per_minute = 0.05
 max_ramp_mult = 2.2
-advance_cooldown_secs = 10.0
-aggressiveness = 0.55
+advance_cooldown_secs = 9.0
+aggressiveness = 0.60
 
 [enemy_ai.spawner.hard]
 grace_period_secs = 95.0

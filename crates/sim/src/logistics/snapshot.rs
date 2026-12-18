@@ -801,11 +801,17 @@ impl WorldSnapshot {
             }
             WorkerBehavior::FetchingBatteryForWorker { source, target } => {
                 self.claims.worker_battery.insert(*target);
+                self.claims.supply.insert(*target);
                 if let Some(h) = self.hubs.iter_mut().find(|h| h.entity == *source) {
                     h.battery_outgoing += 1.0;
                 }
             }
             WorkerBehavior::DeliveringBatteryToWorker(target) => {
+                self.claims.worker_battery.insert(*target);
+                self.claims.supply.insert(*target);
+            }
+            WorkerBehavior::ResupplyingUnit(target) => {
+                self.claims.supply.insert(*target);
                 self.claims.worker_battery.insert(*target);
             }
             WorkerBehavior::TransportDeliver {

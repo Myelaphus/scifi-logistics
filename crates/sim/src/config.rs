@@ -748,8 +748,8 @@ pub enum EnemyAiMode {
 #[serde(rename_all = "snake_case")]
 pub enum EnemyAiDifficulty {
     Easy,
-    #[default]
     Medium,
+    #[default]
     Hard,
 }
 
@@ -1130,6 +1130,16 @@ mod tests {
             cfg.battle_groups.min_sectors_per_group >= 1
                 && cfg.battle_groups.min_sectors_per_group
                     <= cfg.battle_groups.max_sectors_per_group
+        );
+        assert_eq!(
+            EnemyAiDifficulty::default(),
+            EnemyAiDifficulty::Hard,
+            "Default EnemyAiDifficulty enum variant must be Hard"
+        );
+        assert_eq!(
+            cfg.enemy_ai.difficulty,
+            EnemyAiDifficulty::Hard,
+            "Default config.toml enemy_ai.difficulty must be Hard"
         );
         assert!(
             (0.0..=1.0).contains(&cfg.enemy_ai.aggressiveness)

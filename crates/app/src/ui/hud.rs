@@ -85,7 +85,7 @@ pub(crate) fn setup_hud_ui(mut commands: Commands) {
                     .with_children(|p| {
                         p.spawn((
                             AiModeButtonText,
-                            Text::new("AI: Med"),
+                            Text::new("AI: Hard"),
                             TextFont {
                                 font_size: FontSize::Px(11.5),
                                 ..default()

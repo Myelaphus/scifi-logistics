@@ -2,8 +2,10 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use rand::RngExt;
 
+use crate::battle_groups::BattleGroupsState;
 use crate::config::{EnemyAiMode, GameConfig, SpawnerPresetConfig};
 use crate::core::SimRng;
+use crate::enemy_ai::combat::base_commit_lights;
 use crate::enemy_ai::economy::find_build_spot;
 use crate::enemy_ai::{EnemyAiNodes, EnemyAiState};
 use crate::map::{
@@ -66,6 +68,7 @@ pub(crate) fn run_spawner_enemy_ai(
     time: Res<Time>,
     cfg: Res<GameConfig>,
     nav: Res<NavGrid>,
+    bgs: Res<BattleGroupsState>,
     mut sim_rng: ResMut<SimRng>,
     mut ai: ResMut<EnemyAiState>,
     drones_q: Query<(&Faction, &Drone, &Transform, &Health), With<Drone>>,
@@ -189,6 +192,36 @@ pub(crate) fn run_spawner_enemy_ai(
         }
     }
 
+    // Gate additional Commanders (beyond the opening BG and replacing fallen Commanders) until
+    // existing forming BGs reach combat-ready Light strength. Otherwise spawning a new Commander
+    // every few minutes dilutes incoming Lights evenly across 7-8 uncommitted BGs and stalls
+    // advances for 25+ minutes.
+    let min_commit_lights = base_commit_lights(preset.aggressiveness, &cfg);
+    let can_spawn_additional_commander = |faction: Faction, live_cmdrs: usize| -> bool {
+        let groups = bgs.groups(faction);
+        let assigned_cmdrs: usize = groups.iter().map(|g| g.commander_count).sum();
+        let vacant_slots: usize = groups
+            .iter()
+            .filter(|g| g.has_room_for(DroneKind::Commander, &cfg))
+            .count();
+        let unassigned_cmdrs = live_cmdrs.saturating_sub(assigned_cmdrs);
+        if vacant_slots > unassigned_cmdrs {
+            return true;
+        }
+        if unassigned_cmdrs > 0 || groups.is_empty() {
+            return false;
+        }
+        groups.iter().all(|g| {
+            g.light_count >= min_commit_lights
+                || match faction {
+                    Faction::Red => ai.committed_groups.contains(&g.id),
+                    Faction::Blue => g.peak_count > min_commit_lights,
+                }
+        })
+    };
+    let red_can_spawn_cmdr = can_spawn_additional_commander(Faction::Red, red_commander_count);
+    let blue_can_spawn_cmdr = can_spawn_additional_commander(Faction::Blue, blue_commander_count);
+
     if run_red && let Some(hub_pos) = red_hub_pos {
         step_faction_spawner(
             &mut commands,
@@ -202,6 +235,7 @@ pub(crate) fn run_spawner_enemy_ai(
             red_supply_count,
             red_apc_count,
             red_commander_count,
+            red_can_spawn_cmdr,
             &mut ai.red_opening_commander_spawned,
             &mut ai.elapsed,
             &mut ai.commander_spawn_timer,
@@ -227,6 +261,7 @@ pub(crate) fn run_spawner_enemy_ai(
             blue_supply_count,
             blue_apc_count,
             blue_commander_count,
+            blue_can_spawn_cmdr,
             &mut ai.blue_opening_commander_spawned,
             &mut ai.blue_elapsed,
             &mut ai.blue_commander_spawn_timer,
@@ -455,6 +490,7 @@ fn step_faction_spawner(
     mut live_supply_drones: usize,
     mut live_apc_drones: usize,
     mut live_commanders: usize,
+    can_spawn_additional_commander: bool,
     opening_commander_spawned: &mut bool,
     elapsed: &mut f32,
     commander_timer: &mut f32,
@@ -531,11 +567,10 @@ fn step_faction_spawner(
     }
     let cmdr_iv = preset.commander_interval_secs.max(10.0);
     if live_commanders < max_commanders {
-        *commander_timer += dt * ramp;
-        while *commander_timer >= cmdr_iv && live_commanders < max_commanders {
+        *commander_timer = (*commander_timer + dt * ramp).min(cmdr_iv);
+        if *commander_timer >= cmdr_iv && can_spawn_additional_commander {
             *commander_timer -= cmdr_iv;
             spawn_unit(commands, sim_rng, DroneKind::Commander);
-            live_commanders += 1;
         }
     } else {
         *commander_timer = 0.0;

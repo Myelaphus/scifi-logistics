@@ -66,6 +66,11 @@ pub fn compute_unit_avoidance(
     let mut speed_scale = 1.0_f32;
     let mut active_threats = 0u32;
     let mut blocked_ahead_urg = 0.0_f32;
+    let mut cluster_count = 0u32;
+    let mut cluster_left_inner = f32::NEG_INFINITY;
+    let mut cluster_right_inner = f32::INFINITY;
+    let mut cluster_outer_left = f32::INFINITY;
+    let mut cluster_outer_right = f32::NEG_INFINITY;
 
     q.spatial.for_each_drone_near(q.pos, search_r, |other| {
         if other.entity == q.self_entity
@@ -143,6 +148,29 @@ pub fn compute_unit_avoidance(
         // Skip proximity repulsion/throttle when cruising behind a formation/column-mate that
         // is already outside `combined_r` and not closing on us.
         let prox_band = combined_r + 7.5;
+
+        // Track close stationary blockers ahead that form a multi-unit V-pocket or wall narrower
+        // than our body diameter (e.g. two parked APCs side-by-side). Restricting to stationary
+        // blockers within `combined_r + 18` avoids deflecting moving formations/columns.
+        if ahead_dot > 0.25
+            && other.velocity.length_squared() < 4.0
+            && closing_speed > 8.0
+            && dist < combined_r + 18.0
+            && lat.abs() < combined_r * 2.0 + other.radius
+        {
+            let edge_l = lat - other.radius;
+            let edge_r = lat + other.radius;
+            cluster_count += 1;
+            cluster_outer_left = cluster_outer_left.min(edge_l);
+            cluster_outer_right = cluster_outer_right.max(edge_r);
+            if edge_l < 0.0 {
+                cluster_left_inner = cluster_left_inner.max(edge_r);
+            }
+            if edge_r > 0.0 {
+                cluster_right_inner = cluster_right_inner.min(edge_l);
+            }
+        }
+
         if dist < prox_band && (dist < combined_r || closing_speed > 3.0) {
             let prox_urg = ((prox_band - dist) / prox_band).clamp(0.0, 1.0) * yield_w * goal_fade;
             let away = -to_other;
@@ -224,30 +252,53 @@ pub fn compute_unit_avoidance(
         return (dir, speed_scale);
     }
 
-    // Break symmetric V-pocket cancellation: when units sit on both left and right ahead of us,
-    // their opposing lateral terms cancel while backward repulsion stacks. Never let avoidance
-    // push us backward against `dir`; instead commit cleanly to a lateral passing side!
-    let back_comp = avoid_vec.dot(dir);
-    if back_comp < -0.20 {
-        avoid_vec -= dir * (back_comp + 0.20);
-    }
-    let lat_comp = avoid_vec.dot(right);
-    if active_threats >= 2
-        && (right_ok || left_ok)
-        && blocked_ahead_urg > 0.15
-        && lat_comp.abs() < 0.25
+    // Multi-unit closed-gap wall avoidance: when 2+ stationary/non-same-heading drones span
+    // across our forward ray with a gap narrower than our body diameter (e.g. two parked APCs
+    // forming a V-pocket), summing per-drone repulsions oscillates between them. Instead commit
+    // monotonically to one outer flank (right-hand biased by +28px so we never flip-flop) until
+    // our forward ray clears the outside of the entire cluster.
+    let closed_wall_ahead = cluster_count >= 2
+        && cluster_left_inner.is_finite()
+        && cluster_right_inner.is_finite()
+        && (cluster_right_inner - cluster_left_inner) < q.body_radius * 2.0 + 6.0
         && dist_to_goal > 45.0
-        && q.desired_speed >= 12.0
-    {
-        let side = if right_ok { right } else { -right };
-        avoid_vec += side * (blocked_ahead_urg.clamp(0.45, 0.90));
-    }
+        && q.desired_speed >= 12.0;
 
-    // Clamp max deflection strength so avoidance smoothly curves around traffic (~45-49 deg)
-    // without slamming tracked vehicles into zero-speed pivots or spinning backwards.
-    let avoid_mag = avoid_vec.length();
-    if avoid_mag > 1.15 {
-        avoid_vec *= 1.15 / avoid_mag;
+    if closed_wall_ahead && (right_ok || left_ok) {
+        let flank_side = if right_ok
+            && (!left_ok || cluster_outer_right.abs() <= cluster_outer_left.abs() + 28.0)
+        {
+            right
+        } else {
+            -right
+        };
+        avoid_vec = flank_side * 1.45;
+    } else {
+        // Break symmetric V-pocket cancellation: when units sit on both left and right ahead of us,
+        // their opposing lateral terms cancel while backward repulsion stacks. Never let avoidance
+        // push us backward against `dir`; instead commit cleanly to a lateral passing side!
+        let back_comp = avoid_vec.dot(dir);
+        if back_comp < -0.20 {
+            avoid_vec -= dir * (back_comp + 0.20);
+        }
+        let lat_comp = avoid_vec.dot(right);
+        if active_threats >= 2
+            && (right_ok || left_ok)
+            && blocked_ahead_urg > 0.15
+            && lat_comp.abs() < 0.25
+            && dist_to_goal > 45.0
+            && q.desired_speed >= 12.0
+        {
+            let side = if right_ok { right } else { -right };
+            avoid_vec += side * (blocked_ahead_urg.clamp(0.45, 0.90));
+        }
+
+        // Clamp max deflection strength so avoidance smoothly curves around traffic (~45-49 deg)
+        // without slamming tracked vehicles into zero-speed pivots or spinning backwards.
+        let avoid_mag = avoid_vec.length();
+        if avoid_mag > 1.15 {
+            avoid_vec *= 1.15 / avoid_mag;
+        }
     }
 
     // Try full blended avoidance, then damped blend if terrain/forbidden borders constrain us.

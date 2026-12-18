@@ -1167,6 +1167,9 @@ pub fn execute_worker_behavior(
                 task.state = WorkerBehavior::Idle;
             }
         }
+        WorkerBehavior::ApcReturningToHub => {
+            exec_apc_returning_to_hub(ctx, pos, task, moved, nav_path);
+        }
         WorkerBehavior::Idle
         | WorkerBehavior::MovingToPark(_)
         | WorkerBehavior::Parked(_)
@@ -2026,12 +2029,19 @@ fn exec_resupply_unit(
         task.state = WorkerBehavior::Idle;
         return;
     };
-    task.servicing_bg = u.battle_group;
-    task.last_resupply_pos = Some(u.pos);
+    if u.kind.is_combat() {
+        task.servicing_bg = u.battle_group;
+        task.last_resupply_pos = Some(u.pos);
+    } else {
+        task.servicing_bg = None;
+        task.last_resupply_pos = None;
+    }
     let can_give_battery = u.kind.uses_battery_packs()
         && u.power_frac < 0.65
         && inv.amount(ResourceKind::BatteryPack) >= 1.0;
-    let can_give_ammo = u.ammo_frac < 0.99 && u.ammo_kind.is_some_and(|ak| inv.amount(ak) > 0.05);
+    let can_give_ammo = u.kind.is_combat()
+        && u.ammo_frac < 0.99
+        && u.ammo_kind.is_some_and(|ak| inv.amount(ak) > 0.05);
     if (!can_give_battery && !can_give_ammo)
         || u.is_carried
         || is_in_enemy_territory(ctx.faction, u.pos, ctx.territory)
@@ -2052,12 +2062,16 @@ fn exec_resupply_unit(
         );
         moved.moved = true;
     } else if u.is_moving {
-        // Combat units must stop before receiving ammo or battery packs; wait in range until halted.
+        // Target units must stop before receiving ammo or battery packs; wait in range until halted.
     } else {
         if can_give_battery {
             let used = inv.take(ResourceKind::BatteryPack, 1.0);
             if used >= 0.99 {
-                effects.push(DeferredEffect::GiveBatteryPack { target: target_e });
+                if u.kind.is_combat() {
+                    effects.push(DeferredEffect::GiveBatteryPack { target: target_e });
+                } else {
+                    effects.push(DeferredEffect::GiveWorkerBatteryPack { target: target_e });
+                }
             }
         }
         let mut topped_off = !can_give_ammo;
@@ -3037,7 +3051,7 @@ fn exec_apc_delivering(
         carrier.ferry_bg = None;
         carrier.load_wait_timer = 0.0;
         carrier.total_wait_timer = 0.0;
-        task.state = WorkerBehavior::Idle;
+        task.state = WorkerBehavior::ApcReturningToHub;
     } else {
         *pos = move_toward(
             ctx.faction,
@@ -3053,6 +3067,59 @@ fn exec_apc_delivering(
         );
         moved.moved = true;
     }
+}
+
+fn exec_apc_returning_to_hub(
+    ctx: &WorkerExecCtx,
+    pos: &mut Vec2,
+    task: &mut WorkerTask,
+    moved: &mut MovementFlag,
+    nav_path: &mut NavPath,
+) {
+    let Some(hub_pos) = ctx.territory.front(ctx.faction).hub_pos.or_else(|| {
+        ctx.snap
+            .hubs
+            .iter()
+            .find(|h| h.faction == ctx.faction)
+            .map(|h| h.pos)
+    }) else {
+        task.state = WorkerBehavior::Idle;
+        return;
+    };
+
+    // Stage in a deterministic golden-angle ring around the Hub so multiple returning APCs
+    // spread out cleanly in the Hub's general area without crowding the Hub's docking face.
+    let hub_r = ctx.cfg.drones.hub.body_radius;
+    let ring_r = hub_r + ctx.stats.body_radius + 95.0;
+    let angle = (ctx.entity.index_u32() as f32 * 2.399_963_2) % std::f32::consts::TAU;
+    let raw_spot = hub_pos + Vec2::from_angle(angle) * ring_r;
+    let target = ctx
+        .nav
+        .nearest_clear_point(raw_spot, ctx.stats.body_radius, Some(hub_pos));
+
+    let dist_hub = pos.distance(hub_pos);
+    let arrive_hub_r = (ring_r + 80.0).max(240.0);
+    let min_hub_clear = hub_r + ctx.stats.body_radius + 24.0;
+    if pos.distance(target) <= 28.0 || (dist_hub <= arrive_hub_r && dist_hub >= min_hub_clear) {
+        nav_path.waypoints.clear();
+        nav_path.stuck_timer = 0.0;
+        task.state = WorkerBehavior::Idle;
+        return;
+    }
+
+    *pos = move_toward(
+        ctx.faction,
+        ctx.territory,
+        ctx.nav,
+        nav_path,
+        *pos,
+        target,
+        ctx.speed,
+        ctx.dt,
+        ctx.cfg,
+        ctx.stats.body_radius,
+    );
+    moved.moved = true;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3125,6 +3192,10 @@ pub fn apply_deferred_effects(
             }
             DeferredEffect::GiveBatteryPack { target } => {
                 if let Ok((_, _, _, _, _, (Some(mut p), _), _, _, _, _)) = combat_q.get_mut(target)
+                {
+                    p.current = p.max;
+                } else if let Ok((_, _, _, _, _, (Some(mut p), _), _, _, _, _, _, _, _)) =
+                    workers_q.get_mut(target)
                 {
                     p.current = p.max;
                 }

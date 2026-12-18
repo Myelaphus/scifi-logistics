@@ -685,3 +685,113 @@ fn variable_acceleration_time_ramps_speed_proportionally_across_ground_drones() 
         "Faster-accelerating units must reach 90% top speed sooner: LC={lc_t90}, W={wk_t90}, HC={hc_t90}, A={ar_t90}"
     );
 }
+
+#[test]
+fn lcd_navigates_around_pair_of_stationary_apcs_without_oscillating() {
+    let cfg = GameConfig::load_from_disk();
+    let mut app = build_kinematics_test_app(&cfg);
+
+    // Exact V-pocket geometry: two stationary APCs (body_radius = 16) positioned vertically with a
+    // narrow ~10px gap between them (too narrow for a LightCombat drone of diameter 13px to pass).
+    let apc_top_pos = Vec2::new(0.0, 21.0);
+    let apc_bot_pos = Vec2::new(0.0, -21.0);
+    let lcd_start = Vec2::new(-55.0, 0.0);
+    let lcd_goal = Vec2::new(180.0, 0.0);
+
+    let (apc_top, apc_bot, lcd) = {
+        let mut commands = app.world_mut().commands();
+        let t = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Apc,
+            apc_top_pos,
+        );
+        let b = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Apc,
+            apc_bot_pos,
+        );
+        // Keep both APCs stationary in place (no logistics plugin in kinematics test app).
+        let l = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::LightCombat,
+            lcd_start,
+        );
+        commands
+            .entity(l)
+            .insert((UnlimitedSupplies, UnlimitedPower));
+        (t, b, l)
+    };
+    app.world_mut().flush();
+    app.world_mut()
+        .get_mut::<CombatUnit>(lcd)
+        .unwrap()
+        .move_target = Some(lcd_goal);
+
+    let min_clear = cfg.drones.apc.body_radius + cfg.drones.light_combat.body_radius;
+    let mut min_dist_apc = f32::INFINITY;
+    let mut reached = false;
+    for _ in 0..240 {
+        app.update();
+        let lp = app
+            .world()
+            .get::<Transform>(lcd)
+            .unwrap()
+            .translation
+            .truncate();
+        let tp = app
+            .world()
+            .get::<Transform>(apc_top)
+            .unwrap()
+            .translation
+            .truncate();
+        let bp = app
+            .world()
+            .get::<Transform>(apc_bot)
+            .unwrap()
+            .translation
+            .truncate();
+        min_dist_apc = min_dist_apc.min(lp.distance(tp)).min(lp.distance(bp));
+        if lp.distance(lcd_goal) <= 15.0 {
+            reached = true;
+            break;
+        }
+    }
+
+    let final_lp = app
+        .world()
+        .get::<Transform>(lcd)
+        .unwrap()
+        .translation
+        .truncate();
+    let final_tp = app
+        .world()
+        .get::<Transform>(apc_top)
+        .unwrap()
+        .translation
+        .truncate();
+    let final_bp = app
+        .world()
+        .get::<Transform>(apc_bot)
+        .unwrap()
+        .translation
+        .truncate();
+
+    assert!(
+        reached,
+        "LightCombat must navigate around the pair of stationary APCs instead of oscillating between them (final_pos={final_lp:.1}, goal={lcd_goal:.1})"
+    );
+    assert!(
+        min_dist_apc >= min_clear - 1.5,
+        "LightCombat must clear both APCs cleanly while passing around them (min_dist={min_dist_apc:.2}, sum_r={min_clear:.2})"
+    );
+    assert!(
+        final_tp.distance(apc_top_pos) < 0.05 && final_bp.distance(apc_bot_pos) < 0.05,
+        "Lighter LightCombat must not displace either heavier APC"
+    );
+}

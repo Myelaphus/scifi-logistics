@@ -1683,11 +1683,12 @@ pub fn pick_supply_job(
         }
     }
 
-    // 2. Global dispatch: pick a friendly combat unit needing ammo (< 85%) or a battery pack.
-    // Skip freshly spawned `!ready_to_deploy` units that are already right next to a stocked
-    // base AmmoDepot / SupplyCache so Supply Drones don't abort their refill tour for them.
+    // 2. Global dispatch: pick a friendly combat unit needing ammo (< 85%) or a battery pack,
+    //    or a friendly worker-type drone needing a Battery Pack (low battery or offline).
+    //    Skip freshly spawned `!ready_to_deploy` combat units already right next to a stocked
+    //    base AmmoDepot / SupplyCache so Supply Drones don't abort their refill tour for them.
     let loading_at_stocked_depot = |u: &UnitSnap| -> bool {
-        if u.ready_to_deploy {
+        if !u.kind.is_combat() || u.ready_to_deploy {
             return false;
         }
         let Some(ak) = u.ammo_kind else {
@@ -1705,12 +1706,19 @@ pub fn pick_supply_job(
     let unit_target = units
         .iter()
         .filter(|u| {
-            let needs_battery = u.kind.uses_battery_packs() && u.power_frac < 0.45 && has_battery;
-            let needs_ammo = u.ammo_frac < 0.85
+            let is_combat = u.kind.is_combat();
+            let is_worker = u.kind.category() == Some(DroneCategory::Worker);
+            if !is_combat && !is_worker {
+                return false;
+            }
+            let needs_battery = u.kind.uses_battery_packs()
+                && has_battery
+                && (u.power_frac < 0.45 || (is_worker && u.is_offline));
+            let needs_ammo = is_combat
+                && u.ammo_frac < 0.85
                 && u.ammo_kind.is_some_and(|ak| inv.amount(ak) >= 1.0)
                 && !loading_at_stocked_depot(u);
             u.faction == faction
-                && u.kind.is_combat()
                 && u.health_tier != DamageTier::Heavy
                 && !u.is_carried
                 && !u.marked_for_decommission
@@ -1720,21 +1728,34 @@ pub fn pick_supply_job(
                 && (needs_battery || needs_ammo)
         })
         .min_by(|a, b| {
-            let a_crit = a.kind.uses_battery_packs() && a.power_frac < 0.25 && has_battery;
-            let b_crit = b.kind.uses_battery_packs() && b.power_frac < 0.25 && has_battery;
-            (b_crit as u8).cmp(&(a_crit as u8)).then_with(|| {
-                let af = if a.kind.uses_battery_packs() && has_battery {
-                    a.ammo_frac.min(a.power_frac)
+            let is_crit = |u: &UnitSnap| -> bool {
+                (u.kind.uses_battery_packs()
+                    && (u.power_frac < 0.25 || u.is_offline)
+                    && has_battery)
+                    || (u.kind.is_combat() && u.ammo_frac < 0.35)
+            };
+            let tier = |u: &UnitSnap| -> u8 {
+                if is_crit(u) {
+                    0
+                } else if u.kind.is_combat() {
+                    1
                 } else {
-                    a.ammo_frac
-                };
-                let bf = if b.kind.uses_battery_packs() && has_battery {
-                    b.ammo_frac.min(b.power_frac)
+                    2
+                }
+            };
+            let frac = |u: &UnitSnap| -> f32 {
+                if !u.kind.is_combat() {
+                    u.power_frac
+                } else if u.kind.uses_battery_packs() && has_battery {
+                    u.ammo_frac.min(u.power_frac)
                 } else {
-                    b.ammo_frac
-                };
-                af.total_cmp(&bf)
-            })
+                    u.ammo_frac
+                }
+            };
+            tier(a)
+                .cmp(&tier(b))
+                .then_with(|| frac(a).total_cmp(&frac(b)))
+                .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
         });
 
     if let Some(u) = unit_target {

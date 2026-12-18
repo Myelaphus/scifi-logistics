@@ -160,17 +160,17 @@ fn run_worker_logistics(
     let mut picked_up_this_tick: HashSet<Entity> = HashSet::new();
     let mut claimed_lines: HashSet<(Faction, u64)> = HashSet::new();
 
-    // Identify Transport Drones that must halt on their line while a Worker resupplies them
-    // with a Battery Pack or removes manually marked cargo from their inventory.
-    let mut halted_transporters: HashSet<Entity> = HashSet::new();
+    // Identify worker-type drones that must halt while a Worker or Supply Drone resupplies them
+    // with a Battery Pack or removes manually marked cargo from a Transport Drone.
+    let mut halted_for_service: HashSet<Entity> = HashSet::new();
     let w_stats = &cfg.drones.worker;
     let bat_halt_rad = (w_stats.service_radius * 0.95).max(w_stats.body_radius + 32.0);
     let rem_halt_rad = w_stats.body_radius + 36.0;
-    for (_, _, d, tf, h, (p, fl), _, wt, _, _, carried, _, (_, _, over_cap, _, _)) in
+    let supply_halt_rad = cfg.drones.supply.service_radius * 0.95;
+    for (_, _, d, tf, h, (p, fl), sinv, wt, _, _, carried, _, (_, _, over_cap, _, _)) in
         workers_q.iter()
     {
-        if d.kind != DroneKind::Worker
-            || carried.is_some()
+        if carried.is_some()
             || over_cap
             || h.is_disabled(&cfg.health)
             || h.is_destroyed()
@@ -179,24 +179,35 @@ fn run_worker_logistics(
             continue;
         }
         let wpos = tf.translation.truncate();
-        match wt.state {
-            WorkerBehavior::DeliveringBatteryToWorker(tgt) => {
-                if let Some(u) = snap.units.iter().find(|u| u.entity == tgt)
-                    && u.kind == DroneKind::Transport
-                    && wpos.distance(u.pos) <= bat_halt_rad
-                {
-                    halted_transporters.insert(tgt);
+        if d.kind == DroneKind::Worker {
+            match wt.state {
+                WorkerBehavior::DeliveringBatteryToWorker(tgt) => {
+                    if let Some(u) = snap.units.iter().find(|u| u.entity == tgt)
+                        && u.kind == DroneKind::Transport
+                        && wpos.distance(u.pos) <= bat_halt_rad
+                    {
+                        halted_for_service.insert(tgt);
+                    }
                 }
-            }
-            WorkerBehavior::PickupFromDrone { source_drone, .. } => {
-                if let Some(u) = snap.units.iter().find(|u| u.entity == source_drone)
-                    && u.kind == DroneKind::Transport
-                    && wpos.distance(u.pos) <= rem_halt_rad
-                {
-                    halted_transporters.insert(source_drone);
+                WorkerBehavior::PickupFromDrone { source_drone, .. } => {
+                    if let Some(u) = snap.units.iter().find(|u| u.entity == source_drone)
+                        && u.kind == DroneKind::Transport
+                        && wpos.distance(u.pos) <= rem_halt_rad
+                    {
+                        halted_for_service.insert(source_drone);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
+        } else if d.kind == DroneKind::Supply
+            && let WorkerBehavior::ResupplyingUnit(tgt) = wt.state
+            && sinv.amount(ResourceKind::BatteryPack) >= 1.0
+            && let Some(u) = snap.units.iter().find(|u| u.entity == tgt)
+            && u.kind.category() == Some(DroneCategory::Worker)
+            && u.power_frac < 0.65
+            && wpos.distance(u.pos) <= supply_halt_rad
+        {
+            halted_for_service.insert(tgt);
         }
     }
 
@@ -418,8 +429,8 @@ fn run_worker_logistics(
             base_speed * cfg.terrain_speed.default_mult
         };
 
-        // Transport Drones must stop while a Worker is resupplying them or removing marked items
-        if kind == DroneKind::Transport && halted_transporters.contains(&w_entity) {
+        // Worker-type drones must halt briefly while a Worker or Supply Drone services them in range
+        if halted_for_service.contains(&w_entity) {
             if let Some(kin) = kin_opt.as_deref_mut() {
                 kin.decelerate_to_stop(stats.speed, stats.accel_time, dt);
             }
@@ -712,10 +723,13 @@ fn run_worker_logistics(
             }
         }
 
-        // Job dispatch for idle / parked workers
+        // Job dispatch for idle / parked / returning-home workers
         if matches!(
             task.state,
-            WorkerBehavior::Idle | WorkerBehavior::Parked(_) | WorkerBehavior::MovingToPark(_)
+            WorkerBehavior::Idle
+                | WorkerBehavior::Parked(_)
+                | WorkerBehavior::MovingToPark(_)
+                | WorkerBehavior::ApcReturningToHub
         ) {
             let new_job = if let Some(lid) = active_line_id {
                 snap.lines
@@ -777,6 +791,10 @@ fn run_worker_logistics(
                 tf.translation.x = pos.x;
                 tf.translation.y = pos.y;
                 continue;
+            } else if matches!(task.state, WorkerBehavior::ApcReturningToHub) {
+                // Continue returning to the Hub's general staging area unless a new job preempted us
+                task.servicing_bg = None;
+                task.last_resupply_pos = None;
             } else {
                 task.servicing_bg = None;
                 task.last_resupply_pos = None;
@@ -1520,15 +1538,18 @@ fn capture_world_snapshot(
             }
             WorkerBehavior::ResupplyingUnit(u) => {
                 claims.supply.insert(u);
+                claims.worker_battery.insert(u);
             }
             WorkerBehavior::FetchingBatteryForWorker { source, target } => {
                 claims.worker_battery.insert(target);
+                claims.supply.insert(target);
                 *in_flight_from_src
                     .entry((source, ResourceKind::BatteryPack))
                     .or_insert(0.0) += 1.0;
             }
             WorkerBehavior::DeliveringBatteryToWorker(u) => {
                 claims.worker_battery.insert(u);
+                claims.supply.insert(u);
             }
             WorkerBehavior::PickupFromDrone {
                 source_drone,
@@ -2152,6 +2173,19 @@ fn step_idle_parking(
                 .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
             {
                 task.state = WorkerBehavior::MovingToPark(st.entity);
+            } else if kind == DroneKind::Apc
+                && let Some(hub_pos) = territory.front(faction).hub_pos.or_else(|| {
+                    snap.hubs
+                        .iter()
+                        .find(|h| h.faction == faction)
+                        .map(|h| h.pos)
+                })
+            {
+                let hub_r = cfg.drones.hub.body_radius;
+                let max_idle_dist = (hub_r + body_radius + 175.0).max(260.0);
+                if pos.distance(hub_pos) > max_idle_dist {
+                    task.state = WorkerBehavior::ApcReturningToHub;
+                }
             }
         }
     }
