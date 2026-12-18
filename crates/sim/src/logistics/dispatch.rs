@@ -2352,10 +2352,14 @@ pub fn pick_tanker_job(
                     && (!prefer_producer_fed || b.fluid_producer_fed || b.fluid_filter != Some(fl))
             })
             .min_by(|a, b| {
-                let a_pf = (!a.fluid_producer_fed) as u8;
-                let b_pf = (!b.fluid_producer_fed) as u8;
-                a_pf.cmp(&b_pf)
-                    .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+                if prefer_producer_fed {
+                    let a_pf = (!a.fluid_producer_fed) as u8;
+                    let b_pf = (!b.fluid_producer_fed) as u8;
+                    a_pf.cmp(&b_pf)
+                        .then_with(|| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+                } else {
+                    pos.distance(a.pos).total_cmp(&pos.distance(b.pos))
+                }
             })
     };
 

@@ -87,6 +87,9 @@ pub struct FluidStorage {
     pub capacity: f32,
     /// Optional fluid type filter (`Some(f)` restricts intake exclusively to `f`).
     pub filter: Option<FluidKind>,
+    /// When true (spawner test tanks), pulling fluid via `take()` returns the requested amount
+    /// without depleting stored volume.
+    pub infinite_supply: bool,
 }
 
 impl FluidStorage {
@@ -96,6 +99,7 @@ impl FluidStorage {
             amount: 0.0,
             capacity: sanitize_non_neg(capacity),
             filter: None,
+            infinite_supply: false,
         }
     }
 
@@ -105,6 +109,7 @@ impl FluidStorage {
             amount: 0.0,
             capacity: sanitize_non_neg(capacity),
             filter,
+            infinite_supply: false,
         }
     }
 
@@ -181,7 +186,8 @@ impl FluidStorage {
         added
     }
 
-    /// Takes up to `amount` units of `kind`. Clears `fluid` when fully drained.
+    /// Takes up to `amount` units of `kind`. Clears `fluid` when fully drained
+    /// (unless `infinite_supply` is enabled, in which case stored volume does not deplete).
     pub fn take(&mut self, kind: FluidKind, amount: f32) -> f32 {
         let amt = sanitize_non_neg(amount);
         if amt <= 0.0 || self.fluid != Some(kind) {
@@ -189,7 +195,7 @@ impl FluidStorage {
         }
         let avail = sanitize_non_neg(self.amount);
         let taken = sanitize_non_neg(amt.min(avail));
-        if taken > 0.0 {
+        if taken > 0.0 && !self.infinite_supply {
             self.amount = sanitize_non_neg(avail - taken);
             if self.amount <= 0.001 {
                 self.amount = 0.0;

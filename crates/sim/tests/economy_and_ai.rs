@@ -3566,12 +3566,11 @@ fn hard_ai_advances_cohesively_one_column_at_a_time_and_does_not_rush_hub_by_fiv
 }
 
 #[test]
-fn spawner_grants_three_infinite_ammo_depots_enables_ammo_consumption_and_spawns_fuel_free_supply_drones()
- {
+fn spawner_grants_infinite_ammo_depots_and_diesel_tank_spawns_tankers_and_consumes_diesel() {
     use sim::config::{EnemyAiDifficulty, EnemyAiMode};
     use sim::types::{
-        Building, CombatUnit, Fuel, Health, Inventory, Power, ResourceKind, UnlimitedPower,
-        UnlimitedSupplies,
+        Building, CombatUnit, ExemptFromDroneCap, FluidKind, FluidStorage, Fuel, Health, Inventory,
+        OverCapDisabled, Power, ResourceKind, UnlimitedPower, UnlimitedSupplies,
     };
 
     let mut app = common::build_sim_app_with_step(100);
@@ -3583,7 +3582,7 @@ fn spawner_grants_three_infinite_ammo_depots_enables_ammo_consumption_and_spawns
         cfg.enemy_ai.spawner.unlimited_ammo_and_power = true;
         cfg.enemy_ai.spawner.ammo_consumption_enabled = true;
         cfg.enemy_ai.spawner.blue_spawner_enabled = true;
-        // Compress spawner timers so combat & supply drones spawn quickly in headless test
+        // Compress spawner timers so combat, supply, and tanker drones spawn quickly in headless test
         let med = &mut cfg.enemy_ai.spawner.medium;
         med.grace_period_secs = 1.0;
         med.light_interval_secs = 2.0;
@@ -3593,30 +3592,45 @@ fn spawner_grants_three_infinite_ammo_depots_enables_ammo_consumption_and_spawns
         med.artillery_interval_secs = 5.0;
         med.supply_interval_secs = 3.0;
         med.max_supply_drones = 2;
+        med.tanker_interval_secs = 3.0;
+        med.max_tanker_drones = 2;
     }
 
-    // Step briefly so both factions receive their spawner base buildings (Launch Station + 3 Ammo Depots)
+    // Step briefly so both factions receive their spawner base buildings
+    // (Launch Station + 3 infinite Ammo Depots + 1 infinite Diesel Storage Tank)
     for _ in 0..5 {
         app.update();
     }
 
-    let depot_cap = app
-        .world()
-        .resource::<GameConfig>()
-        .buildings
-        .ammo_depot
-        .storage_capacity;
+    let (depot_cap, tank_cap) = {
+        let cfg = app.world().resource::<GameConfig>();
+        (
+            cfg.buildings.ammo_depot.storage_capacity,
+            cfg.buildings.storage_tank.fluid_capacity,
+        )
+    };
 
-    // 1. Both Red and Blue must have 3 infinite Ammo Depots: LightAmmo, LightShell, ExplodingShell
+    // 1. Both Red and Blue must have 3 infinite Ammo Depots + 1 infinite Diesel StorageTank
+    let mut diesel_tanks: Vec<(Faction, Entity)> = Vec::new();
     for faction in [Faction::Blue, Faction::Red] {
         let mut found_kinds = Vec::new();
         let mut depot_entities = Vec::new();
-        for (e, f, b, inv) in app
+        let mut found_diesel_tanks = Vec::new();
+        for (e, f, b, inv, fluid_opt) in app
             .world_mut()
-            .query::<(Entity, &Faction, &Building, &Inventory)>()
+            .query::<(
+                Entity,
+                &Faction,
+                &Building,
+                &Inventory,
+                Option<&FluidStorage>,
+            )>()
             .iter(app.world())
         {
-            if *f == faction && b.kind == BuildingKind::AmmoDepot {
+            if *f != faction {
+                continue;
+            }
+            if b.kind == BuildingKind::AmmoDepot {
                 assert!(
                     inv.infinite_supply,
                     "{faction:?} spawner AmmoDepot must have infinite_supply = true"
@@ -3627,6 +3641,21 @@ fn spawner_grants_three_infinite_ammo_depots_enables_ammo_consumption_and_spawns
                         depot_entities.push((e, ak));
                     }
                 }
+            } else if b.kind == BuildingKind::StorageTank
+                && let Some(fs) = fluid_opt
+            {
+                assert!(
+                    fs.infinite_supply,
+                    "{faction:?} spawner Diesel StorageTank must have infinite_supply = true"
+                );
+                assert_eq!(fs.fluid, Some(FluidKind::Diesel));
+                assert_eq!(fs.filter, Some(FluidKind::Diesel));
+                assert!(
+                    (fs.amount - tank_cap).abs() < 0.01,
+                    "{faction:?} spawner Diesel StorageTank must start filled ({}/{tank_cap})",
+                    fs.amount
+                );
+                found_diesel_tanks.push(e);
             }
         }
         assert_eq!(
@@ -3634,6 +3663,13 @@ fn spawner_grants_three_infinite_ammo_depots_enables_ammo_consumption_and_spawns
             3,
             "{faction:?} must receive exactly 3 specialized infinite AmmoDepots, got {found_kinds:?}"
         );
+        assert_eq!(
+            found_diesel_tanks.len(),
+            1,
+            "{faction:?} must receive exactly 1 infinite Diesel StorageTank, got {}",
+            found_diesel_tanks.len()
+        );
+        diesel_tanks.push((faction, found_diesel_tanks[0]));
         for ak in ResourceKind::ACTIVE_AMMO_TYPES {
             assert!(
                 found_kinds.contains(&ak),
@@ -3656,10 +3692,28 @@ fn spawner_grants_three_infinite_ammo_depots_enables_ammo_consumption_and_spawns
                 inv.amount(ak)
             );
         }
+
+        // Pulling Diesel directly from the infinite StorageTank must NOT deplete it
+        {
+            let te = found_diesel_tanks[0];
+            let mut fs = app.world_mut().get_mut::<FluidStorage>(te).unwrap();
+            let before = fs.amount_of(FluidKind::Diesel);
+            let taken = fs.take(FluidKind::Diesel, 120.0);
+            assert!(
+                (taken - 120.0).abs() < 0.01,
+                "Expected to take 120.0 Diesel from infinite StorageTank, got {taken}"
+            );
+            assert!(
+                (fs.amount_of(FluidKind::Diesel) - before).abs() < 0.01,
+                "Infinite Diesel StorageTank must NOT deplete on take() (before={before}, after={})",
+                fs.amount_of(FluidKind::Diesel)
+            );
+        }
     }
 
     // 2. Run 25 seconds (250 ticks * 100ms): combat units spawn, load ammo from infinite depots,
-    //    and Supply Drones spawn capped at max_supply_drones (2) without consuming fuel.
+    //    Supply & Tanker drones spawn capped at 2, battery-powered LightCombat keeps UnlimitedPower,
+    //    and Diesel-powered drones consume Diesel normally (without hitting drone caps).
     for _ in 0..250 {
         app.update();
     }
@@ -3668,8 +3722,10 @@ fn spawner_grants_three_infinite_ammo_depots_enables_ammo_consumption_and_spawns
         let mut combat_count = 0usize;
         let mut ready_count = 0usize;
         let mut supply_count = 0usize;
+        let mut tanker_count = 0usize;
+        let mut diesel_consumed_any = false;
 
-        for (f, d, h, p, fl, cu, unl_sup, unl_pwr) in app
+        for (f, d, h, p, fl, cu, (unl_sup, unl_pwr, exempt, over_cap)) in app
             .world_mut()
             .query::<(
                 &Faction,
@@ -3678,8 +3734,12 @@ fn spawner_grants_three_infinite_ammo_depots_enables_ammo_consumption_and_spawns
                 Option<&Power>,
                 Option<&Fuel>,
                 Option<&CombatUnit>,
-                Has<UnlimitedSupplies>,
-                Has<UnlimitedPower>,
+                (
+                    Has<UnlimitedSupplies>,
+                    Has<UnlimitedPower>,
+                    Has<ExemptFromDroneCap>,
+                    Has<OverCapDisabled>,
+                ),
             )>()
             .iter(app.world())
         {
@@ -3693,14 +3753,30 @@ fn spawner_grants_three_infinite_ammo_depots_enables_ammo_consumption_and_spawns
                     "{faction:?} spawner combat drone must NOT have UnlimitedSupplies when ammo_consumption_enabled=true"
                 );
                 assert!(
-                    unl_pwr,
-                    "{faction:?} spawner combat drone must have UnlimitedPower"
+                    exempt && !over_cap,
+                    "{faction:?} spawner combat drone must be cap-exempt and not OverCapDisabled"
                 );
-                let (e_cur, e_max) = sim::types::drone_energy(p, fl);
-                assert!(
-                    (e_cur - e_max).abs() < 0.01,
-                    "{faction:?} spawner combat drone must not consume power/fuel ({e_cur}/{e_max})"
-                );
+                if d.kind.uses_diesel() {
+                    assert!(
+                        !unl_pwr,
+                        "{faction:?} Diesel-powered spawner combat drone ({:?}) must NOT have UnlimitedPower",
+                        d.kind
+                    );
+                    let fuel = fl.expect("Diesel combat drone must have Fuel component");
+                    if fuel.current < fuel.max - 0.01 {
+                        diesel_consumed_any = true;
+                    }
+                } else {
+                    assert!(
+                        unl_pwr,
+                        "{faction:?} battery-powered LightCombat spawner drone must keep UnlimitedPower"
+                    );
+                    let (e_cur, e_max) = sim::types::drone_energy(p, fl);
+                    assert!(
+                        (e_cur - e_max).abs() < 0.01,
+                        "{faction:?} LightCombat spawner drone must not drain battery ({e_cur}/{e_max})"
+                    );
+                }
                 if let Some(c) = cu
                     && c.ready_to_deploy
                 {
@@ -3709,16 +3785,23 @@ fn spawner_grants_three_infinite_ammo_depots_enables_ammo_consumption_and_spawns
             } else if d.kind == DroneKind::Supply {
                 supply_count += 1;
                 assert!(
-                    unl_pwr,
-                    "{faction:?} spawner Supply Drone must have UnlimitedPower"
+                    !unl_pwr && exempt && !over_cap,
+                    "{faction:?} spawner Supply Drone must consume Diesel (no UnlimitedPower) and remain cap-exempt"
                 );
                 let fuel = fl.expect("Supply Drone must have Fuel component");
+                if fuel.current < fuel.max - 0.01 {
+                    diesel_consumed_any = true;
+                }
+            } else if d.kind == DroneKind::Tanker {
+                tanker_count += 1;
                 assert!(
-                    (fuel.current - fuel.max).abs() < 0.01,
-                    "{faction:?} spawner Supply Drone must NOT consume Diesel fuel ({}/{})",
-                    fuel.current,
-                    fuel.max
+                    !unl_pwr && exempt && !over_cap,
+                    "{faction:?} spawner Tanker Drone must consume Diesel (no UnlimitedPower) and remain cap-exempt"
                 );
+                let fuel = fl.expect("Tanker Drone must have Fuel component");
+                if fuel.current < fuel.max - 0.01 {
+                    diesel_consumed_any = true;
+                }
             }
         }
 
@@ -3733,6 +3816,14 @@ fn spawner_grants_three_infinite_ammo_depots_enables_ammo_consumption_and_spawns
         assert!(
             (1..=2).contains(&supply_count),
             "{faction:?} Supply Drones must spawn and stay capped at max_supply_drones=2, got {supply_count}"
+        );
+        assert!(
+            (1..=2).contains(&tanker_count),
+            "{faction:?} Tanker Drones must spawn and stay capped at max_tanker_drones=2, got {tanker_count}"
+        );
+        assert!(
+            diesel_consumed_any,
+            "{faction:?} Diesel-powered spawner drones must consume Diesel over time"
         );
 
         // Verify all 3 infinite Ammo Depots still remain at full capacity after loading combat & supply drones
@@ -3753,6 +3844,50 @@ fn spawner_grants_three_infinite_ammo_depots_enables_ammo_consumption_and_spawns
                 }
             }
         }
+    }
+
+    // 2b. Drain one Blue Diesel combat drone to low fuel -> a spawned Blue Tanker must load Diesel
+    //     from the infinite StorageTank and refuel it in the field while the StorageTank stays 100% full!
+    let target_unit = {
+        let mut found = None;
+        for (e, f, d, h, fl_opt) in app
+            .world_mut()
+            .query::<(Entity, &Faction, &Drone, &Health, Option<&mut Fuel>)>()
+            .iter_mut(app.world_mut())
+        {
+            if *f == Faction::Blue
+                && d.kind.is_combat()
+                && d.kind.uses_diesel()
+                && !h.is_destroyed()
+                && let Some(mut fl) = fl_opt
+            {
+                fl.current = fl.max * 0.20;
+                found = Some((e, fl.current, fl.max));
+                break;
+            }
+        }
+        found.expect("Blue should have at least one Diesel combat drone")
+    };
+    for _ in 0..250 {
+        app.update();
+        let cur = app.world().get::<Fuel>(target_unit.0).unwrap().current;
+        if cur > target_unit.1 + 5.0 {
+            break;
+        }
+    }
+    let after_fuel = app.world().get::<Fuel>(target_unit.0).unwrap().current;
+    assert!(
+        after_fuel > target_unit.1 + 5.0,
+        "Spawned Tanker must load from the infinite Diesel StorageTank and refuel low-fuel Diesel drone (before={:.1}, after={after_fuel:.1})",
+        target_unit.1
+    );
+    for (faction, tank_e) in diesel_tanks {
+        let fs = app.world().get::<FluidStorage>(tank_e).unwrap();
+        assert!(
+            (fs.amount_of(FluidKind::Diesel) - tank_cap).abs() < 0.01,
+            "{faction:?} infinite Diesel StorageTank must remain 100% full after Tanker refueling ({}/{tank_cap})",
+            fs.amount_of(FluidKind::Diesel)
+        );
     }
 
     // 3. Verify a spawned combat drone actually consumes ammo when firing at a visible enemy
@@ -3817,7 +3952,7 @@ fn spawner_grants_three_infinite_ammo_depots_enables_ammo_consumption_and_spawns
 }
 
 #[test]
-fn spawner_spawns_ifvs_and_capped_fuel_free_apcs_for_both_factions() {
+fn spawner_spawns_ifvs_and_capped_apcs_consuming_diesel_for_both_factions() {
     use sim::config::{EnemyAiDifficulty, EnemyAiMode};
     use sim::types::*;
 
@@ -3846,7 +3981,7 @@ fn spawner_spawns_ifvs_and_capped_fuel_free_apcs_for_both_factions() {
     for faction in [Faction::Red, Faction::Blue] {
         let mut ifv_count = 0usize;
         let mut apc_count = 0usize;
-        for (f, d, h, fuel_opt, has_up) in app
+        for (f, d, h, fuel_opt, has_up, has_exempt) in app
             .world_mut()
             .query::<(
                 &Faction,
@@ -3854,6 +3989,7 @@ fn spawner_spawns_ifvs_and_capped_fuel_free_apcs_for_both_factions() {
                 &Health,
                 Option<&Fuel>,
                 Has<UnlimitedPower>,
+                Has<ExemptFromDroneCap>,
             )>()
             .iter(app.world())
         {
@@ -3863,12 +3999,16 @@ fn spawner_spawns_ifvs_and_capped_fuel_free_apcs_for_both_factions() {
             if d.kind == DroneKind::Ifv {
                 ifv_count += 1;
                 assert!(fuel_opt.is_some(), "Spawned IFV must use Diesel Fuel");
+                assert!(
+                    !has_up && has_exempt,
+                    "Spawner IFV must consume Diesel (no UnlimitedPower) and remain cap-exempt"
+                );
             } else if d.kind == DroneKind::Apc {
                 apc_count += 1;
                 assert!(fuel_opt.is_some(), "Spawned APC must use Diesel Fuel");
                 assert!(
-                    has_up,
-                    "Spawner APC must carry UnlimitedPower (no fuel consumption in spawner tests)"
+                    !has_up && has_exempt,
+                    "Spawner APC must consume Diesel (no UnlimitedPower) and remain cap-exempt"
                 );
             }
         }

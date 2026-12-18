@@ -58,7 +58,10 @@ pub(crate) struct SpawnerObstacleQueries<'w, 's> {
 ///   still calculating traversable distance as if battery-powered).
 /// - Three infinite-ammo `AmmoDepot`s near its Hub (one each for `LightAmmo`, `LightShell`, and
 ///   `ExplodingShell`).
-/// - Capped, slow-cadence `Supply` drones (with `UnlimitedPower` so they do not consume Diesel).
+/// - One infinite-Diesel `StorageTank` near its Hub (filled with Diesel; does not drain when
+///   drones refuel from it).
+/// - Capped, slow-cadence `Supply`, `Apc`, and `Tanker` support drones. Diesel-powered drones
+///   (combat and support) consume Diesel normally and refuel via Tankers / the base Diesel tank.
 ///
 /// Red battle groups are directed by `run_red_battle_group_ai`; Blue battle groups keep whatever
 /// Hold/Retreat lines and stances the player selects.
@@ -93,6 +96,8 @@ pub(crate) fn run_spawner_enemy_ai(
     let mut blue_supply_count = 0usize;
     let mut red_apc_count = 0usize;
     let mut blue_apc_count = 0usize;
+    let mut red_tanker_count = 0usize;
+    let mut blue_tanker_count = 0usize;
     let mut red_commander_count = 0usize;
     let mut blue_commander_count = 0usize;
     for (faction, drone, tf, health) in drones_q.iter() {
@@ -111,6 +116,12 @@ pub(crate) fn run_spawner_enemy_ai(
                 Faction::Blue => blue_apc_count += 1,
             }
         }
+        if drone.kind == DroneKind::Tanker {
+            match *faction {
+                Faction::Red => red_tanker_count += 1,
+                Faction::Blue => blue_tanker_count += 1,
+            }
+        }
         if drone.kind == DroneKind::Commander && !health.is_disabled(&cfg.health) {
             match *faction {
                 Faction::Red => red_commander_count += 1,
@@ -126,13 +137,22 @@ pub(crate) fn run_spawner_enemy_ai(
         }
     }
 
-    // Grant a Launch Station (with 6 Surveillance drones) and 3 infinite Ammo Depots once per
-    // match whenever auto-spawn is enabled for a faction (including mid-match toggles).
+    // Grant a Launch Station (with 6 Surveillance drones), 3 infinite Ammo Depots, and 1 infinite
+    // Diesel Storage Tank once per match whenever auto-spawn is enabled for a faction (including
+    // mid-match toggles).
     let need_red_ls = run_red && !ai.red_spawner_launch_granted && red_hub_pos.is_some();
     let need_blue_ls = run_blue && !ai.blue_spawner_launch_granted && blue_hub_pos.is_some();
     let need_red_depots = run_red && !ai.red_spawner_depots_granted && red_hub_pos.is_some();
     let need_blue_depots = run_blue && !ai.blue_spawner_depots_granted && blue_hub_pos.is_some();
-    if need_red_ls || need_blue_ls || need_red_depots || need_blue_depots {
+    let need_red_tank = run_red && !ai.red_spawner_diesel_tank_granted && red_hub_pos.is_some();
+    let need_blue_tank = run_blue && !ai.blue_spawner_diesel_tank_granted && blue_hub_pos.is_some();
+    if need_red_ls
+        || need_blue_ls
+        || need_red_depots
+        || need_blue_depots
+        || need_red_tank
+        || need_blue_tank
+    {
         let mut obs = collect_spawner_obstacles(red_hub_pos, blue_hub_pos, &obstacles, &cfg);
         if need_red_ls
             && let Some(hub_pos) = red_hub_pos
@@ -162,6 +182,19 @@ pub(crate) fn run_spawner_enemy_ai(
         {
             ai.red_spawner_depots_granted = true;
         }
+        if need_red_tank
+            && let Some(hub_pos) = red_hub_pos
+            && grant_spawner_diesel_tank(
+                &mut commands,
+                Faction::Red,
+                hub_pos,
+                &obs.circles,
+                &mut obs.boxes,
+                &cfg,
+            )
+        {
+            ai.red_spawner_diesel_tank_granted = true;
+        }
         if need_blue_ls
             && let Some(hub_pos) = blue_hub_pos
             && let Some(ls_pos) = grant_spawner_launch_station(
@@ -189,6 +222,19 @@ pub(crate) fn run_spawner_enemy_ai(
             )
         {
             ai.blue_spawner_depots_granted = true;
+        }
+        if need_blue_tank
+            && let Some(hub_pos) = blue_hub_pos
+            && grant_spawner_diesel_tank(
+                &mut commands,
+                Faction::Blue,
+                hub_pos,
+                &obs.circles,
+                &mut obs.boxes,
+                &cfg,
+            )
+        {
+            ai.blue_spawner_diesel_tank_granted = true;
         }
     }
 
@@ -234,6 +280,7 @@ pub(crate) fn run_spawner_enemy_ai(
             &mut sim_rng,
             red_supply_count,
             red_apc_count,
+            red_tanker_count,
             red_commander_count,
             red_can_spawn_cmdr,
             &mut ai.red_opening_commander_spawned,
@@ -245,6 +292,7 @@ pub(crate) fn run_spawner_enemy_ai(
             &mut ai.artillery_spawn_timer,
             &mut ai.supply_spawn_timer,
             &mut ai.apc_spawn_timer,
+            &mut ai.tanker_spawn_timer,
         );
     }
 
@@ -260,6 +308,7 @@ pub(crate) fn run_spawner_enemy_ai(
             &mut sim_rng,
             blue_supply_count,
             blue_apc_count,
+            blue_tanker_count,
             blue_commander_count,
             blue_can_spawn_cmdr,
             &mut ai.blue_opening_commander_spawned,
@@ -271,6 +320,7 @@ pub(crate) fn run_spawner_enemy_ai(
             &mut ai.blue_artillery_spawn_timer,
             &mut ai.blue_supply_spawn_timer,
             &mut ai.blue_apc_spawn_timer,
+            &mut ai.blue_tanker_spawn_timer,
         );
     }
 }
@@ -419,7 +469,7 @@ fn grant_spawner_launch_station(
         flight.parked_on_pad = true;
         commands
             .entity(drone_e)
-            .try_insert((flight, UnlimitedSupplies));
+            .try_insert((flight, UnlimitedSupplies, ExemptFromDroneCap));
     }
     commands.entity(ls_entity).try_insert(ls_state);
     Some(ls_pos)
@@ -477,6 +527,47 @@ fn grant_spawner_ammo_depots(
     true
 }
 
+/// Grants one non-depleting (`infinite_supply = true`) Storage Tank pre-filled with Diesel near
+/// `hub_pos` so Tanker drones can continuously refuel the faction's diesel-powered units.
+fn grant_spawner_diesel_tank(
+    commands: &mut Commands,
+    faction: Faction,
+    hub_pos: Vec2,
+    occupied_circles: &[(Vec2, f32)],
+    occupied_boxes: &mut Vec<(Vec2, Vec2)>,
+    cfg: &GameConfig,
+) -> bool {
+    let fwd_x = match faction {
+        Faction::Blue => 140.0,
+        Faction::Red => -140.0,
+    };
+    let anchor = hub_pos + Vec2::new(fwd_x * 0.4, 150.0);
+    let Some(pos) = find_spawner_building_spot(
+        anchor,
+        hub_pos,
+        BuildingKind::StorageTank,
+        occupied_circles,
+        occupied_boxes,
+        cfg,
+    ) else {
+        return false;
+    };
+    let tank_e = spawn_completed_building(commands, cfg, faction, BuildingKind::StorageTank, pos);
+    let mut fluid = FluidStorage::new_filtered(
+        cfg.buildings.storage_tank.fluid_capacity,
+        Some(FluidKind::Diesel),
+    );
+    fluid.add(FluidKind::Diesel, fluid.capacity);
+    fluid.infinite_supply = true;
+    let tank_state = StorageTankState {
+        producer_fed: true,
+        connected_network_id: 0,
+    };
+    commands.entity(tank_e).try_insert((fluid, tank_state));
+    occupied_boxes.push((pos, BuildingKind::StorageTank.half_extents(cfg)));
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_faction_spawner(
     commands: &mut Commands,
@@ -489,6 +580,7 @@ fn step_faction_spawner(
     sim_rng: &mut SimRng,
     mut live_supply_drones: usize,
     mut live_apc_drones: usize,
+    mut live_tanker_drones: usize,
     mut live_commanders: usize,
     can_spawn_additional_commander: bool,
     opening_commander_spawned: &mut bool,
@@ -500,6 +592,7 @@ fn step_faction_spawner(
     artillery_timer: &mut f32,
     supply_timer: &mut f32,
     apc_timer: &mut f32,
+    tanker_timer: &mut f32,
 ) {
     *elapsed += dt;
     if *elapsed < preset.grace_period_secs {
@@ -524,12 +617,15 @@ fn step_faction_spawner(
     let spawn_unit = |commands: &mut Commands, sim_rng: &mut SimRng, kind: DroneKind| {
         let pos = pick_spawn_pos(sim_rng, kind);
         let entity = spawn_drone(commands, cfg, faction, kind, pos);
+        commands.entity(entity).try_insert(ExemptFromDroneCap);
         if unlimited_ammo {
             let mut cu = CombatUnit::new(kind, kind.stats(cfg).storage_capacity);
             cu.ammo = cu.max_ammo;
             cu.ready_to_deploy = true;
             commands.entity(entity).try_insert((cu, UnlimitedSupplies));
-        } else if unlimited_energy {
+        } else if unlimited_energy && !kind.uses_diesel() {
+            // Battery-powered drones (LightCombat) keep UnlimitedPower since spawner mode has no
+            // battery factories, while Diesel-powered drones consume Diesel normally.
             commands.entity(entity).try_insert(UnlimitedPower);
         }
     };
@@ -537,14 +633,13 @@ fn step_faction_spawner(
     let spawn_supply = |commands: &mut Commands, sim_rng: &mut SimRng| {
         let pos = pick_spawn_pos(sim_rng, DroneKind::Supply);
         let entity = spawn_drone(commands, cfg, faction, DroneKind::Supply, pos);
-        if unlimited_energy {
-            commands.entity(entity).try_insert(UnlimitedPower);
-        }
+        commands.entity(entity).try_insert(ExemptFromDroneCap);
     };
 
     let spawn_apc = |commands: &mut Commands, sim_rng: &mut SimRng| {
         let pos = pick_spawn_pos(sim_rng, DroneKind::Apc);
         let entity = spawn_drone(commands, cfg, faction, DroneKind::Apc, pos);
+        commands.entity(entity).try_insert(ExemptFromDroneCap);
         if unlimited_ammo {
             let mut mw = MountedWeapon::new(
                 ResourceKind::LightShell,
@@ -552,9 +647,13 @@ fn step_faction_spawner(
             );
             mw.ammo = mw.max_ammo;
             commands.entity(entity).try_insert((mw, UnlimitedSupplies));
-        } else if unlimited_energy {
-            commands.entity(entity).try_insert(UnlimitedPower);
         }
+    };
+
+    let spawn_tanker = |commands: &mut Commands, sim_rng: &mut SimRng| {
+        let pos = pick_spawn_pos(sim_rng, DroneKind::Tanker);
+        let entity = spawn_drone(commands, cfg, faction, DroneKind::Tanker, pos);
+        commands.entity(entity).try_insert(ExemptFromDroneCap);
     };
 
     let max_commanders = cfg.battle_groups.max_groups.max(1);
@@ -632,5 +731,17 @@ fn step_faction_spawner(
         }
     } else {
         *apc_timer = 0.0;
+    }
+
+    let tanker_iv = preset.tanker_interval_secs.max(1.0);
+    if live_tanker_drones < preset.max_tanker_drones {
+        *tanker_timer += dt;
+        while *tanker_timer >= tanker_iv && live_tanker_drones < preset.max_tanker_drones {
+            *tanker_timer -= tanker_iv;
+            spawn_tanker(commands, sim_rng);
+            live_tanker_drones += 1;
+        }
+    } else {
+        *tanker_timer = 0.0;
     }
 }

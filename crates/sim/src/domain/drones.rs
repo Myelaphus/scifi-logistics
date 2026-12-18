@@ -470,6 +470,11 @@ pub struct UnlimitedSupplies;
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct UnlimitedPower;
 
+/// Marker exempting spawner-mode drones from Hub/DroneCenter drone caps even when they
+/// consume ammo and Diesel fuel normally.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct ExemptFromDroneCap;
+
 /// Optional focus filter for generalist `DroneKind::Worker` drones.
 /// When no focus flags are selected (all `false`), all tasks are allowed;
 /// selecting one or more flags restricts the Worker to only those categories.

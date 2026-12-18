@@ -54,6 +54,7 @@ pub struct EnemyAiState {
     pub artillery_spawn_timer: f32,
     pub supply_spawn_timer: f32,
     pub apc_spawn_timer: f32,
+    pub tanker_spawn_timer: f32,
     pub blue_elapsed: f32,
     pub blue_commander_spawn_timer: f32,
     pub blue_opening_commander_spawned: bool,
@@ -63,6 +64,7 @@ pub struct EnemyAiState {
     pub blue_artillery_spawn_timer: f32,
     pub blue_supply_spawn_timer: f32,
     pub blue_apc_spawn_timer: f32,
+    pub blue_tanker_spawn_timer: f32,
     /// True once Red has been granted its auto-spawner Launch Station + 6 Surveillance drones.
     pub red_spawner_launch_granted: bool,
     /// True once Blue has been granted its auto-spawner Launch Station + 6 Surveillance drones.
@@ -71,6 +73,10 @@ pub struct EnemyAiState {
     pub red_spawner_depots_granted: bool,
     /// True once Blue has been granted its 3 infinite spawner Ammo Depots.
     pub blue_spawner_depots_granted: bool,
+    /// True once Red has been granted its infinite spawner Diesel Storage Tank.
+    pub red_spawner_diesel_tank_granted: bool,
+    /// True once Blue has been granted its infinite spawner Diesel Storage Tank.
+    pub blue_spawner_diesel_tank_granted: bool,
     /// Decision tick accumulator for Red's Surveillance AI controller.
     pub surveillance_timer: f32,
     /// Launch stagger cooldown between consecutive Red Surveillance drone sorties.

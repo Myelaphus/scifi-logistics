@@ -20,6 +20,11 @@ fn step(app: &mut App, ticks: usize) {
 #[test]
 fn oil_wells_spawn_in_non_contiguous_clusters_sharing_reservoirs() {
     let mut app = common::build_sim_app();
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = sim::config::EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+    }
     app.update();
 
     let cfg = app.world().resource::<GameConfig>().clone();
@@ -176,6 +181,11 @@ fn oil_wells_spawn_in_non_contiguous_clusters_sharing_reservoirs() {
 #[test]
 fn pipe_network_enforces_single_fluid_and_rejects_mixing() {
     let mut app = common::build_sim_app();
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = sim::config::EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+    }
     app.update();
     let cfg = app.world().resource::<GameConfig>().clone();
     let g = cfg.map.build_grid_size;
@@ -271,6 +281,11 @@ fn pipe_network_enforces_single_fluid_and_rejects_mixing() {
 #[test]
 fn oil_refinery_produces_diesel_via_separate_pipe_and_sulfur_for_workers() {
     let mut app = common::build_sim_app();
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = sim::config::EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+    }
     app.update();
     let cfg = app.world().resource::<GameConfig>().clone();
     let g = cfg.map.build_grid_size;
@@ -390,6 +405,11 @@ fn oil_refinery_produces_diesel_via_separate_pipe_and_sulfur_for_workers() {
 #[test]
 fn chemical_plant_produces_sulfuric_acid_from_water_and_sulfur_into_storage_tank() {
     let mut app = common::build_sim_app();
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = sim::config::EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+    }
     app.update();
     let cfg = app.world().resource::<GameConfig>().clone();
     let g = cfg.map.build_grid_size;
@@ -518,6 +538,11 @@ fn tanker_drone_hauls_fluids_and_enables_factory_battery_pack_production() {
     );
 
     let mut app = common::build_sim_app();
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = sim::config::EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+    }
     app.update();
     let cfg = app.world().resource::<GameConfig>().clone();
     let g = cfg.map.build_grid_size;
@@ -746,6 +771,11 @@ fn tanker_drone_hauls_fluids_and_enables_factory_battery_pack_production() {
 #[test]
 fn recycling_plant_recovers_lead_from_scrap_at_low_probability() {
     let mut app = common::build_sim_app();
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = sim::config::EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+    }
     app.update();
     let cfg = app.world().resource::<GameConfig>().clone();
     let origin = Vec2::new(0.0, -450.0);
@@ -810,6 +840,11 @@ fn recycling_plant_recovers_lead_from_scrap_at_low_probability() {
 #[test]
 fn hub_no_power_fueling_station_pipes_and_tanker_factory_diesel_chain() {
     let mut app = common::build_sim_app();
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = sim::config::EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+    }
     app.update();
     let cfg = app.world().resource::<GameConfig>().clone();
     let g = cfg.map.build_grid_size;
@@ -1012,6 +1047,11 @@ fn hub_no_power_fueling_station_pipes_and_tanker_factory_diesel_chain() {
 #[test]
 fn power_plant_brine_and_full_chemical_gunpowder_to_light_ammo_chain() {
     let mut app = common::build_sim_app();
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = sim::config::EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+    }
     app.update();
     let cfg = app.world().resource::<GameConfig>().clone();
     let g = cfg.map.build_grid_size;
@@ -1361,6 +1401,11 @@ fn power_plant_brine_and_full_chemical_gunpowder_to_light_ammo_chain() {
 #[test]
 fn chemical_plant_recipe_switch_requires_long_retooling_period() {
     let mut app = common::build_sim_app();
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = sim::config::EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+    }
     app.update();
     let cfg = app.world().resource::<GameConfig>().clone();
     let g = cfg.map.build_grid_size;

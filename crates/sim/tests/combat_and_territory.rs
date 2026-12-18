@@ -1957,6 +1957,14 @@ fn bg_short_move_uses_standard_formation_long_move_uses_column_and_transitions_i
     use sim::types::*;
 
     let mut app = common::build_sim_app();
+    app.insert_resource(sim::core::SimRng::from_seed(42));
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = sim::config::EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+        cfg.map.rivers_enabled = false;
+        cfg.map.cliffs_enabled = false;
+    }
     for _ in 0..2 {
         app.update();
     }
@@ -1969,8 +1977,8 @@ fn bg_short_move_uses_standard_formation_long_move_uses_column_and_transitions_i
     let mid_cell = (10usize, mid_row); // 2 sectors away from long_dest
     let penult_cell = (11usize, mid_row); // 1 sector away from long_dest (penultimate!)
 
-    // Clear terrain across the entire march corridor
-    let clear_r = sim::battle_groups::sector_cell_size(&cfg).x * 0.72;
+    // Clear terrain across the entire march corridor (including adjacent HPA* chunk margins)
+    let clear_r = sim::battle_groups::sector_cell_size(&cfg).x * 1.25;
     for col in 5..=13 {
         common::clear_procedural_terrain_near(
             &mut app,
@@ -2054,12 +2062,13 @@ fn bg_short_move_uses_standard_formation_long_move_uses_column_and_transitions_i
         cmdr_e
     };
 
-    // Ensure BG 1 exists and all units start ready & joined
+    // Ensure BG 1 exists with its initial Hold line set before stepping, and all units start ready & joined
     {
         let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
         if bgs.group(Faction::Blue, 1).is_none() {
             bgs.assign_unit_to_group(Faction::Blue, DroneKind::Commander, &cfg);
         }
+        assert!(bgs.set_group_hold_line(Faction::Blue, 1, vec![short_dest], None, &cfg));
     }
     app.update();
     for &e in std::iter::once(&cmdr_e)

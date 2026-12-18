@@ -785,6 +785,10 @@ pub struct SpawnerPresetConfig {
     pub apc_interval_secs: f32,
     #[serde(default = "default_max_apc_drones")]
     pub max_apc_drones: usize,
+    #[serde(default = "default_tanker_interval_secs")]
+    pub tanker_interval_secs: f32,
+    #[serde(default = "default_max_tanker_drones")]
+    pub max_tanker_drones: usize,
     pub ramp_per_minute: f32,
     pub max_ramp_mult: f32,
     #[serde(default = "default_advance_cooldown_secs")]
@@ -818,6 +822,14 @@ fn default_apc_interval_secs() -> f32 {
 }
 
 fn default_max_apc_drones() -> usize {
+    4
+}
+
+fn default_tanker_interval_secs() -> f32 {
+    120.0
+}
+
+fn default_max_tanker_drones() -> usize {
     4
 }
 

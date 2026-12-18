@@ -1119,7 +1119,7 @@ pub fn execute_worker_behavior(
         WorkerBehavior::TankerLoadFieldDiesel { source, target } => {
             if let Some(finv) = fluid_inv {
                 exec_tanker_load_field_diesel(
-                    ctx, source, target, pos, finv, task, moved, nav_path, bldgs_q,
+                    ctx, source, target, pos, fuel, finv, task, moved, nav_path, bldgs_q,
                 );
             } else {
                 task.state = WorkerBehavior::Idle;
@@ -1640,6 +1640,7 @@ fn exec_tanker_load_field_diesel(
     source: Entity,
     target: Entity,
     pos: &mut Vec2,
+    mut fuel: Option<&mut Fuel>,
     fluid_inv: &mut FluidStorage,
     task: &mut WorkerTask,
     moved: &mut MovementFlag,
@@ -1652,7 +1653,10 @@ fn exec_tanker_load_field_diesel(
         return;
     }
     let free = fluid_inv.free_space_for(fl);
-    if free <= 0.05 {
+    let own_need_init = fuel
+        .as_deref()
+        .map_or(0.0, |f| (f.max - f.current).max(0.0));
+    if free <= 0.05 && own_need_init <= 0.05 {
         task.state = WorkerBehavior::RefuelingUnit(target);
         return;
     }
@@ -1699,7 +1703,22 @@ fn exec_tanker_load_field_diesel(
     if taken > 0.0 {
         fluid_inv.add(fl, taken);
     }
-    if fluid_inv.free_space_for(fl) <= 0.05 || taken <= 0.001 {
+    // Also top off the Tanker's own Fuel tank while docked at a Diesel StorageTank so Tankers
+    // remain self-sustaining even when no FuelingStation exists (e.g. spawner mode).
+    let mut own_taken = 0.0_f32;
+    if let Some(ref mut own_fuel) = fuel {
+        let own_need = (own_fuel.max - own_fuel.current).max(0.0);
+        if own_need > 0.05 {
+            let own_step = own_need.min(rate * ctx.dt);
+            own_taken = sf_opt.as_mut().map(|f| f.take(fl, own_step)).unwrap_or(0.0);
+            if own_taken > 0.0 {
+                own_fuel.current = (own_fuel.current + own_taken).min(own_fuel.max);
+            }
+        }
+    }
+    let own_done = fuel.as_deref().is_none_or(|f| f.fraction() >= 0.95);
+    let cargo_done = fluid_inv.free_space_for(fl) <= 0.05;
+    if (cargo_done && own_done) || (taken <= 0.001 && own_taken <= 0.001) {
         if fluid_inv.amount_of(fl) >= 0.5 {
             task.state = WorkerBehavior::RefuelingUnit(target);
         } else {

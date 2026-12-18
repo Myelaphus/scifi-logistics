@@ -454,6 +454,22 @@ fn run_worker_logistics(
         } else {
             None
         };
+        // Fallback for Tanker drones when no FuelingStation has Diesel (e.g. spawner mode):
+        // refuel own Fuel tank directly from a friendly Diesel StorageTank.
+        let fallback_diesel_tank = if kind == DroneKind::Tanker && preferred_fuel_bay.is_none() {
+            snap.bldgs
+                .iter()
+                .filter(|b| {
+                    b.faction == faction
+                        && b.kind == BuildingKind::StorageTank
+                        && !b.has_demo
+                        && b.fluid_amount_of(FluidKind::Diesel) >= 0.1
+                })
+                .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+                .map(|b| (b.entity, b.pos))
+        } else {
+            None
+        };
         let preferred_charger = if kind.uses_battery_packs() {
             pick_battery_source(faction, pos, &snap.bldgs, &snap.hubs, &cfg)
         } else {
@@ -461,6 +477,7 @@ fn run_worker_logistics(
         };
         let refuel_dest_pos = preferred_fuel_bay
             .map(|(_, _, p)| p)
+            .or_else(|| fallback_diesel_tank.map(|(_, p)| p))
             .or_else(|| preferred_charger.map(|(_, p, _)| p));
         let return_cost = refuel_dest_pos
             .map(|cp| {
@@ -503,6 +520,13 @@ fn run_worker_logistics(
                 task.servicing_bg = None;
                 task.last_resupply_pos = None;
                 task.state = WorkerBehavior::SeekingFuel { station, bay };
+            } else if let Some((tank_e, _)) = fallback_diesel_tank {
+                task.servicing_bg = None;
+                task.last_resupply_pos = None;
+                task.state = WorkerBehavior::SeekingFuel {
+                    station: tank_e,
+                    bay: 0,
+                };
             } else if let Some((ch, _, _)) = preferred_charger {
                 task.servicing_bg = None;
                 task.last_resupply_pos = None;
@@ -510,32 +534,78 @@ fn run_worker_logistics(
             }
         }
 
-        // Active Diesel refueling at one of a FuelingStation's 4 traversable bays
+        // Active Diesel refueling at a FuelingStation bay (or fallback Diesel StorageTank for Tankers)
         if let WorkerBehavior::SeekingFuel { station, bay } = task.state {
             if !kind.uses_diesel() || fuel.as_deref().is_none_or(|f| f.fraction() >= 0.95) {
                 task.state = WorkerBehavior::Idle;
             } else if let Some(b) = snap.bldgs.iter().find(|b| {
                 b.entity == station
-                    && b.kind == BuildingKind::FuelingStation
                     && !b.has_demo
                     && b.fluid_amount_of(FluidKind::Diesel) >= 0.1
+                    && (b.kind == BuildingKind::FuelingStation
+                        || (kind == DroneKind::Tanker && b.kind == BuildingKind::StorageTank))
             }) {
-                let bay_idx = bay.min(BuildingKind::FUELING_BAY_COUNT - 1);
-                let bay_pos = BuildingKind::fueling_bay_slots(b.pos, &cfg)[bay_idx];
-                if pos.distance(bay_pos) > 8.0 {
-                    pos = move_toward(
-                        faction,
-                        &territory,
-                        nav,
-                        &mut nav_path,
-                        pos,
-                        bay_pos,
-                        speed,
-                        dt,
-                        &cfg,
-                        stats.body_radius,
-                    );
-                    moved.moved = true;
+                if b.kind == BuildingKind::FuelingStation {
+                    let bay_idx = bay.min(BuildingKind::FUELING_BAY_COUNT - 1);
+                    let bay_pos = BuildingKind::fueling_bay_slots(b.pos, &cfg)[bay_idx];
+                    if pos.distance(bay_pos) > 8.0 {
+                        pos = move_toward(
+                            faction,
+                            &territory,
+                            nav,
+                            &mut nav_path,
+                            pos,
+                            bay_pos,
+                            speed,
+                            dt,
+                            &cfg,
+                            stats.body_radius,
+                        );
+                        moved.moved = true;
+                    }
+                } else {
+                    let shalf = b.kind.half_extents(&cfg);
+                    if box_signed_distance(pos, b.pos, shalf) > stats.body_radius + 18.0 {
+                        pos = move_toward(
+                            faction,
+                            &territory,
+                            nav,
+                            &mut nav_path,
+                            pos,
+                            b.pos,
+                            speed,
+                            dt,
+                            &cfg,
+                            stats.body_radius,
+                        );
+                        moved.moved = true;
+                    } else if let Some(ref mut own_fuel) = fuel
+                        && let Ok((
+                            _,
+                            _,
+                            sbldg,
+                            _,
+                            _,
+                            _,
+                            _,
+                            _,
+                            demo,
+                            ..,
+                            (Some(mut sfluid), _, _, _, _, _),
+                        )) = bldgs_q.get_mut(station)
+                        && sbldg.kind == BuildingKind::StorageTank
+                        && demo.is_none()
+                    {
+                        let rate = stats.service_rate.max(cfg.logistics.transfer_rate);
+                        let need = (own_fuel.max - own_fuel.current).max(0.0);
+                        let step = need.min(rate * dt);
+                        let taken = sfluid.take(FluidKind::Diesel, step);
+                        if taken > 0.0 {
+                            own_fuel.current = (own_fuel.current + taken).min(own_fuel.max);
+                        } else {
+                            task.state = WorkerBehavior::Idle;
+                        }
+                    }
                 }
                 commit_worker_kinematics(
                     w_entity,

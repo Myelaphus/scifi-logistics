@@ -934,11 +934,12 @@ pub fn update_industrial_fluids(
                 }
             }
         }
-        if let Ok(mut row) = bldgs_q.get_mut(ep.entity)
-            && let Some(ref mut st) = row.9.3
-        {
-            st.producer_fed = prod_fed;
-            st.connected_network_id = primary_net;
+        if let Ok(mut row) = bldgs_q.get_mut(ep.entity) {
+            let is_infinite = row.9.2.as_ref().is_some_and(|f| f.infinite_supply);
+            if let Some(ref mut st) = row.9.3 {
+                st.producer_fed = prod_fed || is_infinite;
+                st.connected_network_id = primary_net;
+            }
         }
     }
 

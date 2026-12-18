@@ -148,7 +148,11 @@ type CapDroneQuery<'w, 's> = Query<
         &'static Drone,
         &'static Health,
         Has<OverCapDisabled>,
-        (Has<UnlimitedSupplies>, Has<UnlimitedPower>),
+        (
+            Has<UnlimitedSupplies>,
+            Has<UnlimitedPower>,
+            Has<ExemptFromDroneCap>,
+        ),
     ),
     Without<Building>,
 >;
@@ -213,10 +217,16 @@ pub fn update_drone_caps_and_overcap(
     let mut blue_buckets: [Vec<(Entity, bool)>; DroneCategory::COUNT] = Default::default();
     let mut red_buckets: [Vec<(Entity, bool)>; DroneCategory::COUNT] = Default::default();
 
-    for (entity, faction, drone, health, is_over_cap, (unlimited_supplies, unlimited_power)) in
-        drones_q.iter()
+    for (
+        entity,
+        faction,
+        drone,
+        health,
+        is_over_cap,
+        (unlimited_supplies, unlimited_power, exempt_from_cap),
+    ) in drones_q.iter()
     {
-        if health.is_destroyed() || unlimited_supplies || unlimited_power {
+        if health.is_destroyed() || unlimited_supplies || unlimited_power || exempt_from_cap {
             continue;
         }
         let Some(cat) = drone.kind.category() else {
