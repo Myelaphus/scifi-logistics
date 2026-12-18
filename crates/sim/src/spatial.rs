@@ -169,6 +169,7 @@ type SpatialDroneQuery<'w, 's> = Query<
         Option<&'static HubState>,
         Option<&'static CombatUnit>,
     ),
+    Without<EmbarkedIn>,
 >;
 
 type SpatialBuildingQuery<'w, 's> = Query<

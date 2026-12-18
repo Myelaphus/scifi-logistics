@@ -158,6 +158,7 @@ type FogSensorQuery<'w, 's> = Query<
         Option<&'static Power>,
         Option<&'static Fuel>,
     ),
+    Without<EmbarkedIn>,
 >;
 
 pub(crate) fn update_fog_of_war(

@@ -10,14 +10,15 @@ mod tests;
 use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 
+use crate::battle_groups::{BattleGroupsState, sector_cell_center};
 use crate::buildings::production::pick_decommission_bay_target;
 use crate::config::GameConfig;
 use crate::core::SimSet;
 use crate::fog::FogOfWar;
 use crate::logistics::dispatch::{
-    pick_battery_source, pick_constructor_job, pick_fueling_station_bay, pick_harvester_job,
-    pick_hauler_job, pick_miner_job, pick_repair_job, pick_self_removal_delivery, pick_supply_job,
-    pick_tanker_job, pick_worker_job,
+    pick_apc_job, pick_battery_source, pick_constructor_job, pick_fueling_station_bay,
+    pick_harvester_job, pick_hauler_job, pick_miner_job, pick_repair_job,
+    pick_self_removal_delivery, pick_supply_job, pick_tanker_job, pick_worker_job,
 };
 use crate::logistics::exec::{
     AerialLogisticsQuery, BuildingQuery, CombatQuery, ForestQuery, HubQuery, OreQuery, PileQuery,
@@ -56,6 +57,7 @@ struct LogisticsResources<'w> {
     nav: Res<'w, NavGrid>,
     faction_nav: Option<Res<'w, FactionNavGrids>>,
     territory: Res<'w, TerritoryState>,
+    bgs: Res<'w, BattleGroupsState>,
 }
 
 type CarriedDroneQuery<'w, 's> = Query<
@@ -123,6 +125,7 @@ fn run_worker_logistics(
         nav: global_nav,
         faction_nav,
         territory,
+        bgs,
     } = res;
     let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimLogistics));
     let dt = time.delta_secs();
@@ -134,6 +137,7 @@ fn run_worker_logistics(
     // 1. Build compact zero-HashMap snapshot of world state & in-flight reservations
     let mut snap = capture_world_snapshot(
         &cfg,
+        &bgs,
         &ore_q,
         &scrap_q,
         &forest_q,
@@ -203,7 +207,16 @@ fn run_worker_logistics(
         mut moved,
         mut nav_path,
         carried,
-        (transport_assign, miner_assign, recycling_assign, worker_focus, mut fluid_inv),
+        (
+            transport_assign,
+            miner_assign,
+            recycling_assign,
+            worker_focus,
+            mut fluid_inv,
+            mut troop_carrier,
+            mut mounted_weapon,
+            embarked,
+        ),
         (has_rail_snapped, marked_decomm, over_cap, has_unlimited_supplies, has_unlimited_power),
     ) in workers_q.iter_mut()
     {
@@ -424,6 +437,7 @@ fn run_worker_logistics(
             && !bound_to_line
             && energy_current <= (energy_max * base_thresh).max(effective_return_cost);
 
+        let embarked_len = embarked.map_or(0, |e| e.len());
         if needs_recharge
             && !matches!(
                 task.state,
@@ -432,6 +446,7 @@ fn run_worker_logistics(
                     | WorkerBehavior::Parked(_)
             )
             && task.carrying_unit.is_none()
+            && embarked_len == 0
         {
             if let Some(st) = task.parked_at.take() {
                 effects.push(DeferredEffect::UnparkFrom {
@@ -627,6 +642,9 @@ fn run_worker_logistics(
                     fuel.as_deref(),
                     &inv,
                     fluid_inv.as_deref(),
+                    troop_carrier.as_deref(),
+                    embarked_len,
+                    mounted_weapon.as_deref(),
                     miner_assign.copied(),
                     recycling_assign.copied(),
                     worker_focus.copied().unwrap_or_default(),
@@ -716,6 +734,9 @@ fn run_worker_logistics(
             fuel.as_deref_mut(),
             &mut inv,
             fluid_inv.as_deref_mut(),
+            troop_carrier.as_deref_mut(),
+            mounted_weapon.as_deref_mut(),
+            embarked,
             &mut task,
             &mut moved,
             &mut nav_path,
@@ -751,6 +772,7 @@ fn run_worker_logistics(
 #[allow(clippy::too_many_arguments)]
 fn capture_world_snapshot(
     cfg: &GameConfig,
+    bgs: &BattleGroupsState,
     ore_q: &OreQuery,
     scrap_q: &ScrapQuery,
     forest_q: &ForestQuery,
@@ -976,16 +998,34 @@ fn capture_world_snapshot(
     }
 
     let mut units: Vec<UnitSnap> = Vec::new();
-    for (e, f, d, tf, h, (p, fl), c, moved, carried, (marked_decomm, over_cap, bg_mem)) in
-        combat_q.iter()
+    let mut commander_positions: HashMap<Entity, Vec2> = HashMap::new();
+    for (
+        e,
+        f,
+        d,
+        tf,
+        h,
+        (p, fl),
+        c,
+        moved,
+        carried,
+        (marked_decomm, over_cap, bg_mem, is_embarked),
+    ) in combat_q.iter()
     {
         if !h.is_destroyed() {
+            let upos = tf.translation.truncate();
+            if d.kind == DroneKind::Commander {
+                commander_positions.insert(e, upos);
+            }
+            if is_embarked {
+                continue;
+            }
             let (cur, max) = drone_energy(p, fl);
             units.push(UnitSnap {
                 entity: e,
                 faction: *f,
                 kind: d.kind,
-                pos: tf.translation.truncate(),
+                pos: upos,
                 health_frac: h.fraction(),
                 health_tier: h.tier(&cfg.health),
                 power_frac: drone_energy_fraction(p, fl),
@@ -1005,7 +1045,38 @@ fn capture_world_snapshot(
                 ammo_max: c.max_ammo,
                 ready_to_deploy: c.ready_to_deploy,
                 battle_group: bg_mem.map(|m| m.group_id),
+                awaiting_apc_pickup: c.awaiting_apc_pickup,
             });
+        }
+    }
+    let mut bg_delivery_anchors: HashMap<(Faction, u32), Vec2> = HashMap::new();
+    let mut bg_hold_cells: HashMap<(Faction, u32), Vec<(usize, usize)>> = HashMap::new();
+    for faction in [Faction::Blue, Faction::Red] {
+        for g in bgs.groups(faction) {
+            let active_cells: &[(usize, usize)] = match g.stance {
+                MovementStance::Hold => &g.hold_sector_line,
+                MovementStance::Retreat => &g.retreat_sector_line,
+            };
+            if !active_cells.is_empty() {
+                bg_hold_cells.insert((faction, g.id), active_cells.to_vec());
+            }
+            let anchor = g
+                .commander_entity
+                .and_then(|ce| commander_positions.get(&ce).copied())
+                .or(g.commander_pos)
+                .or_else(|| {
+                    if !active_cells.is_empty() {
+                        let sum = active_cells
+                            .iter()
+                            .fold(Vec2::ZERO, |acc, &cell| acc + sector_cell_center(cell, cfg));
+                        Some(sum / active_cells.len() as f32)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(pos) = anchor {
+                bg_delivery_anchors.insert((faction, g.id), pos);
+            }
         }
     }
     let mut assigned_line_drones: Vec<(Faction, u64, Vec2, ResourceMask)> = Vec::new();
@@ -1021,7 +1092,7 @@ fn capture_world_snapshot(
         moved,
         _,
         carried,
-        (t_asgn, _, _, _, _),
+        (t_asgn, _, _, _, _, _, mw_opt, _),
         (has_rail, marked_decomm, over_cap, _, _),
     ) in workers_q.iter()
     {
@@ -1066,12 +1137,13 @@ fn capture_world_snapshot(
                 is_offline: drone_is_offline(p, fl) || over_cap,
                 over_cap_disabled: over_cap,
                 marked_removal_cargo,
-                ammo_kind: None,
-                ammo_frac: 1.0,
-                ammo_current: 0.0,
-                ammo_max: 0.0,
+                ammo_kind: mw_opt.map(|mw| mw.ammo_kind),
+                ammo_frac: mw_opt.map_or(1.0, |mw| mw.ammo_fraction()),
+                ammo_current: mw_opt.map_or(0.0, |mw| mw.ammo),
+                ammo_max: mw_opt.map_or(0.0, |mw| mw.max_ammo),
                 ready_to_deploy: true,
                 battle_group: None,
+                awaiting_apc_pickup: false,
             });
         }
     }
@@ -1102,6 +1174,7 @@ fn capture_world_snapshot(
                 ammo_max: 0.0,
                 ready_to_deploy: true,
                 battle_group: None,
+                awaiting_apc_pickup: false,
             });
         }
     }
@@ -1124,7 +1197,7 @@ fn capture_world_snapshot(
         _,
         _,
         carried,
-        (_, _, _, _, wfluid),
+        (_, _, _, _, wfluid, wcarrier, _, wembarked),
         (_, _, w_over, _, _),
     ) in workers_q.iter()
     {
@@ -1304,6 +1377,20 @@ fn capture_world_snapshot(
                     *in_flight_fluid_to_dest.entry((dest, fluid)).or_insert(0.0) += carried_fl;
                 }
             }
+            WorkerBehavior::ApcLoading { bg_id, .. }
+                if carried.is_none()
+                    && !w_over
+                    && !wh.is_destroyed()
+                    && !wh.is_disabled(&cfg.health)
+                    && !drone_is_offline(wp, wfl) =>
+            {
+                let cap = wcarrier
+                    .map(|tc| tc.capacity)
+                    .unwrap_or(cfg.drones.apc.troop_capacity);
+                let used = wembarked.map_or(0, |e| e.len());
+                *claims.apc_loading_capacity.entry((*f, bg_id)).or_insert(0) +=
+                    cap.saturating_sub(used);
+            }
             _ => {}
         }
     }
@@ -1363,7 +1450,7 @@ fn capture_world_snapshot(
     let transport_lines_by_drone: HashMap<Entity, (Faction, u64)> = workers_q
         .iter()
         .filter_map(
-            |(e, f, d, _, _, _, _, _, _, _, _, (t_asgn, _, _, _, _), _)| {
+            |(e, f, d, _, _, _, _, _, _, _, _, (t_asgn, _, _, _, _, _, _, _), _)| {
                 if d.kind == DroneKind::Transport {
                     t_asgn.map(|a| (e, (*f, a.line_id)))
                 } else {
@@ -1409,6 +1496,8 @@ fn capture_world_snapshot(
         piles,
         node_patches,
         units,
+        bg_delivery_anchors,
+        bg_hold_cells,
         claims,
     }
 }
@@ -1425,6 +1514,9 @@ fn dispatch_job_for_worker(
     fuel: Option<&Fuel>,
     inv: &Inventory,
     fluid_inv: Option<&FluidStorage>,
+    troop_carrier: Option<&TroopCarrier>,
+    embarked_len: usize,
+    mounted_weapon: Option<&MountedWeapon>,
     miner_assign: Option<MinerAssignment>,
     recycling_assign: Option<RecyclingAssignment>,
     worker_focus: WorkerFocus,
@@ -1686,8 +1778,22 @@ fn dispatch_job_for_worker(
                 cfg,
             )
         }),
+        DroneKind::Apc => pick_apc_job(
+            faction,
+            pos,
+            troop_carrier,
+            embarked_len,
+            mounted_weapon,
+            &snap.bldgs,
+            &snap.hubs,
+            &snap.units,
+            territory,
+            &mut snap.claims,
+            cfg,
+        ),
         DroneKind::Hub
         | DroneKind::LightCombat
+        | DroneKind::Ifv
         | DroneKind::HeavyCombat
         | DroneKind::Artillery
         | DroneKind::Commander

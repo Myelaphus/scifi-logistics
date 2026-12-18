@@ -88,6 +88,8 @@ pub(crate) fn run_spawner_enemy_ai(
     let mut blue_hub_pos: Option<Vec2> = None;
     let mut red_supply_count = 0usize;
     let mut blue_supply_count = 0usize;
+    let mut red_apc_count = 0usize;
+    let mut blue_apc_count = 0usize;
     let mut red_commander_count = 0usize;
     let mut blue_commander_count = 0usize;
     for (faction, drone, tf, health) in drones_q.iter() {
@@ -98,6 +100,12 @@ pub(crate) fn run_spawner_enemy_ai(
             match *faction {
                 Faction::Red => red_supply_count += 1,
                 Faction::Blue => blue_supply_count += 1,
+            }
+        }
+        if drone.kind == DroneKind::Apc {
+            match *faction {
+                Faction::Red => red_apc_count += 1,
+                Faction::Blue => blue_apc_count += 1,
             }
         }
         if drone.kind == DroneKind::Commander && !health.is_disabled(&cfg.health) {
@@ -192,14 +200,17 @@ pub(crate) fn run_spawner_enemy_ai(
             &nav,
             &mut sim_rng,
             red_supply_count,
+            red_apc_count,
             red_commander_count,
             &mut ai.red_opening_commander_spawned,
             &mut ai.elapsed,
             &mut ai.commander_spawn_timer,
             &mut ai.light_spawn_timer,
+            &mut ai.ifv_spawn_timer,
             &mut ai.heavy_spawn_timer,
             &mut ai.artillery_spawn_timer,
             &mut ai.supply_spawn_timer,
+            &mut ai.apc_spawn_timer,
         );
     }
 
@@ -214,14 +225,17 @@ pub(crate) fn run_spawner_enemy_ai(
             &nav,
             &mut sim_rng,
             blue_supply_count,
+            blue_apc_count,
             blue_commander_count,
             &mut ai.blue_opening_commander_spawned,
             &mut ai.blue_elapsed,
             &mut ai.blue_commander_spawn_timer,
             &mut ai.blue_light_spawn_timer,
+            &mut ai.blue_ifv_spawn_timer,
             &mut ai.blue_heavy_spawn_timer,
             &mut ai.blue_artillery_spawn_timer,
             &mut ai.blue_supply_spawn_timer,
+            &mut ai.blue_apc_spawn_timer,
         );
     }
 }
@@ -439,14 +453,17 @@ fn step_faction_spawner(
     nav: &NavGrid,
     sim_rng: &mut SimRng,
     mut live_supply_drones: usize,
+    mut live_apc_drones: usize,
     mut live_commanders: usize,
     opening_commander_spawned: &mut bool,
     elapsed: &mut f32,
     commander_timer: &mut f32,
     light_timer: &mut f32,
+    ifv_timer: &mut f32,
     heavy_timer: &mut f32,
     artillery_timer: &mut f32,
     supply_timer: &mut f32,
+    apc_timer: &mut f32,
 ) {
     *elapsed += dt;
     if *elapsed < preset.grace_period_secs {
@@ -489,6 +506,21 @@ fn step_faction_spawner(
         }
     };
 
+    let spawn_apc = |commands: &mut Commands, sim_rng: &mut SimRng| {
+        let pos = pick_spawn_pos(sim_rng, DroneKind::Apc);
+        let entity = spawn_drone(commands, cfg, faction, DroneKind::Apc, pos);
+        if unlimited_ammo {
+            let mut mw = MountedWeapon::new(
+                ResourceKind::LightShell,
+                DroneKind::Apc.stats(cfg).storage_capacity,
+            );
+            mw.ammo = mw.max_ammo;
+            commands.entity(entity).try_insert((mw, UnlimitedSupplies));
+        } else if unlimited_energy {
+            commands.entity(entity).try_insert(UnlimitedPower);
+        }
+    };
+
     let max_commanders = cfg.battle_groups.max_groups.max(1);
     if !*opening_commander_spawned {
         *opening_commander_spawned = true;
@@ -514,6 +546,15 @@ fn step_faction_spawner(
     while *light_timer >= light_iv {
         *light_timer -= light_iv;
         spawn_unit(commands, sim_rng, DroneKind::LightCombat);
+    }
+
+    if *elapsed >= preset.ifv_unlock_secs {
+        let ifv_iv = preset.ifv_interval_secs.max(1.0);
+        *ifv_timer += dt * ramp;
+        while *ifv_timer >= ifv_iv {
+            *ifv_timer -= ifv_iv;
+            spawn_unit(commands, sim_rng, DroneKind::Ifv);
+        }
     }
 
     if *elapsed >= preset.heavy_unlock_secs {
@@ -544,5 +585,17 @@ fn step_faction_spawner(
         }
     } else {
         *supply_timer = 0.0;
+    }
+
+    let apc_iv = preset.apc_interval_secs.max(1.0);
+    if live_apc_drones < preset.max_apc_drones {
+        *apc_timer += dt;
+        while *apc_timer >= apc_iv && live_apc_drones < preset.max_apc_drones {
+            *apc_timer -= apc_iv;
+            spawn_apc(commands, sim_rng);
+            live_apc_drones += 1;
+        }
+    } else {
+        *apc_timer = 0.0;
     }
 }

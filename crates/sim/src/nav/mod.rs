@@ -134,7 +134,7 @@ type NavGridDroneQuery<'w, 's> = Query<
         Option<&'static CarriedBy>,
         Has<RailSnapped>,
     ),
-    With<Drone>,
+    (With<Drone>, Without<EmbarkedIn>),
 >;
 
 #[allow(clippy::too_many_arguments)]
@@ -306,7 +306,7 @@ type FactionNavDroneQuery<'w, 's> = Query<
         Option<&'static CarriedBy>,
         Has<RailSnapped>,
     ),
-    With<Drone>,
+    (With<Drone>, Without<EmbarkedIn>),
 >;
 
 #[allow(clippy::too_many_arguments)]
@@ -539,7 +539,7 @@ type CollisionDroneQuery<'w, 's> = Query<
         Option<&'static CarriedBy>,
         Has<RailSnapped>,
     ),
-    Without<Building>,
+    (Without<Building>, Without<EmbarkedIn>),
 >;
 
 /// Resolves unit-vs-unit, unit-vs-building, and ground-unit-vs-water collisions so units never

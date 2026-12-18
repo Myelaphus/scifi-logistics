@@ -298,6 +298,7 @@ pub(crate) fn sync_right_menu_panel(
         RightMenu::Army => {
             let mut cmdrs = 0usize;
             let mut lights = 0usize;
+            let mut ifvs = 0usize;
             let mut heavies = 0usize;
             let mut artys = 0usize;
             let mut ready = 0usize;
@@ -311,6 +312,7 @@ pub(crate) fn sync_right_menu_panel(
                 match d.kind {
                     DroneKind::Commander => cmdrs += 1,
                     DroneKind::LightCombat => lights += 1,
+                    DroneKind::Ifv => ifvs += 1,
                     DroneKind::HeavyCombat => heavies += 1,
                     DroneKind::Artillery => artys += 1,
                     _ => continue,
@@ -355,9 +357,10 @@ pub(crate) fn sync_right_menu_panel(
             };
             header.0 = "Army Controls".into();
             body.0 = format!(
-                "Combat Drones: C:{}  L:{}  H:{}  A:{}  (Ready: {})\nBattle Groups: {}/{}{}{}",
+                "Combat Drones: C:{}  L:{}  I:{}  H:{}  A:{}  (Ready: {})\nBattle Groups: {}/{}{}{}",
                 cmdrs,
                 lights,
+                ifvs,
                 heavies,
                 artys,
                 ready,
@@ -483,12 +486,14 @@ pub(crate) fn sync_right_menu_panel(
                             format!("{ret_len}s ({ret_face_lbl})")
                         };
                         let detail = format!(
-                            "BG {} (C:{}/{} L:{}/{} H:{}/{} A:{}/{}) | Stance: {} | Hold: {} | Retreat: {}",
+                            "BG {} (C:{}/{} L:{}/{} I:{}/{} H:{}/{} A:{}/{}) | Stance: {} | Hold: {} | Retreat: {}",
                             g.id,
                             g.commander_count,
                             cfg.battle_groups.max_commanders,
                             g.light_count,
                             cfg.battle_groups.max_light_combat,
+                            g.ifv_count,
+                            cfg.battle_groups.max_ifv,
                             g.heavy_count,
                             cfg.battle_groups.max_heavy_combat,
                             g.artillery_count,
@@ -498,6 +503,14 @@ pub(crate) fn sync_right_menu_panel(
                             ret_txt,
                         );
                         spawn_section_label(root, &detail, Color::srgb(0.76, 0.94, 0.92));
+
+                        if g.mounting_for_column {
+                            spawn_section_label(
+                                root,
+                                "Mounting Light Combat squads into IFVs before column march...",
+                                Color::srgb(0.45, 0.95, 0.72),
+                            );
+                        }
 
                         if !g.command_ready {
                             let lock_msg = if g.commander_count == 0 {

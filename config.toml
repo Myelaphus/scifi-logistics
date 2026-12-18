@@ -84,8 +84,8 @@ river_crossings_max = 2
 river_crossing_length_tiles = 3
 # Water volume per tile in procedural rivers
 river_water_per_tile = 500.0
-# Optional procedural Factorio-style cliffs & plateaus (rivers may cut through plateaus to form canyons)
-cliffs_enabled = true
+# Optional procedural cliffs & plateaus (rivers may cut through plateaus to form canyons)
+cliffs_enabled = false
 # Probability (0.0..=1.0) that a map spawns procedural cliffs/plateaus when cliffs_enabled = true
 cliff_spawn_chance = 0.70
 # Maximum plateau elevation tiers above lowland (1 = single plateau tier, 2 = stepped high plateaus)
@@ -147,10 +147,12 @@ light_drone_exertion = 1.6
 light_drone_exertion_radius = 155.0
 # Desired spacing between Light Combat Drones along the perimeter
 light_perimeter_spacing = 52.0
+# Distance behind the light perimeter where IFV Drones position
+ifv_offset_behind = 44.0
 # Distance behind the light perimeter where Heavy Combat Drones position
-heavy_offset_behind = 62.0
+heavy_offset_behind = 84.0
 # Distance behind the light perimeter where Artillery Drones position
-artillery_offset_behind = 128.0
+artillery_offset_behind = 138.0
 # Additional distance behind Artillery Drones where Commander Drones anchor a Battle Group
 commander_behind_artillery = 48.0
 # Minimum enemy-to-friendly pressure ratio in a sector to trigger coordinated retreat
@@ -872,6 +874,28 @@ service_radius = 65.0
 # Fluid transfer rate (units/sec) when loading, delivering, or refueling drones in the field
 service_rate = 28.0
 
+[drones.apc]
+speed = 84.0
+max_health = 240.0
+# Own Diesel fuel tank capacity
+max_power = 65.0
+move_power_drain = 0.32
+idle_power_drain = 0.014
+vision_radius = 220.0
+metal_cost = 50.0
+armor_plate_cost = 3.0
+diesel_cost = 18.0
+build_time = 7.0
+# Light Shell ammo capacity for defensive light cannon
+storage_capacity = 24.0
+body_radius = 16.0
+# Maximum number of Light Combat Drones carried per trip
+troop_capacity = 8
+# Seconds an APC waits after boarding for additional LCDs destined for the same BG
+apc_batch_wait_secs = 6.0
+# Maximum total seconds an APC waits to fill before departing with current passengers
+apc_max_wait_secs = 16.0
+
 [drones.light_combat]
 speed = 50.0
 max_health = 110.0
@@ -884,6 +908,24 @@ battery_pack_cost = 1.0
 build_time = 4.2
 storage_capacity = 36.0
 body_radius = 11.0
+
+[drones.ifv]
+speed = 82.0
+max_health = 260.0
+# Own Diesel fuel tank capacity
+max_power = 60.0
+move_power_drain = 0.36
+idle_power_drain = 0.016
+vision_radius = 240.0
+metal_cost = 55.0
+armor_plate_cost = 4.0
+diesel_cost = 20.0
+build_time = 7.2
+# Light Shell ammo capacity for light cannon
+storage_capacity = 24.0
+body_radius = 15.0
+# Maximum number of Light Combat Drones carried (one squad of 8)
+troop_capacity = 8
 
 [drones.heavy_combat]
 speed = 70.0
@@ -1035,12 +1077,16 @@ blue_spawner_enabled = true
 grace_period_secs = 600.0
 commander_interval_secs = 420.0
 light_interval_secs = 56.0
+ifv_unlock_secs = 720.0
+ifv_interval_secs = 190.0
 heavy_unlock_secs = 960.0
 heavy_interval_secs = 180.0
 artillery_unlock_secs = 1560.0
 artillery_interval_secs = 300.0
 supply_interval_secs = 240.0
 max_supply_drones = 2
+apc_interval_secs = 240.0
+max_apc_drones = 2
 ramp_per_minute = 0.03
 max_ramp_mult = 2.0
 advance_cooldown_secs = 14.0
@@ -1050,12 +1096,16 @@ aggressiveness = 0.25
 grace_period_secs = 120.0
 commander_interval_secs = 240.0
 light_interval_secs = 18.0
+ifv_unlock_secs = 280.0
+ifv_interval_secs = 65.0
 heavy_unlock_secs = 360.0
 heavy_interval_secs = 60.0
 artillery_unlock_secs = 600.0
 artillery_interval_secs = 100.0
 supply_interval_secs = 120.0
 max_supply_drones = 4
+apc_interval_secs = 120.0
+max_apc_drones = 4
 ramp_per_minute = 0.05
 max_ramp_mult = 2.2
 advance_cooldown_secs = 10.0
@@ -1065,12 +1115,16 @@ aggressiveness = 0.55
 grace_period_secs = 95.0
 commander_interval_secs = 180.0
 light_interval_secs = 13.5
+ifv_unlock_secs = 210.0
+ifv_interval_secs = 48.0
 heavy_unlock_secs = 270.0
 heavy_interval_secs = 45.0
 artillery_unlock_secs = 450.0
 artillery_interval_secs = 75.0
 supply_interval_secs = 90.0
 max_supply_drones = 8
+apc_interval_secs = 90.0
+max_apc_drones = 6
 ramp_per_minute = 0.06
 max_ramp_mult = 2.5
 advance_cooldown_secs = 7.5
@@ -1085,8 +1139,11 @@ max_groups = 8
 # Maximum combat units per class inside a single battle group
 max_commanders = 1
 max_light_combat = 32
+max_ifv = 4
 max_heavy_combat = 5
 max_artillery = 2
+# Number of Light Combat Drones organized into each squad within a battle group
+light_squad_size = 8
 # Soft fill threshold for balancing Light Combat reinforcements across existing battle groups
 spawn_new_group_threshold = 0.75
 # Minimum and maximum contiguous (non-diagonal) sectors assignable per battle group

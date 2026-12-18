@@ -488,6 +488,7 @@ fn hauler_delivers_immobile_marked_drone_and_salvages_safe_enemy_below_friendly_
         ammo_max: 36.0,
         ready_to_deploy: true,
         battle_group: None,
+        awaiting_apc_pickup: false,
     };
     assert!(
         !is_enemy_salvage_safe(

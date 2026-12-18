@@ -1911,16 +1911,18 @@ pub fn is_enemy_salvage_safe(
     cfg: &GameConfig,
 ) -> bool {
     let enemy = faction.enemy();
-    // 1. Avoid any active (non-disabled) enemy combat unit within firing + safety margin
+    // 1. Avoid any active (non-disabled) enemy combat unit (or armed APC) within firing + safety margin
     for u in units {
         if u.faction == enemy
-            && u.kind.is_combat()
+            && (u.kind.is_combat() || u.kind == DroneKind::Apc)
             && u.health_tier != DamageTier::Heavy
             && !u.is_carried
         {
             let weapon_range = match u.kind {
                 DroneKind::LightCombat | DroneKind::Commander => cfg.weapons.light_gun.range,
-                DroneKind::HeavyCombat => cfg.weapons.light_cannon.range,
+                DroneKind::HeavyCombat | DroneKind::Ifv | DroneKind::Apc => {
+                    cfg.weapons.light_cannon.range
+                }
                 DroneKind::Artillery => cfg.weapons.heavy_cannon.range,
                 DroneKind::Hub
                 | DroneKind::Worker
@@ -2538,6 +2540,116 @@ pub fn pick_tanker_job(
                     amount: amt,
                 });
             }
+        }
+    }
+
+    None
+}
+
+/// Dispatches a `DroneKind::Apc` support drone on the support job queue:
+/// 0. If already carrying embarked LCDs, immediately resume delivering them to their BG's sector.
+/// 1. Pick the Battle Group with the most uncovered `awaiting_apc_pickup` LCDs (one BG per trip;
+///    LCDs from multiple squads of that BG may share the same APC).
+/// 2. When idle and low on defensive `LightShell` ammo, refill from a friendly depot/cache/Hub.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_apc_job(
+    faction: Faction,
+    pos: Vec2,
+    carrier: Option<&TroopCarrier>,
+    embarked_len: usize,
+    mounted_weapon: Option<&MountedWeapon>,
+    bldgs: &[BuildingSnap],
+    hubs: &[HubSnap],
+    units: &[UnitSnap],
+    territory: &TerritoryState,
+    claims: &mut ClaimSets,
+    cfg: &GameConfig,
+) -> Option<WorkerBehavior> {
+    // Priority 0: Never leave embarked troops sitting idle — deliver them right away.
+    if embarked_len > 0 {
+        let bg_id = carrier.and_then(|tc| tc.ferry_bg).unwrap_or(0);
+        return Some(WorkerBehavior::ApcDelivering { bg_id });
+    }
+
+    let capacity = carrier
+        .map(|tc| tc.capacity)
+        .unwrap_or(cfg.drones.apc.troop_capacity.max(1));
+
+    // Priority 1: Batch-pickup waiting LCDs grouped strictly by a single Battle Group.
+    let mut waiting_by_bg: std::collections::HashMap<u32, (usize, Vec2)> =
+        std::collections::HashMap::new();
+    for u in units {
+        if u.faction == faction
+            && u.kind == DroneKind::LightCombat
+            && u.awaiting_apc_pickup
+            && u.ready_to_deploy
+            && !u.is_carried
+            && !u.marked_for_decommission
+            && !u.over_cap_disabled
+            && u.health_tier != DamageTier::Heavy
+            && !is_in_enemy_territory(faction, u.pos, territory)
+            && let Some(bg_id) = u.battle_group
+        {
+            let entry = waiting_by_bg.entry(bg_id).or_insert((0, Vec2::ZERO));
+            entry.0 += 1;
+            entry.1 += u.pos;
+        }
+    }
+
+    let best_bg = waiting_by_bg
+        .into_iter()
+        .filter_map(|(bg_id, (count, sum_pos))| {
+            let covered = claims
+                .apc_loading_capacity
+                .get(&(faction, bg_id))
+                .copied()
+                .unwrap_or(0);
+            let uncovered = count.saturating_sub(covered);
+            if uncovered == 0 {
+                None
+            } else {
+                let centroid = sum_pos / count as f32;
+                Some((bg_id, uncovered, centroid))
+            }
+        })
+        .max_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| pos.distance(b.2).total_cmp(&pos.distance(a.2)))
+                .then_with(|| b.0.cmp(&a.0))
+        });
+
+    if let Some((bg_id, _, pickup_pos)) = best_bg {
+        *claims
+            .apc_loading_capacity
+            .entry((faction, bg_id))
+            .or_insert(0) += capacity;
+        return Some(WorkerBehavior::ApcLoading { bg_id, pickup_pos });
+    }
+
+    // Priority 2: Refill defensive Light Shell ammo when idle and below 50%.
+    if let Some(mw) = mounted_weapon
+        && mw.ammo_fraction() < 0.50
+    {
+        let ak = mw.ammo_kind;
+        let depot = bldgs
+            .iter()
+            .filter(|b| {
+                b.faction == faction
+                    && !b.has_demo
+                    && matches!(b.kind, BuildingKind::AmmoDepot | BuildingKind::SupplyCache)
+                    && b.amount(ak) >= 1.0
+            })
+            .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+            .map(|b| b.entity);
+        if let Some(src) = depot {
+            return Some(WorkerBehavior::ApcRefillAmmo(src));
+        }
+        if let Some(h) = hubs
+            .iter()
+            .filter(|h| h.faction == faction && h.amount(ak) >= 1.0)
+            .min_by(|a, b| pos.distance(a.pos).total_cmp(&pos.distance(b.pos)))
+        {
+            return Some(WorkerBehavior::ApcRefillAmmo(h.entity));
         }
     }
 

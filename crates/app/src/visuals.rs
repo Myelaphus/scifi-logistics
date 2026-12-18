@@ -307,10 +307,12 @@ pub fn drone_mesh_and_mat(
         DroneKind::Supply => (assets.diamond.clone(), faction_material(assets, faction, 2)),
         DroneKind::Hauler => (assets.rect.clone(), faction_material(assets, faction, 0)),
         DroneKind::Tanker => (assets.circle.clone(), faction_material(assets, faction, 2)),
+        DroneKind::Apc => (assets.hex.clone(), faction_material(assets, faction, 1)),
         DroneKind::LightCombat => (
             assets.triangle.clone(),
             faction_material(assets, faction, 0),
         ),
+        DroneKind::Ifv => (assets.hex.clone(), faction_material(assets, faction, 0)),
         DroneKind::HeavyCombat => (assets.rect.clone(), faction_material(assets, faction, 0)),
         DroneKind::Artillery => (assets.hex.clone(), faction_material(assets, faction, 2)),
         DroneKind::Commander => (assets.diamond.clone(), faction_material(assets, faction, 0)),
@@ -1204,6 +1206,7 @@ type FogDroneQuery<'w, 's> = Query<
         &'static Transform,
         &'static Drone,
         Option<&'static HubState>,
+        Has<EmbarkedIn>,
         &'static mut Visibility,
     ),
     (
@@ -1338,7 +1341,11 @@ fn apply_fog_visibility(
     }
 
     // Enemy drones (including Hub in vehicle mode; deployed Hub acts as structure)
-    for (entity, faction, tf, _drone, hub_state, mut vis) in drone_q.iter_mut() {
+    for (entity, faction, tf, _drone, hub_state, is_embarked, mut vis) in drone_q.iter_mut() {
+        if is_embarked {
+            vis.set_if_neq(Visibility::Hidden);
+            continue;
+        }
         if *faction == Faction::Blue {
             vis.set_if_neq(Visibility::Visible);
             continue;

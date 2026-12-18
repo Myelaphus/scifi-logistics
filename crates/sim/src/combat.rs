@@ -32,7 +32,14 @@ impl Plugin for CombatPlugin {
         )
         .add_systems(
             FixedUpdate,
+            sync_embarked_troops_positions
+                .in_set(SimSet::Physics)
+                .after(crate::nav::resolve_collisions),
+        )
+        .add_systems(
+            FixedUpdate,
             (
+                sync_embarked_troops_lifecycle,
                 cleanup_destroyed_drones_and_check_victory,
                 consolidate_wreckage_piles,
             )
@@ -64,7 +71,7 @@ type CombatMoveQuery<'w, 's> = Query<
             Option<&'static BattleGroupMember>,
         ),
     ),
-    Without<CarriedBy>,
+    (Without<CarriedBy>, Without<EmbarkedIn>),
 >;
 
 type ActiveSupplierQuery<'w, 's> = Query<
@@ -539,11 +546,15 @@ pub(crate) fn move_combat_units(
         // If we are already holding right beside our assigned slot and another friendly combat
         // drone sits closer on top of that spot (or ties symmetrically with a lower entity index),
         // settle calmly instead of shoving or spinning in a binary-star orbit.
-        let slot_occ_dist = if in_bg_transit && drone.kind != DroneKind::Commander {
-            10.0
-        } else {
-            stats.body_radius * 3.0
-        };
+        let in_bg_mounting = bg_member
+            .and_then(|m| battle_groups.as_deref()?.group(*faction, m.group_id))
+            .is_some_and(|g| g.mounting_for_column);
+        let slot_occ_dist =
+            if (in_bg_transit || in_bg_mounting) && drone.kind != DroneKind::Commander {
+                10.0
+            } else {
+                stats.body_radius * 3.0
+            };
         if dist <= slot_occ_dist {
             let slot_occupied = combat_positions.iter().any(|&(e2, f2, p2, r2)| {
                 if e2 == entity || f2 != *faction {
@@ -624,6 +635,7 @@ pub(crate) fn move_combat_units(
         let (next, dir) = if let Some((hold_front, c_hash)) = hold_constraint {
             let approach_r = match drone.kind {
                 DroneKind::LightCombat => rear_clearance + 18.0,
+                DroneKind::Ifv => rear_clearance + 10.0,
                 DroneKind::HeavyCombat => 65.0,
                 _ => 40.0,
             };
@@ -726,7 +738,7 @@ type CombatBldgTargetQuery<'w, 's> = Query<
         &'static Transform,
         &'static Health,
     ),
-    Without<CombatUnit>,
+    (Without<CombatUnit>, Without<MountedWeapon>),
 >;
 type CombatHubTargetQuery<'w, 's> = Query<
     'w,
@@ -738,7 +750,7 @@ type CombatHubTargetQuery<'w, 's> = Query<
         &'static Health,
         &'static HubState,
     ),
-    (With<Drone>, Without<CombatUnit>),
+    (With<Drone>, Without<CombatUnit>, Without<MountedWeapon>),
 >;
 type CombatOtherDroneQuery<'w, 's> = Query<
     'w,
@@ -750,7 +762,11 @@ type CombatOtherDroneQuery<'w, 's> = Query<
         &'static Transform,
         &'static Health,
     ),
-    (Without<HubState>, Without<CombatUnit>),
+    (
+        Without<HubState>,
+        Without<CombatUnit>,
+        Without<MountedWeapon>,
+    ),
 >;
 type CombatShooterQuery<'w, 's> = Query<
     'w,
@@ -765,11 +781,32 @@ type CombatShooterQuery<'w, 's> = Query<
         Option<&'static Fuel>,
         &'static mut CombatUnit,
         Option<&'static CarriedBy>,
+        Has<EmbarkedIn>,
         Has<UnlimitedSupplies>,
         Has<AntiAir>,
         Has<OverCapDisabled>,
         Option<&'static MovementFlag>,
     ),
+>;
+
+type MountedWeaponShooterQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Faction,
+        &'static Drone,
+        &'static mut Transform,
+        &'static mut Health,
+        Option<&'static Power>,
+        Option<&'static Fuel>,
+        &'static mut MountedWeapon,
+        Option<&'static CarriedBy>,
+        Has<UnlimitedSupplies>,
+        Has<AntiAir>,
+        Has<OverCapDisabled>,
+    ),
+    (Without<CombatUnit>, Without<Building>, Without<HubState>),
 >;
 
 #[allow(clippy::too_many_arguments)]
@@ -784,6 +821,7 @@ fn run_combat_firing(
     hub_targets_q: CombatHubTargetQuery,
     other_drones_q: CombatOtherDroneQuery,
     mut shooters_q: CombatShooterQuery,
+    mut mounted_q: MountedWeaponShooterQuery,
 ) {
     let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimCombatFire));
     let dt = time.delta_secs();
@@ -828,8 +866,20 @@ fn run_combat_firing(
             });
         }
     }
-    for (_, f, d, tf, h, _, _, _, _, _, _, _, _) in shooters_q.iter() {
+    for (_, f, d, tf, h, _, _, _, _, _, _, _) in mounted_q.iter() {
         if !h.is_destroyed() {
+            targets.push(TargetSnap {
+                faction: *f,
+                pos: tf.translation.truncate(),
+                is_structure: false,
+                is_disabled: h.is_disabled(&cfg.health),
+                is_trench: false,
+                is_aerial: d.kind.is_aerial(),
+            });
+        }
+    }
+    for (_, f, d, tf, h, _, _, _, _, embarked, _, _, _, _) in shooters_q.iter() {
+        if !h.is_destroyed() && !embarked {
             targets.push(TargetSnap {
                 faction: *f,
                 pos: tf.translation.truncate(),
@@ -851,6 +901,7 @@ fn run_combat_firing(
         fuel,
         mut combat,
         carried,
+        embarked,
         unlimited,
         has_anti_air,
         over_cap,
@@ -865,6 +916,7 @@ fn run_combat_firing(
             combat.fire_cooldown = (combat.fire_cooldown - dt).max(0.0);
         }
         if carried.is_some()
+            || embarked
             || over_cap
             || health.is_disabled(&cfg.health)
             || health.is_destroyed()
@@ -1023,6 +1075,108 @@ fn run_combat_firing(
             Transform::from_xyz(my_pos.x, my_pos.y, 8.0),
         ));
     }
+
+    // Armed Support drones (`DroneKind::Apc` with `MountedWeapon`) fire defensively on visible
+    // enemies within range using their Light Cannon / Light Shell.
+    for (
+        _entity,
+        faction,
+        drone,
+        mut tf,
+        mut health,
+        power,
+        fuel,
+        mut weapon_state,
+        carried,
+        unlimited,
+        has_anti_air,
+        over_cap,
+    ) in mounted_q.iter_mut()
+    {
+        if unlimited {
+            weapon_state.ammo = weapon_state.max_ammo;
+        }
+        if weapon_state.fire_cooldown > 0.0 {
+            weapon_state.fire_cooldown = (weapon_state.fire_cooldown - dt).max(0.0);
+        }
+        if carried.is_some()
+            || over_cap
+            || health.is_disabled(&cfg.health)
+            || health.is_destroyed()
+            || drone_is_offline(power, fuel)
+            || weapon_state.ammo < 1.0
+            || weapon_state.fire_cooldown > 0.0
+        {
+            continue;
+        }
+        let Some(weapon) = drone.kind.weapon_stats(&cfg) else {
+            continue;
+        };
+        let eff_mult = health.combat_multiplier(&cfg.health);
+        if eff_mult <= 0.0 {
+            continue;
+        }
+        let my_pos = tf.translation.truncate();
+        let my_faction = *faction;
+        let can_hit_air = has_anti_air || weapon.anti_air || drone.kind.is_anti_air(&cfg);
+        let best = targets
+            .iter()
+            .filter(|t| {
+                t.faction != my_faction
+                    && !t.is_trench
+                    && can_target_aerial_status(can_hit_air, t.is_aerial)
+                    && my_pos.distance(t.pos) <= weapon.range
+                    && fog.is_visible(my_faction, t.pos)
+            })
+            .min_by(|a, b| {
+                let prio = |t: &TargetSnap| -> u8 {
+                    if !t.is_structure && !t.is_disabled {
+                        0
+                    } else if t.is_structure {
+                        1
+                    } else {
+                        2
+                    }
+                };
+                prio(a)
+                    .cmp(&prio(b))
+                    .then_with(|| my_pos.distance(a.pos).total_cmp(&my_pos.distance(b.pos)))
+            });
+        let Some(aim_pos) = best.map(|t| t.pos) else {
+            continue;
+        };
+        if !unlimited {
+            weapon_state.ammo = (weapon_state.ammo - 1.0).max(0.0);
+        }
+        weapon_state.fire_cooldown = 1.0 / (weapon.fire_rate * eff_mult).max(0.05);
+        let wear_floor = health.max * 0.05;
+        if health.current > wear_floor {
+            health.current = (health.current - weapon.combat_wear_per_shot).max(wear_floor);
+        }
+        let base_dir = (aim_pos - my_pos).normalize_or_zero();
+        let spread_rad = (1.0 - weapon.accuracy) * 0.28;
+        let angle_err = rng.random_range(-spread_rad..=spread_rad);
+        let shot_dir = Vec2::from_angle(base_dir.y.atan2(base_dir.x) + angle_err);
+        tf.rotation = Quat::from_rotation_z(shot_dir.y.atan2(shot_dir.x));
+        let travel_dist = weapon.range * 1.15;
+        let life = (travel_dist / weapon.projectile_speed.max(10.0)).max(0.08);
+        commands.spawn((
+            MatchEntity,
+            Projectile {
+                faction: my_faction,
+                velocity: shot_dir * weapon.projectile_speed,
+                damage: weapon.damage,
+                explosion_radius: weapon.explosion_radius,
+                target_pos: aim_pos,
+                remaining_life: life,
+                can_hit_structures: true,
+                can_hit_air,
+                is_indirect: false,
+                size: weapon.projectile_size,
+            },
+            Transform::from_xyz(my_pos.x, my_pos.y, 8.0),
+        ));
+    }
 }
 
 type ProjBldgHealthQuery<'w, 's> =
@@ -1157,6 +1311,123 @@ fn update_projectiles_and_explosions(
 
         if hit || proj.remaining_life <= 0.0 {
             commands.entity(pe).try_despawn();
+        }
+    }
+}
+
+type EmbarkedPassengerQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static EmbarkedIn,
+        &'static mut Transform,
+        &'static mut Health,
+        Option<&'static mut CombatUnit>,
+        Option<&'static mut NavPath>,
+    ),
+    Without<TroopCarrier>,
+>;
+
+type EmbarkedCarrierLifecycleQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Transform,
+        &'static Health,
+        Option<&'static Power>,
+        Option<&'static Fuel>,
+        Has<OverCapDisabled>,
+        Has<CarriedBy>,
+        Option<&'static mut TroopCarrier>,
+    ),
+    With<TroopCarrier>,
+>;
+
+/// Keeps every embarked Light Combat drone's world position synced to its carrying IFV or APC.
+fn sync_embarked_troops_positions(
+    carriers_q: Query<&Transform, With<TroopCarrier>>,
+    mut passengers_q: Query<(&EmbarkedIn, &mut Transform), Without<TroopCarrier>>,
+) {
+    for (emb, mut tf) in passengers_q.iter_mut() {
+        if let Ok(ctf) = carriers_q.get(emb.0) {
+            tf.translation.x = ctf.translation.x;
+            tf.translation.y = ctf.translation.y;
+        }
+    }
+}
+
+/// Enforces IFV/APC passenger survival rules before destroyed drones are cleaned up:
+/// - If a carrier is destroyed (or despawned), all embarked Light Combat drones are destroyed too.
+/// - If a carrier is disabled (heavy damage), offline, over-cap, or hauled, all embarked Light
+///   Combat drones dismount safely around the carrier.
+fn sync_embarked_troops_lifecycle(
+    mut commands: Commands,
+    cfg: Res<GameConfig>,
+    nav: Option<Res<NavGrid>>,
+    mut carriers_q: EmbarkedCarrierLifecycleQuery,
+    mut passengers_q: EmbarkedPassengerQuery,
+) {
+    let light_r = cfg.drones.light_combat.body_radius;
+    let mut dismount_idx: std::collections::HashMap<Entity, usize> =
+        std::collections::HashMap::new();
+    let mut clear_carrier_state: Vec<Entity> = Vec::new();
+
+    for (pe, emb, mut ptf, mut phealth, mut combat_opt, mut nav_opt) in passengers_q.iter_mut() {
+        let carrier_e = emb.0;
+        let Ok((_, ctf, chealth, cpower, cfuel, cover_cap, ccarried, _)) =
+            carriers_q.get(carrier_e)
+        else {
+            phealth.current = 0.0;
+            commands.entity(pe).try_despawn();
+            continue;
+        };
+        if chealth.is_destroyed() {
+            phealth.current = 0.0;
+            commands.entity(pe).try_remove::<EmbarkedIn>();
+            commands.entity(pe).try_despawn();
+            continue;
+        }
+        let carrier_disabled = chealth.is_disabled(&cfg.health)
+            || drone_is_offline(cpower, cfuel)
+            || cover_cap
+            || ccarried;
+        if carrier_disabled {
+            let idx = {
+                let entry = dismount_idx.entry(carrier_e).or_insert(0);
+                let cur = *entry;
+                *entry += 1;
+                cur
+            };
+            let cpos = ctf.translation.truncate();
+            let angle = (idx as f32 / 8.0) * std::f32::consts::TAU;
+            let raw = clamp_to_map(cpos + Vec2::from_angle(angle) * 32.0, &cfg, light_r + 8.0);
+            let drop_pos = nav
+                .as_deref()
+                .map_or(raw, |n| n.nearest_clear_point(raw, light_r, Some(cpos)));
+            ptf.translation.x = drop_pos.x;
+            ptf.translation.y = drop_pos.y;
+            commands.entity(pe).try_remove::<EmbarkedIn>();
+            if let Some(ref mut c) = combat_opt {
+                c.awaiting_apc_pickup = false;
+                c.move_target = None;
+            }
+            if let Some(ref mut np) = nav_opt {
+                np.waypoints.clear();
+                np.macro_portals.clear();
+                np.goal = None;
+            }
+            clear_carrier_state.push(carrier_e);
+        }
+    }
+
+    for ce in clear_carrier_state {
+        if let Ok((_, _, _, _, _, _, _, Some(mut tc))) = carriers_q.get_mut(ce) {
+            tc.assigned_squad = None;
+            tc.ferry_bg = None;
+            tc.load_wait_timer = 0.0;
+            tc.total_wait_timer = 0.0;
         }
     }
 }

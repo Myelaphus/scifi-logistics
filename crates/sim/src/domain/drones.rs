@@ -18,7 +18,9 @@ pub enum DroneKind {
     Supply,
     Hauler,
     Tanker,
+    Apc,
     LightCombat,
+    Ifv,
     HeavyCombat,
     Artillery,
     Commander,
@@ -36,15 +38,17 @@ impl DroneKind {
         DroneKind::Transport,
     ];
 
-    pub const FACTORY_SUPPORT_DRONES: [DroneKind; 4] = [
+    pub const FACTORY_SUPPORT_DRONES: [DroneKind; 5] = [
         DroneKind::Repair,
         DroneKind::Supply,
         DroneKind::Hauler,
         DroneKind::Tanker,
+        DroneKind::Apc,
     ];
 
-    pub const FACTORY_COMBAT_DRONES: [DroneKind; 4] = [
+    pub const FACTORY_COMBAT_DRONES: [DroneKind; 5] = [
         DroneKind::LightCombat,
+        DroneKind::Ifv,
         DroneKind::HeavyCombat,
         DroneKind::Artillery,
         DroneKind::Commander,
@@ -52,7 +56,7 @@ impl DroneKind {
 
     pub const FACTORY_AERIAL_DRONES: [DroneKind; 1] = [DroneKind::Surveillance];
 
-    pub const FACTORY_BUILDABLE: [DroneKind; 14] = [
+    pub const FACTORY_BUILDABLE: [DroneKind; 16] = [
         DroneKind::Worker,
         DroneKind::Constructor,
         DroneKind::Harvester,
@@ -62,14 +66,16 @@ impl DroneKind {
         DroneKind::Supply,
         DroneKind::Hauler,
         DroneKind::Tanker,
+        DroneKind::Apc,
         DroneKind::LightCombat,
+        DroneKind::Ifv,
         DroneKind::HeavyCombat,
         DroneKind::Artillery,
         DroneKind::Commander,
         DroneKind::Surveillance,
     ];
 
-    pub const WORKER_TYPES: [DroneKind; 9] = [
+    pub const WORKER_TYPES: [DroneKind; 10] = [
         DroneKind::Worker,
         DroneKind::Constructor,
         DroneKind::Harvester,
@@ -79,6 +85,7 @@ impl DroneKind {
         DroneKind::Supply,
         DroneKind::Hauler,
         DroneKind::Tanker,
+        DroneKind::Apc,
     ];
 
     pub fn label(self) -> &'static str {
@@ -93,7 +100,9 @@ impl DroneKind {
             DroneKind::Supply => "Supply Drone",
             DroneKind::Hauler => "Hauler",
             DroneKind::Tanker => "Tanker Drone",
+            DroneKind::Apc => "APC Drone",
             DroneKind::LightCombat => "Light Combat",
+            DroneKind::Ifv => "IFV Drone",
             DroneKind::HeavyCombat => "Heavy Combat",
             DroneKind::Artillery => "Artillery",
             DroneKind::Commander => "Commander",
@@ -110,12 +119,15 @@ impl DroneKind {
             | DroneKind::Transport
             | DroneKind::LightCombat
             | DroneKind::Surveillance => SizeClass::Small,
-            DroneKind::HeavyCombat | DroneKind::Artillery | DroneKind::Commander => {
-                SizeClass::Medium
-            }
-            DroneKind::Repair | DroneKind::Supply | DroneKind::Hauler | DroneKind::Tanker => {
-                SizeClass::Large
-            }
+            DroneKind::Ifv
+            | DroneKind::HeavyCombat
+            | DroneKind::Artillery
+            | DroneKind::Commander => SizeClass::Medium,
+            DroneKind::Repair
+            | DroneKind::Supply
+            | DroneKind::Hauler
+            | DroneKind::Tanker
+            | DroneKind::Apc => SizeClass::Large,
             DroneKind::Hub => SizeClass::VeryLarge,
         }
     }
@@ -142,21 +154,28 @@ impl DroneKind {
             | DroneKind::Miner
             | DroneKind::Transport => Some(DroneCategory::Worker),
             DroneKind::LightCombat
+            | DroneKind::Ifv
             | DroneKind::HeavyCombat
             | DroneKind::Artillery
             | DroneKind::Commander => Some(DroneCategory::Combat),
-            DroneKind::Repair | DroneKind::Supply | DroneKind::Hauler | DroneKind::Tanker => {
-                Some(DroneCategory::Support)
-            }
+            DroneKind::Repair
+            | DroneKind::Supply
+            | DroneKind::Hauler
+            | DroneKind::Tanker
+            | DroneKind::Apc => Some(DroneCategory::Support),
             DroneKind::Surveillance => Some(DroneCategory::Aerial),
         }
     }
 
-    /// True if this drone is one of the 4 mobile support drones (Diesel-fueled).
+    /// True if this drone is one of the 5 mobile support drones (Diesel-fueled).
     pub fn is_support_drone(self) -> bool {
         matches!(
             self,
-            DroneKind::Repair | DroneKind::Supply | DroneKind::Hauler | DroneKind::Tanker
+            DroneKind::Repair
+                | DroneKind::Supply
+                | DroneKind::Hauler
+                | DroneKind::Tanker
+                | DroneKind::Apc
         )
     }
 
@@ -172,12 +191,15 @@ impl DroneKind {
     }
 
     /// True if this drone runs on Diesel fuel (`Fuel` component) instead of electric `Power`:
-    /// all Support units and non-light Combat drones (`HeavyCombat`, `Artillery`, `Commander`).
+    /// all Support units and non-light Combat drones (`Ifv`, `HeavyCombat`, `Artillery`, `Commander`).
     pub fn uses_diesel(self) -> bool {
         self.is_support_drone()
             || matches!(
                 self,
-                DroneKind::HeavyCombat | DroneKind::Artillery | DroneKind::Commander
+                DroneKind::Ifv
+                    | DroneKind::HeavyCombat
+                    | DroneKind::Artillery
+                    | DroneKind::Commander
             )
     }
 
@@ -194,7 +216,9 @@ impl DroneKind {
             | DroneKind::Supply
             | DroneKind::Hauler
             | DroneKind::Tanker
+            | DroneKind::Apc
             | DroneKind::LightCombat
+            | DroneKind::Ifv
             | DroneKind::HeavyCombat
             | DroneKind::Artillery
             | DroneKind::Commander => true,
@@ -206,6 +230,7 @@ impl DroneKind {
         matches!(
             self,
             DroneKind::LightCombat
+                | DroneKind::Ifv
                 | DroneKind::HeavyCombat
                 | DroneKind::Artillery
                 | DroneKind::Commander
@@ -219,7 +244,9 @@ impl DroneKind {
     pub fn ammo_kind(self) -> Option<ResourceKind> {
         match self {
             DroneKind::LightCombat | DroneKind::Commander => Some(ResourceKind::LightAmmo),
-            DroneKind::HeavyCombat => Some(ResourceKind::LightShell),
+            DroneKind::Ifv | DroneKind::HeavyCombat | DroneKind::Apc => {
+                Some(ResourceKind::LightShell)
+            }
             DroneKind::Artillery => Some(ResourceKind::ExplodingShell),
             DroneKind::Hub
             | DroneKind::Worker
@@ -238,7 +265,9 @@ impl DroneKind {
     pub fn weapon_stats(self, cfg: &GameConfig) -> Option<&WeaponStats> {
         match self {
             DroneKind::LightCombat | DroneKind::Commander => Some(&cfg.weapons.light_gun),
-            DroneKind::HeavyCombat => Some(&cfg.weapons.light_cannon),
+            DroneKind::Ifv | DroneKind::HeavyCombat | DroneKind::Apc => {
+                Some(&cfg.weapons.light_cannon)
+            }
             DroneKind::Artillery => Some(&cfg.weapons.heavy_cannon),
             DroneKind::Hub
             | DroneKind::Worker
@@ -271,7 +300,9 @@ impl DroneKind {
             DroneKind::Supply => &cfg.drones.supply,
             DroneKind::Hauler => &cfg.drones.hauler,
             DroneKind::Tanker => &cfg.drones.tanker,
+            DroneKind::Apc => &cfg.drones.apc,
             DroneKind::LightCombat => &cfg.drones.light_combat,
+            DroneKind::Ifv => &cfg.drones.ifv,
             DroneKind::HeavyCombat => &cfg.drones.heavy_combat,
             DroneKind::Artillery => &cfg.drones.artillery,
             DroneKind::Commander => &cfg.drones.commander,
@@ -506,6 +537,18 @@ pub enum WorkerBehavior {
     },
     /// Tanker drone refueling a friendly Diesel-powered Support or Combat unit in the field.
     RefuelingUnit(Entity),
+    // APC support drone
+    /// APC topping off its defensive Light Shell cannon from a friendly Ammo Depot / Hub.
+    ApcRefillAmmo(Entity),
+    /// APC staging at base to embark newly produced/spawned Light Combat drones for one BG.
+    ApcLoading {
+        bg_id: u32,
+        pickup_pos: Vec2,
+    },
+    /// APC ferrying embarked Light Combat drones to their target Battle Group's sector.
+    ApcDelivering {
+        bg_id: u32,
+    },
 }
 
 #[derive(Component, Clone, Debug)]
@@ -522,6 +565,12 @@ pub struct CombatUnit {
     /// True once this unit has rallied to its Battle Group's Commander and moves as part of the
     /// group formation (newly deployed units rally to the Commander first before joining the formation).
     pub joined_bg_formation: bool,
+    /// Squad index (`0..light_squad_count`, up to 8 LCDs per squad) assigned when a Light Combat
+    /// drone joins a Battle Group. Squad members hold, march, and mount IFVs together.
+    pub squad_id: Option<u8>,
+    /// True when a newly deployed Light Combat drone's assigned BG is farther than
+    /// `bg_column_min_sectors` away, so it queues for APC ferry pickup instead of walking alone.
+    pub awaiting_apc_pickup: bool,
     /// True while this unit is holding position to replenish ammo, battery packs, or power.
     pub resupplying: bool,
     pub move_target: Option<Vec2>,
@@ -540,11 +589,85 @@ impl CombatUnit {
             ready_to_deploy: false,
             on_frontline: false,
             joined_bg_formation: false,
+            squad_id: None,
+            awaiting_apc_pickup: false,
             resupplying: false,
             move_target: None,
             trench: None,
             continuous_fire: false,
             artillery_sector_target: None,
+        }
+    }
+
+    pub fn ammo_fraction(&self) -> f32 {
+        if self.max_ammo <= 0.0 {
+            1.0
+        } else {
+            (self.ammo / self.max_ammo).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Bevy 0.20 Relationship placed on a Light Combat drone while embarked inside an IFV or APC.
+/// Automatically maintains the inverse `EmbarkedTroops` component on the carrier entity.
+#[derive(Component, Clone, Copy, Debug)]
+#[relationship(relationship_target = EmbarkedTroops)]
+pub struct EmbarkedIn(pub Entity);
+
+/// Automatically maintained relationship target on an IFV or APC carrying Light Combat drones.
+#[derive(Component, Debug, Default)]
+#[relationship_target(relationship = EmbarkedIn)]
+pub struct EmbarkedTroops(Vec<Entity>);
+
+impl EmbarkedTroops {
+    pub fn entities(&self) -> &[Entity] {
+        &self.0
+    }
+}
+
+/// Troop transport metadata attached to `DroneKind::Ifv` and `DroneKind::Apc` carriers.
+#[derive(Component, Clone, Debug)]
+pub struct TroopCarrier {
+    pub capacity: usize,
+    /// For IFVs: which BG squad (`0..4`) is paired to mount this IFV during column march.
+    pub assigned_squad: Option<u8>,
+    /// For APCs: target battle group ID being serviced on the current ferry trip.
+    pub ferry_bg: Option<u32>,
+    /// For APCs: seconds elapsed since the last passenger boarded while batch-waiting.
+    pub load_wait_timer: f32,
+    /// For APCs: total seconds spent waiting on the current loading stop (hard timeout cap).
+    pub total_wait_timer: f32,
+}
+
+impl TroopCarrier {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            assigned_squad: None,
+            ferry_bg: None,
+            load_wait_timer: 0.0,
+            total_wait_timer: 0.0,
+        }
+    }
+}
+
+/// Defensive weapon state for armed Support drones (`DroneKind::Apc`) so they can fire and
+/// resupply ammo without being queried as Battle Group `CombatUnit`s.
+#[derive(Component, Clone, Debug)]
+pub struct MountedWeapon {
+    pub ammo_kind: ResourceKind,
+    pub ammo: f32,
+    pub max_ammo: f32,
+    pub fire_cooldown: f32,
+}
+
+impl MountedWeapon {
+    pub fn new(ammo_kind: ResourceKind, max_ammo: f32) -> Self {
+        Self {
+            ammo_kind,
+            ammo: 0.0,
+            max_ammo,
+            fire_cooldown: 0.0,
         }
     }
 

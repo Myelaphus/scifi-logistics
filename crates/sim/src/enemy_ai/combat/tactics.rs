@@ -334,6 +334,7 @@ pub(crate) fn red_held_frontline_col(
 pub(crate) fn bg_combat_power(g: &BattleGroup) -> f32 {
     g.commander_count as f32 * 1.5
         + g.light_count as f32 * 1.0
+        + g.ifv_count as f32 * 2.2
         + g.heavy_count as f32 * 3.0
         + g.artillery_count as f32 * 3.5
 }

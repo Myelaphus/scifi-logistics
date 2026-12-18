@@ -3,11 +3,12 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use crate::battle_groups::{
     BattleGroupMember, BattleGroupsState, PassableSpan, ResolvedSectorLine,
-    abandon_revealed_majority_lake_orders, clamp_point_to_sector_line, filter_spans_to_anchor_bank,
-    filter_spans_to_single_river_bank, init_battle_groups_resource, nearest_point_on_spans,
-    offset_passable_spans, offset_resolved_line, on_match_reset_battle_groups,
-    point_inside_sector_line, resolve_effective_spans, sample_ranked_slots_from_spans,
-    sector_cell_for_pos, sector_cell_size, sync_battle_groups,
+    abandon_revealed_majority_lake_orders, clamp_point_to_sector_line,
+    exceeds_column_sector_distance, filter_spans_to_anchor_bank, filter_spans_to_single_river_bank,
+    init_battle_groups_resource, nearest_point_on_spans, offset_passable_spans,
+    offset_resolved_line, on_match_reset_battle_groups, point_inside_sector_line,
+    resolve_effective_spans, sample_ranked_slots_from_spans, sector_cell_for_pos, sector_cell_size,
+    sync_battle_groups,
 };
 use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimSet};
@@ -759,6 +760,7 @@ type TerritoryUpdateCombatQuery<'w, 's> = Query<
         &'static CombatUnit,
         Has<OverCapDisabled>,
     ),
+    Without<EmbarkedIn>,
 >;
 
 fn update_territory_and_frontline(
@@ -1198,11 +1200,16 @@ type TerritoryCombatQuery<'w, 's> = Query<
         Entity,
         &'static Faction,
         &'static Drone,
-        &'static Transform,
+        &'static mut Transform,
         &'static Health,
         (Option<&'static Power>, Option<&'static Fuel>),
         &'static mut CombatUnit,
-        Option<&'static CarriedBy>,
+        (
+            Option<&'static CarriedBy>,
+            Has<EmbarkedIn>,
+            Option<&'static mut TroopCarrier>,
+            Option<&'static EmbarkedTroops>,
+        ),
         (Has<UnlimitedSupplies>, Has<UnlimitedPower>),
         (
             Has<MarkedForDecommission>,
@@ -1210,6 +1217,19 @@ type TerritoryCombatQuery<'w, 's> = Query<
             Option<&'static BattleGroupMember>,
         ),
     ),
+>;
+
+type ApcLoadingQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Faction,
+        &'static Drone,
+        &'static Transform,
+        &'static Health,
+        &'static WorkerTask,
+    ),
+    Without<CombatUnit>,
 >;
 
 type DepotSupplyQuery<'w, 's> = Query<
@@ -1244,6 +1264,12 @@ struct CachedBgFormation {
     used_pullback: bool,
     light_ranks_n: usize,
     light_ranks: Vec<Vec<(Vec2, Vec2)>>,
+    ifv_extra_back_q: i32,
+    ifv_poly: Vec<Vec2>,
+    ifv_spans: Vec<PassableSpan>,
+    ifv_slots_n: usize,
+    ifv_rank_count: usize,
+    ifv_slots: Vec<Vec2>,
     heavy_extra_back_q: i32,
     heavy_poly: Vec<Vec2>,
     heavy_spans: Vec<PassableSpan>,
@@ -1262,6 +1288,8 @@ struct BgTransitUpdate {
     faction: Faction,
     gid: u32,
     in_column_march: bool,
+    mounting_for_column: bool,
+    mount_wait_timer: f32,
     commander_formation_mult: f32,
     column_heading: Option<Vec2>,
     column_slot_order: Option<Vec<Entity>>,
@@ -1274,6 +1302,8 @@ struct CombatSlotCache {
 
 #[allow(clippy::too_many_arguments)]
 fn assign_combat_positions(
+    mut commands: Commands,
+    time: Option<Res<Time>>,
     cfg: Res<GameConfig>,
     perf: Option<Res<PerfCollector>>,
     territory: Res<TerritoryState>,
@@ -1287,19 +1317,24 @@ fn assign_combat_positions(
         Without<CombatUnit>,
     >,
     depots_q: DepotSupplyQuery,
+    apc_loading_q: ApcLoadingQuery,
     cmdr_nav_q: Query<&NavPath, With<CombatUnit>>,
     mut combat_q: TerritoryCombatQuery,
 ) {
     let _perf = perf
         .as_deref()
         .map(|p| p.scope(PerfScope::SimCombatPositions));
+    let dt = time.as_deref().map_or(1.0 / 60.0, |t| t.delta_secs());
     let mut transit_updates: Vec<BgTransitUpdate> = Vec::new();
-    // Prune dead/disabled occupants from trenches
+    // Prune dead/disabled/embarked occupants from trenches
     let mut active_combat_set: HashSet<Entity> = HashSet::new();
-    for (e, _, _, _, h, _, _, carried, _, (marked_decomm, over_cap, _)) in combat_q.iter() {
+    for (e, _, _, _, h, _, _, (carried, embarked, _, _), _, (marked_decomm, over_cap, _)) in
+        combat_q.iter()
+    {
         if !h.is_destroyed()
             && !h.is_disabled(&cfg.health)
             && carried.is_none()
+            && !embarked
             && !marked_decomm
             && !over_cap
         {
@@ -1372,13 +1407,34 @@ fn assign_combat_positions(
             }
         }
 
+        // Collect active APCs currently staging/loading for a BG of this faction
+        let mut loading_apcs_by_bg: std::collections::HashMap<u32, Vec<Vec2>> =
+            std::collections::HashMap::new();
+        for (af, ad, atf, ah, awt) in apc_loading_q.iter() {
+            if *af == faction
+                && ad.kind == DroneKind::Apc
+                && !ah.is_destroyed()
+                && !ah.is_disabled(&cfg.health)
+                && let WorkerBehavior::ApcLoading { bg_id, .. } = awt.state
+            {
+                loading_apcs_by_bg
+                    .entry(bg_id)
+                    .or_default()
+                    .push(atf.translation.truncate());
+            }
+        }
+
+        type GroupLightEntry = (Entity, Vec2, Option<Entity>, bool, bool, Option<u8>);
+        type GroupIfvEntry = (Entity, Vec2, bool, bool, Vec<Entity>, Option<u8>, usize);
         // Collect deployed units by Battle Group (or synthetic group 0 if BattleGroupsState is absent):
-        type GroupBucket = (
-            Vec<(Entity, Vec2, Option<Entity>, bool, bool)>,
-            Vec<(Entity, Vec2, bool, bool)>,
-            Vec<(Entity, Vec2, bool, bool)>,
-            Option<(Entity, Vec2, bool)>,
-        );
+        #[derive(Default)]
+        struct GroupBucket {
+            lights: Vec<GroupLightEntry>,
+            ifvs: Vec<GroupIfvEntry>,
+            heavies: Vec<(Entity, Vec2, bool, bool)>,
+            artys: Vec<(Entity, Vec2, bool, bool)>,
+            commander: Option<(Entity, Vec2, bool)>,
+        }
         let mut group_buckets: BTreeMap<u32, GroupBucket> = BTreeMap::new();
         let mut waiting_ammo: Vec<(Entity, Vec2, ResourceKind, f32)> = Vec::new();
         let mut reserve_at_home: Vec<(Entity, Vec2, f32)> = Vec::new();
@@ -1392,12 +1448,19 @@ fn assign_combat_positions(
             h,
             (p, fl),
             mut c,
-            carried,
+            (carried, embarked, carrier_opt, embarked_troops_opt),
             (unlimited_supplies, unlimited_power),
             (marked_decomm, over_cap, bg_mem),
         ) in combat_q.iter_mut()
         {
             if *f != faction {
+                continue;
+            }
+            if embarked {
+                // Embarked LCDs travel inside their IFV/APC and do not receive ground move targets
+                c.on_frontline = false;
+                c.trench = None;
+                c.move_target = None;
                 continue;
             }
             if marked_decomm
@@ -1409,6 +1472,7 @@ fn assign_combat_positions(
             {
                 c.on_frontline = false;
                 c.joined_bg_formation = false;
+                c.awaiting_apc_pickup = false;
                 c.trench = None;
                 c.move_target = None;
                 continue;
@@ -1433,6 +1497,7 @@ fn assign_combat_positions(
                 } else {
                     c.on_frontline = false;
                     c.joined_bg_formation = false;
+                    c.awaiting_apc_pickup = false;
                     waiting_ammo.push((e, pos, c.ammo_kind, d.kind.stats(&cfg).body_radius));
                     continue;
                 }
@@ -1443,6 +1508,7 @@ fn assign_combat_positions(
             if battle_groups.is_some() && bg_mem.is_none() {
                 c.on_frontline = false;
                 c.joined_bg_formation = false;
+                c.awaiting_apc_pickup = false;
                 c.trench = None;
                 reserve_at_home.push((e, pos, d.kind.stats(&cfg).body_radius));
                 continue;
@@ -1452,23 +1518,45 @@ fn assign_combat_positions(
             let bucket = group_buckets.entry(gid).or_default();
             match d.kind {
                 DroneKind::LightCombat => {
-                    bucket
-                        .0
-                        .push((e, pos, c.trench, c.on_frontline, c.joined_bg_formation));
+                    bucket.lights.push((
+                        e,
+                        pos,
+                        c.trench,
+                        c.on_frontline,
+                        c.joined_bg_formation,
+                        c.squad_id,
+                    ));
+                }
+                DroneKind::Ifv => {
+                    let passengers = embarked_troops_opt
+                        .map(|et| et.entities().to_vec())
+                        .unwrap_or_default();
+                    let (assigned_sq, cap) = carrier_opt
+                        .map(|tc| (tc.assigned_squad, tc.capacity))
+                        .unwrap_or((None, cfg.drones.ifv.troop_capacity.max(8)));
+                    bucket.ifvs.push((
+                        e,
+                        pos,
+                        c.on_frontline,
+                        c.joined_bg_formation,
+                        passengers,
+                        assigned_sq,
+                        cap,
+                    ));
                 }
                 DroneKind::HeavyCombat => {
                     bucket
-                        .1
+                        .heavies
                         .push((e, pos, c.on_frontline, c.joined_bg_formation));
                 }
                 DroneKind::Artillery => {
                     bucket
-                        .2
+                        .artys
                         .push((e, pos, c.on_frontline, c.joined_bg_formation));
                 }
                 DroneKind::Commander => {
                     c.joined_bg_formation = true;
-                    bucket.3 = Some((e, pos, c.on_frontline));
+                    bucket.commander = Some((e, pos, c.on_frontline));
                 }
                 _ => {}
             }
@@ -1590,6 +1678,8 @@ fn assign_combat_positions(
         if !group_buckets.is_empty() {
             let fwd = front.normalized_front_dir();
             let light_r = cfg.drones.light_combat.body_radius;
+            let ifv_r = cfg.drones.ifv.body_radius;
+            let ifv_offset = -cfg.territory.ifv_offset_behind;
             let heavy_r = cfg.drones.heavy_combat.body_radius;
             let heavy_offset = -cfg.territory.heavy_offset_behind;
             let arty_r = cfg.drones.artillery.body_radius;
@@ -1612,9 +1702,12 @@ fn assign_combat_positions(
                 bgs.build_faction_hold_front_with_nav(faction, enemy_hub_pos, fwd, Some(nav), &cfg)
             });
 
-            for (gid, (mut grp_lights, mut grp_heavies, mut grp_artys, grp_commander)) in
-                group_buckets
-            {
+            for (gid, bucket) in group_buckets {
+                let mut grp_lights = bucket.lights;
+                let mut grp_ifvs = bucket.ifvs;
+                let mut grp_heavies = bucket.heavies;
+                let mut grp_artys = bucket.artys;
+                let grp_commander = bucket.commander;
                 let group_opt = battle_groups
                     .as_deref()
                     .and_then(|bgs| bgs.group(faction, gid));
@@ -1634,12 +1727,17 @@ fn assign_combat_positions(
                         .is_some_and(|hf| hf.is_beyond(p))
                 };
                 let light_sector_pad = light_r + 8.0;
+                let ifv_sector_pad = ifv_r + 10.0;
                 let heavy_sector_pad = heavy_r + 10.0;
                 let arty_sector_pad = arty_r + 10.0;
                 let cmdr_sector_pad = cmdr_r + 12.0;
                 let is_forbidden_light = |p: Vec2| {
                     is_hostile(p)
                         || !point_inside_sector_line(p, active_cells, light_sector_pad, &cfg)
+                };
+                let is_forbidden_ifv = |p: Vec2| {
+                    is_hostile(p)
+                        || !point_inside_sector_line(p, active_cells, ifv_sector_pad, &cfg)
                 };
                 let is_forbidden_heavy = |p: Vec2| {
                     is_hostile(p)
@@ -1659,9 +1757,29 @@ fn assign_combat_positions(
                 if awaiting_cmdr || headless_no_cmdr {
                     let mut sum_pos = Vec2::ZERO;
                     let mut cnt = 0usize;
-                    for (e, pos, _, _, _) in &grp_lights {
+                    for (e, pos, _, _, _, _) in &grp_lights {
                         sum_pos += *pos;
                         cnt += 1;
+                        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(*e) {
+                            c.move_target = None;
+                        }
+                    }
+                    for (e, pos, _, _, passengers, _, _) in &grp_ifvs {
+                        sum_pos += *pos;
+                        cnt += 1;
+                        if !passengers.is_empty() {
+                            dismount_ifv_passengers(
+                                &mut commands,
+                                *e,
+                                *pos,
+                                fwd,
+                                passengers,
+                                nav,
+                                &is_hostile,
+                                &cfg,
+                                &mut combat_q,
+                            );
+                        }
                         if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(*e) {
                             c.move_target = None;
                         }
@@ -1758,10 +1876,11 @@ fn assign_combat_positions(
                         if cpos.distance(cmdr_hub_slot) > 200.0 {
                             // Partition joined vs unjoined reinforcements; unjoined rally to Commander
                             let mut joined_l = Vec::new();
+                            let mut joined_ifv = Vec::new();
                             let mut joined_h = Vec::new();
                             let mut joined_a = Vec::new();
                             let mut rallying = Vec::new();
-                            for (e, pos, cur_trench, _, joined) in grp_lights {
+                            for (e, pos, cur_trench, _, joined, sq) in grp_lights {
                                 if let Some(old_te) = cur_trench
                                     && let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(old_te)
                                 {
@@ -1773,10 +1892,24 @@ fn assign_combat_positions(
                                             combat_q.get_mut(e)
                                     {
                                         c.joined_bg_formation = true;
+                                        c.awaiting_apc_pickup = false;
                                     }
-                                    joined_l.push((e, pos));
+                                    joined_l.push((e, pos, sq));
                                 } else {
                                     rallying.push((e, pos, light_r));
+                                }
+                            }
+                            for (e, pos, _, joined, passengers, assigned_sq, cap) in grp_ifvs {
+                                if joined || pos.distance(cpos) <= RALLY_TO_COMMANDER_DIST {
+                                    if !joined
+                                        && let Ok((_, _, _, _, _, _, mut c, _, _, _)) =
+                                            combat_q.get_mut(e)
+                                    {
+                                        c.joined_bg_formation = true;
+                                    }
+                                    joined_ifv.push((e, pos, passengers, assigned_sq, cap));
+                                } else {
+                                    rallying.push((e, pos, ifv_r));
                                 }
                             }
                             for (e, pos, _, joined) in grp_heavies {
@@ -1813,16 +1946,50 @@ fn assign_combat_positions(
                                 &cfg,
                                 &mut combat_q,
                             );
-                            if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(ce) {
-                                c.on_frontline = false;
-                                c.move_target = Some(cmdr_hub_slot);
-                            }
                             let hub_cell = [sector_cell_for_pos(hub_pos, &cfg)];
                             let was_col = group_opt.is_some_and(|g| g.in_column_march);
+                            let was_mounting = group_opt.is_some_and(|g| g.mounting_for_column);
+                            let prev_mount_wait = group_opt.map_or(0.0, |g| g.mount_wait_timer);
                             let prev_form_mult =
                                 group_opt.map_or(1.0, |g| g.commander_formation_mult);
-                            let use_col = should_use_column_march(was_col, cpos, &hub_cell, &cfg);
+                            let use_col = should_use_column_march(
+                                was_col || was_mounting,
+                                cpos,
+                                &hub_cell,
+                                &cfg,
+                            );
                             if use_col {
+                                if run_pre_column_ifv_mounting(
+                                    &mut commands,
+                                    ce,
+                                    cpos,
+                                    dt,
+                                    prev_mount_wait,
+                                    &mut joined_l,
+                                    &mut joined_ifv,
+                                    &joined_h,
+                                    &joined_a,
+                                    light_r,
+                                    ifv_r,
+                                    &mut combat_q,
+                                ) {
+                                    transit_updates.push(BgTransitUpdate {
+                                        faction,
+                                        gid,
+                                        in_column_march: false,
+                                        mounting_for_column: true,
+                                        mount_wait_timer: prev_mount_wait + dt,
+                                        commander_formation_mult: 0.0,
+                                        column_heading: None,
+                                        column_slot_order: None,
+                                    });
+                                    continue;
+                                }
+                                if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(ce)
+                                {
+                                    c.on_frontline = false;
+                                    c.move_target = Some(cmdr_hub_slot);
+                                }
                                 let raw_fwd = column_heading_from_path(
                                     cpos,
                                     cmdr_hub_slot,
@@ -1836,6 +2003,8 @@ fn assign_combat_positions(
                                 let existing_order = group_opt
                                     .map(|g| g.column_slot_order.as_slice())
                                     .unwrap_or(&[]);
+                                let mut col_ifvs: Vec<(Entity, Vec2)> =
+                                    joined_ifv.iter().map(|&(e, p, ..)| (e, p)).collect();
                                 let (form_mult, new_order) = assign_anchored_column_formation(
                                     cpos,
                                     cmdr_hub_slot,
@@ -1844,9 +2013,11 @@ fn assign_combat_positions(
                                     prev_form_mult,
                                     existing_order,
                                     &mut joined_l,
+                                    &mut col_ifvs,
                                     &mut joined_h,
                                     &mut joined_a,
                                     light_r,
+                                    ifv_r,
                                     heavy_r,
                                     arty_r,
                                     nav,
@@ -1858,11 +2029,35 @@ fn assign_combat_positions(
                                     faction,
                                     gid,
                                     in_column_march: true,
+                                    mounting_for_column: false,
+                                    mount_wait_timer: 0.0,
                                     commander_formation_mult: form_mult,
                                     column_heading: Some(col_fwd),
                                     column_slot_order: Some(new_order),
                                 });
                             } else {
+                                for (ie, ipos, passengers, _, _) in &joined_ifv {
+                                    if !passengers.is_empty() {
+                                        dismount_ifv_passengers(
+                                            &mut commands,
+                                            *ie,
+                                            *ipos,
+                                            fwd,
+                                            passengers,
+                                            nav,
+                                            &is_hostile,
+                                            &cfg,
+                                            &mut combat_q,
+                                        );
+                                    }
+                                }
+                                if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(ce)
+                                {
+                                    c.on_frontline = false;
+                                    c.move_target = Some(cmdr_hub_slot);
+                                }
+                                let mut tr_ifvs: Vec<(Entity, Vec2)> =
+                                    joined_ifv.iter().map(|&(e, p, ..)| (e, p)).collect();
                                 let form_mult = assign_anchored_transit_formation(
                                     cpos,
                                     cmdr_hub_slot,
@@ -1871,9 +2066,11 @@ fn assign_combat_positions(
                                     desired_behind,
                                     prev_form_mult,
                                     &mut joined_l,
+                                    &mut tr_ifvs,
                                     &mut joined_h,
                                     &mut joined_a,
                                     light_r,
+                                    ifv_r,
                                     heavy_r,
                                     arty_r,
                                     nav,
@@ -1885,6 +2082,8 @@ fn assign_combat_positions(
                                     faction,
                                     gid,
                                     in_column_march: false,
+                                    mounting_for_column: false,
+                                    mount_wait_timer: 0.0,
                                     commander_formation_mult: form_mult,
                                     column_heading: None,
                                     column_slot_order: Some(Vec::new()),
@@ -1896,6 +2095,8 @@ fn assign_combat_positions(
                                 faction,
                                 gid,
                                 in_column_march: false,
+                                mounting_for_column: false,
+                                mount_wait_timer: 0.0,
                                 commander_formation_mult: 1.0,
                                 column_heading: None,
                                 column_slot_order: Some(Vec::new()),
@@ -1904,18 +2105,34 @@ fn assign_combat_positions(
                     }
 
                     let mut hub_retreat: Vec<(Entity, Vec2, f32)> = Vec::with_capacity(
-                        grp_lights.len() + grp_heavies.len() + grp_artys.len() + 1,
+                        grp_lights.len() + grp_ifvs.len() + grp_heavies.len() + grp_artys.len() + 1,
                     );
                     if let Some((ce, cpos, _)) = grp_commander {
                         hub_retreat.push((ce, cpos, cmdr_r));
                     }
-                    for (e, pos, cur_trench, _, _) in grp_lights {
+                    for (e, pos, cur_trench, _, _, _) in grp_lights {
                         if let Some(old_te) = cur_trench
                             && let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(old_te)
                         {
                             ts.occupants.retain(|&u| u != e);
                         }
                         hub_retreat.push((e, pos, light_r));
+                    }
+                    for (e, pos, _, _, passengers, _, _) in grp_ifvs {
+                        if !passengers.is_empty() {
+                            dismount_ifv_passengers(
+                                &mut commands,
+                                e,
+                                pos,
+                                fwd,
+                                &passengers,
+                                nav,
+                                &is_hostile,
+                                &cfg,
+                                &mut combat_q,
+                            );
+                        }
+                        hub_retreat.push((e, pos, ifv_r));
                     }
                     for (e, pos, _, _) in grp_heavies {
                         hub_retreat.push((e, pos, heavy_r));
@@ -2027,6 +2244,12 @@ fn assign_combat_positions(
                             used_pullback,
                             light_ranks_n: 0,
                             light_ranks: Vec::new(),
+                            ifv_extra_back_q: i32::MIN,
+                            ifv_poly: Vec::new(),
+                            ifv_spans: Vec::new(),
+                            ifv_slots_n: 0,
+                            ifv_rank_count: 0,
+                            ifv_slots: Vec::new(),
                             heavy_extra_back_q: i32::MIN,
                             heavy_poly: Vec::new(),
                             heavy_spans: Vec::new(),
@@ -2078,7 +2301,96 @@ fn assign_combat_positions(
                     let mut rallying: Vec<(Entity, Vec2, f32)> = Vec::new();
 
                     let mut joined_lights = Vec::with_capacity(grp_lights.len());
-                    for (e, pos, cur_trench, was_on_fl, joined) in grp_lights {
+                    let mut apc_staging_lights: Vec<(Entity, Vec2)> = Vec::new();
+                    for (e, pos, cur_trench, was_on_fl, joined, sq) in grp_lights {
+                        let same_active_sector = cmdr_in_active_sector
+                            && active_cells.contains(&sector_cell_for_pos(pos, &cfg));
+                        if joined
+                            || pos.distance(cpos) <= RALLY_TO_COMMANDER_DIST
+                            || same_active_sector
+                        {
+                            if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
+                                if !joined {
+                                    c.joined_bg_formation = true;
+                                }
+                                c.awaiting_apc_pickup = false;
+                            }
+                            joined_lights.push((e, pos, cur_trench, was_on_fl, true, sq));
+                        } else {
+                            if let Some(old_te) = cur_trench
+                                && let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(old_te)
+                            {
+                                ts.occupants.retain(|&u| u != e);
+                            }
+                            // Share exact same sector-distance threshold (`bg_column_min_sectors`)
+                            // as column march: newly deployed LCDs whose BG (anchored by Commander)
+                            // is beyond column-march sector distance request APC ferry pickup
+                            // instead of walking across the map on foot.
+                            let cmdr_cell = sector_cell_for_pos(cpos, &cfg);
+                            let needs_apc = exceeds_column_sector_distance(
+                                pos,
+                                std::slice::from_ref(&cmdr_cell),
+                                Some(cpos),
+                                &cfg,
+                            );
+                            if needs_apc {
+                                if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e)
+                                {
+                                    c.on_frontline = false;
+                                    c.trench = None;
+                                    c.awaiting_apc_pickup = true;
+                                }
+                                apc_staging_lights.push((e, pos));
+                            } else {
+                                if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e)
+                                {
+                                    c.awaiting_apc_pickup = false;
+                                }
+                                rallying.push((e, pos, light_r));
+                            }
+                        }
+                    }
+                    grp_lights = joined_lights;
+
+                    // Stage LCDs awaiting APC pickup: walk to an active `ApcLoading` APC for
+                    // this BG if one is nearby, otherwise stage calmly in a ring near Hub.
+                    if !apc_staging_lights.is_empty() {
+                        apc_staging_lights.sort_by_key(|(e, _)| e.index());
+                        let bg_apcs = loading_apcs_by_bg.get(&gid);
+                        for (idx, (e, pos)) in apc_staging_lights.into_iter().enumerate() {
+                            let target_pos = if let Some(apcs) = bg_apcs
+                                && let Some(&nearest_apc) = apcs.iter().min_by(|a, b| {
+                                    a.distance_squared(pos).total_cmp(&b.distance_squared(pos))
+                                })
+                                && nearest_apc.distance(pos) <= 950.0
+                            {
+                                Some(nearest_apc)
+                            } else {
+                                let (ring, pos_in_ring, ring_cap) = concentric_ring_slot(idx, 8, 6);
+                                let r = 105.0 + ring as f32 * 34.0;
+                                let angle = (pos_in_ring as f32 / ring_cap as f32)
+                                    * std::f32::consts::TAU
+                                    + ring as f32 * 0.35;
+                                let raw = clamp_to_map(
+                                    hub_pos + Vec2::from_angle(angle) * r,
+                                    &cfg,
+                                    light_r + 12.0,
+                                );
+                                let slot = nav.nearest_clear_point(raw, light_r, Some(pos));
+                                if pos.distance(slot) <= 22.0 {
+                                    None
+                                } else {
+                                    Some(slot)
+                                }
+                            };
+                            if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
+                                c.move_target = target_pos;
+                            }
+                        }
+                    }
+
+                    let mut joined_ifvs = Vec::with_capacity(grp_ifvs.len());
+                    for (e, pos, was_on_fl, joined, passengers, assigned_sq, cap) in grp_ifvs {
                         let same_active_sector = cmdr_in_active_sector
                             && active_cells.contains(&sector_cell_for_pos(pos, &cfg));
                         if joined
@@ -2090,17 +2402,20 @@ fn assign_combat_positions(
                             {
                                 c.joined_bg_formation = true;
                             }
-                            joined_lights.push((e, pos, cur_trench, was_on_fl, true));
+                            joined_ifvs.push((
+                                e,
+                                pos,
+                                was_on_fl,
+                                true,
+                                passengers,
+                                assigned_sq,
+                                cap,
+                            ));
                         } else {
-                            if let Some(old_te) = cur_trench
-                                && let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(old_te)
-                            {
-                                ts.occupants.retain(|&u| u != e);
-                            }
-                            rallying.push((e, pos, light_r));
+                            rallying.push((e, pos, ifv_r));
                         }
                     }
-                    grp_lights = joined_lights;
+                    grp_ifvs = joined_ifvs;
 
                     let mut joined_heavies = Vec::with_capacity(grp_heavies.len());
                     for (e, pos, was_on_fl, joined) in grp_heavies {
@@ -2205,27 +2520,64 @@ fn assign_combat_positions(
                         cmdr_in_active_sector || cpos.distance(est_cmdr_dest) <= 190.0;
                     if !cmdr_at_deploy {
                         let was_col = group_opt.is_some_and(|g| g.in_column_march);
+                        let was_mounting = group_opt.is_some_and(|g| g.mounting_for_column);
+                        let prev_mount_wait = group_opt.map_or(0.0, |g| g.mount_wait_timer);
                         let prev_form_mult = group_opt.map_or(1.0, |g| g.commander_formation_mult);
-                        let use_col = should_use_column_march(was_col, cpos, active_cells, &cfg);
-                        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(ce) {
-                            c.on_frontline = false;
-                            c.move_target = Some(est_cmdr_dest);
-                        }
-                        let mut transit_l: Vec<(Entity, Vec2)> =
+                        let use_col = should_use_column_march(
+                            was_col || was_mounting,
+                            cpos,
+                            active_cells,
+                            &cfg,
+                        );
+                        let mut transit_l: Vec<(Entity, Vec2, Option<u8>)> =
                             Vec::with_capacity(grp_lights.len());
-                        for (e, pos, cur_trench, _, _) in grp_lights {
+                        for (e, pos, cur_trench, _, _, sq) in grp_lights {
                             if let Some(old_te) = cur_trench
                                 && let Ok((_, _, _, _, mut ts)) = trenches_q.get_mut(old_te)
                             {
                                 ts.occupants.retain(|&u| u != e);
                             }
-                            transit_l.push((e, pos));
+                            transit_l.push((e, pos, sq));
                         }
+                        let mut transit_ifv: Vec<TransitIfvEntry> = grp_ifvs
+                            .into_iter()
+                            .map(|(e, p, _, _, pass, sq, cap)| (e, p, pass, sq, cap))
+                            .collect();
                         let mut transit_h: Vec<(Entity, Vec2)> =
                             grp_heavies.into_iter().map(|(e, p, _, _)| (e, p)).collect();
                         let mut transit_a: Vec<(Entity, Vec2)> =
                             grp_artys.into_iter().map(|(e, p, _, _)| (e, p)).collect();
                         if use_col {
+                            if run_pre_column_ifv_mounting(
+                                &mut commands,
+                                ce,
+                                cpos,
+                                dt,
+                                prev_mount_wait,
+                                &mut transit_l,
+                                &mut transit_ifv,
+                                &transit_h,
+                                &transit_a,
+                                light_r,
+                                ifv_r,
+                                &mut combat_q,
+                            ) {
+                                transit_updates.push(BgTransitUpdate {
+                                    faction,
+                                    gid,
+                                    in_column_march: false,
+                                    mounting_for_column: true,
+                                    mount_wait_timer: prev_mount_wait + dt,
+                                    commander_formation_mult: 0.0,
+                                    column_heading: None,
+                                    column_slot_order: None,
+                                });
+                                continue;
+                            }
+                            if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(ce) {
+                                c.on_frontline = false;
+                                c.move_target = Some(est_cmdr_dest);
+                            }
                             let raw_fwd = column_heading_from_path(
                                 cpos,
                                 est_cmdr_dest,
@@ -2239,6 +2591,8 @@ fn assign_combat_positions(
                             let existing_order = group_opt
                                 .map(|g| g.column_slot_order.as_slice())
                                 .unwrap_or(&[]);
+                            let mut col_ifvs: Vec<(Entity, Vec2)> =
+                                transit_ifv.iter().map(|&(e, p, ..)| (e, p)).collect();
                             let (form_mult, new_order) = assign_anchored_column_formation(
                                 cpos,
                                 est_cmdr_dest,
@@ -2247,9 +2601,11 @@ fn assign_combat_positions(
                                 prev_form_mult,
                                 existing_order,
                                 &mut transit_l,
+                                &mut col_ifvs,
                                 &mut transit_h,
                                 &mut transit_a,
                                 light_r,
+                                ifv_r,
                                 heavy_r,
                                 arty_r,
                                 nav,
@@ -2261,11 +2617,36 @@ fn assign_combat_positions(
                                 faction,
                                 gid,
                                 in_column_march: true,
+                                mounting_for_column: false,
+                                mount_wait_timer: 0.0,
                                 commander_formation_mult: form_mult,
                                 column_heading: Some(col_fwd),
                                 column_slot_order: Some(new_order),
                             });
                         } else {
+                            // Wide/standard transit (short moves or penultimate sector transition):
+                            // LCDs do NOT ride in IFVs; dismount any embarked squads immediately!
+                            for (ie, ipos, passengers, _, _) in &transit_ifv {
+                                if !passengers.is_empty() {
+                                    dismount_ifv_passengers(
+                                        &mut commands,
+                                        *ie,
+                                        *ipos,
+                                        dest_form_fwd,
+                                        passengers,
+                                        nav,
+                                        &is_hostile,
+                                        &cfg,
+                                        &mut combat_q,
+                                    );
+                                }
+                            }
+                            if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(ce) {
+                                c.on_frontline = false;
+                                c.move_target = Some(est_cmdr_dest);
+                            }
+                            let mut tr_ifvs: Vec<(Entity, Vec2)> =
+                                transit_ifv.iter().map(|&(e, p, ..)| (e, p)).collect();
                             let form_mult = assign_anchored_transit_formation(
                                 cpos,
                                 est_cmdr_dest,
@@ -2274,9 +2655,11 @@ fn assign_combat_positions(
                                 desired_behind,
                                 prev_form_mult,
                                 &mut transit_l,
+                                &mut tr_ifvs,
                                 &mut transit_h,
                                 &mut transit_a,
                                 light_r,
+                                ifv_r,
                                 heavy_r,
                                 arty_r,
                                 nav,
@@ -2288,6 +2671,8 @@ fn assign_combat_positions(
                                 faction,
                                 gid,
                                 in_column_march: false,
+                                mounting_for_column: false,
+                                mount_wait_timer: 0.0,
                                 commander_formation_mult: form_mult,
                                 column_heading: None,
                                 column_slot_order: Some(Vec::new()),
@@ -2295,10 +2680,28 @@ fn assign_combat_positions(
                         }
                         continue;
                     } else {
+                        // Arrived at Hold/Retreat sector: dismount any embarked IFV squads
+                        for (ie, ipos, _, _, passengers, _, _) in &grp_ifvs {
+                            if !passengers.is_empty() {
+                                dismount_ifv_passengers(
+                                    &mut commands,
+                                    *ie,
+                                    *ipos,
+                                    dest_form_fwd,
+                                    passengers,
+                                    nav,
+                                    &is_hostile,
+                                    &cfg,
+                                    &mut combat_q,
+                                );
+                            }
+                        }
                         transit_updates.push(BgTransitUpdate {
                             faction,
                             gid,
                             in_column_march: false,
+                            mounting_for_column: false,
+                            mount_wait_timer: 0.0,
                             commander_formation_mult: 1.0,
                             column_heading: None,
                             column_slot_order: Some(Vec::new()),
@@ -2310,9 +2713,10 @@ fn assign_combat_positions(
                 // sector(s); en-route units march toward the nearest clear entry point on the line
                 // without shifting holding troops.
                 if !grp_lights.is_empty() {
-                    let mut arrived_lights: Vec<(Entity, Vec2, Option<Entity>)> = Vec::new();
+                    let mut arrived_lights: Vec<(Entity, Vec2, Option<Entity>, Option<u8>)> =
+                        Vec::new();
                     let mut enroute_lights: Vec<(Entity, Vec2, Option<Entity>)> = Vec::new();
-                    for (e, pos, cur_trench, was_on_fl, _) in grp_lights {
+                    for (e, pos, cur_trench, was_on_fl, _, sq) in grp_lights {
                         let (nearest_pt, dist_eff) =
                             nearest_point_on_spans(pos, &cached.light_spans).unwrap_or_else(|| {
                                 nearest_point_on_polyline(pos, &cached.active_res.points, false)
@@ -2333,7 +2737,7 @@ fn assign_combat_positions(
                             &is_hostile,
                             &cfg,
                         ) {
-                            arrived_lights.push((e, pos, cur_trench));
+                            arrived_lights.push((e, pos, cur_trench, sq));
                         } else {
                             enroute_lights.push((e, pos, cur_trench));
                         }
@@ -2488,42 +2892,91 @@ fn assign_combat_positions(
                         extra_light_rank_back =
                             cached.light_ranks.len().saturating_sub(1) as f32 * rank_spacing;
 
-                        if cached.light_ranks.len() > 1 {
-                            arrived_lights.sort_by(|a, b| {
-                                let da = {
-                                    let (np, _) = nearest_point_on_polyline(
-                                        a.1,
-                                        &cached.active_res.points,
-                                        false,
-                                    );
-                                    (a.1 - np).dot(cached.active_res.nearest_normal(a.1))
-                                };
-                                let db = {
-                                    let (np, _) = nearest_point_on_polyline(
-                                        b.1,
-                                        &cached.active_res.points,
-                                        false,
-                                    );
-                                    (b.1 - np).dot(cached.active_res.nearest_normal(b.1))
-                                };
-                                db.total_cmp(&da)
-                                    .then_with(|| a.0.index().cmp(&b.0.index()))
-                            });
+                        // Organize Light Combat slots by squad (squads of 8 hold together as
+                        // contiguous frontage slices along the Hold line, spanning front + back
+                        // ranks cleanly when the line spills into multiple ranks).
+                        let mut flat_slots: Vec<(Vec2, f32, usize)> = Vec::new();
+                        for (r_idx, rank) in cached.light_ranks.iter().enumerate() {
+                            for &(slot_pos, _) in rank {
+                                let arc = polyline_arc_param(slot_pos, &cached.active_res.points);
+                                flat_slots.push((slot_pos, arc, r_idx));
+                            }
                         }
+                        flat_slots.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
 
-                        let mut remaining_lights = arrived_lights;
-                        let mut paired_lights = Vec::with_capacity(remaining_lights.len());
-                        for rank in &cached.light_ranks {
-                            let take_n = rank.len().min(remaining_lights.len());
-                            let mut rank_units: Vec<_> =
-                                remaining_lights.drain(0..take_n).collect();
-                            rank_units.sort_by(|a, b| {
-                                polyline_arc_param(a.1, &cached.active_res.points)
-                                    .total_cmp(&polyline_arc_param(b.1, &cached.active_res.points))
-                                    .then_with(|| a.0.index().cmp(&b.0.index()))
-                            });
-                            for (u, &(slot_pos, _)) in rank_units.into_iter().zip(rank.iter()) {
-                                paired_lights.push((u, slot_pos));
+                        type SquadHoldMember = (Entity, Vec2, Option<Entity>);
+                        let mut squads: BTreeMap<u8, Vec<SquadHoldMember>> = BTreeMap::new();
+                        for (e, pos, cur_trench, sq) in arrived_lights {
+                            squads
+                                .entry(sq.unwrap_or(u8::MAX))
+                                .or_default()
+                                .push((e, pos, cur_trench));
+                        }
+                        let mut squad_list: Vec<(u8, f32, Vec<SquadHoldMember>)> = squads
+                            .into_iter()
+                            .map(|(sq, members)| {
+                                let mean_arc = members
+                                    .iter()
+                                    .map(|m| polyline_arc_param(m.1, &cached.active_res.points))
+                                    .sum::<f32>()
+                                    / members.len().max(1) as f32;
+                                (sq, mean_arc, members)
+                            })
+                            .collect();
+                        squad_list.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+                        let mut paired_lights = Vec::with_capacity(flat_slots.len());
+                        let mut slot_cursor = 0usize;
+                        for (_, _, mut members) in squad_list {
+                            let take_n = members
+                                .len()
+                                .min(flat_slots.len().saturating_sub(slot_cursor));
+                            if take_n == 0 {
+                                break;
+                            }
+                            let slice = &flat_slots[slot_cursor..slot_cursor + take_n];
+                            slot_cursor += take_n;
+                            let mut by_rank: BTreeMap<usize, Vec<Vec2>> = BTreeMap::new();
+                            for &(sp, _, r_idx) in slice {
+                                by_rank.entry(r_idx).or_default().push(sp);
+                            }
+                            if by_rank.len() > 1 {
+                                members.sort_by(|a, b| {
+                                    let da = {
+                                        let (np, _) = nearest_point_on_polyline(
+                                            a.1,
+                                            &cached.active_res.points,
+                                            false,
+                                        );
+                                        (a.1 - np).dot(cached.active_res.nearest_normal(a.1))
+                                    };
+                                    let db = {
+                                        let (np, _) = nearest_point_on_polyline(
+                                            b.1,
+                                            &cached.active_res.points,
+                                            false,
+                                        );
+                                        (b.1 - np).dot(cached.active_res.nearest_normal(b.1))
+                                    };
+                                    db.total_cmp(&da)
+                                        .then_with(|| a.0.index().cmp(&b.0.index()))
+                                });
+                            }
+                            let mut rem = members;
+                            for (_, rank_slots) in by_rank {
+                                let rn = rank_slots.len().min(rem.len());
+                                let mut r_units: Vec<_> = rem.drain(0..rn).collect();
+                                r_units.sort_by(|a, b| {
+                                    polyline_arc_param(a.1, &cached.active_res.points)
+                                        .total_cmp(&polyline_arc_param(
+                                            b.1,
+                                            &cached.active_res.points,
+                                        ))
+                                        .then_with(|| a.0.index().cmp(&b.0.index()))
+                                });
+                                for (u, sp) in r_units.into_iter().zip(rank_slots) {
+                                    paired_lights.push((u, sp));
+                                }
                             }
                         }
 
@@ -2586,8 +3039,8 @@ fn assign_combat_positions(
                 let extra_back_q = (extra_light_rank_back * 2.0).round() as i32;
 
                 // Proportional rear-depth compression if extra ranks would otherwise push backline
-                // rows past the assigned sector's rear boundary (keeps Light < Heavy < Arty < Cmdr
-                // strictly ordered AND inside the sector!).
+                // rows past the assigned sector's rear boundary (keeps Light < IFV < Heavy < Arty
+                // < Cmdr strictly ordered AND inside the sector!).
                 let nominal_depth_with_lights = desired_behind
                     + extra_light_rank_back
                     + cfg.territory.commander_behind_artillery;
@@ -2598,13 +3051,256 @@ fn assign_combat_positions(
                         1.0
                     };
 
-                // Heavy Combat: spread cleanly across dry rear spans behind the deepest Light rank
+                // IFV Drones: dedicated row behind Light Combat and ahead of Heavy Combat
+                let mut extra_ifv_rank_back = 0.0_f32;
+                let ifv_rank_spacing = 42.0_f32;
+                if !grp_ifvs.is_empty() {
+                    if cached.ifv_extra_back_q != extra_back_q {
+                        let eff_ifv_offset =
+                            (ifv_offset - extra_light_rank_back) * heavy_depth_scale;
+                        let ifv_poly =
+                            offset_resolved_line(&cached.active_res, eff_ifv_offset, &cfg, 30.0);
+                        let ifv_spans = if cached.used_pullback {
+                            let pulled = filter_spans_to_anchor_bank(
+                                filter_spans_to_single_river_bank(
+                                    offset_passable_spans(
+                                        &cached.light_spans,
+                                        eff_ifv_offset,
+                                        nav,
+                                        ifv_r,
+                                        &is_forbidden_ifv,
+                                        30.0,
+                                        &cfg,
+                                    ),
+                                    Some(light_bank_anchor),
+                                    nav,
+                                    ifv_r,
+                                    &is_forbidden_ifv,
+                                ),
+                                light_bank_anchor,
+                                nav,
+                                ifv_r,
+                                &is_forbidden_ifv,
+                            );
+                            if pulled.is_empty() {
+                                let resolved = filter_spans_to_anchor_bank(
+                                    resolve_effective_spans(
+                                        &ifv_poly,
+                                        &cached.active_res,
+                                        active_cells,
+                                        Some(light_bank_anchor),
+                                        nav,
+                                        ifv_r,
+                                        &is_forbidden_ifv,
+                                        30.0,
+                                        &cfg,
+                                    )
+                                    .0,
+                                    light_bank_anchor,
+                                    nav,
+                                    ifv_r,
+                                    &is_forbidden_ifv,
+                                );
+                                if resolved.is_empty() {
+                                    cached.light_spans.clone()
+                                } else {
+                                    resolved
+                                }
+                            } else {
+                                pulled
+                            }
+                        } else {
+                            let resolved = filter_spans_to_anchor_bank(
+                                resolve_effective_spans(
+                                    &ifv_poly,
+                                    &cached.active_res,
+                                    active_cells,
+                                    Some(light_bank_anchor),
+                                    nav,
+                                    ifv_r,
+                                    &is_forbidden_ifv,
+                                    30.0,
+                                    &cfg,
+                                )
+                                .0,
+                                light_bank_anchor,
+                                nav,
+                                ifv_r,
+                                &is_forbidden_ifv,
+                            );
+                            if resolved.is_empty() {
+                                cached.light_spans.clone()
+                            } else {
+                                resolved
+                            }
+                        };
+                        cached.ifv_extra_back_q = extra_back_q;
+                        cached.ifv_poly = ifv_poly;
+                        cached.ifv_spans = ifv_spans;
+                        cached.ifv_slots_n = 0;
+                        cached.ifv_rank_count = 0;
+                        cached.ifv_slots.clear();
+                    }
+
+                    let mut arrived_ifvs: Vec<(Entity, Vec2)> = Vec::new();
+                    let mut enroute_ifvs: Vec<(Entity, Vec2)> = Vec::new();
+                    for (e, pos, was_on_fl, _, _, _, _) in grp_ifvs {
+                        let (nearest_pt, dist_eff) = nearest_point_on_spans(pos, &cached.ifv_spans)
+                            .unwrap_or_else(|| {
+                                nearest_point_on_polyline(pos, &cached.ifv_poly, false)
+                            });
+                        let (line_pt, _) =
+                            nearest_point_on_polyline(pos, &cached.active_res.points, false);
+                        let on_wrong_side = is_hostile(pos)
+                            || (pos - line_pt).dot(cached.active_res.nearest_normal(pos))
+                                > crate::battle_groups::HOLD_HOSTILE_MARGIN;
+                        if is_unit_arrived_at_line(
+                            pos,
+                            nearest_pt,
+                            dist_eff,
+                            was_on_fl,
+                            on_wrong_side,
+                            join_thresh,
+                            ifv_r,
+                            active_cells,
+                            nav,
+                            &is_hostile,
+                            &cfg,
+                        ) {
+                            arrived_ifvs.push((e, pos));
+                        } else {
+                            let is_unreach = cmdr_nav_q.get(e).is_ok_and(|np| np.unreachable);
+                            let existing_valid = combat_q
+                                .get(e)
+                                .ok()
+                                .and_then(|(_, _, _, _, _, _, c, _, _, _)| c.move_target)
+                                .filter(|&t| {
+                                    is_valid_pinned_enroute_target(
+                                        t,
+                                        &cached.ifv_spans,
+                                        ifv_r,
+                                        nav,
+                                        &is_hostile,
+                                        is_unreach,
+                                    )
+                                });
+                            let clear = if let Some(pinned) = existing_valid {
+                                pinned
+                            } else {
+                                let clamped = clamp_to_map(nearest_pt, &cfg, 30.0);
+                                let friendly_bias =
+                                    clamped - cached.active_res.nearest_normal(clamped) * 45.0;
+                                clamp_to_map(
+                                    nav.nearest_clear_point_filtered(
+                                        clamped,
+                                        ifv_r,
+                                        Some(friendly_bias),
+                                        &is_hostile,
+                                    ),
+                                    &cfg,
+                                    30.0,
+                                )
+                            };
+                            enroute_ifvs.push((e, clear));
+                        }
+                    }
+
+                    for (e, approach_pos) in enroute_ifvs {
+                        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
+                            c.on_frontline = false;
+                            c.move_target = Some(approach_pos);
+                        }
+                    }
+
+                    if !arrived_ifvs.is_empty() {
+                        if cached.ifv_slots_n != arrived_ifvs.len() {
+                            let ifv_ranks = sample_ranked_slots_from_spans(
+                                &cached.ifv_spans,
+                                arrived_ifvs.len(),
+                                ifv_r,
+                                ifv_rank_spacing,
+                                true,
+                                nav,
+                                &is_forbidden_ifv,
+                                30.0,
+                                &cfg,
+                            );
+                            let i_rank_count = ifv_ranks.len();
+                            let mut slots: Vec<Vec2> =
+                                ifv_ranks.into_iter().flatten().map(|(p, _)| p).collect();
+                            if slots.is_empty() {
+                                let raw_slots = sample_polyline_centered_slots(
+                                    &cached.ifv_poly,
+                                    arrived_ifvs.len(),
+                                );
+                                let min_sep_sq = (ifv_r * 2.0 + 3.0).powi(2);
+                                for raw_pt in raw_slots {
+                                    let clamped = clamp_point_to_sector_line(
+                                        clamp_to_map(raw_pt, &cfg, 30.0),
+                                        active_cells,
+                                        ifv_sector_pad,
+                                        &cfg,
+                                    );
+                                    let friendly_bias =
+                                        clamped - cached.active_res.nearest_normal(clamped) * 45.0;
+                                    let clear = nav.nearest_clear_point_filtered(
+                                        clamped,
+                                        ifv_r,
+                                        Some(friendly_bias),
+                                        &|p| {
+                                            is_forbidden_ifv(p)
+                                                || slots
+                                                    .iter()
+                                                    .any(|&s| p.distance_squared(s) < min_sep_sq)
+                                        },
+                                    );
+                                    slots.push(clamp_point_to_sector_line(
+                                        clamp_to_map(clear, &cfg, 30.0),
+                                        active_cells,
+                                        ifv_sector_pad,
+                                        &cfg,
+                                    ));
+                                }
+                            }
+                            slots.sort_by(|a, b| {
+                                polyline_arc_param(*a, &cached.ifv_poly)
+                                    .total_cmp(&polyline_arc_param(*b, &cached.ifv_poly))
+                            });
+                            cached.ifv_slots_n = arrived_ifvs.len();
+                            cached.ifv_rank_count = i_rank_count.max(1);
+                            cached.ifv_slots = slots;
+                        }
+                        extra_ifv_rank_back =
+                            cached.ifv_rank_count.saturating_sub(1) as f32 * ifv_rank_spacing;
+
+                        arrived_ifvs.sort_by(|a, b| {
+                            polyline_arc_param(a.1, &cached.ifv_poly)
+                                .total_cmp(&polyline_arc_param(b.1, &cached.ifv_poly))
+                                .then_with(|| a.0.index().cmp(&b.0.index()))
+                        });
+
+                        for ((e, _), &slot_pos) in
+                            arrived_ifvs.into_iter().zip(cached.ifv_slots.iter())
+                        {
+                            if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
+                                c.on_frontline = true;
+                                c.move_target = Some(slot_pos);
+                            }
+                        }
+                    }
+                }
+
+                let heavy_extra_back_q =
+                    ((extra_light_rank_back + extra_ifv_rank_back) * 2.0).round() as i32;
+
+                // Heavy Combat: spread cleanly across dry rear spans behind Light & IFV ranks
                 let mut extra_heavy_rank_back = 0.0_f32;
                 let heavy_rank_spacing = 44.0_f32;
                 if !grp_heavies.is_empty() {
-                    if cached.heavy_extra_back_q != extra_back_q {
+                    if cached.heavy_extra_back_q != heavy_extra_back_q {
                         let eff_heavy_offset =
-                            (heavy_offset - extra_light_rank_back) * heavy_depth_scale;
+                            (heavy_offset - extra_light_rank_back - extra_ifv_rank_back)
+                                * heavy_depth_scale;
                         let heavy_poly =
                             offset_resolved_line(&cached.active_res, eff_heavy_offset, &cfg, 30.0);
                         let heavy_spans = if cached.used_pullback {
@@ -2681,7 +3377,7 @@ fn assign_combat_positions(
                                 resolved
                             }
                         };
-                        cached.heavy_extra_back_q = extra_back_q;
+                        cached.heavy_extra_back_q = heavy_extra_back_q;
                         cached.heavy_poly = heavy_poly;
                         cached.heavy_spans = heavy_spans;
                         cached.heavy_slots_n = 0;
@@ -2838,7 +3534,8 @@ fn assign_combat_positions(
                 }
 
                 // Artillery: spread cleanly across dry rear spans behind Heavies, aiming forward
-                let total_arty_extra_back = extra_light_rank_back + extra_heavy_rank_back;
+                let total_arty_extra_back =
+                    extra_light_rank_back + extra_ifv_rank_back + extra_heavy_rank_back;
                 let nominal_cmdr_behind = desired_behind
                     + total_arty_extra_back
                     + cfg.territory.commander_behind_artillery;
@@ -3136,6 +3833,8 @@ fn assign_combat_positions(
         for upd in transit_updates {
             if let Some(g) = bgs.group_mut(upd.faction, upd.gid) {
                 g.in_column_march = upd.in_column_march;
+                g.mounting_for_column = upd.mounting_for_column;
+                g.mount_wait_timer = upd.mount_wait_timer;
                 g.commander_formation_mult = upd.commander_formation_mult;
                 g.column_heading = upd.column_heading;
                 if let Some(order) = upd.column_slot_order {
@@ -3389,6 +4088,230 @@ fn balanced_transit_rank_count(n: usize, span_width: f32, min_spacing: f32) -> u
     n.div_ceil(max_per_rank)
 }
 
+/// Dismounts all Light Combat passengers embarked in an IFV onto clear ground around the vehicle
+/// (biased slightly forward along `forward_dir`) and marks them joined to the BG formation.
+#[allow(clippy::too_many_arguments)]
+fn dismount_ifv_passengers(
+    commands: &mut Commands,
+    ifv_e: Entity,
+    ifv_pos: Vec2,
+    forward_dir: Vec2,
+    passengers: &[Entity],
+    nav: &NavGrid,
+    is_hostile: &impl Fn(Vec2) -> bool,
+    cfg: &GameConfig,
+    combat_q: &mut TerritoryCombatQuery,
+) {
+    let light_r = cfg.drones.light_combat.body_radius;
+    let fwd = if forward_dir.length_squared() > 0.001 {
+        forward_dir.normalize()
+    } else {
+        Vec2::X
+    };
+    let perp = Vec2::new(-fwd.y, fwd.x);
+    let count = passengers.len().max(1);
+    for (idx, &pe) in passengers.iter().enumerate() {
+        let frac = if count == 1 {
+            0.0
+        } else {
+            (idx as f32 / (count - 1) as f32) - 0.5
+        };
+        let raw = clamp_to_map(
+            ifv_pos + fwd * 26.0 + perp * (frac * 56.0),
+            cfg,
+            light_r + 8.0,
+        );
+        let bias = clamp_to_map(ifv_pos - fwd * 12.0, cfg, light_r + 8.0);
+        let drop_pos = nav.nearest_clear_point_filtered(raw, light_r, Some(bias), is_hostile);
+        commands.entity(pe).try_remove::<EmbarkedIn>();
+        if let Ok((_, _, _, mut tf, _, _, mut c, _, _, _)) = combat_q.get_mut(pe) {
+            tf.translation.x = drop_pos.x;
+            tf.translation.y = drop_pos.y;
+            c.joined_bg_formation = true;
+            c.awaiting_apc_pickup = false;
+            c.on_frontline = false;
+            c.trench = None;
+        }
+    }
+    if let Ok((_, _, _, _, _, _, _, (_, _, Some(mut tc), _), _, _)) = combat_q.get_mut(ifv_e) {
+        tc.assigned_squad = None;
+    }
+}
+
+/// Pre-column mounting coordinator: pairs available operational joined IFVs 1-to-1 with Light
+/// Combat squads (`one squad per IFV`), boards LCDs within boarding range, and holds the BG
+/// (Commander + IFVs + Heavies + Artillery) in place until all paired squads finish boarding
+/// (or the safety timeout expires) BEFORE column movement commences.
+///
+type TransitIfvEntry = (Entity, Vec2, Vec<Entity>, Option<u8>, usize);
+
+/// Returns `true` if the BG should remain paused while mounting finishes this tick.
+#[allow(clippy::too_many_arguments)]
+fn run_pre_column_ifv_mounting(
+    commands: &mut Commands,
+    cmdr_e: Entity,
+    _cmdr_pos: Vec2,
+    _dt: f32,
+    mount_wait_timer: f32,
+    lights: &mut Vec<(Entity, Vec2, Option<u8>)>,
+    ifvs: &mut [TransitIfvEntry],
+    heavies: &[(Entity, Vec2)],
+    artys: &[(Entity, Vec2)],
+    light_r: f32,
+    ifv_r: f32,
+    combat_q: &mut TerritoryCombatQuery,
+) -> bool {
+    if ifvs.is_empty() || lights.is_empty() {
+        return false;
+    }
+    const MOUNT_TIMEOUT_SECS: f32 = 18.0;
+    const MAX_MOUNT_RALLY_DIST: f32 = 700.0;
+    let board_dist = ifv_r + light_r + 26.0;
+
+    // 1. Collect squad memberships among unmounted joined Lights
+    let mut squad_members: BTreeMap<u8, Vec<(Entity, Vec2)>> = BTreeMap::new();
+    for &(le, lpos, sq_opt) in lights.iter() {
+        if let Some(sq) = sq_opt {
+            squad_members.entry(sq).or_default().push((le, lpos));
+        }
+    }
+    if squad_members.is_empty() {
+        return false;
+    }
+
+    // 2. Pair IFVs 1-to-1 with squads: preserve existing passenger/assigned squad pairings first,
+    //    then assign remaining empty IFVs to the largest unmounted squads.
+    let mut used_squads: HashSet<u8> = HashSet::new();
+    let mut ifv_pairing: Vec<(usize, Option<u8>)> = Vec::with_capacity(ifvs.len());
+    for (idx, (_, _, passengers, assigned_sq, _)) in ifvs.iter().enumerate() {
+        // Infer squad from already-embarked passengers if present
+        let passenger_sq = passengers.iter().find_map(|&pe| {
+            combat_q
+                .get(pe)
+                .ok()
+                .and_then(|(_, _, _, _, _, _, c, _, _, _)| c.squad_id)
+        });
+        let locked_sq = passenger_sq.or(*assigned_sq);
+        if let Some(sq) = locked_sq
+            && !used_squads.contains(&sq)
+        {
+            used_squads.insert(sq);
+            ifv_pairing.push((idx, Some(sq)));
+        } else {
+            ifv_pairing.push((idx, None));
+        }
+    }
+
+    let mut available_squads: Vec<(u8, usize)> = squad_members
+        .iter()
+        .filter(|(sq, _)| !used_squads.contains(sq))
+        .map(|(&sq, members)| (sq, members.len()))
+        .collect();
+    // Largest unmounted squad first, deterministic tie-break by squad_id
+    available_squads.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut avail_iter = available_squads.into_iter().map(|(sq, _)| sq);
+    for (_, sq_slot) in &mut ifv_pairing {
+        if sq_slot.is_none() {
+            let idx_ref = sq_slot;
+            if let Some(next_sq) = avail_iter.next() {
+                used_squads.insert(next_sq);
+                *idx_ref = Some(next_sq);
+            }
+        }
+    }
+
+    // 3. Board any paired LCDs already within boarding radius and detect if any paired LCDs are
+    //    still walking up to mount their assigned IFV.
+    let mut boarded_entities: HashSet<Entity> = HashSet::new();
+    let mut pending_board_targets: Vec<(Entity, Vec2)> = Vec::new();
+    let mut still_mounting = false;
+
+    for &(ifv_idx, sq_opt) in &ifv_pairing {
+        let Some(sq) = sq_opt else {
+            continue;
+        };
+        let (ifv_e, ifv_pos, ref mut passengers, ref mut assigned_sq, cap) = ifvs[ifv_idx];
+        *assigned_sq = Some(sq);
+        if let Ok((_, _, _, _, _, _, _, (_, _, Some(mut tc), _), _, _)) = combat_q.get_mut(ifv_e) {
+            tc.assigned_squad = Some(sq);
+        }
+        let Some(members) = squad_members.get(&sq) else {
+            continue;
+        };
+        let mut cur_count = passengers.len();
+        for &(le, lpos) in members {
+            if cur_count >= cap {
+                break;
+            }
+            let d = lpos.distance(ifv_pos);
+            if d <= board_dist {
+                commands.entity(le).try_insert(EmbarkedIn(ifv_e));
+                if let Ok((_, _, _, mut tf, _, _, mut c, _, _, _)) = combat_q.get_mut(le) {
+                    tf.translation.x = ifv_pos.x;
+                    tf.translation.y = ifv_pos.y;
+                    c.on_frontline = false;
+                    c.trench = None;
+                    c.move_target = None;
+                    c.joined_bg_formation = true;
+                }
+                passengers.push(le);
+                boarded_entities.insert(le);
+                cur_count += 1;
+            } else if d <= MAX_MOUNT_RALLY_DIST && mount_wait_timer < MOUNT_TIMEOUT_SECS {
+                still_mounting = true;
+                pending_board_targets.push((le, ifv_pos));
+            }
+        }
+    }
+
+    if !boarded_entities.is_empty() {
+        lights.retain(|(le, _, _)| !boarded_entities.contains(le));
+    }
+
+    if !still_mounting {
+        return false;
+    }
+
+    // 4. Hold the BG stationary while paired squads finish boarding their IFVs!
+    if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(cmdr_e) {
+        c.on_frontline = false;
+        c.move_target = None;
+    }
+    for (ifv_e, ..) in ifvs.iter() {
+        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(*ifv_e) {
+            c.on_frontline = false;
+            c.move_target = None;
+        }
+    }
+    for &(he, _) in heavies {
+        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(he) {
+            c.on_frontline = false;
+            c.move_target = None;
+        }
+    }
+    for &(ae, _) in artys {
+        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(ae) {
+            c.on_frontline = false;
+            c.move_target = None;
+        }
+    }
+    for &(le, _, _) in lights.iter() {
+        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(le) {
+            c.on_frontline = false;
+            c.trench = None;
+            c.move_target = None;
+        }
+    }
+    for (le, ifv_pos) in pending_board_targets {
+        if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(le) {
+            c.on_frontline = false;
+            c.trench = None;
+            c.move_target = Some(ifv_pos);
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assign_anchored_transit_formation(
     cmdr_pos: Vec2,
@@ -3397,10 +4320,12 @@ fn assign_anchored_transit_formation(
     span_width: f32,
     desired_arty_behind: f32,
     prev_formation_mult: f32,
-    lights: &mut [(Entity, Vec2)],
+    lights: &mut [(Entity, Vec2, Option<u8>)],
+    ifvs: &mut [(Entity, Vec2)],
     heavies: &mut [(Entity, Vec2)],
     artys: &mut [(Entity, Vec2)],
     light_r: f32,
+    ifv_r: f32,
     heavy_r: f32,
     arty_r: f32,
     nav: &NavGrid,
@@ -3423,22 +4348,31 @@ fn assign_anchored_transit_formation(
     };
 
     let light_rank_spacing = 38.0_f32;
+    let ifv_rank_spacing = 42.0_f32;
     let heavy_rank_spacing = 44.0_f32;
     let min_light_sp = (light_r * 3.4).max(36.0);
+    let min_ifv_sp = (ifv_r * 3.4).max(50.0);
     let min_heavy_sp = (heavy_r * 3.4).max(52.0);
     let min_arty_sp = (arty_r * 3.4).max(56.0);
 
     let light_ranks = balanced_transit_rank_count(lights.len(), span_width, min_light_sp);
+    let ifv_ranks = balanced_transit_rank_count(ifvs.len(), span_width, min_ifv_sp);
     let heavy_ranks = balanced_transit_rank_count(heavies.len(), span_width, min_heavy_sp);
     let arty_ranks = balanced_transit_rank_count(artys.len(), span_width, min_arty_sp);
 
     let extra_light_back = light_ranks.saturating_sub(1) as f32 * light_rank_spacing;
+    let extra_ifv_back = ifv_ranks.saturating_sub(1) as f32 * ifv_rank_spacing;
     let extra_heavy_back = heavy_ranks.saturating_sub(1) as f32 * heavy_rank_spacing;
     let cmdr_behind_arty = cfg.territory.commander_behind_artillery;
-    let total_front_ahead =
-        desired_arty_behind + extra_light_back + extra_heavy_back + cmdr_behind_arty;
+    let total_front_ahead = desired_arty_behind
+        + extra_light_back
+        + extra_ifv_back
+        + extra_heavy_back
+        + cmdr_behind_arty;
+    let ifv_front_ahead = (total_front_ahead - cfg.territory.ifv_offset_behind - extra_light_back)
+        .max(cmdr_behind_arty + 76.0);
     let heavy_front_ahead =
-        (total_front_ahead - cfg.territory.heavy_offset_behind - extra_light_back)
+        (total_front_ahead - cfg.territory.heavy_offset_behind - extra_light_back - extra_ifv_back)
             .max(cmdr_behind_arty + 40.0);
 
     let snap_transit_slot = |ahead: f32, lat: f32, body_r: f32, margin: f32| -> Vec2 {
@@ -3479,7 +4413,6 @@ fn assign_anchored_transit_formation(
                                    rank_step: f32,
                                    body_r: f32,
                                    margin: f32,
-                                   is_light: bool,
                                    is_arty: bool| {
         let n = units.len();
         if n == 0 || num_ranks == 0 {
@@ -3517,9 +4450,6 @@ fn assign_anchored_transit_formation(
             }
             if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
                 c.on_frontline = false;
-                if is_light {
-                    c.trench = None;
-                }
                 c.move_target = Some(slot);
                 if is_arty {
                     let aim =
@@ -3537,7 +4467,6 @@ fn assign_anchored_transit_formation(
         46.0,
         arty_r,
         34.0,
-        false,
         true,
     );
     assign_ranked_class(
@@ -3548,18 +4477,89 @@ fn assign_anchored_transit_formation(
         heavy_r,
         30.0,
         false,
-        false,
     );
     assign_ranked_class(
-        lights,
-        light_ranks,
-        total_front_ahead,
-        light_rank_spacing,
-        light_r,
-        24.0,
-        true,
+        ifvs,
+        ifv_ranks,
+        ifv_front_ahead,
+        ifv_rank_spacing,
+        ifv_r,
+        30.0,
         false,
     );
+
+    // Light Combat: keep each 8-unit squad grouped together in contiguous lateral slices
+    let n_lights = lights.len();
+    if n_lights > 0 && light_ranks > 0 {
+        let base = n_lights / light_ranks;
+        let rem = n_lights % light_ranks;
+        let mut slot_items: Vec<(Vec2, Vec2, f32, usize)> = Vec::with_capacity(n_lights);
+        for r in 0..light_ranks {
+            let cnt = base + usize::from(r < rem);
+            let ahead = (total_front_ahead - r as f32 * light_rank_spacing).max(32.0);
+            for col in 0..cnt {
+                let lat = ((col as f32 + 0.5) / cnt as f32 - 0.5) * span_width;
+                let raw = clamp_to_map(
+                    cmdr_pos + march_lead + form_fwd * ahead + form_perp * lat,
+                    cfg,
+                    24.0,
+                );
+                let slot = snap_transit_slot(ahead, lat, light_r, 24.0);
+                slot_items.push((slot, raw, lat, r));
+            }
+        }
+        // Order slots by lateral coordinate so contiguous blocks form cohesive squad wedges
+        slot_items.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.3.cmp(&b.3)));
+
+        type SquadTransitMember = (Entity, Vec2);
+        let mut squads: BTreeMap<u8, Vec<SquadTransitMember>> = BTreeMap::new();
+        for &(e, pos, sq) in lights.iter() {
+            squads
+                .entry(sq.unwrap_or(u8::MAX))
+                .or_default()
+                .push((e, pos));
+        }
+        let mut squad_list: Vec<(u8, f32, Vec<SquadTransitMember>)> = squads
+            .into_iter()
+            .map(|(sq, members)| {
+                let mean_lat = members
+                    .iter()
+                    .map(|&(_, p)| (p - cmdr_pos).dot(form_perp))
+                    .sum::<f32>()
+                    / members.len().max(1) as f32;
+                (sq, mean_lat, members)
+            })
+            .collect();
+        squad_list.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        let empty_order = std::collections::HashMap::new();
+        let mut cursor = 0usize;
+        for (_, _, mut members) in squad_list {
+            let take_n = members.len().min(slot_items.len().saturating_sub(cursor));
+            if take_n == 0 {
+                break;
+            }
+            let slice = &slot_items[cursor..cursor + take_n];
+            cursor += take_n;
+            let sq_slots: Vec<Vec2> = slice.iter().map(|s| s.0).collect();
+            match_units_to_slots_non_crossing(&mut members, &sq_slots, &empty_order);
+            for (i, &(e, u_pos)) in members.iter().take(take_n).enumerate() {
+                let slot = slice[i].0;
+                let raw = slice[i].1;
+                if u_pos.distance(cmdr_pos) <= 520.0 && slot.distance(raw) <= 60.0 {
+                    let err = u_pos.distance(slot);
+                    max_err = max_err.max(err);
+                    sum_err += err;
+                    err_cnt += 1;
+                }
+                if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
+                    c.on_frontline = false;
+                    c.trench = None;
+                    c.move_target = Some(slot);
+                }
+            }
+        }
+    }
 
     if err_cnt == 0 {
         1.0
@@ -3681,12 +4681,10 @@ fn should_use_column_march(
     }
     let cmdr_cell = sector_cell_for_pos(cpos, cfg);
     let mut min_cheb = usize::MAX;
-    let mut min_euclid = f32::INFINITY;
     for &(c, r) in target_cells {
         let dc = cmdr_cell.0.abs_diff(c);
         let dr = cmdr_cell.1.abs_diff(r);
         min_cheb = min_cheb.min(dc.max(dr));
-        min_euclid = min_euclid.min(((dc * dc + dr * dr) as f32).sqrt());
     }
     if min_cheb <= 1 {
         return false;
@@ -3694,7 +4692,7 @@ fn should_use_column_march(
     if was_in_column {
         return true;
     }
-    min_euclid > cfg.territory.bg_column_min_sectors as f32 + 0.05
+    exceeds_column_sector_distance(cpos, target_cells, None, cfg)
 }
 
 /// Computes a smooth travel heading for a column-marching battle group from the Commander's active
@@ -3735,7 +4733,7 @@ fn column_heading_from_path(
 
 /// Narrow, elongated road-friendly travel column anchored on the Commander at the rear.
 /// Preserves the standard front-to-back unit-type order:
-/// Light Combat (front) -> Heavy Combat -> Artillery -> Commander (rear anchor).
+/// Light Combat (front, unmounted squads) -> IFV -> Heavy Combat -> Artillery -> Commander (rear anchor).
 ///
 /// Uses persistent slot ordering (`existing_slot_order`) so units never swap slots mid-march,
 /// generous collision-free grid spacing (`32..48u`), and returns `(commander_formation_mult,
@@ -3748,10 +4746,12 @@ fn assign_anchored_column_formation(
     desired_arty_behind: f32,
     prev_formation_mult: f32,
     existing_slot_order: &[Entity],
-    lights: &mut [(Entity, Vec2)],
+    lights: &mut [(Entity, Vec2, Option<u8>)],
+    ifvs: &mut [(Entity, Vec2)],
     heavies: &mut [(Entity, Vec2)],
     artys: &mut [(Entity, Vec2)],
     light_r: f32,
+    ifv_r: f32,
     heavy_r: f32,
     arty_r: f32,
     nav: &NavGrid,
@@ -3778,16 +4778,20 @@ fn assign_anchored_column_formation(
     // Crisp collision-free spacing (~10px clear air gap between neighboring bodies) in a compact narrow column
     let arty_max_abreast = 2usize;
     let heavy_max_abreast = 2usize;
+    let ifv_max_abreast = 2usize;
     let light_max_abreast = 3usize;
     let arty_lat_step = (arty_r * 2.65).max(42.0);
     let heavy_lat_step = (heavy_r * 2.75).max(38.0);
+    let ifv_lat_step = (ifv_r * 2.75).max(38.0);
     let light_lat_step = (light_r * 3.0).max(30.0);
     let arty_rank_step = 42.0_f32;
     let heavy_rank_step = 38.0_f32;
+    let ifv_rank_step = 38.0_f32;
     let light_rank_step = 30.0_f32;
 
     let arty_ranks = artys.len().div_ceil(arty_max_abreast);
     let heavy_ranks = heavies.len().div_ceil(heavy_max_abreast);
+    let ifv_ranks = ifvs.len().div_ceil(ifv_max_abreast);
     let light_ranks = lights.len().div_ceil(light_max_abreast);
 
     let arty_back_ahead = 38.0_f32;
@@ -3806,7 +4810,21 @@ fn assign_anchored_column_formation(
     } else {
         heavy_back_ahead
     };
-    let light_back_ahead = if heavy_ranks > 0 {
+    let ifv_back_ahead = if heavy_ranks > 0 {
+        heavy_front_ahead + 38.0
+    } else if arty_ranks > 0 {
+        arty_front_ahead + 38.0
+    } else {
+        38.0
+    };
+    let ifv_front_ahead = if ifv_ranks > 0 {
+        ifv_back_ahead + (ifv_ranks - 1) as f32 * ifv_rank_step
+    } else {
+        ifv_back_ahead
+    };
+    let light_back_ahead = if ifv_ranks > 0 {
+        ifv_front_ahead + 36.0
+    } else if heavy_ranks > 0 {
         heavy_front_ahead + 36.0
     } else if arty_ranks > 0 {
         arty_front_ahead + 36.0
@@ -3850,7 +4868,7 @@ fn assign_anchored_column_formation(
         .map(|(i, &e)| (e, i))
         .collect();
     let mut new_slot_order: Vec<Entity> =
-        Vec::with_capacity(artys.len() + heavies.len() + lights.len());
+        Vec::with_capacity(artys.len() + heavies.len() + ifvs.len() + lights.len());
     let mut max_err = 0.0_f32;
     let mut sum_err = 0.0_f32;
     let mut err_cnt = 0usize;
@@ -3863,14 +4881,11 @@ fn assign_anchored_column_formation(
                                 lat_step: f32,
                                 body_r: f32,
                                 margin: f32,
-                                is_light: bool,
                                 is_arty: bool| {
         let n = units.len();
         if n == 0 || num_ranks == 0 {
             return;
         }
-        // Build the exact rectangular column slot list first (full `max_abreast` rows from front,
-        // partial remainder centered cleanly in the last row of that class).
         let mut raw_slots: Vec<Vec2> = Vec::with_capacity(n);
         let mut slots: Vec<Vec2> = Vec::with_capacity(n);
         let mut offset = 0usize;
@@ -3890,8 +4905,6 @@ fn assign_anchored_column_formation(
             }
         }
 
-        // Match units to slots with 2-opt Euclidean uncrossing + hysteresis:
-        // zero head-on crossing paths when forming up from a clump, zero mid-march flickering!
         match_units_to_slots_non_crossing(units, &slots, &order_index);
 
         for idx in 0..n {
@@ -3907,9 +4920,6 @@ fn assign_anchored_column_formation(
             }
             if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
                 c.on_frontline = false;
-                if is_light {
-                    c.trench = None;
-                }
                 c.move_target = Some(slot);
                 if is_arty {
                     let aim =
@@ -3929,7 +4939,6 @@ fn assign_anchored_column_formation(
         arty_lat_step,
         arty_r,
         34.0,
-        false,
         true,
     );
     assign_col_class(
@@ -3942,20 +4951,75 @@ fn assign_anchored_column_formation(
         heavy_r,
         30.0,
         false,
-        false,
     );
     assign_col_class(
-        lights,
-        light_ranks,
-        light_max_abreast,
-        light_front_ahead,
-        light_rank_step,
-        light_lat_step,
-        light_r,
-        24.0,
-        true,
+        ifvs,
+        ifv_ranks,
+        ifv_max_abreast,
+        ifv_front_ahead,
+        ifv_rank_step,
+        ifv_lat_step,
+        ifv_r,
+        30.0,
         false,
     );
+
+    // Unmounted Lights in column march: keep each squad together in contiguous rank blocks
+    let n_lights = lights.len();
+    if n_lights > 0 && light_ranks > 0 {
+        let mut raw_slots: Vec<Vec2> = Vec::with_capacity(n_lights);
+        let mut slots: Vec<Vec2> = Vec::with_capacity(n_lights);
+        let mut offset = 0usize;
+        for r in 0..light_ranks {
+            let cnt = (n_lights - offset).min(light_max_abreast);
+            offset += cnt;
+            let ahead = (light_front_ahead - r as f32 * light_rank_step).max(36.0);
+            for col in 0..cnt {
+                let lat = (col as f32 - (cnt as f32 - 1.0) * 0.5) * light_lat_step;
+                raw_slots.push(clamp_to_map(
+                    cmdr_pos + march_lead + col_fwd * ahead + col_perp * lat,
+                    cfg,
+                    24.0,
+                ));
+                slots.push(snap_col_slot(ahead, lat, light_r, 24.0));
+            }
+        }
+        let mut squads: BTreeMap<u8, Vec<(Entity, Vec2)>> = BTreeMap::new();
+        for &(e, pos, sq) in lights.iter() {
+            squads
+                .entry(sq.unwrap_or(u8::MAX))
+                .or_default()
+                .push((e, pos));
+        }
+        let mut cursor = 0usize;
+        for (_, mut members) in squads {
+            let take_n = members.len().min(slots.len().saturating_sub(cursor));
+            if take_n == 0 {
+                break;
+            }
+            let sq_slots = &slots[cursor..cursor + take_n];
+            let sq_raw = &raw_slots[cursor..cursor + take_n];
+            cursor += take_n;
+            match_units_to_slots_non_crossing(&mut members, sq_slots, &order_index);
+            for idx in 0..take_n {
+                let (e, u_pos) = members[idx];
+                let slot = sq_slots[idx];
+                let raw = sq_raw[idx];
+                new_slot_order.push(e);
+                if u_pos.distance(cmdr_pos) <= 560.0 && slot.distance(raw) <= 60.0 {
+                    let err = u_pos.distance(slot);
+                    max_err = max_err.max(err);
+                    sum_err += err;
+                    err_cnt += 1;
+                }
+                if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
+                    c.on_frontline = false;
+                    c.trench = None;
+                    c.move_target = Some(slot);
+                }
+            }
+        }
+    }
 
     let mult = if err_cnt == 0 {
         1.0
@@ -6786,9 +7850,13 @@ mod tests {
         // local odds vs retreating at low aggressiveness)
         let mut bg = BattleGroup::new(1, Faction::Red);
         bg.hold_sector_line = vec![(front_col, 4)];
-        bg.peak_count = 20;
-        bg.light_count = 7; // 35% of 20 Lights
-        bg.heavy_count = 3; // my_power = 16.0 vs local_blue = 28.0 (1.75x odds)
+        bg.peak_count = cfg.battle_groups.max_light_combat.max(20);
+        bg.light_count = ((cfg.battle_groups.max_light_combat as f32) * 0.35).round() as usize;
+        bg.heavy_count = 3;
+        let my_power = bg.light_count as f32 + bg.heavy_count as f32 * 3.0;
+        let target_local_blue = my_power * 1.75;
+        // `lane_blue_power` adds 0.50 * cell(front_col + 1) (= 6.0 from pen_idx), so set `idx` accordingly.
+        intel.cells[idx].observed_blue_power = (target_local_blue - 6.0).max(1.0);
         assert!(
             should_elastic_retreat(&bg, &intel, 0.30, 0.25, false, &cfg),
             "Low-aggressiveness AI should elastically retreat at 35% Lights / 1.75x odds"
@@ -8090,10 +9158,15 @@ mod tests {
             .map(|i| {
                 let col = i / half_lights.max(1);
                 let row = i % half_lights.max(1);
+                let y_off = if half_lights > 1 {
+                    -240.0 + (row as f32 / (half_lights - 1) as f32) * 480.0
+                } else {
+                    0.0
+                };
                 spawn_unit(
                     &mut app,
                     DroneKind::LightCombat,
-                    center + Vec2::new(-10.0 - col as f32 * 38.0, -220.0 + row as f32 * 40.0),
+                    center + Vec2::new(-10.0 - col as f32 * 38.0, y_off),
                 )
             })
             .collect();

@@ -574,6 +574,7 @@ type DrainDroneQuery<'w, 's> = Query<
             Has<UnlimitedSupplies>,
             Has<UnlimitedPower>,
             Has<OverCapDisabled>,
+            Has<EmbarkedIn>,
         ),
     ),
 >;
@@ -596,7 +597,7 @@ fn drain_drone_power(
         worker_task,
         aerial_flight,
         carried,
-        (unlimited_supplies, unlimited_power, over_cap),
+        (unlimited_supplies, unlimited_power, over_cap, embarked),
     ) in drones_q.iter_mut()
     {
         let was_moving = moved_flag.moved;
@@ -613,7 +614,7 @@ fn drain_drone_power(
             continue;
         }
 
-        if carried.is_some() || over_cap {
+        if carried.is_some() || embarked || over_cap {
             continue;
         }
 

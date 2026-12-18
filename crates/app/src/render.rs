@@ -96,6 +96,10 @@ type RenderDroneQuery<'w, 's> = Query<
             Option<&'static FluidStorage>,
             Has<OverCapDisabled>,
             Option<&'static BattleGroupMember>,
+            Has<EmbarkedIn>,
+            Option<&'static TroopCarrier>,
+            Option<&'static EmbarkedTroops>,
+            Option<&'static MountedWeapon>,
         ),
     ),
 >;
@@ -2563,9 +2567,20 @@ fn draw_world_overlays(
         assign,
         miner_assign,
         recycling_assign,
-        (fluid_opt, over_cap, bg_member),
+        (
+            fluid_opt,
+            over_cap,
+            bg_member,
+            is_embarked,
+            troop_carrier,
+            embarked_troops,
+            mounted_weapon,
+        ),
     ) in drones_q.iter()
     {
+        if is_embarked {
+            continue;
+        }
         let pos = tf.translation.truncate();
         if *faction == Faction::Red && !fog.is_visible(Faction::Blue, pos) {
             continue;
@@ -2682,6 +2697,51 @@ fn draw_world_overlays(
                     cmd_col,
                 );
             }
+            // IFV combat carrier emblem (inner armored hull rectangle + forward barrel tick)
+            if drone.kind == DroneKind::Ifv {
+                let col = Color::srgb(0.92, 0.96, 1.0);
+                gizmos.rect_2d(
+                    Isometry2d::from_translation(pos),
+                    Vec2::new(r * 0.95, r * 0.65),
+                    col,
+                );
+                gizmos.line_2d(pos, pos + Vec2::new(r * 0.85, 0.0), col);
+            }
+        }
+        // APC defensive Light Shell ammo bar + support carrier emblem
+        if let Some(mw) = mounted_weapon {
+            if selected || (draw_micro_bars && mw.ammo_fraction() < 0.85) {
+                draw_mini_bar(
+                    &mut gizmos,
+                    pos + Vec2::new(0.0, r + 13.0),
+                    r * 2.0,
+                    mw.ammo_fraction(),
+                    Color::srgb(1.0, 0.78, 0.2),
+                );
+            }
+            if drone.kind == DroneKind::Apc {
+                let col = Color::srgb(0.88, 1.0, 0.92);
+                let hw = r * 0.52;
+                let hh = r * 0.34;
+                gizmos.line_2d(pos + Vec2::new(-hw, hh), pos + Vec2::new(hw, hh), col);
+                gizmos.line_2d(pos + Vec2::new(-hw, -hh), pos + Vec2::new(hw, -hh), col);
+                gizmos.line_2d(pos + Vec2::new(-hw, -hh), pos + Vec2::new(-hw, hh), col);
+            }
+        }
+        // Embarked passenger load indicator bar underneath IFV / APC when carrying LCDs
+        if let Some(tc) = troop_carrier
+            && let Some(troops) = embarked_troops
+            && !troops.is_empty()
+            && (selected || draw_micro_bars)
+        {
+            let frac = (troops.len() as f32 / tc.capacity.max(1) as f32).clamp(0.0, 1.0);
+            draw_mini_bar(
+                &mut gizmos,
+                pos + Vec2::new(0.0, -(r + 6.0)),
+                r * 2.0,
+                frac,
+                Color::srgb(0.35, 0.95, 0.62),
+            );
         }
 
         // Disabled (Heavy damage) indicator

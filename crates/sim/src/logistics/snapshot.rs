@@ -610,6 +610,7 @@ pub struct UnitSnap {
     pub ammo_max: f32,
     pub ready_to_deploy: bool,
     pub battle_group: Option<u32>,
+    pub awaiting_apc_pickup: bool,
 }
 
 #[derive(Default)]
@@ -623,6 +624,8 @@ pub struct ClaimSets {
     pub harvest_workers: HashMap<Faction, usize>,
     pub wood_workers: HashMap<Faction, usize>,
     pub build_workers: HashMap<Faction, usize>,
+    /// Tracks remaining passenger seats of APCs currently loading for `(faction, bg_id)`.
+    pub apc_loading_capacity: HashMap<(Faction, u32), usize>,
     /// Tracks claimed 4-tile sorting-bay slots per `RecyclingPlant`.
     pub recycling_slots: HashMap<Entity, [Option<Entity>; BuildingKind::RECYCLING_MAX_SLOTS]>,
     /// Tracks claimed 4-bay refueling slots per `FuelingStation`.
@@ -689,6 +692,10 @@ pub struct WorldSnapshot {
     /// Maps every OreDeposit/ScrapHeap/ForestTile entity (including depleted tiles) to `(kind, patch_id)`.
     pub node_patches: HashMap<Entity, (NodePatchKind, u32)>,
     pub units: Vec<UnitSnap>,
+    /// Delivery destination anchor (Commander pos or active Hold sector center) per `(faction, bg_id)`.
+    pub bg_delivery_anchors: HashMap<(Faction, u32), Vec2>,
+    /// Active Hold/Retreat sector cells per `(faction, bg_id)` for APC arrival detection.
+    pub bg_hold_cells: HashMap<(Faction, u32), Vec<(usize, usize)>>,
     pub claims: ClaimSets,
 }
 
@@ -1016,6 +1023,15 @@ pub enum DeferredEffect {
         cell: (i32, i32),
         kind: ResourceKind,
         amount: f32,
+    },
+    BoardApc {
+        passenger: Entity,
+        apc: Entity,
+        pos: Vec2,
+    },
+    DismountApc {
+        passenger: Entity,
+        pos: Vec2,
     },
 }
 

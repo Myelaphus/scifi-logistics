@@ -197,6 +197,10 @@ type PanelDroneQuery<'w, 's> = Query<
             Option<&'static AerialTask>,
             Has<MarkedForDecommission>,
             Has<OverCapDisabled>,
+            Option<&'static TroopCarrier>,
+            Option<&'static EmbarkedTroops>,
+            Option<&'static MountedWeapon>,
+            Option<&'static sim::battle_groups::BattleGroupMember>,
         ),
     ),
     Without<HubState>,
@@ -446,7 +450,7 @@ pub(crate) fn sync_selection_panel(
                 recycling_assign,
                 wfocus,
                 fluid_opt,
-                (_, _, marked_decomm, over_cap),
+                (_, _, marked_decomm, over_cap, _, _, _, _),
             )) = drone_q.get(e)
             {
                 let mut s = 3000 + d.kind as u64;
@@ -1919,7 +1923,16 @@ pub(crate) fn sync_selection_panel(
         recycling_assign,
         wfocus,
         fluid_opt,
-        (aerial_flight_opt, aerial_task_opt, marked_decomm, over_cap),
+        (
+            aerial_flight_opt,
+            aerial_task_opt,
+            marked_decomm,
+            over_cap,
+            troop_carrier_opt,
+            embarked_troops_opt,
+            mounted_weapon_opt,
+            bg_member_opt,
+        ),
     )) = drone_q.get(entity)
     {
         header.0 = drone.kind.label().to_string();
@@ -1968,7 +1981,7 @@ pub(crate) fn sync_selection_panel(
         }
         if let Some(c) = combat {
             lines.push_str(&format!(
-                "\n{}: {:.0}/{:.0}{}{}",
+                "\n{}: {:.0}/{:.0}{}{}{}",
                 c.ammo_kind.label(),
                 c.ammo,
                 c.max_ammo,
@@ -1977,7 +1990,38 @@ pub(crate) fn sync_selection_panel(
                 } else {
                     ""
                 },
-                if c.resupplying { " [RESUPPLYING]" } else { "" }
+                if c.resupplying { " [RESUPPLYING]" } else { "" },
+                if c.awaiting_apc_pickup {
+                    " [AWAITING APC]"
+                } else {
+                    ""
+                }
+            ));
+            if let Some(bg) = bg_member_opt {
+                if let Some(sq) = c.squad_id {
+                    lines.push_str(&format!(
+                        "\nAssignment: BG {} | Squad #{}",
+                        bg.group_id,
+                        sq + 1
+                    ));
+                } else {
+                    lines.push_str(&format!("\nAssignment: BG {}", bg.group_id));
+                }
+            }
+        }
+        if let Some(mw) = mounted_weapon_opt {
+            lines.push_str(&format!(
+                "\n{}: {:.0}/{:.0}",
+                mw.ammo_kind.label(),
+                mw.ammo,
+                mw.max_ammo
+            ));
+        }
+        if let Some(tc) = troop_carrier_opt {
+            let count = embarked_troops_opt.map_or(0, |e| e.len());
+            lines.push_str(&format!(
+                "\nTroops: {}/{} Light Combat Drones",
+                count, tc.capacity
             ));
         }
         if inv.capacity > 0.0 && combat.is_none() {

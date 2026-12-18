@@ -336,6 +336,8 @@ fn transport_line_moves_requested_resources_strictly_start_to_end_including_ware
         piles: Vec::new(),
         node_patches: HashMap::new(),
         units: Vec::new(),
+        bg_delivery_anchors: HashMap::new(),
+        bg_hold_cells: HashMap::new(),
         claims: ClaimSets::default(),
     };
 
@@ -378,6 +380,8 @@ fn transport_line_moves_requested_resources_strictly_start_to_end_including_ware
         piles: Vec::new(),
         node_patches: HashMap::new(),
         units: Vec::new(),
+        bg_delivery_anchors: HashMap::new(),
+        bg_hold_cells: HashMap::new(),
         claims: ClaimSets::default(),
     };
     let job_rev = pick_line_transport_job(
@@ -484,6 +488,8 @@ fn flush_adjacent_warehouses_connected_by_short_bridge_and_u_loop_transfer_right
         piles: Vec::new(),
         node_patches: HashMap::new(),
         units: Vec::new(),
+        bg_delivery_anchors: HashMap::new(),
+        bg_hold_cells: HashMap::new(),
         claims: ClaimSets::default(),
     };
 
@@ -737,6 +743,7 @@ fn hauler_ignores_disabled_unit_already_inside_repair_station_radius() {
         ammo_max: 36.0,
         ready_to_deploy: true,
         battle_group: None,
+        awaiting_apc_pickup: false,
     };
     let unit_in_field = UnitSnap {
         entity: Entity::from_raw_u32(92).unwrap(),
@@ -762,6 +769,7 @@ fn hauler_ignores_disabled_unit_already_inside_repair_station_radius() {
         ammo_max: 36.0,
         ready_to_deploy: true,
         battle_group: None,
+        awaiting_apc_pickup: false,
     };
 
     let cfg = GameConfig::load_from_disk();
@@ -1193,6 +1201,8 @@ fn transport_whitelist_filters_both_autonomous_and_line_pickups_while_delivering
         piles: Vec::new(),
         node_patches: HashMap::new(),
         units: Vec::new(),
+        bg_delivery_anchors: HashMap::new(),
+        bg_hold_cells: HashMap::new(),
         claims: ClaimSets::default(),
     };
 
@@ -1488,6 +1498,7 @@ fn supply_drone_finishes_sweeping_active_battle_group_before_refilling() {
         ammo_max: 36.0,
         ready_to_deploy: true,
         battle_group: Some(bg),
+        awaiting_apc_pickup: false,
     };
     let lcd_near = mk_lcd(502, Vec2::new(100.0, 40.0), 34.0, 1);
     let lcd_far = mk_lcd(503, Vec2::new(100.0, 180.0), 34.0, 1);
@@ -1628,6 +1639,7 @@ fn workers_and_support_drones_ignore_targets_in_enemy_territory_and_route_around
         ammo_max: 36.0,
         ready_to_deploy: true,
         battle_group: Some(1),
+        awaiting_apc_pickup: false,
     };
     let mut supply_inv = Inventory::new_with_dedicated(120.0, &[(ResourceKind::BatteryPack, 12.0)]);
     supply_inv.set_allowed_slice(&ResourceKind::ACTIVE_SUPPLY_TYPES);

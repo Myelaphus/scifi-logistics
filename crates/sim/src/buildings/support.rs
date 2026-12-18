@@ -46,6 +46,7 @@ type CombatAmmoQuery<'w, 's> = Query<
         &'static mut CombatUnit,
         &'static MovementFlag,
     ),
+    Without<EmbarkedIn>,
 >;
 
 type RepairStationQuery<'w, 's> = Query<
@@ -66,7 +67,7 @@ type RepairDroneQuery<'w, 's> = Query<
     'w,
     's,
     (&'static Faction, &'static Transform, &'static mut Health),
-    (With<Drone>, Without<CarriedBy>),
+    (With<Drone>, Without<CarriedBy>, Without<EmbarkedIn>),
 >;
 
 pub fn update_ammo_depots_and_hub_ammo(

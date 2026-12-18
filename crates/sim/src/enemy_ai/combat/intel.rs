@@ -109,8 +109,10 @@ impl SectorIntelGrid {
         match kind {
             DroneKind::LightCombat => 1.0,
             DroneKind::Commander => 1.5,
+            DroneKind::Ifv => 2.2,
             DroneKind::HeavyCombat => 3.0,
             DroneKind::Artillery => 3.5,
+            DroneKind::Apc => 0.8,
             _ => 0.0,
         }
     }

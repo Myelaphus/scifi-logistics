@@ -188,7 +188,7 @@ type InputDroneQuery<'w, 's> = Query<
             Option<&'static mut AerialTask>,
         ),
     ),
-    (With<Drone>, Without<HubState>),
+    (With<Drone>, Without<HubState>, Without<EmbarkedIn>),
 >;
 
 type InputBuildingQuery<'w, 's> = Query<

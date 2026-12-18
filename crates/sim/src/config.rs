@@ -210,6 +210,8 @@ pub struct TerritoryConfig {
     pub light_drone_exertion: f32,
     pub light_drone_exertion_radius: f32,
     pub light_perimeter_spacing: f32,
+    #[serde(default = "default_ifv_offset_behind")]
+    pub ifv_offset_behind: f32,
     pub heavy_offset_behind: f32,
     pub artillery_offset_behind: f32,
     #[serde(default = "default_commander_behind_artillery")]
@@ -238,6 +240,9 @@ fn default_bg_column_min_sectors() -> usize {
 }
 fn default_commander_behind_artillery() -> f32 {
     48.0
+}
+fn default_ifv_offset_behind() -> f32 {
+    44.0
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -631,6 +636,22 @@ pub struct DroneStats {
     /// True if this drone has the anti-air capability flag (can target and hit aerial drones).
     #[serde(default)]
     pub anti_air: bool,
+    /// Maximum number of Light Combat Drones carried simultaneously (IFV / APC).
+    #[serde(default)]
+    pub troop_capacity: usize,
+    /// Seconds an APC waits after boarding for additional LCDs destined for the same BG.
+    #[serde(default = "default_apc_batch_wait_secs")]
+    pub apc_batch_wait_secs: f32,
+    /// Hard upper bound (seconds) an APC waits before departing with current passengers.
+    #[serde(default = "default_apc_max_wait_secs")]
+    pub apc_max_wait_secs: f32,
+}
+
+fn default_apc_batch_wait_secs() -> f32 {
+    6.0
+}
+fn default_apc_max_wait_secs() -> f32 {
+    16.0
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -645,7 +666,9 @@ pub struct DronesConfig {
     pub supply: DroneStats,
     pub hauler: DroneStats,
     pub tanker: DroneStats,
+    pub apc: DroneStats,
     pub light_combat: DroneStats,
+    pub ifv: DroneStats,
     pub heavy_combat: DroneStats,
     pub artillery: DroneStats,
     pub commander: DroneStats,
@@ -710,6 +733,10 @@ pub struct SpawnerPresetConfig {
     #[serde(default = "default_commander_interval_secs")]
     pub commander_interval_secs: f32,
     pub light_interval_secs: f32,
+    #[serde(default = "default_ifv_unlock_secs")]
+    pub ifv_unlock_secs: f32,
+    #[serde(default = "default_ifv_interval_secs")]
+    pub ifv_interval_secs: f32,
     pub heavy_unlock_secs: f32,
     pub heavy_interval_secs: f32,
     pub artillery_unlock_secs: f32,
@@ -718,6 +745,10 @@ pub struct SpawnerPresetConfig {
     pub supply_interval_secs: f32,
     #[serde(default = "default_max_supply_drones")]
     pub max_supply_drones: usize,
+    #[serde(default = "default_apc_interval_secs")]
+    pub apc_interval_secs: f32,
+    #[serde(default = "default_max_apc_drones")]
+    pub max_apc_drones: usize,
     pub ramp_per_minute: f32,
     pub max_ramp_mult: f32,
     #[serde(default = "default_advance_cooldown_secs")]
@@ -736,6 +767,22 @@ fn default_supply_interval_secs() -> f32 {
 
 fn default_max_supply_drones() -> usize {
     3
+}
+
+fn default_ifv_unlock_secs() -> f32 {
+    280.0
+}
+
+fn default_ifv_interval_secs() -> f32 {
+    65.0
+}
+
+fn default_apc_interval_secs() -> f32 {
+    120.0
+}
+
+fn default_max_apc_drones() -> usize {
+    4
 }
 
 fn default_advance_cooldown_secs() -> f32 {
@@ -815,6 +862,14 @@ fn default_max_commanders() -> usize {
     1
 }
 
+fn default_max_ifv() -> usize {
+    4
+}
+
+fn default_light_squad_size() -> usize {
+    8
+}
+
 #[derive(Deserialize, Clone, Debug)]
 pub struct BattleGroupsConfig {
     #[serde(default = "default_max_battle_groups")]
@@ -822,8 +877,12 @@ pub struct BattleGroupsConfig {
     #[serde(default = "default_max_commanders")]
     pub max_commanders: usize,
     pub max_light_combat: usize,
+    #[serde(default = "default_max_ifv")]
+    pub max_ifv: usize,
     pub max_heavy_combat: usize,
     pub max_artillery: usize,
+    #[serde(default = "default_light_squad_size")]
+    pub light_squad_size: usize,
     pub spawn_new_group_threshold: f32,
     pub min_sectors_per_group: usize,
     pub max_sectors_per_group: usize,
@@ -834,9 +893,11 @@ impl Default for BattleGroupsConfig {
         Self {
             max_groups: default_max_battle_groups(),
             max_commanders: default_max_commanders(),
-            max_light_combat: 20,
+            max_light_combat: 32,
+            max_ifv: default_max_ifv(),
             max_heavy_combat: 5,
             max_artillery: 2,
+            light_squad_size: default_light_squad_size(),
             spawn_new_group_threshold: 0.75,
             min_sectors_per_group: 1,
             max_sectors_per_group: 3,
@@ -847,7 +908,18 @@ impl Default for BattleGroupsConfig {
 impl BattleGroupsConfig {
     #[inline]
     pub fn total_capacity(&self) -> usize {
-        self.max_commanders + self.max_light_combat + self.max_heavy_combat + self.max_artillery
+        self.max_commanders
+            + self.max_light_combat
+            + self.max_ifv
+            + self.max_heavy_combat
+            + self.max_artillery
+    }
+
+    /// Number of Light Combat squads supported per battle group (e.g. `32 / 8 = 4`).
+    #[inline]
+    pub fn light_squad_count(&self) -> usize {
+        let sq = self.light_squad_size.max(1);
+        self.max_light_combat.div_ceil(sq).max(1)
     }
 
     /// Number of Light Combat drones an existing battle group reaches before excess Lights
@@ -985,6 +1057,32 @@ mod tests {
         assert_eq!(
             DroneKind::Commander.ammo_kind(),
             Some(ResourceKind::LightAmmo)
+        );
+        // IFV & APC drone invariants: Light Shell, Diesel, faster than Heavy Combat, 8-LCD troop capacity
+        assert_eq!(cfg.battle_groups.max_ifv, 4);
+        assert_eq!(cfg.battle_groups.light_squad_size, 8);
+        assert_eq!(cfg.drones.ifv.troop_capacity, 8);
+        assert_eq!(cfg.drones.apc.troop_capacity, 8);
+        assert!(
+            cfg.drones.ifv.speed > cfg.drones.heavy_combat.speed,
+            "IFV must be faster than Heavy Combat ({} <= {})",
+            cfg.drones.ifv.speed,
+            cfg.drones.heavy_combat.speed
+        );
+        assert!(
+            cfg.drones.apc.speed > cfg.drones.heavy_combat.speed,
+            "APC must be faster than Heavy Combat ({} <= {})",
+            cfg.drones.apc.speed,
+            cfg.drones.heavy_combat.speed
+        );
+        assert!(DroneKind::Ifv.uses_diesel() && DroneKind::Ifv.is_combat());
+        assert!(DroneKind::Apc.uses_diesel() && DroneKind::Apc.is_support_drone());
+        assert_eq!(DroneKind::Ifv.ammo_kind(), Some(ResourceKind::LightShell));
+        assert_eq!(DroneKind::Apc.ammo_kind(), Some(ResourceKind::LightShell));
+        assert!(
+            cfg.territory.ifv_offset_behind > 0.0
+                && cfg.territory.ifv_offset_behind < cfg.territory.heavy_offset_behind,
+            "IFV row must sit behind Light Combat and ahead of Heavy Combat"
         );
         assert!(
             cfg.battle_groups.spawn_new_group_threshold > 0.0

@@ -2262,3 +2262,466 @@ fn bg_short_move_uses_standard_formation_long_move_uses_column_and_transitions_i
         );
     }
 }
+
+#[test]
+fn light_combat_squads_group_by_eight_and_ifv_forms_dedicated_row_between_light_and_heavy() {
+    use sim::battle_groups::{BattleGroupsState, sector_cell_center, sector_cell_for_pos};
+    use sim::config::EnemyAiMode;
+    use sim::types::*;
+
+    let mut app = common::build_sim_app_with_step(100);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+        cfg.map.cliffs_enabled = false;
+        cfg.map.rivers_enabled = false;
+    }
+    app.update();
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let blue_hub = app
+        .world()
+        .resource::<sim::territory::TerritoryState>()
+        .blue_front
+        .hub_pos
+        .expect("Blue Hub deployed");
+    let (hub_col, hub_row) = sector_cell_for_pos(blue_hub, &cfg);
+    let hold_cell = (hub_col + 2, hub_row);
+    let hold_center = sector_cell_center(hold_cell, &cfg);
+    common::clear_procedural_terrain_near(&mut app, hold_center, 1200.0);
+
+    let spawn_ready = |app: &mut App, kind: DroneKind, pos: Vec2| -> Entity {
+        let mut commands = app.world_mut().commands();
+        let e = sim::map::spawn_drone(&mut commands, &cfg, Faction::Blue, kind, pos);
+        let mut cu = CombatUnit::new(kind, kind.stats(&cfg).storage_capacity);
+        cu.ammo = cu.max_ammo;
+        cu.ready_to_deploy = true;
+        cu.joined_bg_formation = true;
+        commands.entity(e).try_insert((cu, UnlimitedSupplies));
+        e
+    };
+
+    let _cmdr = spawn_ready(
+        &mut app,
+        DroneKind::Commander,
+        hold_center + Vec2::new(-220.0, 0.0),
+    );
+    let lights: Vec<Entity> = (0..16)
+        .map(|i| {
+            let y = -220.0 + (i as f32 / 15.0) * 440.0;
+            spawn_ready(
+                &mut app,
+                DroneKind::LightCombat,
+                hold_center + Vec2::new(-6.0, y),
+            )
+        })
+        .collect();
+    // Spawn 5 IFVs -> BG cap (`max_ifv = 4`) must admit exactly 4 and leave the 5th unassigned!
+    let ifvs: Vec<Entity> = (0..5)
+        .map(|i| {
+            spawn_ready(
+                &mut app,
+                DroneKind::Ifv,
+                hold_center + Vec2::new(-50.0, -100.0 + i as f32 * 50.0),
+            )
+        })
+        .collect();
+    let heavies: Vec<Entity> = (0..2)
+        .map(|i| {
+            spawn_ready(
+                &mut app,
+                DroneKind::HeavyCombat,
+                hold_center + Vec2::new(-95.0, -60.0 + i as f32 * 120.0),
+            )
+        })
+        .collect();
+    let _arty = spawn_ready(
+        &mut app,
+        DroneKind::Artillery,
+        hold_center + Vec2::new(-150.0, 0.0),
+    );
+
+    app.update();
+    {
+        let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+        assert!(bgs.set_group_hold_line(Faction::Blue, 1, vec![hold_cell], Some(blue_hub), &cfg));
+    }
+    for _ in 0..4 {
+        app.update();
+    }
+
+    // 1. Verify 16 LCDs are organized into two full squads of 8 (`squad_id` 0 and 1)
+    let mut sq0_ys: Vec<f32> = Vec::new();
+    let mut sq1_ys: Vec<f32> = Vec::new();
+    let mut light_min_x = f32::INFINITY;
+    for &e in &lights {
+        let cu = app.world().get::<CombatUnit>(e).unwrap();
+        let tgt = cu.move_target.expect("arrived LCD must have Hold slot");
+        light_min_x = light_min_x.min(tgt.x);
+        match cu.squad_id {
+            Some(0) => sq0_ys.push(tgt.y),
+            Some(1) => sq1_ys.push(tgt.y),
+            other => panic!("Expected LCD squad_id 0 or 1, got {other:?}"),
+        }
+    }
+    assert_eq!(sq0_ys.len(), 8, "Squad 0 must contain exactly 8 LCDs");
+    assert_eq!(sq1_ys.len(), 8, "Squad 1 must contain exactly 8 LCDs");
+    let sq0_min = sq0_ys.iter().copied().fold(f32::INFINITY, f32::min);
+    let sq0_max = sq0_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sq1_min = sq1_ys.iter().copied().fold(f32::INFINITY, f32::min);
+    let sq1_max = sq1_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        sq0_max < sq1_min || sq1_max < sq0_min,
+        "Squads 0 and 1 must hold contiguous non-interleaved slices along the Hold line (sq0=[{sq0_min:.1}..{sq0_max:.1}], sq1=[{sq1_min:.1}..{sq1_max:.1}])"
+    );
+
+    // 2. Verify BG IFV cap (`max_ifv == 4`) and dedicated IFV row strictly between Lights and Heavies
+    let bg1 = app
+        .world()
+        .resource::<BattleGroupsState>()
+        .group(Faction::Blue, 1)
+        .unwrap();
+    assert_eq!(bg1.ifv_count, 4, "BG 1 must cap IFVs at max_ifv=4");
+    let assigned_ifvs: Vec<Entity> = ifvs
+        .iter()
+        .copied()
+        .filter(|&e| {
+            app.world()
+                .get::<sim::battle_groups::BattleGroupMember>(e)
+                .is_some()
+        })
+        .collect();
+    assert_eq!(assigned_ifvs.len(), 4);
+
+    let ifv_xs: Vec<f32> = assigned_ifvs
+        .iter()
+        .map(|&e| {
+            app.world()
+                .get::<CombatUnit>(e)
+                .unwrap()
+                .move_target
+                .unwrap()
+                .x
+        })
+        .collect();
+    let heavy_xs: Vec<f32> = heavies
+        .iter()
+        .map(|&e| {
+            app.world()
+                .get::<CombatUnit>(e)
+                .unwrap()
+                .move_target
+                .unwrap()
+                .x
+        })
+        .collect();
+    let ifv_max_x = ifv_xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let ifv_min_x = ifv_xs.iter().copied().fold(f32::INFINITY, f32::min);
+    let heavy_max_x = heavy_xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        ifv_max_x < light_min_x - 15.0 && heavy_max_x < ifv_min_x - 15.0,
+        "IFV row must sit strictly behind Light Combat and ahead of Heavy Combat (light_min_x={light_min_x:.1}, ifv=[{ifv_min_x:.1}..{ifv_max_x:.1}], heavy_max_x={heavy_max_x:.1})"
+    );
+}
+
+#[test]
+fn ifv_wide_move_stays_dismounted_while_column_move_mounts_one_squad_per_ifv_before_march_and_dismounts()
+ {
+    use sim::battle_groups::{BattleGroupsState, sector_cell_center, sector_cell_for_pos};
+    use sim::config::EnemyAiMode;
+    use sim::types::*;
+
+    let mut app = common::build_sim_app_with_step(100);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+        cfg.map.cliffs_enabled = false;
+        cfg.map.rivers_enabled = false;
+    }
+    app.update();
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let blue_hub = app
+        .world()
+        .resource::<sim::territory::TerritoryState>()
+        .blue_front
+        .hub_pos
+        .expect("Blue Hub deployed");
+    let (hub_col, hub_row) = sector_cell_for_pos(blue_hub, &cfg);
+    let start_cell = (hub_col + 1, hub_row);
+    let short_cell = (hub_col + 3, hub_row); // 2 sectors away (<= 3 -> wide formation, NO mounting)
+    let long_cell = (hub_col + 8, hub_row); // 5 sectors east of short_cell (> 3 -> mount + column)
+    let penult_cell = (hub_col + 7, hub_row);
+    let start_pos = sector_cell_center(start_cell, &cfg);
+    common::clear_procedural_terrain_near(
+        &mut app,
+        (start_pos + sector_cell_center(long_cell, &cfg)) * 0.5,
+        4000.0,
+    );
+    app.world_mut()
+        .resource_mut::<sim::fog::FogOfWar>()
+        .debug_reveal_all = true;
+
+    let spawn_ready = |app: &mut App, kind: DroneKind, pos: Vec2| -> Entity {
+        let mut commands = app.world_mut().commands();
+        let e = sim::map::spawn_drone(&mut commands, &cfg, Faction::Blue, kind, pos);
+        let mut cu = CombatUnit::new(kind, kind.stats(&cfg).storage_capacity);
+        cu.ammo = cu.max_ammo;
+        cu.ready_to_deploy = true;
+        cu.joined_bg_formation = true;
+        commands.entity(e).try_insert((cu, UnlimitedSupplies));
+        e
+    };
+
+    let cmdr = spawn_ready(
+        &mut app,
+        DroneKind::Commander,
+        start_pos + Vec2::new(-80.0, 0.0),
+    );
+    let lights: Vec<Entity> = (0..16)
+        .map(|i| {
+            let sq_off = if i < 8 { -90.0 } else { 90.0 };
+            let local_y = ((i % 8) as f32 - 3.5) * 18.0;
+            spawn_ready(
+                &mut app,
+                DroneKind::LightCombat,
+                start_pos + Vec2::new(20.0, sq_off + local_y),
+            )
+        })
+        .collect();
+    let ifvs: Vec<Entity> = (0..2)
+        .map(|i| {
+            let y = if i == 0 { -90.0 } else { 90.0 };
+            spawn_ready(&mut app, DroneKind::Ifv, start_pos + Vec2::new(-30.0, y))
+        })
+        .collect();
+    app.update();
+
+    // 1. Short move (2 sectors away): wide formation, ZERO LCDs mount into IFVs!
+    {
+        let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+        assert!(bgs.set_group_hold_line(Faction::Blue, 1, vec![short_cell], Some(blue_hub), &cfg));
+    }
+    for _ in 0..8 {
+        app.update();
+    }
+    let embarked_short = lights
+        .iter()
+        .filter(|&&e| app.world().get::<EmbarkedIn>(e).is_some())
+        .count();
+    let g_short = app
+        .world()
+        .resource::<BattleGroupsState>()
+        .group(Faction::Blue, 1)
+        .unwrap();
+    assert_eq!(
+        embarked_short, 0,
+        "Wide short-distance move must NOT mount LCDs into IFVs"
+    );
+    assert!(!g_short.mounting_for_column && !g_short.in_column_march);
+
+    // 2. Long move (7 sectors from start_cell -> > bg_column_min_sectors):
+    //    Commander holds stationary while paired squads mount 1-squad-per-IFV BEFORE march commences!
+    let cmdr_pos_before_mount = app
+        .world()
+        .get::<Transform>(cmdr)
+        .unwrap()
+        .translation
+        .truncate();
+    {
+        let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+        assert!(bgs.set_group_hold_line(Faction::Blue, 1, vec![long_cell], Some(blue_hub), &cfg));
+    }
+    app.update();
+    {
+        let g = app
+            .world()
+            .resource::<BattleGroupsState>()
+            .group(Faction::Blue, 1)
+            .unwrap();
+        assert!(
+            g.mounting_for_column,
+            "Long move with available IFVs must enter pre-column mounting phase first"
+        );
+        let cmdr_pos_during_mount = app
+            .world()
+            .get::<Transform>(cmdr)
+            .unwrap()
+            .translation
+            .truncate();
+        assert!(
+            cmdr_pos_during_mount.distance(cmdr_pos_before_mount) < 12.0,
+            "Commander must hold stationary while squads board IFVs before column march commences"
+        );
+    }
+
+    // Step until boarding completes and column march begins (up to 6s sim time)
+    let mut mounted_and_marching = false;
+    for _ in 0..80 {
+        app.update();
+        let g = app
+            .world()
+            .resource::<BattleGroupsState>()
+            .group(Faction::Blue, 1)
+            .unwrap();
+        if g.in_column_march && !g.mounting_for_column {
+            mounted_and_marching = true;
+            break;
+        }
+    }
+    assert!(
+        mounted_and_marching,
+        "BG must finish boarding IFVs and transition into column march"
+    );
+
+    // Verify each IFV carries exactly 8 LCDs, all belonging to ONE single squad!
+    let mut squad_per_ifv: Vec<u8> = Vec::new();
+    for &ie in &ifvs {
+        let troops = app
+            .world()
+            .get::<EmbarkedTroops>(ie)
+            .expect("Each IFV should hold embarked troops during column march");
+        assert_eq!(
+            troops.len(),
+            8,
+            "Each IFV must carry a full squad of 8 LCDs"
+        );
+        let sqs: std::collections::HashSet<Option<u8>> = troops
+            .iter()
+            .map(|pe| app.world().get::<CombatUnit>(pe).unwrap().squad_id)
+            .collect();
+        assert_eq!(
+            sqs.len(),
+            1,
+            "Each IFV must carry strictly ONE squad (got {sqs:?})"
+        );
+        squad_per_ifv.push(sqs.into_iter().next().unwrap().unwrap());
+    }
+    assert_ne!(
+        squad_per_ifv[0], squad_per_ifv[1],
+        "The two IFVs must carry two distinct squads (one squad per IFV)"
+    );
+
+    // 3. Entering penultimate sector exits column march and dismounts all 16 LCDs cleanly!
+    let penult_pos = sector_cell_center(penult_cell, &cfg);
+    app.world_mut()
+        .get_mut::<Transform>(cmdr)
+        .unwrap()
+        .translation = penult_pos.extend(2.0);
+    for (idx, &ie) in ifvs.iter().enumerate() {
+        app.world_mut()
+            .get_mut::<Transform>(ie)
+            .unwrap()
+            .translation = (penult_pos + Vec2::new(40.0, (idx as f32 - 0.5) * 60.0)).extend(2.0);
+    }
+    for _ in 0..3 {
+        app.update();
+    }
+    let embarked_after = lights
+        .iter()
+        .filter(|&&e| app.world().get::<EmbarkedIn>(e).is_some())
+        .count();
+    assert_eq!(
+        embarked_after, 0,
+        "All LCDs must dismount from IFVs upon exiting column march in penultimate sector"
+    );
+    assert!(
+        lights
+            .iter()
+            .all(|&e| app.world().get::<CombatUnit>(e).is_some()),
+        "All dismounted LCDs must remain alive and intact"
+    );
+}
+
+#[test]
+fn carrier_disabled_dismounts_lcds_safely_while_carrier_destroyed_destroys_embarked_lcds() {
+    use sim::config::EnemyAiMode;
+    use sim::types::*;
+
+    let mut app = common::build_sim_app_with_step(100);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+        cfg.map.cliffs_enabled = false;
+        cfg.map.rivers_enabled = false;
+    }
+    app.update();
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let pos_a = Vec2::new(-500.0, 200.0);
+    let pos_b = Vec2::new(-500.0, -200.0);
+    common::clear_procedural_terrain_near(&mut app, Vec2::new(-500.0, 0.0), 800.0);
+
+    let spawn_embarked_group =
+        |app: &mut App, carrier_kind: DroneKind, pos: Vec2| -> (Entity, Vec<Entity>) {
+            let mut commands = app.world_mut().commands();
+            let carrier =
+                sim::map::spawn_drone(&mut commands, &cfg, Faction::Blue, carrier_kind, pos);
+            let mut passengers = Vec::new();
+            for _ in 0..4 {
+                let p = sim::map::spawn_drone(
+                    &mut commands,
+                    &cfg,
+                    Faction::Blue,
+                    DroneKind::LightCombat,
+                    pos,
+                );
+                commands.entity(p).try_insert(EmbarkedIn(carrier));
+                passengers.push(p);
+            }
+            (carrier, passengers)
+        };
+
+    let (ifv_disable, pax_disable) = spawn_embarked_group(&mut app, DroneKind::Ifv, pos_a);
+    let (apc_destroy, pax_destroy) = spawn_embarked_group(&mut app, DroneKind::Apc, pos_b);
+    app.update();
+
+    // Case A: Disable carrier (`DamageTier::Heavy` — health <= heavy_threshold * max, > 0)
+    {
+        let mut h = app.world_mut().get_mut::<Health>(ifv_disable).unwrap();
+        h.current = h.max * (cfg.health.heavy_threshold * 0.5);
+        assert!(h.is_disabled(&cfg.health) && !h.is_destroyed());
+    }
+    // Case B: Destroy carrier (`health == 0`)
+    {
+        let mut h = app.world_mut().get_mut::<Health>(apc_destroy).unwrap();
+        h.current = 0.0;
+        assert!(h.is_destroyed());
+    }
+    app.update();
+    app.update();
+
+    // Verify Case A: all 4 LCDs dismounted safely and remain alive!
+    for &p in &pax_disable {
+        assert!(
+            app.world().get_entity(p).is_ok(),
+            "Embarked LCD must survive when its carrier is disabled"
+        );
+        assert!(
+            app.world().get::<EmbarkedIn>(p).is_none(),
+            "Embarked LCD must dismount when its carrier is disabled"
+        );
+        assert!(
+            !app.world().get::<Health>(p).unwrap().is_destroyed(),
+            "Dismounted LCD must remain healthy/alive"
+        );
+    }
+
+    // Verify Case B: carrier and all 4 embarked LCDs are destroyed/despawned!
+    assert!(
+        app.world().get_entity(apc_destroy).is_err(),
+        "Destroyed carrier should be despawned"
+    );
+    for &p in &pax_destroy {
+        assert!(
+            app.world().get_entity(p).is_err(),
+            "Embarked LCD must be destroyed when its carrying IFV/APC is destroyed"
+        );
+    }
+}

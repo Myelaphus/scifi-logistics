@@ -3419,3 +3419,315 @@ fn transporter_serviced_exclusion_is_per_resource_and_directional() {
         "Worker must NOT pull line-serviced Metal from upstream wh even for a Construction Site (site2_metal={site2_metal:.1})"
     );
 }
+
+#[test]
+fn apc_ferries_distant_multi_squad_lcds_for_one_bg_per_trip_with_batch_wait_and_fires_light_cannon()
+{
+    use sim::battle_groups::{
+        BattleGroupMember, BattleGroupsState, sector_cell_center, sector_cell_for_pos,
+    };
+    use sim::config::EnemyAiMode;
+    use sim::types::*;
+
+    let mut app = common::build_sim_app_with_step(100);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+        cfg.map.cliffs_enabled = false;
+        cfg.map.rivers_enabled = false;
+        // Shorter batch wait so test finishes briskly while still proving APC waits before departing
+        cfg.drones.apc.apc_batch_wait_secs = 2.5;
+        cfg.drones.apc.apc_max_wait_secs = 8.0;
+    }
+    app.update();
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let blue_hub = app
+        .world()
+        .resource::<sim::territory::TerritoryState>()
+        .blue_front
+        .hub_pos
+        .expect("Blue Hub deployed");
+    let (hub_col, hub_row) = sector_cell_for_pos(blue_hub, &cfg);
+    let near_cell = (hub_col + 2, hub_row); // <= bg_column_min_sectors (3) -> walks on foot!
+    let far_bg1_cell = (hub_col + 5, hub_row); // > bg_column_min_sectors (3) -> requests APC!
+    let far_bg2_cell = (hub_col + 5, (hub_row + 2).min(12));
+    let far_bg1_pos = sector_cell_center(far_bg1_cell, &cfg);
+    let far_bg2_pos = sector_cell_center(far_bg2_cell, &cfg);
+    let near_pos = sector_cell_center(near_cell, &cfg);
+    common::clear_procedural_terrain_near(&mut app, (blue_hub + far_bg1_pos) * 0.5, 5000.0);
+    app.world_mut()
+        .resource_mut::<sim::fog::FogOfWar>()
+        .debug_reveal_all = true;
+
+    let spawn_ready_combat = |app: &mut App,
+                              kind: DroneKind,
+                              pos: Vec2,
+                              joined: bool,
+                              bg_id: Option<u32>,
+                              squad_id: Option<u8>|
+     -> Entity {
+        let mut commands = app.world_mut().commands();
+        let e = sim::map::spawn_drone(&mut commands, &cfg, Faction::Blue, kind, pos);
+        let mut cu = CombatUnit::new(kind, kind.stats(&cfg).storage_capacity);
+        cu.ammo = cu.max_ammo;
+        cu.ready_to_deploy = true;
+        cu.joined_bg_formation = joined;
+        cu.squad_id = squad_id;
+        commands.entity(e).try_insert((cu, UnlimitedSupplies));
+        if let Some(gid) = bg_id {
+            commands
+                .entity(e)
+                .try_insert(BattleGroupMember { group_id: gid });
+        }
+        e
+    };
+
+    // Create 3 BGs: cmdr1 (far), cmdr2 (far), cmdr3 (near) and read their assigned BG IDs
+    let cmdr1 = spawn_ready_combat(
+        &mut app,
+        DroneKind::Commander,
+        far_bg1_pos,
+        true,
+        None,
+        None,
+    );
+    app.update();
+    let cmdr2 = spawn_ready_combat(
+        &mut app,
+        DroneKind::Commander,
+        far_bg2_pos,
+        true,
+        None,
+        None,
+    );
+    app.update();
+    let cmdr3 = spawn_ready_combat(&mut app, DroneKind::Commander, near_pos, true, None, None);
+    app.update();
+    let bg1_id = app
+        .world()
+        .get::<BattleGroupMember>(cmdr1)
+        .unwrap()
+        .group_id;
+    let bg2_id = app
+        .world()
+        .get::<BattleGroupMember>(cmdr2)
+        .unwrap()
+        .group_id;
+    let bg3_id = app
+        .world()
+        .get::<BattleGroupMember>(cmdr3)
+        .unwrap()
+        .group_id;
+    {
+        let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+        assert!(bgs.set_group_hold_line(
+            Faction::Blue,
+            bg1_id,
+            vec![far_bg1_cell],
+            Some(blue_hub),
+            &cfg
+        ));
+        assert!(bgs.set_group_hold_line(
+            Faction::Blue,
+            bg2_id,
+            vec![far_bg2_cell],
+            Some(blue_hub),
+            &cfg
+        ));
+        assert!(bgs.set_group_hold_line(
+            Faction::Blue,
+            bg3_id,
+            vec![near_cell],
+            Some(blue_hub),
+            &cfg
+        ));
+    }
+    // Pin commanders right at their assigned sector centers before spawning reinforcements
+    app.world_mut()
+        .get_mut::<Transform>(cmdr1)
+        .unwrap()
+        .translation = far_bg1_pos.extend(2.0);
+    app.world_mut()
+        .get_mut::<Transform>(cmdr2)
+        .unwrap()
+        .translation = far_bg2_pos.extend(2.0);
+    app.world_mut()
+        .get_mut::<Transform>(cmdr3)
+        .unwrap()
+        .translation = near_pos.extend(2.0);
+    app.update();
+
+    // Newly spawned LCD for nearby BG (2 sectors <= bg_column_min_sectors) must walk on foot!
+    let near_lcd = spawn_ready_combat(
+        &mut app,
+        DroneKind::LightCombat,
+        blue_hub + Vec2::new(90.0, 0.0),
+        false,
+        Some(bg3_id),
+        Some(0),
+    );
+    // 5 newly spawned LCDs for distant BG 1 spanning TWO DIFFERENT SQUADS (Squad 0 & Squad 1)
+    let bg1_lcds: Vec<Entity> = (0..5)
+        .map(|i| {
+            let sq = if i < 3 { 0 } else { 1 };
+            spawn_ready_combat(
+                &mut app,
+                DroneKind::LightCombat,
+                blue_hub + Vec2::new(110.0 + (i as f32) * 10.0, (i as f32 - 2.0) * 14.0),
+                false,
+                Some(bg1_id),
+                Some(sq),
+            )
+        })
+        .collect();
+    // 2 newly spawned LCDs for distant BG 2 (must NOT be mixed into BG 1's APC trip!)
+    let bg2_lcds: Vec<Entity> = (0..2)
+        .map(|i| {
+            spawn_ready_combat(
+                &mut app,
+                DroneKind::LightCombat,
+                blue_hub + Vec2::new(115.0, 70.0 + i as f32 * 18.0),
+                false,
+                Some(bg2_id),
+                Some(0),
+            )
+        })
+        .collect();
+
+    // Spawn 1 Blue APC near Hub with UnlimitedPower and full LightShell ammo
+    let apc = {
+        let mut commands = app.world_mut().commands();
+        let e = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Apc,
+            blue_hub + Vec2::new(80.0, -30.0),
+        );
+        let mut mw = MountedWeapon::new(ResourceKind::LightShell, cfg.drones.apc.storage_capacity);
+        mw.ammo = mw.max_ammo;
+        commands.entity(e).try_insert((mw, UnlimitedPower));
+        e
+    };
+    app.update();
+    app.update();
+
+    // 1. Nearby BG 3 LCD walks on foot (awaiting_apc_pickup == false); distant BG 1 & BG 2 LCDs request APC!
+    assert!(
+        !app.world()
+            .get::<CombatUnit>(near_lcd)
+            .unwrap()
+            .awaiting_apc_pickup,
+        "LCD for nearby BG (<= bg_column_min_sectors) must walk on foot instead of waiting for APC"
+    );
+    for &e in bg1_lcds.iter().chain(bg2_lcds.iter()) {
+        assert!(
+            app.world()
+                .get::<CombatUnit>(e)
+                .unwrap()
+                .awaiting_apc_pickup,
+            "LCD for distant BG (> bg_column_min_sectors) must request APC pickup"
+        );
+    }
+
+    // 2. Step until APC boards all 5 BG 1 LCDs (from both Squad 0 & Squad 1) while waiting to batch!
+    let mut saw_loading_wait = false;
+    let mut saw_delivering = false;
+    for _ in 0..80 {
+        app.update();
+        let state = app.world().get::<WorkerTask>(apc).unwrap().state.clone();
+        let embarked: Vec<Entity> = app
+            .world()
+            .get::<EmbarkedTroops>(apc)
+            .map(|et| et.iter().collect())
+            .unwrap_or_default();
+        // Never mix BG 2 LCDs onto a BG 1 trip!
+        for &pe in &embarked {
+            let gid = app.world().get::<BattleGroupMember>(pe).unwrap().group_id;
+            assert_eq!(
+                gid, bg1_id,
+                "APC must service strictly ONE BG per trip (found BG {gid})"
+            );
+        }
+        if matches!(state, WorkerBehavior::ApcLoading { bg_id, .. } if bg_id == bg1_id)
+            && embarked.len() == 5
+        {
+            saw_loading_wait = true;
+        }
+        if matches!(state, WorkerBehavior::ApcDelivering { bg_id } if bg_id == bg1_id) {
+            assert_eq!(
+                embarked.len(),
+                5,
+                "APC should carry all 5 multi-squad LCDs of BG 1 when departing"
+            );
+            saw_delivering = true;
+            break;
+        }
+    }
+    assert!(
+        saw_loading_wait,
+        "APC with < 8 passengers should hold briefly during batch-wait before departing"
+    );
+    assert!(
+        saw_delivering,
+        "APC must depart after batch-wait timeout without waiting indefinitely"
+    );
+
+    // 3. Advance until APC delivers all 5 BG 1 LCDs to BG 1's distant sector and dismounts them!
+    let mut delivered = false;
+    for _ in 0..900 {
+        app.update();
+        let all_dismounted_at_bg1 = bg1_lcds.iter().all(|&e| {
+            let embarked = app.world().get::<EmbarkedIn>(e).is_some();
+            let cu = app.world().get::<CombatUnit>(e).unwrap();
+            let pos = app
+                .world()
+                .get::<Transform>(e)
+                .unwrap()
+                .translation
+                .truncate();
+            !embarked
+                && !cu.awaiting_apc_pickup
+                && cu.joined_bg_formation
+                && pos.distance(far_bg1_pos) < 500.0
+        });
+        if all_dismounted_at_bg1 {
+            delivered = true;
+            break;
+        }
+    }
+    assert!(
+        delivered,
+        "APC must deliver and dismount all 5 BG 1 LCDs into BG 1's distant sector"
+    );
+
+    // 4. Verify APC fires its defensive light_cannon (LightShell) at a nearby enemy drone!
+    let apc_pos = app
+        .world()
+        .get::<Transform>(apc)
+        .unwrap()
+        .translation
+        .truncate();
+    let ammo_before = app.world().get::<MountedWeapon>(apc).unwrap().ammo;
+    let _enemy = {
+        let mut commands = app.world_mut().commands();
+        sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Red,
+            DroneKind::Worker,
+            apc_pos + Vec2::new(120.0, 0.0),
+        )
+    };
+    for _ in 0..15 {
+        app.update();
+    }
+    let ammo_after = app.world().get::<MountedWeapon>(apc).unwrap().ammo;
+    assert!(
+        ammo_after < ammo_before - 0.5,
+        "APC must fire its defensive Light Cannon using LightShell (before={ammo_before}, after={ammo_after})"
+    );
+}

@@ -2443,10 +2443,13 @@ fn red_combat_ai_uses_battle_groups_holds_below_75_and_advances_in_concert() {
         out
     };
 
-    // 1. Spawn 1 Red Commander + 10 Red Lights (< 75% threshold of 15) -> BG 1 created, assigned
-    //    Hold sector, and MUST NOT advance `red_front_col` while under-strength!
+    // 1. Spawn 1 Red Commander + under-strength Red Lights (< 75% threshold) -> BG 1 created,
+    //    assigned Hold sector, and MUST NOT advance `red_front_col` while under-strength!
+    let max_l = cfg.battle_groups.max_light_combat;
+    let ready_l = (max_l as f32 * cfg.battle_groups.spawn_new_group_threshold).ceil() as usize;
+    let under_l = (ready_l / 2).max(4);
     let _bg1_cmdr = spawn_red_commanders(&mut app, 1, red_hub + Vec2::new(-140.0, 0.0));
-    let _under_strength = spawn_red_lights(&mut app, 10, red_hub + Vec2::new(-180.0, 0.0));
+    let _under_strength = spawn_red_lights(&mut app, under_l, red_hub + Vec2::new(-180.0, 0.0));
     for _ in 0..10 {
         app.update();
     }
@@ -2491,10 +2494,10 @@ fn red_combat_ai_uses_battle_groups_holds_below_75_and_advances_in_concert() {
         "Red AI must NOT advance a battle group below the 75% combat-ready threshold"
     );
 
-    // 2. Spawn 2nd Red Commander + reinforce to 35 Red Lights -> BG 1 (20 Lights >= 75%) and BG 2 (15 Lights >= 75%).
+    // 2. Spawn 2nd Red Commander + reinforce to full BG 1 + ready BG 2 (`max_l + ready_l` total).
     //    Red AI must assign non-overlapping Hold lanes to both BGs and advance BOTH in concert!
     let _bg2_cmdr = spawn_red_commanders(&mut app, 1, bg1_center + Vec2::new(40.0, 0.0));
-    let _reinforcements = spawn_red_lights(&mut app, 25, bg1_center);
+    let _reinforcements = spawn_red_lights(&mut app, max_l + ready_l - under_l, bg1_center);
     for _ in 0..6 {
         app.update();
     }
@@ -2732,7 +2735,10 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
         let (_, rows) = sector_grid_dims(&cfg);
         let mid_row = rows / 2;
 
-        // Spawn 1 Red Commander + 16 Red Lights (ready BG 1) so Red assigns Hold + automatic Retreat line
+        // Spawn 1 Red Commander + ready Red Lights (>= 75% threshold) so Red assigns Hold + automatic Retreat line
+        let max_l = cfg.battle_groups.max_light_combat;
+        let ready_l = (max_l as f32 * cfg.battle_groups.spawn_new_group_threshold).ceil() as usize;
+        let phase_a_start = (ready_l + 1).min(max_l);
         let _red_cmdr = spawn_units(
             &mut app,
             &cfg,
@@ -2746,7 +2752,7 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
             &cfg,
             Faction::Red,
             DroneKind::LightCombat,
-            16,
+            phase_a_start,
             red_hub + Vec2::new(-160.0, 0.0),
         );
         for _ in 0..6 {
@@ -2818,7 +2824,7 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
             }
         }
         app.update();
-        for &e in red_es.iter().take(10) {
+        for &e in red_es.iter().take(phase_a_start.saturating_sub(6)) {
             app.world_mut().despawn(e);
         }
         // Spawn 6 visible Blue Heavies right on the western edge of BG 1's sector (with 0 ammo
@@ -2878,7 +2884,9 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
         let (mut app, cfg, red_hub, _) = build_ai_app();
         app.world_mut().resource_mut::<FogOfWar>().debug_reveal_all = true;
 
-        // Spawn 2 combat-ready Red BGs (2 Commanders + 35 Lights -> BG 1 = 20, BG 2 = 15)
+        // Spawn 2 combat-ready Red BGs (2 Commanders + `max_l + ready_l` Lights)
+        let max_l = cfg.battle_groups.max_light_combat;
+        let ready_l = (max_l as f32 * cfg.battle_groups.spawn_new_group_threshold).ceil() as usize;
         let _red_cmdrs = spawn_units(
             &mut app,
             &cfg,
@@ -2892,7 +2900,7 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
             &cfg,
             Faction::Red,
             DroneKind::LightCombat,
-            35,
+            max_l + ready_l,
             red_hub + Vec2::new(-180.0, 0.0),
         );
         for _ in 0..6 {
@@ -2979,7 +2987,9 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
         let (mut app, cfg, red_hub, blue_hub) = build_ai_app();
         app.world_mut().resource_mut::<FogOfWar>().debug_reveal_all = true;
 
-        // Spawn 2 combat-ready Red BGs (2 Commanders + 35 Lights)
+        // Spawn 2 combat-ready Red BGs (2 Commanders + `max_l + ready_l` Lights)
+        let max_l = cfg.battle_groups.max_light_combat;
+        let ready_l = (max_l as f32 * cfg.battle_groups.spawn_new_group_threshold).ceil() as usize;
         let _red_cmdrs = spawn_units(
             &mut app,
             &cfg,
@@ -2993,7 +3003,7 @@ fn red_ai_advanced_maneuvers_intel_elastic_retreat_l_corner_and_operations() {
             &cfg,
             Faction::Red,
             DroneKind::LightCombat,
-            35,
+            max_l + ready_l,
             red_hub + Vec2::new(-180.0, 0.0),
         );
         for _ in 0..6 {
@@ -3297,8 +3307,15 @@ fn red_ai_stays_committed_after_minor_losses_regroups_near_front_and_tasks_new_b
         terr.sync_known_from_owners();
     }
     app.world_mut().resource_mut::<EnemyAiState>().red_front_col = Some(6);
+    let max_l = cfg.battle_groups.max_light_combat;
+    let ready_l = (max_l as f32 * cfg.battle_groups.spawn_new_group_threshold).ceil() as usize;
     let _red1_cmdr = spawn_cmdrs(&mut app, Faction::Red, 1, sector_cell_center((6, 4), &cfg));
-    let red1 = spawn_lights(&mut app, Faction::Red, 15, sector_cell_center((6, 4), &cfg));
+    let red1 = spawn_lights(
+        &mut app,
+        Faction::Red,
+        ready_l,
+        sector_cell_center((6, 4), &cfg),
+    );
     for _ in 0..6 {
         app.update();
     }
@@ -3363,7 +3380,7 @@ fn red_ai_stays_committed_after_minor_losses_regroups_near_front_and_tasks_new_b
     // 2. Now shatter BG 1 (drop to 3 Lights <= SHATTERED_LIGHT_COUNT):
     //    BG 1 must regroup 2-3 sectors behind the frontline (around col 8-10), NOT all the way
     //    back at Red's Hub (col 16/17)!
-    for &e in red1.iter().skip(2).take(10) {
+    for &e in red1.iter().skip(2).take(ready_l.saturating_sub(5)) {
         app.world_mut().despawn(e);
     }
     for _ in 0..10 {
@@ -3411,9 +3428,14 @@ fn red_ai_stays_committed_after_minor_losses_regroups_near_front_and_tasks_new_b
             turn_inward: false,
         });
     }
-    // Spawn 2 ready BGs (2 Commanders + 35 Lights -> BG 1 = 20, BG 2 = 15) so FlankingHook applies orders
+    // Spawn 2 ready BGs (2 Commanders + `max_l + ready_l` Lights) so FlankingHook applies orders
     let _op_cmdrs = spawn_cmdrs(&mut app, Faction::Red, 2, red_hub + Vec2::new(-140.0, 0.0));
-    let _op_bgs = spawn_lights(&mut app, Faction::Red, 35, red_hub + Vec2::new(-180.0, 0.0));
+    let _op_bgs = spawn_lights(
+        &mut app,
+        Faction::Red,
+        max_l + ready_l,
+        red_hub + Vec2::new(-180.0, 0.0),
+    );
     for _ in 0..6 {
         app.update();
     }
@@ -3424,9 +3446,14 @@ fn red_ai_stays_committed_after_minor_losses_regroups_near_front_and_tasks_new_b
             .orders_applied,
         "FlankingHook should have applied initial orders for BG 1 & BG 2"
     );
-    // Now spawn 1 more Red Commander + 15 Red Lights to form a newly ready BG 3 mid-operation
+    // Now spawn 1 more Red Commander + `ready_l` Red Lights to form a newly ready BG 3 mid-operation
     let _bg3_cmdr = spawn_cmdrs(&mut app, Faction::Red, 1, red_hub + Vec2::new(-140.0, 0.0));
-    let _bg3_lights = spawn_lights(&mut app, Faction::Red, 15, red_hub + Vec2::new(-180.0, 0.0));
+    let _bg3_lights = spawn_lights(
+        &mut app,
+        Faction::Red,
+        ready_l,
+        red_hub + Vec2::new(-180.0, 0.0),
+    );
     for _ in 0..8 {
         app.update();
     }
@@ -3762,4 +3789,71 @@ fn spawner_grants_three_infinite_ammo_depots_enables_ammo_consumption_and_spawns
         shooter_power.current,
         shooter_power.max
     );
+}
+
+#[test]
+fn spawner_spawns_ifvs_and_capped_fuel_free_apcs_for_both_factions() {
+    use sim::config::{EnemyAiDifficulty, EnemyAiMode};
+    use sim::types::*;
+
+    let mut app = common::build_sim_app_with_step(100);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Spawner;
+        cfg.enemy_ai.difficulty = EnemyAiDifficulty::Hard;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = true;
+        cfg.enemy_ai.spawner.unlimited_ammo_and_power = true;
+        cfg.enemy_ai.spawner.ammo_consumption_enabled = true;
+        cfg.enemy_ai.spawner.hard.grace_period_secs = 0.0;
+        cfg.enemy_ai.spawner.hard.ifv_unlock_secs = 2.0;
+        cfg.enemy_ai.spawner.hard.ifv_interval_secs = 3.0;
+        cfg.enemy_ai.spawner.hard.apc_interval_secs = 2.0;
+        cfg.enemy_ai.spawner.hard.max_apc_drones = 2;
+        cfg.map.cliffs_enabled = false;
+        cfg.map.rivers_enabled = false;
+    }
+
+    // Advance 12s of sim time -> enough for IFVs & capped APCs to spawn for both factions
+    for _ in 0..120 {
+        app.update();
+    }
+
+    for faction in [Faction::Red, Faction::Blue] {
+        let mut ifv_count = 0usize;
+        let mut apc_count = 0usize;
+        for (f, d, h, fuel_opt, has_up) in app
+            .world_mut()
+            .query::<(
+                &Faction,
+                &Drone,
+                &Health,
+                Option<&Fuel>,
+                Has<UnlimitedPower>,
+            )>()
+            .iter(app.world())
+        {
+            if *f != faction || h.is_destroyed() {
+                continue;
+            }
+            if d.kind == DroneKind::Ifv {
+                ifv_count += 1;
+                assert!(fuel_opt.is_some(), "Spawned IFV must use Diesel Fuel");
+            } else if d.kind == DroneKind::Apc {
+                apc_count += 1;
+                assert!(fuel_opt.is_some(), "Spawned APC must use Diesel Fuel");
+                assert!(
+                    has_up,
+                    "Spawner APC must carry UnlimitedPower (no fuel consumption in spawner tests)"
+                );
+            }
+        }
+        assert!(
+            ifv_count >= 2,
+            "{faction:?} spawner must spawn IFV combat drones (got {ifv_count})"
+        );
+        assert_eq!(
+            apc_count, 2,
+            "{faction:?} spawner must spawn APC support drones capped at max_apc_drones=2 (got {apc_count})"
+        );
+    }
 }

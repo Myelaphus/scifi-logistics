@@ -126,6 +126,7 @@ pub type CombatQuery<'w, 's> = Query<
             Has<MarkedForDecommission>,
             Has<OverCapDisabled>,
             Option<&'static BattleGroupMember>,
+            Has<EmbarkedIn>,
         ),
     ),
     (
@@ -155,6 +156,9 @@ pub type WorkerQuery<'w, 's> = Query<
             Option<&'static RecyclingAssignment>,
             Option<&'static WorkerFocus>,
             Option<&'static mut FluidStorage>,
+            Option<&'static mut TroopCarrier>,
+            Option<&'static mut MountedWeapon>,
+            Option<&'static EmbarkedTroops>,
         ),
         (
             Has<RailSnapped>,
@@ -344,6 +348,9 @@ pub fn execute_worker_behavior(
     fuel: Option<&mut Fuel>,
     inv: &mut Inventory,
     fluid_inv: Option<&mut FluidStorage>,
+    carrier: Option<&mut TroopCarrier>,
+    mounted_weapon: Option<&mut MountedWeapon>,
+    embarked: Option<&EmbarkedTroops>,
     task: &mut WorkerTask,
     moved: &mut MovementFlag,
     nav_path: &mut NavPath,
@@ -1120,6 +1127,41 @@ pub fn execute_worker_behavior(
         WorkerBehavior::RefuelingUnit(target_e) => {
             if let Some(finv) = fluid_inv {
                 exec_refuel_unit(ctx, target_e, pos, finv, task, moved, nav_path, effects);
+            } else {
+                task.state = WorkerBehavior::Idle;
+            }
+        }
+        WorkerBehavior::ApcRefillAmmo(source) => {
+            if let Some(mw) = mounted_weapon {
+                exec_apc_refill_ammo(ctx, source, pos, mw, task, moved, nav_path, bldgs_q, hubs_q);
+            } else {
+                task.state = WorkerBehavior::Idle;
+            }
+        }
+        WorkerBehavior::ApcLoading { bg_id, pickup_pos } => {
+            if let Some(tc) = carrier {
+                exec_apc_loading(
+                    ctx,
+                    bg_id,
+                    pickup_pos,
+                    pos,
+                    tc,
+                    embarked,
+                    task,
+                    moved,
+                    nav_path,
+                    effects,
+                    picked_up_this_tick,
+                );
+            } else {
+                task.state = WorkerBehavior::Idle;
+            }
+        }
+        WorkerBehavior::ApcDelivering { bg_id } => {
+            if let Some(tc) = carrier {
+                exec_apc_delivering(
+                    ctx, bg_id, pos, tc, embarked, task, moved, nav_path, effects,
+                );
             } else {
                 task.state = WorkerBehavior::Idle;
             }
@@ -2742,6 +2784,277 @@ fn exec_tanker_deliver(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn exec_apc_refill_ammo(
+    ctx: &WorkerExecCtx,
+    source: Entity,
+    pos: &mut Vec2,
+    mw: &mut MountedWeapon,
+    task: &mut WorkerTask,
+    moved: &mut MovementFlag,
+    nav_path: &mut NavPath,
+    bldgs_q: &mut BuildingQuery,
+    hubs_q: &mut HubQuery,
+) {
+    if mw.ammo >= mw.max_ammo - 0.05 {
+        task.state = WorkerBehavior::Idle;
+        return;
+    }
+    // Preempt ammo top-off immediately if friendly LCDs are waiting for APC pickup.
+    let has_waiting_lcd = ctx.snap.units.iter().any(|u| {
+        u.faction == ctx.faction
+            && u.kind == DroneKind::LightCombat
+            && u.awaiting_apc_pickup
+            && u.ready_to_deploy
+            && u.battle_group.is_some()
+            && !u.is_carried
+            && !u.marked_for_decommission
+            && !u.over_cap_disabled
+            && u.health_tier != DamageTier::Heavy
+            && !is_in_enemy_territory(ctx.faction, u.pos, ctx.territory)
+    });
+    if has_waiting_lcd {
+        task.state = WorkerBehavior::Idle;
+        return;
+    }
+    let Some((spos, shalf, is_box)) = ctx.snap.source_pos_and_shape(source) else {
+        task.state = WorkerBehavior::Idle;
+        return;
+    };
+    if !in_source_reach(*pos, spos, shalf, is_box, ctx.stats.body_radius) {
+        *pos = move_toward(
+            ctx.faction,
+            ctx.territory,
+            ctx.nav,
+            nav_path,
+            *pos,
+            spos,
+            ctx.speed,
+            ctx.dt,
+            ctx.cfg,
+            ctx.stats.body_radius,
+        );
+        moved.moved = true;
+        return;
+    }
+    let want = (mw.max_ammo - mw.ammo).min(ctx.xfer_budget.max(1.0));
+    let taken = take_from_source(source, mw.ammo_kind, want, bldgs_q, hubs_q);
+    mw.ammo = (mw.ammo + taken).min(mw.max_ammo);
+    if mw.ammo >= mw.max_ammo - 0.05 || taken <= 0.001 {
+        task.state = WorkerBehavior::Idle;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_apc_loading(
+    ctx: &WorkerExecCtx,
+    bg_id: u32,
+    _pickup_pos: Vec2,
+    pos: &mut Vec2,
+    carrier: &mut TroopCarrier,
+    embarked: Option<&EmbarkedTroops>,
+    task: &mut WorkerTask,
+    moved: &mut MovementFlag,
+    nav_path: &mut NavPath,
+    effects: &mut Vec<DeferredEffect>,
+    claimed_boarders: &mut HashSet<Entity>,
+) {
+    carrier.ferry_bg = Some(bg_id);
+    let mut current_count = embarked.map_or(0, |e| e.len());
+    let board_radius = ctx.stats.body_radius + ctx.cfg.drones.light_combat.body_radius + 32.0;
+
+    let mut waiting: Vec<(Entity, Vec2)> = ctx
+        .snap
+        .units
+        .iter()
+        .filter(|u| {
+            u.faction == ctx.faction
+                && u.kind == DroneKind::LightCombat
+                && u.awaiting_apc_pickup
+                && u.ready_to_deploy
+                && u.battle_group == Some(bg_id)
+                && !u.is_carried
+                && !u.marked_for_decommission
+                && !u.over_cap_disabled
+                && u.health_tier != DamageTier::Heavy
+                && !claimed_boarders.contains(&u.entity)
+                && !is_in_enemy_territory(ctx.faction, u.pos, ctx.territory)
+        })
+        .map(|u| (u.entity, u.pos))
+        .collect();
+    waiting.sort_by(|a, b| {
+        pos.distance_squared(a.1)
+            .total_cmp(&pos.distance_squared(b.1))
+            .then_with(|| a.0.index().cmp(&b.0.index()))
+    });
+
+    for &(ue, upos) in &waiting {
+        if current_count >= carrier.capacity {
+            break;
+        }
+        if pos.distance(upos) <= board_radius {
+            claimed_boarders.insert(ue);
+            effects.push(DeferredEffect::BoardApc {
+                passenger: ue,
+                apc: ctx.entity,
+                pos: *pos,
+            });
+            current_count += 1;
+            carrier.load_wait_timer = 0.0;
+        }
+    }
+
+    if current_count >= carrier.capacity {
+        carrier.load_wait_timer = 0.0;
+        carrier.total_wait_timer = 0.0;
+        task.state = WorkerBehavior::ApcDelivering { bg_id };
+        return;
+    }
+
+    let remaining_nearest = waiting
+        .into_iter()
+        .find(|(ue, _)| !claimed_boarders.contains(ue));
+
+    if let Some((_, next_pos)) = remaining_nearest {
+        task.state = WorkerBehavior::ApcLoading {
+            bg_id,
+            pickup_pos: next_pos,
+        };
+        if pos.distance(next_pos) > board_radius * 0.7 {
+            *pos = move_toward(
+                ctx.faction,
+                ctx.territory,
+                ctx.nav,
+                nav_path,
+                *pos,
+                next_pos,
+                ctx.speed,
+                ctx.dt,
+                ctx.cfg,
+                ctx.stats.body_radius,
+            );
+            moved.moved = true;
+        }
+        if current_count > 0 {
+            carrier.total_wait_timer += ctx.dt;
+            if carrier.total_wait_timer >= ctx.cfg.drones.apc.apc_max_wait_secs {
+                carrier.load_wait_timer = 0.0;
+                carrier.total_wait_timer = 0.0;
+                task.state = WorkerBehavior::ApcDelivering { bg_id };
+            }
+        }
+    } else if current_count > 0 {
+        // Hold briefly to batch additional newly produced/spawned LCDs for the same BG,
+        // without waiting indefinitely.
+        carrier.load_wait_timer += ctx.dt;
+        carrier.total_wait_timer += ctx.dt;
+        if carrier.load_wait_timer >= ctx.cfg.drones.apc.apc_batch_wait_secs
+            || carrier.total_wait_timer >= ctx.cfg.drones.apc.apc_max_wait_secs
+        {
+            carrier.load_wait_timer = 0.0;
+            carrier.total_wait_timer = 0.0;
+            task.state = WorkerBehavior::ApcDelivering { bg_id };
+        }
+    } else {
+        carrier.ferry_bg = None;
+        carrier.load_wait_timer = 0.0;
+        carrier.total_wait_timer = 0.0;
+        task.state = WorkerBehavior::Idle;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_apc_delivering(
+    ctx: &WorkerExecCtx,
+    bg_id: u32,
+    pos: &mut Vec2,
+    carrier: &mut TroopCarrier,
+    embarked: Option<&EmbarkedTroops>,
+    task: &mut WorkerTask,
+    moved: &mut MovementFlag,
+    nav_path: &mut NavPath,
+    effects: &mut Vec<DeferredEffect>,
+) {
+    let passengers: Vec<Entity> = embarked.map(|e| e.iter().collect()).unwrap_or_default();
+    if passengers.is_empty() {
+        carrier.ferry_bg = None;
+        carrier.load_wait_timer = 0.0;
+        carrier.total_wait_timer = 0.0;
+        task.state = WorkerBehavior::Idle;
+        return;
+    }
+
+    let hub_pos = ctx.territory.front(ctx.faction).hub_pos;
+    let mut delivery_target = ctx
+        .snap
+        .bg_delivery_anchors
+        .get(&(ctx.faction, bg_id))
+        .copied()
+        .or(hub_pos)
+        .unwrap_or(*pos);
+
+    // Keep APC delivery anchor on the friendly/neutral side if BG anchor ever strays into enemy territory.
+    if is_in_enemy_territory(ctx.faction, delivery_target, ctx.territory)
+        && let Some(hp) = hub_pos
+    {
+        let dir = (hp - delivery_target).normalize_or_zero();
+        for step in 1..=8 {
+            let cand = delivery_target + dir * (step as f32 * 64.0);
+            if !is_in_enemy_territory(ctx.faction, cand, ctx.territory) {
+                delivery_target = cand;
+                break;
+            }
+        }
+    }
+
+    let in_bg_sector = ctx
+        .snap
+        .bg_hold_cells
+        .get(&(ctx.faction, bg_id))
+        .is_some_and(|cells| {
+            let cur_cell = crate::battle_groups::sector_cell_for_pos(*pos, ctx.cfg);
+            cells.contains(&cur_cell)
+        });
+    let dist = pos.distance(delivery_target);
+    let arrived = dist <= 135.0 || (in_bg_sector && dist <= 260.0);
+
+    if arrived {
+        let light_r = ctx.cfg.drones.light_combat.body_radius;
+        let hw = ctx.cfg.map.width * 0.5 - (light_r + 12.0);
+        let hh = ctx.cfg.map.height * 0.5 - (light_r + 12.0);
+        let total = passengers.len().max(1);
+        for (idx, pe) in passengers.into_iter().enumerate() {
+            let angle = (idx as f32 / total as f32) * std::f32::consts::TAU;
+            let ring_r = ctx.stats.body_radius + light_r + 10.0;
+            let raw = (*pos + Vec2::from_angle(angle) * ring_r)
+                .clamp(Vec2::new(-hw, -hh), Vec2::new(hw, hh));
+            let slot = ctx.nav.nearest_clear_point(raw, light_r, Some(*pos));
+            effects.push(DeferredEffect::DismountApc {
+                passenger: pe,
+                pos: slot,
+            });
+        }
+        carrier.ferry_bg = None;
+        carrier.load_wait_timer = 0.0;
+        carrier.total_wait_timer = 0.0;
+        task.state = WorkerBehavior::Idle;
+    } else {
+        *pos = move_toward(
+            ctx.faction,
+            ctx.territory,
+            ctx.nav,
+            nav_path,
+            *pos,
+            delivery_target,
+            ctx.speed,
+            ctx.dt,
+            ctx.cfg,
+            ctx.stats.body_radius,
+        );
+        moved.moved = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn apply_deferred_effects(
     effects: Vec<DeferredEffect>,
     cfg: &GameConfig,
@@ -2790,6 +3103,23 @@ pub fn apply_deferred_effects(
                     if c.ammo >= c.max_ammo * 0.65 {
                         c.ready_to_deploy = true;
                     }
+                } else if let Ok((
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    (_, _, _, _, _, _, Some(mut mw), _),
+                    _,
+                )) = workers_q.get_mut(target)
+                {
+                    mw.ammo = (mw.ammo + amount).min(mw.max_ammo);
                 }
             }
             DeferredEffect::GiveBatteryPack { target } => {
@@ -2893,6 +3223,38 @@ pub fn apply_deferred_effects(
                     *pending_new_piles.entry((cell, kind)).or_insert(0.0) += amount;
                 }
             }
+            DeferredEffect::BoardApc {
+                passenger,
+                apc,
+                pos,
+            } => {
+                if let Ok((_, _, _, mut tf, h, _, mut c, _, carried, (_, _, _, is_embarked))) =
+                    combat_q.get_mut(passenger)
+                    && !h.is_destroyed()
+                    && carried.is_none()
+                    && !is_embarked
+                    && c.awaiting_apc_pickup
+                {
+                    tf.translation.x = pos.x;
+                    tf.translation.y = pos.y;
+                    c.move_target = None;
+                    c.on_frontline = false;
+                    c.trench = None;
+                    commands.entity(passenger).try_insert(EmbarkedIn(apc));
+                }
+            }
+            DeferredEffect::DismountApc { passenger, pos } => {
+                if let Ok((_, _, _, mut tf, h, _, mut c, _, _, _)) = combat_q.get_mut(passenger)
+                    && !h.is_destroyed()
+                {
+                    tf.translation.x = pos.x;
+                    tf.translation.y = pos.y;
+                    c.awaiting_apc_pickup = false;
+                    c.joined_bg_formation = true;
+                    c.move_target = None;
+                }
+                commands.entity(passenger).try_remove::<EmbarkedIn>();
+            }
         }
     }
     for ((cell, kind), amount) in pending_new_piles {
@@ -2909,7 +3271,7 @@ pub fn apply_deferred_effects(
         if forest.remaining <= 0.05 {
             let fpos = ftf.translation.truncate();
             let pid = forest.patch_id;
-            for (we, _, _, _, _, _, _, _, _, _, _, (_, miner_assign, _, _, _), _) in
+            for (we, _, _, _, _, _, _, _, _, _, _, (_, miner_assign, _, _, _, _, _, _), _) in
                 workers_q.iter()
             {
                 if miner_assign.is_some_and(|a| a.ore_deposit == fe) {

@@ -1333,7 +1333,10 @@ fn enemy_ai_gives_up_on_unreachable_river_sectors_and_resumes_when_bridge_opens(
         *app.world_mut().resource_mut::<WaterBodies>() = wb;
     }
 
-    // Spawn a full combat-ready Red battle group (16 Lights) on the east bank near Red Hub
+    // Spawn a combat-ready Red battle group (>= 75% Lights) on the east bank near Red Hub
+    let ready_l = (cfg.battle_groups.max_light_combat as f32
+        * cfg.battle_groups.spawn_new_group_threshold)
+        .ceil() as usize;
     let mut spawned_red = Vec::new();
     {
         let mut commands = app.world_mut().commands();
@@ -1346,8 +1349,8 @@ fn enemy_ai_gives_up_on_unreachable_river_sectors_and_resumes_when_bridge_opens(
         );
         commands.entity(ce).insert(sim::types::UnlimitedSupplies);
         spawned_red.push(ce);
-        for i in 0..16 {
-            let offset = Vec2::new(-180.0 - (i % 4) as f32 * 36.0, (i / 4) as f32 * 36.0 - 54.0);
+        for i in 0..ready_l {
+            let offset = Vec2::new(-180.0 - (i % 4) as f32 * 36.0, (i / 4) as f32 * 36.0 - 90.0);
             let e = spawn_drone(
                 &mut commands,
                 &cfg,
@@ -1355,6 +1358,7 @@ fn enemy_ai_gives_up_on_unreachable_river_sectors_and_resumes_when_bridge_opens(
                 DroneKind::LightCombat,
                 red_hub_pos + offset,
             );
+            commands.entity(e).insert(sim::types::UnlimitedSupplies);
             spawned_red.push(e);
         }
     }
@@ -1492,7 +1496,8 @@ fn enemy_ai_gives_up_on_unreachable_river_sectors_and_resumes_when_bridge_opens(
             {
                 if *f == Faction::Red {
                     tf.translation.x = hp.x;
-                    tf.translation.y = hp.y + (idx as f32 - 7.5) * 24.0;
+                    let half_n = ready_l as f32 * 0.5;
+                    tf.translation.y = hp.y + (idx as f32 - half_n) * 18.0;
                     cu.on_frontline = true;
                     idx += 1;
                 }

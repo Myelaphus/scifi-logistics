@@ -1168,6 +1168,8 @@ pub fn spawn_drone_with_initial_power(
             stats.storage_capacity,
             &[(ResourceKind::BatteryPack, stats.battery_pack_capacity)],
         )
+    } else if kind == DroneKind::Apc {
+        Inventory::new(0.0)
     } else {
         Inventory::new(stats.storage_capacity)
     };
@@ -1226,6 +1228,11 @@ pub fn spawn_drone_with_initial_power(
             ProductionPaused::default(),
             BodyHalfExtents(hub_half_extents(cfg)),
         ));
+    } else if kind == DroneKind::Ifv {
+        entity_cmd.insert((
+            CombatUnit::new(kind, stats.storage_capacity),
+            TroopCarrier::new(stats.troop_capacity.max(8)),
+        ));
     } else if kind.is_combat() {
         entity_cmd.insert(CombatUnit::new(kind, stats.storage_capacity));
     } else if kind.is_aerial() {
@@ -1236,6 +1243,15 @@ pub fn spawn_drone_with_initial_power(
         entity_cmd.insert((
             WorkerTask::default(),
             FluidStorage::new(stats.fluid_capacity),
+        ));
+    } else if kind == DroneKind::Apc {
+        entity_cmd.insert((
+            WorkerTask::default(),
+            TroopCarrier::new(stats.troop_capacity.max(8)),
+            MountedWeapon::new(
+                kind.ammo_kind().unwrap_or(ResourceKind::LightShell),
+                stats.storage_capacity,
+            ),
         ));
     } else {
         entity_cmd.insert(WorkerTask::default());
