@@ -645,6 +645,24 @@ pub struct DroneStats {
     /// Hard upper bound (seconds) an APC waits before departing with current passengers.
     #[serde(default = "default_apc_max_wait_secs")]
     pub apc_max_wait_secs: f32,
+    /// Unit mass for collision push hierarchy (lighter units cannot push heavier units).
+    #[serde(default = "default_drone_mass")]
+    pub mass: f32,
+    /// Seconds required to accelerate from standstill to top speed.
+    #[serde(default = "default_drone_accel_time")]
+    pub accel_time: f32,
+    /// Maximum angular turn rate (radians/sec).
+    #[serde(default = "default_drone_turn_rate")]
+    pub turn_rate: f32,
+    /// Minimum turning radius (world units) for Wheeled drones turning while moving.
+    #[serde(default = "default_drone_min_turn_radius")]
+    pub min_turn_radius: f32,
+    /// Fraction of max forward speed when reversing (0.0..1.0).
+    #[serde(default = "default_reverse_speed_mult")]
+    pub reverse_speed_mult: f32,
+    /// Fraction of max forward speed when Legged drones strafe sideways (0.0..1.0).
+    #[serde(default = "default_strafe_speed_mult")]
+    pub strafe_speed_mult: f32,
 }
 
 fn default_apc_batch_wait_secs() -> f32 {
@@ -652,6 +670,24 @@ fn default_apc_batch_wait_secs() -> f32 {
 }
 fn default_apc_max_wait_secs() -> f32 {
     16.0
+}
+fn default_drone_mass() -> f32 {
+    1.5
+}
+fn default_drone_accel_time() -> f32 {
+    0.75
+}
+fn default_drone_turn_rate() -> f32 {
+    3.0
+}
+fn default_drone_min_turn_radius() -> f32 {
+    24.0
+}
+fn default_reverse_speed_mult() -> f32 {
+    0.55
+}
+fn default_strafe_speed_mult() -> f32 {
+    0.75
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -964,7 +1000,9 @@ impl Default for PerfConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{BuildingKind, DroneKind, Health, Inventory, ResourceKind, SizeClass};
+    use crate::types::{
+        BuildingKind, DroneKind, Health, Inventory, PropulsionKind, ResourceKind, SizeClass,
+    };
 
     #[test]
     fn config_toml_loads_and_satisfies_invariants() {
@@ -1106,6 +1144,11 @@ mod tests {
         );
         assert!(!DroneKind::Artillery.uses_battery_packs());
         for &wk in &DroneKind::FACTORY_WORKER_DRONES {
+            assert_eq!(
+                wk.propulsion(),
+                Some(PropulsionKind::Wheeled),
+                "All worker-type drones must be Wheeled ({wk:?})"
+            );
             assert!(
                 wk.uses_battery_packs() && !wk.uses_diesel(),
                 "{wk:?} must use Battery Packs instead of Diesel"
@@ -1114,6 +1157,69 @@ mod tests {
                 wk.stats(&cfg).battery_pack_cost >= 1.0,
                 "{wk:?} must cost at least 1 Battery Pack to build"
             );
+        }
+        for &sk in &DroneKind::FACTORY_SUPPORT_DRONES {
+            assert_eq!(
+                sk.propulsion(),
+                Some(PropulsionKind::Wheeled),
+                "All support drones must be Wheeled ({sk:?})"
+            );
+        }
+        assert_eq!(
+            DroneKind::LightCombat.propulsion(),
+            Some(PropulsionKind::Legged),
+            "LightCombat must be Legged"
+        );
+        for tk in [
+            DroneKind::Ifv,
+            DroneKind::HeavyCombat,
+            DroneKind::Artillery,
+            DroneKind::Commander,
+            DroneKind::Hub,
+        ] {
+            assert_eq!(
+                tk.propulsion(),
+                Some(PropulsionKind::Tracked),
+                "{tk:?} must be Tracked"
+            );
+        }
+        assert_eq!(DroneKind::Surveillance.propulsion(), None);
+        for dk in [
+            DroneKind::Hub,
+            DroneKind::Worker,
+            DroneKind::Constructor,
+            DroneKind::Harvester,
+            DroneKind::Miner,
+            DroneKind::Transport,
+            DroneKind::Repair,
+            DroneKind::Supply,
+            DroneKind::Hauler,
+            DroneKind::Tanker,
+            DroneKind::Apc,
+            DroneKind::LightCombat,
+            DroneKind::Ifv,
+            DroneKind::HeavyCombat,
+            DroneKind::Artillery,
+            DroneKind::Commander,
+        ] {
+            let st = dk.stats(&cfg);
+            assert!(st.mass > 0.0, "{dk:?} must have positive mass");
+            assert!(st.accel_time > 0.0, "{dk:?} must have positive accel_time");
+            assert!(st.turn_rate > 0.0, "{dk:?} must have positive turn_rate");
+            assert!(
+                st.reverse_speed_mult > 0.0 && st.reverse_speed_mult < 1.0,
+                "{dk:?} must move strictly faster going forward than in reverse"
+            );
+            assert!(
+                st.strafe_speed_mult > 0.0 && st.strafe_speed_mult < 1.0,
+                "{dk:?} must move strictly faster going forward than strafing"
+            );
+            if dk.propulsion() == Some(PropulsionKind::Wheeled) {
+                assert!(
+                    st.min_turn_radius > 0.0,
+                    "Wheeled drone {dk:?} must have positive min_turn_radius"
+                );
+            }
         }
         for dk in DroneKind::FACTORY_SUPPORT_DRONES.into_iter().chain([
             DroneKind::HeavyCombat,

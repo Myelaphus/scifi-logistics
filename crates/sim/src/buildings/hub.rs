@@ -4,14 +4,19 @@ use rand::RngExt;
 use crate::config::GameConfig;
 use crate::core::SimRng;
 use crate::map::{clamp_to_map, spawn_drone};
-use crate::nav::{NavGrid, NavPath, steer_with_nav};
+use crate::nav::{
+    AvoidanceQuery, NavGrid, NavPath, compute_unit_avoidance, steer_with_nav,
+    step_ground_kinematics,
+};
 use crate::perf::{PerfCollector, PerfScope};
+use crate::spatial::SpatialIndex;
 use crate::types::*;
 
 type HubQuery<'w, 's> = Query<
     'w,
     's,
     (
+        Entity,
         &'static Faction,
         &'static mut Transform,
         &'static Health,
@@ -21,6 +26,7 @@ type HubQuery<'w, 's> = Query<
         &'static ProductionPaused,
         &'static mut MovementFlag,
         &'static mut NavPath,
+        Option<&'static mut UnitKinematics>,
     ),
 >;
 
@@ -31,6 +37,7 @@ pub fn update_hub_vehicle_and_production(
     cfg: Res<GameConfig>,
     perf: Option<Res<PerfCollector>>,
     nav: Res<NavGrid>,
+    spatial: Option<Res<SpatialIndex>>,
     mut caps: ResMut<DroneCapState>,
     mut sim_rng: ResMut<SimRng>,
     mut hub_q: HubQuery,
@@ -40,16 +47,33 @@ pub fn update_hub_vehicle_and_production(
     let hub_stats = &cfg.drones.hub;
     let rng = &mut sim_rng.rng;
 
-    for (faction, mut tf, health, power, mut inv, mut hub, paused, mut moved, mut nav_path) in
-        hub_q.iter_mut()
+    for (
+        entity,
+        faction,
+        mut tf,
+        health,
+        power,
+        mut inv,
+        mut hub,
+        paused,
+        mut moved,
+        mut nav_path,
+        mut kin_opt,
+    ) in hub_q.iter_mut()
     {
         if health.is_disabled(&cfg.health) || health.is_destroyed() {
+            if let Some(ref mut kin) = kin_opt {
+                kin.decelerate_to_stop(hub_stats.speed, hub_stats.accel_time, dt);
+            }
             continue;
         }
 
         match hub.mode {
             HubMode::Vehicle => {
                 if power.is_offline() {
+                    if let Some(ref mut kin) = kin_opt {
+                        kin.decelerate_to_stop(hub_stats.speed, hub_stats.accel_time, dt);
+                    }
                     continue;
                 }
                 if let Some(raw_target) = hub.move_target {
@@ -60,11 +84,14 @@ pub fn update_hub_vehicle_and_production(
                     if dist <= 10.0 {
                         hub.move_target = None;
                         nav_path.waypoints.clear();
+                        if let Some(ref mut kin) = kin_opt {
+                            kin.decelerate_to_stop(hub_stats.speed, hub_stats.accel_time, dt);
+                        }
                     } else {
                         let speed = hub_stats.speed
                             * health.mobility_multiplier(&cfg.health)
                             * nav.ground_speed_multiplier_at(pos, &cfg);
-                        let (next, _) = steer_with_nav(
+                        let (raw_next, nav_dir) = steer_with_nav(
                             &nav,
                             &mut nav_path,
                             pos,
@@ -74,13 +101,72 @@ pub fn update_hub_vehicle_and_production(
                             &cfg,
                             hub_stats.body_radius,
                         );
-                        tf.translation.x = next.x;
-                        tf.translation.y = next.y;
-                        moved.moved = true;
+                        if nav_dir.length_squared() > 0.001 {
+                            let (avoid_dir, avoid_scale) = if let Some(sp) = spatial.as_deref() {
+                                compute_unit_avoidance(
+                                    &AvoidanceQuery {
+                                        self_entity: entity,
+                                        pos,
+                                        body_radius: hub_stats.body_radius,
+                                        mass: hub_stats.mass.max(0.1),
+                                        desired_dir: nav_dir,
+                                        desired_speed: speed,
+                                        goal: target,
+                                        ignore_entity: None,
+                                        nav: &nav,
+                                        spatial: sp,
+                                    },
+                                    &|_| false,
+                                )
+                            } else {
+                                (nav_dir, 1.0)
+                            };
+                            let (next, is_pivoting) = if let Some(ref mut kin) = kin_opt {
+                                let dist_stop = if nav_path.waypoints.len() <= 1
+                                    && nav_path.macro_portals.is_empty()
+                                {
+                                    dist
+                                } else {
+                                    9999.0
+                                };
+                                let (p, piv) = step_ground_kinematics(
+                                    PropulsionKind::Tracked,
+                                    kin,
+                                    pos,
+                                    avoid_dir,
+                                    speed * avoid_scale,
+                                    dist_stop,
+                                    hub_stats,
+                                    dt,
+                                    &nav,
+                                    &|_| false,
+                                    &cfg,
+                                );
+                                tf.rotation = Quat::from_rotation_z(kin.facing);
+                                (p, piv)
+                            } else {
+                                (raw_next, false)
+                            };
+                            if is_pivoting {
+                                nav_path.stuck_timer = 0.0;
+                            }
+                            tf.translation.x = next.x;
+                            tf.translation.y = next.y;
+                            moved.moved = next.distance_squared(pos) > 0.0001 || is_pivoting;
+                        }
                     }
+                } else if let Some(ref mut kin) = kin_opt {
+                    kin.decelerate_to_stop(hub_stats.speed, hub_stats.accel_time, dt);
                 }
             }
             HubMode::Building => {
+                if tf.rotation != Quat::IDENTITY {
+                    tf.rotation = Quat::IDENTITY;
+                }
+                if let Some(ref mut kin) = kin_opt {
+                    kin.velocity = Vec2::ZERO;
+                    kin.forward_speed = 0.0;
+                }
                 if paused.0 {
                     continue;
                 }

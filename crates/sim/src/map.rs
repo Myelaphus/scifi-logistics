@@ -1197,6 +1197,12 @@ pub fn spawn_drone_with_initial_power(
         (pos, stats.body_radius, Vec3::splat(stats.body_radius))
     };
 
+    let init_kin = UnitKinematics::facing_for_faction(faction);
+    let init_rot = if kind == DroneKind::Hub || kind.is_aerial() {
+        Quat::IDENTITY
+    } else {
+        Quat::from_rotation_z(init_kin.facing)
+    };
     let mut entity_cmd = commands.spawn((
         MatchEntity,
         faction,
@@ -1207,8 +1213,13 @@ pub fn spawn_drone_with_initial_power(
         BodyRadius(body_radius),
         MovementFlag::default(),
         NavPath::default(),
-        Transform::from_xyz(spawn_pos.x, spawn_pos.y, z).with_scale(scale),
+        Transform::from_xyz(spawn_pos.x, spawn_pos.y, z)
+            .with_rotation(init_rot)
+            .with_scale(scale),
     ));
+    if kind.is_ground_unit() {
+        entity_cmd.insert(init_kin);
+    }
 
     if kind.uses_diesel() {
         entity_cmd.insert(Fuel {

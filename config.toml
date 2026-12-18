@@ -305,7 +305,7 @@ max_workers = 4
 worker_sort_mult = 0.65
 harvester_sort_mult = 1.05
 # Power/sec drained by a drone while actively sorting scrap
-sort_power_drain = 0.35
+sort_power_drain = 0.175
 # Base seconds to dismantle a drone in the 2x2 decommissioning bay at 1.0x sorting speed
 decommission_time = 6.0
 # Fraction of build cost recovered when decommissioning a healthy friendly, disabled friendly, or disabled enemy drone
@@ -697,6 +697,10 @@ battery_pack_capacity = 40.0
 grid_w = 2
 grid_h = 2
 body_radius = 40.0
+mass = 50.0
+accel_time = 2.40
+turn_rate = 1.0
+reverse_speed_mult = 0.50
 # Starting resources loaded in each player's Hub at match start
 starting_metal = 360.0
 starting_battery_packs = 20.0
@@ -709,15 +713,20 @@ hub_build_time_mult = 1.9
 speed = 64.0
 max_health = 75.0
 max_power = 110.0
-move_power_drain = 0.72
-idle_power_drain = 0.025
+move_power_drain = 0.36
+idle_power_drain = 0.0125
 vision_radius = 170.0
 metal_cost = 18.0
 battery_pack_cost = 1.0
 build_time = 4.0
 storage_capacity = 20.0
 body_radius = 10.0
-build_power_drain = 1.1
+mass = 1.2
+accel_time = 0.50
+turn_rate = 3.8
+min_turn_radius = 18.0
+reverse_speed_mult = 0.55
+build_power_drain = 0.55
 # Slower construction/demolition speed multiplier compared to dedicated Constructors (1.0)
 build_speed_mult = 0.45
 scrap_rate = 4.5
@@ -726,39 +735,49 @@ wood_rate = 4.5
 service_radius = 55.0
 service_rate = 10.0
 metal_per_hp = 0.14
-power_per_hp = 0.05
+power_per_hp = 0.025
 
 [drones.constructor]
 speed = 100.0
 max_health = 90.0
 max_power = 120.0
-move_power_drain = 0.85
-idle_power_drain = 0.025
+move_power_drain = 0.425
+idle_power_drain = 0.0125
 vision_radius = 180.0
 metal_cost = 25.0
 battery_pack_cost = 1.0
 build_time = 4.5
 storage_capacity = 35.0
 body_radius = 11.0
-build_power_drain = 1.5
+mass = 1.6
+accel_time = 0.60
+turn_rate = 3.4
+min_turn_radius = 22.0
+reverse_speed_mult = 0.55
+build_power_drain = 0.75
 build_speed_mult = 1.0
 # Building repair rate (HP/sec) and resource costs for Constructor Drones
 service_rate = 22.0
 metal_per_hp = 0.12
-power_per_hp = 0.05
+power_per_hp = 0.025
 
 [drones.harvester]
 speed = 92.0
 max_health = 100.0
 max_power = 130.0
-move_power_drain = 0.85
-idle_power_drain = 0.025
+move_power_drain = 0.425
+idle_power_drain = 0.0125
 vision_radius = 190.0
 metal_cost = 25.0
 battery_pack_cost = 1.0
 build_time = 4.5
 storage_capacity = 40.0
 body_radius = 12.0
+mass = 1.8
+accel_time = 0.65
+turn_rate = 3.2
+min_turn_radius = 24.0
+reverse_speed_mult = 0.55
 # Scrap harvested per second while at a scrap heap
 scrap_rate = 12.0
 # Wood harvested per second while at a forest tile
@@ -770,14 +789,19 @@ mine_rate = 3.5
 speed = 92.0
 max_health = 100.0
 max_power = 130.0
-move_power_drain = 0.85
-idle_power_drain = 0.025
+move_power_drain = 0.425
+idle_power_drain = 0.0125
 vision_radius = 190.0
 metal_cost = 25.0
 battery_pack_cost = 1.0
 build_time = 4.5
 storage_capacity = 40.0
 body_radius = 12.0
+mass = 1.8
+accel_time = 0.65
+turn_rate = 3.2
+min_turn_radius = 24.0
+reverse_speed_mult = 0.55
 # Ore mined per second while at a deposit
 mine_rate = 12.0
 
@@ -785,14 +809,19 @@ mine_rate = 12.0
 speed = 112.0
 max_health = 85.0
 max_power = 130.0
-move_power_drain = 0.78
-idle_power_drain = 0.025
+move_power_drain = 0.39
+idle_power_drain = 0.0125
 vision_radius = 175.0
 metal_cost = 22.0
 battery_pack_cost = 1.0
 build_time = 4.0
 storage_capacity = 90.0
 body_radius = 11.0
+mass = 2.0
+accel_time = 0.70
+turn_rate = 3.2
+min_turn_radius = 24.0
+reverse_speed_mult = 0.55
 
 [drones.repair]
 speed = 66.0
@@ -808,6 +837,11 @@ diesel_cost = 18.0
 build_time = 7.0
 storage_capacity = 60.0
 body_radius = 18.0
+mass = 4.0
+accel_time = 0.85
+turn_rate = 2.6
+min_turn_radius = 34.0
+reverse_speed_mult = 0.55
 service_radius = 65.0
 # Health/sec restored (minor/moderate units)
 service_rate = 18.0
@@ -831,6 +865,11 @@ storage_capacity = 120.0
 # Dedicated storage capacity reserved exclusively for Battery Packs (independent of ammo cargo)
 battery_pack_capacity = 12.0
 body_radius = 18.0
+mass = 4.2
+accel_time = 0.85
+turn_rate = 2.6
+min_turn_radius = 34.0
+reverse_speed_mult = 0.55
 service_radius = 65.0
 # Ammo units/sec transferred to friendly combat units
 service_rate = 26.0
@@ -850,6 +889,11 @@ diesel_cost = 18.0
 build_time = 6.5
 storage_capacity = 0.0
 body_radius = 19.0
+mass = 4.8
+accel_time = 1.00
+turn_rate = 2.4
+min_turn_radius = 36.0
+reverse_speed_mult = 0.55
 # Speed multiplier when carrying a disabled unit
 carry_speed_mult = 0.72
 
@@ -869,6 +913,11 @@ storage_capacity = 0.0
 # Large single-fluid transport tank (Crude Oil, Diesel, or Sulfuric Acid — one fluid type at a time)
 fluid_capacity = 160.0
 body_radius = 18.0
+mass = 4.5
+accel_time = 0.95
+turn_rate = 2.4
+min_turn_radius = 36.0
+reverse_speed_mult = 0.55
 # Field refueling radius for refueling Support & Combat drones in the field
 service_radius = 65.0
 # Fluid transfer rate (units/sec) when loading, delivering, or refueling drones in the field
@@ -889,6 +938,11 @@ build_time = 7.0
 # Light Shell ammo capacity for defensive light cannon
 storage_capacity = 24.0
 body_radius = 16.0
+mass = 5.5
+accel_time = 1.00
+turn_rate = 2.5
+min_turn_radius = 32.0
+reverse_speed_mult = 0.55
 # Maximum number of Light Combat Drones carried per trip
 troop_capacity = 8
 # Seconds an APC waits after boarding for additional LCDs destined for the same BG
@@ -908,6 +962,11 @@ battery_pack_cost = 1.0
 build_time = 4.2
 storage_capacity = 36.0
 body_radius = 11.0
+mass = 1.0
+accel_time = 0.35
+turn_rate = 7.0
+reverse_speed_mult = 0.55
+strafe_speed_mult = 0.75
 
 [drones.ifv]
 speed = 82.0
@@ -924,6 +983,10 @@ build_time = 7.2
 # Light Shell ammo capacity for light cannon
 storage_capacity = 24.0
 body_radius = 15.0
+mass = 6.0
+accel_time = 1.05
+turn_rate = 2.8
+reverse_speed_mult = 0.55
 # Maximum number of Light Combat Drones carried (one squad of 8)
 troop_capacity = 8
 
@@ -942,6 +1005,10 @@ diesel_cost = 22.0
 build_time = 8.0
 storage_capacity = 24.0
 body_radius = 16.0
+mass = 9.0
+accel_time = 1.35
+turn_rate = 2.0
+reverse_speed_mult = 0.50
 
 [drones.artillery]
 speed = 48.0
@@ -957,6 +1024,10 @@ diesel_cost = 20.0
 build_time = 10.0
 storage_capacity = 16.0
 body_radius = 17.0
+mass = 11.0
+accel_time = 1.70
+turn_rate = 1.6
+reverse_speed_mult = 0.45
 
 [drones.commander]
 speed = 76.0
@@ -973,6 +1044,10 @@ diesel_cost = 20.0
 build_time = 8.5
 storage_capacity = 36.0
 body_radius = 15.0
+mass = 3.5
+accel_time = 0.75
+turn_rate = 3.6
+reverse_speed_mult = 0.55
 
 [drones.surveillance]
 # Fast aerial scout drone powered by a single Battery Pack; zero drain on a Launch Station pad, small drain idling on bare ground
@@ -989,6 +1064,9 @@ battery_pack_cost = 1.0
 build_time = 4.5
 storage_capacity = 0.0
 body_radius = 11.0
+mass = 0.5
+accel_time = 0.30
+turn_rate = 5.0
 
 # ==============================================================================
 # Weapons

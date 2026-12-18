@@ -1050,6 +1050,10 @@ fn commander_anchors_bg_behind_artillery_rallies_reinforcements_and_caps_group_s
         (group_speed - expected_slowest).abs() < 0.1,
         "BG group_move_speed must equal slowest member (Artillery={expected_slowest}), got {group_speed}"
     );
+    // Allow tracked units to clear initial spawn spacing & accelerate to steady-state cruise speed.
+    for _ in 0..40 {
+        app.update();
+    }
     let cmdr_p0 = app
         .world()
         .get::<Transform>(cmdr)
@@ -2141,7 +2145,7 @@ fn bg_short_move_uses_standard_formation_long_move_uses_column_and_transitions_i
         let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
         assert!(bgs.set_group_hold_line(Faction::Blue, 1, vec![long_dest], None, &cfg));
     }
-    for _ in 0..260 {
+    for _ in 0..380 {
         app.update();
     }
     {

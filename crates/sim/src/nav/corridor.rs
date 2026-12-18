@@ -901,9 +901,10 @@ pub fn steer_with_nav_budgeted(
 
     // When stuck against live traffic (including along a lake shoreline or building wall in transit
     // where one side is blocked and the other side is open), pick a clearance-verified perpendicular
-    // sidestep. Skip when docking right against a solid destination building so drones never bounce
-    // sideways off their delivery face.
-    if stuck_detected {
+    // sidestep. Skip while an active sidestep is still in progress so tracked/wheeled vehicles can
+    // finish turning & accelerating into the maneuver instead of flipping left/right every 0.3s,
+    // and skip when docking right against a solid destination building.
+    if stuck_detected && path.sidestep_timer <= 0.0 {
         // After 3+ consecutive stuck repaths without making progress, stop oscillating left/right
         // in dead-end pockets so the unit settles calmly until terrain or orders change.
         if path.stuck_repath_streak >= 3 {

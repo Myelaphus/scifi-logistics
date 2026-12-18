@@ -195,6 +195,13 @@ fn ground_unit_terrain_speed_penalties_match_config() {
         drones.push((e, start));
     }
     tick_n(&mut app, 1);
+    let surface_mults = [
+        cfg.terrain_speed.default_mult,
+        cfg.terrain_speed.road_mult,
+        cfg.terrain_speed.cliff_ramp_mult,
+        cfg.terrain_speed.river_crossing_mult,
+        cfg.terrain_speed.road_mult,
+    ];
     for (idx, &(e, _)) in drones.iter().enumerate() {
         let mut cu = app.world_mut().get_mut::<CombatUnit>(e).unwrap();
         cu.ready_to_deploy = true;
@@ -202,6 +209,14 @@ fn ground_unit_terrain_speed_penalties_match_config() {
         let mut tf = app.world_mut().get_mut::<Transform>(e).unwrap();
         tf.translation.x = start.x;
         tf.translation.y = start.y;
+        // Pre-orient West at steady-state cruising speed on each lane so the 10-tick sample
+        // measures pure terrain speed multipliers before A* steers off narrow test strips.
+        if let Some(mut kin) = app.world_mut().get_mut::<UnitKinematics>(e) {
+            let steady_v = cfg.drones.light_combat.speed * surface_mults[idx];
+            kin.facing = std::f32::consts::PI;
+            kin.forward_speed = steady_v;
+            kin.velocity = Vec2::new(-steady_v, 0.0);
+        }
     }
 
     // Advance 10 ticks (= 0.50s) across each terrain surface (short enough each drone stays on its own lane)

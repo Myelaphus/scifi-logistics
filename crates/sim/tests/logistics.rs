@@ -892,7 +892,7 @@ fn transport_delivers_metal_to_queued_construction_site_and_constructor_builds_i
     let site_cost = cfg.buildings.supply_cache.metal_cost;
 
     // Tick without any Constructor: Worker (transport focus, cap 20) fetches Metal in 2 trips and delivers all 25 to the site
-    for _ in 0..280 {
+    for _ in 0..340 {
         app.update();
     }
 
@@ -2577,7 +2577,7 @@ fn manual_mark_for_removal_self_drop_worker_pull_and_transporter_serviced_exclus
 
     let mut observed_halted = false;
     let mut prev_tr_pos = tile_pts[1];
-    for _ in 0..220 {
+    for _ in 0..440 {
         app.update();
         let tr_pos = app
             .world()
@@ -2795,7 +2795,7 @@ fn worker_focus_toggles_filter_harvest_transport_and_construction() {
         transport: false,
         construction: false,
     };
-    for _ in 0..40 {
+    for _ in 0..70 {
         app.update();
     }
     let scrap_rem = app

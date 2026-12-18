@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::battle_groups::{BattleGroupsState, sector_cell_center};
 use crate::buildings::production::pick_decommission_bay_target;
-use crate::config::GameConfig;
+use crate::config::{DroneStats, GameConfig};
 use crate::core::SimSet;
 use crate::fog::FogOfWar;
 use crate::logistics::dispatch::{
@@ -34,8 +34,12 @@ use crate::logistics::snapshot::{
     ScrapSnap, SiteSnap, UnitSnap, WorldSnapshot, apply_in_flight_reservations,
     build_building_snap,
 };
-use crate::nav::{FactionNavGrids, NavGrid};
+use crate::nav::{
+    AvoidanceQuery, FactionNavGrids, NavGrid, NavPath, compute_unit_avoidance,
+    step_ground_kinematics,
+};
 use crate::perf::{PerfCollector, PerfScope};
+use crate::spatial::SpatialIndex;
 use crate::territory::TerritoryState;
 use crate::types::*;
 
@@ -58,6 +62,7 @@ struct LogisticsResources<'w> {
     faction_nav: Option<Res<'w, FactionNavGrids>>,
     territory: Res<'w, TerritoryState>,
     bgs: Res<'w, BattleGroupsState>,
+    spatial: Option<Res<'w, SpatialIndex>>,
 }
 
 type CarriedDroneQuery<'w, 's> = Query<
@@ -126,6 +131,7 @@ fn run_worker_logistics(
         faction_nav,
         territory,
         bgs,
+        spatial,
     } = res;
     let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimLogistics));
     let dt = time.delta_secs();
@@ -216,6 +222,7 @@ fn run_worker_logistics(
             mut troop_carrier,
             mut mounted_weapon,
             embarked,
+            mut kin_opt,
         ),
         (has_rail_snapped, marked_decomm, over_cap, has_unlimited_supplies, has_unlimited_power),
     ) in workers_q.iter_mut()
@@ -245,6 +252,10 @@ fn run_worker_logistics(
                     worker: w_entity,
                 });
             }
+            if let Some(kin) = kin_opt.as_deref_mut() {
+                let st = drone.kind.stats(&cfg);
+                kin.decelerate_to_stop(st.speed, st.accel_time, dt);
+            }
             continue;
         }
 
@@ -262,6 +273,7 @@ fn run_worker_logistics(
         let kind = drone.kind;
         let stats = kind.stats(&cfg);
         let mut pos = tf.translation.truncate();
+        let start_pos = pos;
         let base_speed = stats.speed
             * health.mobility_multiplier(&cfg.health)
             * if task.carrying_unit.is_some() {
@@ -329,8 +341,26 @@ fn run_worker_logistics(
                     moved.moved = true;
                 }
             }
-            tf.translation.x = pos.x;
-            tf.translation.y = pos.y;
+            commit_worker_kinematics(
+                w_entity,
+                faction,
+                kind,
+                stats,
+                start_pos,
+                pos,
+                false,
+                base_speed * terrain_speed_mult,
+                dt,
+                nav,
+                &territory,
+                spatial.as_deref(),
+                &cfg,
+                &task.state,
+                &mut nav_path,
+                &mut moved,
+                kin_opt.as_deref_mut(),
+                &mut tf,
+            );
             continue;
         }
 
@@ -390,6 +420,9 @@ fn run_worker_logistics(
 
         // Transport Drones must stop while a Worker is resupplying them or removing marked items
         if kind == DroneKind::Transport && halted_transporters.contains(&w_entity) {
+            if let Some(kin) = kin_opt.as_deref_mut() {
+                kin.decelerate_to_stop(stats.speed, stats.accel_time, dt);
+            }
             tf.translation.x = pos.x;
             tf.translation.y = pos.y;
             continue;
@@ -493,8 +526,26 @@ fn run_worker_logistics(
                     );
                     moved.moved = true;
                 }
-                tf.translation.x = pos.x;
-                tf.translation.y = pos.y;
+                commit_worker_kinematics(
+                    w_entity,
+                    faction,
+                    kind,
+                    stats,
+                    start_pos,
+                    pos,
+                    snapped_to_line,
+                    speed,
+                    dt,
+                    nav,
+                    &territory,
+                    spatial.as_deref(),
+                    &cfg,
+                    &task.state,
+                    &mut nav_path,
+                    &mut moved,
+                    kin_opt.as_deref_mut(),
+                    &mut tf,
+                );
                 continue;
             } else {
                 task.state = WorkerBehavior::Idle;
@@ -536,8 +587,26 @@ fn run_worker_logistics(
                         }
                         task.state = WorkerBehavior::Idle;
                     }
-                    tf.translation.x = pos.x;
-                    tf.translation.y = pos.y;
+                    commit_worker_kinematics(
+                        w_entity,
+                        faction,
+                        kind,
+                        stats,
+                        start_pos,
+                        pos,
+                        snapped_to_line,
+                        speed,
+                        dt,
+                        nav,
+                        &territory,
+                        spatial.as_deref(),
+                        &cfg,
+                        &task.state,
+                        &mut nav_path,
+                        &mut moved,
+                        kin_opt.as_deref_mut(),
+                        &mut tf,
+                    );
                     continue;
                 } else {
                     task.state = WorkerBehavior::Idle;
@@ -551,6 +620,9 @@ fn run_worker_logistics(
         if waiting_for_line_build {
             if !matches!(task.state, WorkerBehavior::Idle) {
                 task.state = WorkerBehavior::Idle;
+            }
+            if let Some(kin) = kin_opt.as_deref_mut() {
+                kin.decelerate_to_stop(stats.speed, stats.accel_time, dt);
             }
             tf.translation.x = pos.x;
             tf.translation.y = pos.y;
@@ -585,14 +657,33 @@ fn run_worker_logistics(
                 stats.body_radius,
             );
             moved.moved = true;
-            if pos.distance(proj_pt) <= 14.0 {
-                pos = proj_pt;
+            commit_worker_kinematics(
+                w_entity,
+                faction,
+                kind,
+                stats,
+                start_pos,
+                pos,
+                false,
+                speed,
+                dt,
+                nav,
+                &territory,
+                spatial.as_deref(),
+                &cfg,
+                &task.state,
+                &mut nav_path,
+                &mut moved,
+                kin_opt.as_deref_mut(),
+                &mut tf,
+            );
+            if tf.translation.truncate().distance(proj_pt) <= 14.0 {
+                tf.translation.x = proj_pt.x;
+                tf.translation.y = proj_pt.y;
                 if !has_rail_snapped {
                     commands.entity(w_entity).try_insert(RailSnapped);
                 }
             }
-            tf.translation.x = pos.x;
-            tf.translation.y = pos.y;
             continue;
         }
 
@@ -680,6 +771,9 @@ fn run_worker_logistics(
                 task.state = job;
             } else if active_line_id.is_some() {
                 // Stay snapped on the Transport Line when idle (never wander off to park)
+                if let Some(kin) = kin_opt.as_deref_mut() {
+                    kin.decelerate_to_stop(stats.speed, stats.accel_time, dt);
+                }
                 tf.translation.x = pos.x;
                 tf.translation.y = pos.y;
                 continue;
@@ -703,8 +797,26 @@ fn run_worker_logistics(
                     &mut nav_path,
                     &mut effects,
                 );
-                tf.translation.x = pos.x;
-                tf.translation.y = pos.y;
+                commit_worker_kinematics(
+                    w_entity,
+                    faction,
+                    kind,
+                    stats,
+                    start_pos,
+                    pos,
+                    snapped_to_line,
+                    speed,
+                    dt,
+                    nav,
+                    &territory,
+                    spatial.as_deref(),
+                    &cfg,
+                    &task.state,
+                    &mut nav_path,
+                    &mut moved,
+                    kin_opt.as_deref_mut(),
+                    &mut tf,
+                );
                 continue;
             }
         }
@@ -751,8 +863,26 @@ fn run_worker_logistics(
             &mut picked_up_this_tick,
         );
 
-        tf.translation.x = pos.x;
-        tf.translation.y = pos.y;
+        commit_worker_kinematics(
+            w_entity,
+            faction,
+            kind,
+            stats,
+            start_pos,
+            pos,
+            snapped_to_line,
+            speed,
+            dt,
+            nav,
+            &territory,
+            spatial.as_deref(),
+            &cfg,
+            &task.state,
+            &mut nav_path,
+            &mut moved,
+            kin_opt.as_deref_mut(),
+            &mut tf,
+        );
     }
 
     // 3. Apply deferred cross-entity effects cleanly
@@ -767,6 +897,136 @@ fn run_worker_logistics(
         &mut piles_q,
         &forest_q,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_worker_kinematics(
+    entity: Entity,
+    faction: Faction,
+    kind: DroneKind,
+    stats: &DroneStats,
+    start_pos: Vec2,
+    desired_pos: Vec2,
+    snapped_to_line: bool,
+    max_speed: f32,
+    dt: f32,
+    nav: &NavGrid,
+    territory: &TerritoryState,
+    spatial: Option<&SpatialIndex>,
+    cfg: &GameConfig,
+    behavior: &WorkerBehavior,
+    nav_path: &mut NavPath,
+    moved: &mut MovementFlag,
+    kin_opt: Option<&mut UnitKinematics>,
+    tf: &mut Transform,
+) {
+    if snapped_to_line {
+        tf.translation.x = desired_pos.x;
+        tf.translation.y = desired_pos.y;
+        if let Some(kin) = kin_opt {
+            let delta = desired_pos - start_pos;
+            if delta.length_squared() > 0.0001 && dt > 0.0 {
+                let vel = delta / dt;
+                kin.velocity = vel;
+                kin.forward_speed = vel.length();
+                kin.facing = vel.y.atan2(vel.x);
+                tf.rotation = Quat::from_rotation_z(kin.facing);
+            } else {
+                kin.decelerate_to_stop(stats.speed, stats.accel_time, dt);
+            }
+        }
+        return;
+    }
+
+    let delta = desired_pos - start_pos;
+    if !moved.moved || delta.length_squared() <= 0.0001 {
+        if let Some(kin) = kin_opt {
+            kin.decelerate_to_stop(stats.speed, stats.accel_time, dt);
+        }
+        tf.translation.x = desired_pos.x;
+        tf.translation.y = desired_pos.y;
+        return;
+    }
+
+    let Some(kin) = kin_opt else {
+        tf.translation.x = desired_pos.x;
+        tf.translation.y = desired_pos.y;
+        return;
+    };
+    let Some(prop) = kind.propulsion() else {
+        tf.translation.x = desired_pos.x;
+        tf.translation.y = desired_pos.y;
+        return;
+    };
+
+    let desired_dir = delta.normalize_or_zero();
+    let goal = nav_path.goal.unwrap_or(desired_pos);
+    let dist_to_goal = start_pos.distance(goal);
+    let dist_stop = if nav_path.waypoints.len() <= 1 && nav_path.macro_portals.is_empty() {
+        dist_to_goal.max(delta.length())
+    } else {
+        9999.0
+    };
+    let ignore_entity = match behavior {
+        WorkerBehavior::FetchingDisabledUnit(u)
+        | WorkerBehavior::RepairingTarget(u)
+        | WorkerBehavior::ResupplyingUnit(u)
+        | WorkerBehavior::RefuelingUnit(u)
+        | WorkerBehavior::DeliveringBatteryToWorker(u)
+        | WorkerBehavior::PickupFromDrone {
+            source_drone: u, ..
+        } => Some(*u),
+        _ => None,
+    };
+    let already_in_enemy = is_in_enemy_territory(faction, start_pos, territory);
+    let is_forb = |p: Vec2| !already_in_enemy && is_in_enemy_territory(faction, p, territory);
+
+    let (avoid_dir, avoid_scale) = if let Some(sp) = spatial {
+        compute_unit_avoidance(
+            &AvoidanceQuery {
+                self_entity: entity,
+                pos: start_pos,
+                body_radius: stats.body_radius,
+                mass: stats.mass,
+                desired_dir,
+                desired_speed: max_speed,
+                goal,
+                ignore_entity,
+                nav,
+                spatial: sp,
+            },
+            &is_forb,
+        )
+    } else {
+        (desired_dir, 1.0)
+    };
+
+    if desired_dir.length_squared() > 0.001
+        && (avoid_dir.dot(desired_dir) < 0.98 || avoid_scale < 0.99)
+    {
+        nav_path.sidestep_timer = 0.0;
+    }
+
+    let (next, is_pivoting) = step_ground_kinematics(
+        prop,
+        kin,
+        start_pos,
+        avoid_dir,
+        max_speed * avoid_scale,
+        dist_stop,
+        stats,
+        dt,
+        nav,
+        &is_forb,
+        cfg,
+    );
+    if is_pivoting || next.distance_squared(start_pos) > 0.0001 {
+        nav_path.stuck_timer = 0.0;
+    }
+    tf.translation.x = next.x;
+    tf.translation.y = next.y;
+    tf.rotation = Quat::from_rotation_z(kin.facing);
+    moved.moved = next.distance_squared(start_pos) > 0.0001 || is_pivoting;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1092,7 +1352,7 @@ fn capture_world_snapshot(
         moved,
         _,
         carried,
-        (t_asgn, _, _, _, _, _, mw_opt, _),
+        (t_asgn, _, _, _, _, _, mw_opt, _, _),
         (has_rail, marked_decomm, over_cap, _, _),
     ) in workers_q.iter()
     {
@@ -1197,7 +1457,7 @@ fn capture_world_snapshot(
         _,
         _,
         carried,
-        (_, _, _, _, wfluid, wcarrier, _, wembarked),
+        (_, _, _, _, wfluid, wcarrier, _, wembarked, _),
         (_, _, w_over, _, _),
     ) in workers_q.iter()
     {
@@ -1450,7 +1710,7 @@ fn capture_world_snapshot(
     let transport_lines_by_drone: HashMap<Entity, (Faction, u64)> = workers_q
         .iter()
         .filter_map(
-            |(e, f, d, _, _, _, _, _, _, _, _, (t_asgn, _, _, _, _, _, _, _), _)| {
+            |(e, f, d, _, _, _, _, _, _, _, _, (t_asgn, _, _, _, _, _, _, _, _), _)| {
                 if d.kind == DroneKind::Transport {
                     t_asgn.map(|a| (e, (*f, a.line_id)))
                 } else {

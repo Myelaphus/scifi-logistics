@@ -2700,12 +2700,14 @@ fn draw_world_overlays(
             // IFV combat carrier emblem (inner armored hull rectangle + forward barrel tick)
             if drone.kind == DroneKind::Ifv {
                 let col = Color::srgb(0.92, 0.96, 1.0);
+                let angle = tf.rotation.to_euler(EulerRot::ZYX).0;
+                let fwd = Vec2::from_angle(angle);
                 gizmos.rect_2d(
-                    Isometry2d::from_translation(pos),
+                    Isometry2d::new(pos, Rot2::radians(angle)),
                     Vec2::new(r * 0.95, r * 0.65),
                     col,
                 );
-                gizmos.line_2d(pos, pos + Vec2::new(r * 0.85, 0.0), col);
+                gizmos.line_2d(pos, pos + fwd * (r * 0.85), col);
             }
         }
         // APC defensive Light Shell ammo bar + support carrier emblem
@@ -2721,11 +2723,26 @@ fn draw_world_overlays(
             }
             if drone.kind == DroneKind::Apc {
                 let col = Color::srgb(0.88, 1.0, 0.92);
+                let angle = tf.rotation.to_euler(EulerRot::ZYX).0;
+                let fwd = Vec2::from_angle(angle);
                 let hw = r * 0.52;
                 let hh = r * 0.34;
-                gizmos.line_2d(pos + Vec2::new(-hw, hh), pos + Vec2::new(hw, hh), col);
-                gizmos.line_2d(pos + Vec2::new(-hw, -hh), pos + Vec2::new(hw, -hh), col);
-                gizmos.line_2d(pos + Vec2::new(-hw, -hh), pos + Vec2::new(-hw, hh), col);
+                let to_world = |v: Vec2| pos + fwd.rotate(v);
+                gizmos.line_2d(
+                    to_world(Vec2::new(-hw, hh)),
+                    to_world(Vec2::new(hw, hh)),
+                    col,
+                );
+                gizmos.line_2d(
+                    to_world(Vec2::new(-hw, -hh)),
+                    to_world(Vec2::new(hw, -hh)),
+                    col,
+                );
+                gizmos.line_2d(
+                    to_world(Vec2::new(-hw, -hh)),
+                    to_world(Vec2::new(-hw, hh)),
+                    col,
+                );
             }
         }
         // Embarked passenger load indicator bar underneath IFV / APC when carrying LCDs

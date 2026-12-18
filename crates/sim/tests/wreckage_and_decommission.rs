@@ -177,7 +177,7 @@ fn destroyed_drones_and_buildings_spawn_wreckage_scrap_piles_gathered_by_workers
     };
     app.world_mut().flush();
 
-    step(&mut app, 260);
+    step(&mut app, 310);
 
     let wh_metal = app
         .world()
@@ -604,7 +604,7 @@ fn hauler_delivers_immobile_marked_drone_and_salvages_safe_enemy_below_friendly_
 
     // Let Hauler finish rescuing friendly_dis, then salvage safe enemy_dis into RecyclingPlant bay,
     // and let the Harvester dismantle it!
-    for _ in 0..580 {
+    for _ in 0..780 {
         if let Some(mut f) = app.world_mut().get_mut::<Fuel>(hauler) {
             f.current = f.max;
         }

@@ -4775,7 +4775,9 @@ fn assign_anchored_column_formation(
         Vec2::ZERO
     };
 
-    // Crisp collision-free spacing (~10px clear air gap between neighboring bodies) in a compact narrow column
+    // Crisp collision-free spacing (~12px clear air gap between neighboring bodies) in a compact
+    // narrow column, scaled from each unit's actual `body_radius` so ranks never overlap.
+    let cmdr_r = cfg.drones.commander.body_radius;
     let arty_max_abreast = 2usize;
     let heavy_max_abreast = 2usize;
     let ifv_max_abreast = 2usize;
@@ -4784,26 +4786,26 @@ fn assign_anchored_column_formation(
     let heavy_lat_step = (heavy_r * 2.75).max(38.0);
     let ifv_lat_step = (ifv_r * 2.75).max(38.0);
     let light_lat_step = (light_r * 3.0).max(30.0);
-    let arty_rank_step = 42.0_f32;
-    let heavy_rank_step = 38.0_f32;
-    let ifv_rank_step = 38.0_f32;
-    let light_rank_step = 30.0_f32;
+    let arty_rank_step = (arty_r * 2.55).max(42.0);
+    let heavy_rank_step = (heavy_r * 2.55).max(38.0);
+    let ifv_rank_step = (ifv_r * 2.55).max(38.0);
+    let light_rank_step = (light_r * 3.0).max(30.0);
 
     let arty_ranks = artys.len().div_ceil(arty_max_abreast);
     let heavy_ranks = heavies.len().div_ceil(heavy_max_abreast);
     let ifv_ranks = ifvs.len().div_ceil(ifv_max_abreast);
     let light_ranks = lights.len().div_ceil(light_max_abreast);
 
-    let arty_back_ahead = 38.0_f32;
+    let arty_back_ahead = (cmdr_r + arty_r + 14.0).max(38.0);
     let arty_front_ahead = if arty_ranks > 0 {
         arty_back_ahead + (arty_ranks - 1) as f32 * arty_rank_step
     } else {
         arty_back_ahead
     };
     let heavy_back_ahead = if arty_ranks > 0 {
-        arty_front_ahead + 40.0
+        arty_front_ahead + (arty_r + heavy_r + 12.0).max(40.0)
     } else {
-        40.0
+        (cmdr_r + heavy_r + 14.0).max(40.0)
     };
     let heavy_front_ahead = if heavy_ranks > 0 {
         heavy_back_ahead + (heavy_ranks - 1) as f32 * heavy_rank_step
@@ -4811,11 +4813,11 @@ fn assign_anchored_column_formation(
         heavy_back_ahead
     };
     let ifv_back_ahead = if heavy_ranks > 0 {
-        heavy_front_ahead + 38.0
+        heavy_front_ahead + (heavy_r + ifv_r + 12.0).max(38.0)
     } else if arty_ranks > 0 {
-        arty_front_ahead + 38.0
+        arty_front_ahead + (arty_r + ifv_r + 12.0).max(38.0)
     } else {
-        38.0
+        (cmdr_r + ifv_r + 14.0).max(38.0)
     };
     let ifv_front_ahead = if ifv_ranks > 0 {
         ifv_back_ahead + (ifv_ranks - 1) as f32 * ifv_rank_step
@@ -4823,13 +4825,13 @@ fn assign_anchored_column_formation(
         ifv_back_ahead
     };
     let light_back_ahead = if ifv_ranks > 0 {
-        ifv_front_ahead + 36.0
+        ifv_front_ahead + (ifv_r + light_r + 12.0).max(36.0)
     } else if heavy_ranks > 0 {
-        heavy_front_ahead + 36.0
+        heavy_front_ahead + (heavy_r + light_r + 12.0).max(36.0)
     } else if arty_ranks > 0 {
-        arty_front_ahead + 36.0
+        arty_front_ahead + (arty_r + light_r + 12.0).max(36.0)
     } else {
-        36.0
+        (cmdr_r + light_r + 14.0).max(36.0)
     };
     let light_front_ahead = if light_ranks > 0 {
         light_back_ahead + (light_ranks - 1) as f32 * light_rank_step

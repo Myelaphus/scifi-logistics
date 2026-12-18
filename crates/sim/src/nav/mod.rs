@@ -4,6 +4,7 @@ mod grid;
 mod hold_mask;
 mod hpa;
 mod hpa_search;
+pub mod kinematics;
 mod query;
 
 #[cfg(test)]
@@ -27,6 +28,7 @@ pub use corridor::{
 pub use grid::{NAV_CELL_SIZE, NavGrid};
 pub use hold_mask::{HoldFrontMask, HoldFrontMaskCache};
 pub use hpa::CHUNK_CELLS;
+pub use kinematics::{AvoidanceQuery, compute_unit_avoidance, step_ground_kinematics, wrap_angle};
 
 /// Sub-set within `SimSet::Spatial` for `update_nav_grid`, allowing `WaterPlugin` to order
 /// before navigation grid refresh without overlapping timers.
@@ -500,15 +502,6 @@ pub(crate) fn update_faction_nav_grids(
     faction_nav.last_red_explored = fog.red_explored_version;
 }
 
-fn size_weight(size: SizeClass) -> f32 {
-    match size {
-        SizeClass::Small => 1.0,
-        SizeClass::Medium => 2.5,
-        SizeClass::Large => 4.0,
-        SizeClass::VeryLarge => 10.0,
-    }
-}
-
 type CollisionBuildingQuery<'w, 's> = Query<
     'w,
     's,
@@ -591,7 +584,8 @@ pub(crate) fn resolve_collisions(
         pos: Vec2,
         heading: Vec2,
         radius: f32,
-        inv_mass: f32,
+        mass: f32,
+        immovable: bool,
         is_moving: bool,
         rail_locked: bool,
         is_ground: bool,
@@ -630,25 +624,20 @@ pub(crate) fn resolve_collisions(
         let is_stationed_sorter = worker
             .is_some_and(|w| matches!(w.state, WorkerBehavior::SortingScrap { .. }))
             && !(mflag.moved || mflag.last_moved);
-        let inv_mass = if rail_locked {
-            0.0
-        } else if health.is_disabled(&cfg.health)
+        let immovable = rail_locked
+            || health.is_disabled(&cfg.health)
+            || offline
             || worker.is_some_and(|w| matches!(w.state, WorkerBehavior::Parked(_)))
-            || is_stationed_sorter
-        {
-            0.03
-        } else if offline {
-            0.08
-        } else {
-            1.0 / size_weight(drone.kind.size_class())
-        };
+            || is_stationed_sorter;
+        let mass = drone.kind.stats(&cfg).mass.max(0.1);
         let heading = (tf.rotation * Vec3::X).truncate().normalize_or_zero();
         mobiles.push(MobileUnit {
             entity,
             pos,
             heading,
             radius: br.0,
-            inv_mass,
+            mass,
+            immovable,
             is_moving: mflag.moved || mflag.last_moved,
             rail_locked,
             is_ground: drone.kind.is_ground_unit(),
@@ -668,7 +657,12 @@ pub(crate) fn resolve_collisions(
 
         let len = mobiles.len();
         for i in 0..len {
-            let (pi, ri, imi) = (mobiles[i].pos, mobiles[i].radius, mobiles[i].inv_mass);
+            let (pi, ri, mi, imm_i) = (
+                mobiles[i].pos,
+                mobiles[i].radius,
+                mobiles[i].mass,
+                mobiles[i].immovable,
+            );
             let cx = (pi.x / cell_size).floor() as i32;
             let cy = (pi.y / cell_size).floor() as i32;
 
@@ -681,8 +675,12 @@ pub(crate) fn resolve_collisions(
                         if j <= i {
                             continue;
                         }
-                        let (pj, rj, imj) =
-                            (mobiles[j].pos, mobiles[j].radius, mobiles[j].inv_mass);
+                        let (pj, rj, mj, imm_j) = (
+                            mobiles[j].pos,
+                            mobiles[j].radius,
+                            mobiles[j].mass,
+                            mobiles[j].immovable,
+                        );
                         let both_moving = mobiles[i].is_moving && mobiles[j].is_moving;
                         let min_dist = ri + rj + 1.0;
                         let delta = pj - pi;
@@ -696,10 +694,32 @@ pub(crate) fn resolve_collisions(
                                 (Vec2::from_angle(angle), 0.0)
                             };
                             let overlap = min_dist - dist;
-                            let total_im = imi + imj;
-                            if total_im > 0.0 {
-                                let ratio_i = imi / total_im;
-                                let ratio_j = imj / total_im;
+                            // Strict mass hierarchy: a drone with less mass CANNOT push a drone
+                            // with more mass (`ratio = 0.0` for the heavier or immovable unit).
+                            let (ratio_i, ratio_j) = if imm_i && imm_j {
+                                if !mobiles[i].rail_locked && !mobiles[j].rail_locked {
+                                    if mi > mj + 0.01 {
+                                        (0.0, 1.0)
+                                    } else if mj > mi + 0.01 {
+                                        (1.0, 0.0)
+                                    } else {
+                                        (0.5, 0.5)
+                                    }
+                                } else {
+                                    (0.0, 0.0)
+                                }
+                            } else if imm_i {
+                                (0.0, 1.0)
+                            } else if imm_j {
+                                (1.0, 0.0)
+                            } else if mi > mj + 0.01 {
+                                (0.0, 1.0)
+                            } else if mj > mi + 0.01 {
+                                (1.0, 0.0)
+                            } else {
+                                (0.5, 0.5)
+                            };
+                            if ratio_i > 0.0 || ratio_j > 0.0 {
                                 mobiles[i].pos -= dir * (overlap * ratio_i);
                                 mobiles[j].pos += dir * (overlap * ratio_j);
                                 let is_opposing = both_moving
@@ -745,9 +765,6 @@ pub(crate) fn resolve_collisions(
                                         mobiles[j].pos += slide;
                                     }
                                 }
-                            } else if !mobiles[i].rail_locked && !mobiles[j].rail_locked {
-                                mobiles[i].pos -= dir * (overlap * 0.5);
-                                mobiles[j].pos += dir * (overlap * 0.5);
                             }
                         }
                     }

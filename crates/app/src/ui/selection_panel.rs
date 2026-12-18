@@ -1979,6 +1979,14 @@ pub(crate) fn sync_selection_panel(
         } else if drone.kind.uses_diesel() {
             lines.push_str("\nFuel Source: Diesel (Fueling Station or Tanker Drone)");
         }
+        if let Some(prop) = drone.kind.propulsion() {
+            let st = drone.kind.stats(&cfg);
+            lines.push_str(&format!(
+                "\nPropulsion: {} | Mass: {:.1}",
+                prop.label(),
+                st.mass
+            ));
+        }
         if let Some(c) = combat {
             lines.push_str(&format!(
                 "\n{}: {:.0}/{:.0}{}{}{}",

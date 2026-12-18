@@ -347,7 +347,7 @@ fn oil_refinery_produces_diesel_via_separate_pipe_and_sulfur_for_workers() {
     app.world_mut().flush();
 
     // Run 12 seconds of sim time
-    step(&mut app, 240);
+    step(&mut app, 340);
 
     let pipe_net = app.world().resource::<PipeNetworkState>();
     assert_eq!(
@@ -596,20 +596,16 @@ fn tanker_drone_hauls_fluids_and_enables_factory_battery_pack_production() {
         fstate.switch_timer = 0.0;
     }
 
-    step(&mut app, 320); // 16s
+    step(&mut app, 360); // 18s
 
-    let total_batteries = app
-        .world()
-        .entity(factory_e)
-        .get::<Inventory>()
-        .unwrap()
-        .amount(ResourceKind::BatteryPack)
-        + app
-            .world()
-            .entity(lead_wh_e)
-            .get::<Inventory>()
-            .unwrap()
-            .amount(ResourceKind::BatteryPack);
+    let total_batteries: f32 = app
+        .world_mut()
+        .query::<(&Faction, &Inventory)>()
+        .iter(app.world())
+        .filter(|(f, _)| **f == Faction::Blue)
+        .map(|(_, inv)| inv.amount(ResourceKind::BatteryPack))
+        .sum::<f32>()
+        - cfg.drones.hub.starting_battery_packs;
     let acid_left = app
         .world()
         .entity(acid_tank_e)
@@ -678,7 +674,7 @@ fn tanker_drone_hauls_fluids_and_enables_factory_battery_pack_production() {
         .state = WorkerBehavior::Idle;
 
     // Step in small increments while verifying producer_fed stays set (no pipe connected in this synthetic setup)
-    for _ in 0..240 {
+    for _ in 0..300 {
         app.world_mut()
             .get_mut::<StorageTankState>(src_diesel_e)
             .unwrap()
@@ -734,7 +730,7 @@ fn tanker_drone_hauls_fluids_and_enables_factory_battery_pack_production() {
         .unwrap()
         .state = WorkerBehavior::Idle;
 
-    step(&mut app, 240);
+    step(&mut app, 340);
     let ref_crude = app
         .world()
         .entity(refinery_e)
@@ -901,7 +897,7 @@ fn hub_no_power_fueling_station_pipes_and_tanker_factory_diesel_chain() {
         .unwrap()
         .current = 6.0;
 
-    step(&mut app, 120);
+    step(&mut app, 160);
 
     // Verify NavGrid treats FuelingStation's left half as solid and right 4 bays as traversable
     let fs_center = Vec2::new(-7.0 * g, -9.0 * g);
@@ -987,7 +983,7 @@ fn hub_no_power_fueling_station_pipes_and_tanker_factory_diesel_chain() {
         fs.switch_timer = 0.0;
     }
 
-    step(&mut app, 440);
+    step(&mut app, 660);
 
     let built_heavies: Vec<(f32, bool)> = app
         .world_mut()

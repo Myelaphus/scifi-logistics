@@ -159,6 +159,7 @@ pub type WorkerQuery<'w, 's> = Query<
             Option<&'static mut TroopCarrier>,
             Option<&'static mut MountedWeapon>,
             Option<&'static EmbarkedTroops>,
+            Option<&'static mut UnitKinematics>,
         ),
         (
             Has<RailSnapped>,
@@ -3115,7 +3116,7 @@ pub fn apply_deferred_effects(
                     _,
                     _,
                     _,
-                    (_, _, _, _, _, _, Some(mut mw), _),
+                    (_, _, _, _, _, _, Some(mut mw), _, _),
                     _,
                 )) = workers_q.get_mut(target)
                 {
@@ -3271,7 +3272,7 @@ pub fn apply_deferred_effects(
         if forest.remaining <= 0.05 {
             let fpos = ftf.translation.truncate();
             let pid = forest.patch_id;
-            for (we, _, _, _, _, _, _, _, _, _, _, (_, miner_assign, _, _, _, _, _, _), _) in
+            for (we, _, _, _, _, _, _, _, _, _, _, (_, miner_assign, _, _, _, _, _, _, _), _) in
                 workers_q.iter()
             {
                 if miner_assign.is_some_and(|a| a.ore_deposit == fe) {

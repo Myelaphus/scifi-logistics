@@ -6,6 +6,103 @@ use crate::domain::faction::{Faction, SizeClass};
 use crate::domain::fluids::FluidKind;
 use crate::domain::resources::ResourceKind;
 
+/// Ground drone locomotion architecture governing turning and directional movement.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PropulsionKind {
+    /// Drives forward and reverse only; can only turn while moving (minimum turning radius).
+    Wheeled,
+    /// Drives forward and reverse only; can pivot/turn in place.
+    Tracked,
+    /// Omnidirectional movement (fastest going forward) and can turn in place.
+    Legged,
+}
+
+impl PropulsionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            PropulsionKind::Wheeled => "Wheeled",
+            PropulsionKind::Tracked => "Tracked",
+            PropulsionKind::Legged => "Legged",
+        }
+    }
+}
+
+/// Per-ground-drone heading and velocity state for propulsion-constrained kinematics and
+/// predictive unit-unit collision avoidance.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct UnitKinematics {
+    /// Current hull heading angle in radians (`0.0` = +X East).
+    pub facing: f32,
+    /// Current world-space velocity vector (units/sec).
+    pub velocity: Vec2,
+    /// Current signed speed along `facing` (positive = forward, negative = reverse;
+    /// for Legged drones, stores `velocity.length()`).
+    pub forward_speed: f32,
+}
+
+impl Default for UnitKinematics {
+    fn default() -> Self {
+        Self {
+            facing: 0.0,
+            velocity: Vec2::ZERO,
+            forward_speed: 0.0,
+        }
+    }
+}
+
+impl UnitKinematics {
+    pub fn facing_for_faction(faction: Faction) -> Self {
+        Self {
+            facing: match faction {
+                Faction::Blue => 0.0,
+                Faction::Red => std::f32::consts::PI,
+            },
+            velocity: Vec2::ZERO,
+            forward_speed: 0.0,
+        }
+    }
+
+    pub fn from_transform(tf: &Transform) -> Self {
+        let dir = (tf.rotation * Vec3::X).truncate();
+        let facing = if dir.length_squared() > 0.0001 {
+            dir.y.atan2(dir.x)
+        } else {
+            0.0
+        };
+        Self {
+            facing,
+            velocity: Vec2::ZERO,
+            forward_speed: 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn heading_vec(&self) -> Vec2 {
+        Vec2::from_angle(self.facing)
+    }
+
+    /// Smoothly brakes velocity toward zero when a unit has no active move target or halts.
+    pub fn decelerate_to_stop(&mut self, max_speed: f32, accel_time: f32, dt: f32) {
+        if dt <= 0.0 {
+            return;
+        }
+        let decel = (max_speed / accel_time.max(0.05)) * 2.5;
+        let step = decel * dt;
+        let speed = self.velocity.length();
+        if speed <= step {
+            self.velocity = Vec2::ZERO;
+            self.forward_speed = 0.0;
+        } else {
+            self.velocity *= (speed - step) / speed;
+            if self.forward_speed.abs() <= step {
+                self.forward_speed = 0.0;
+            } else {
+                self.forward_speed -= self.forward_speed.signum() * step;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum DroneKind {
     Hub,
@@ -201,6 +298,32 @@ impl DroneKind {
                     | DroneKind::Artillery
                     | DroneKind::Commander
             )
+    }
+
+    /// Ground propulsion type for this drone (`None` for aerial drones).
+    /// - All worker-type and support drones are `Wheeled`.
+    /// - `LightCombat` is `Legged`.
+    /// - All other combat drones (and mobile `Hub`) are `Tracked`.
+    pub fn propulsion(self) -> Option<PropulsionKind> {
+        match self {
+            DroneKind::Worker
+            | DroneKind::Constructor
+            | DroneKind::Harvester
+            | DroneKind::Miner
+            | DroneKind::Transport
+            | DroneKind::Repair
+            | DroneKind::Supply
+            | DroneKind::Hauler
+            | DroneKind::Tanker
+            | DroneKind::Apc => Some(PropulsionKind::Wheeled),
+            DroneKind::LightCombat => Some(PropulsionKind::Legged),
+            DroneKind::Ifv
+            | DroneKind::HeavyCombat
+            | DroneKind::Artillery
+            | DroneKind::Commander
+            | DroneKind::Hub => Some(PropulsionKind::Tracked),
+            DroneKind::Surveillance => None,
+        }
     }
 
     /// True if this drone is a ground unit (cannot traverse active water tiles).

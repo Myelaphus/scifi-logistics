@@ -1,6 +1,7 @@
 use bevy::prelude::*;
 use std::collections::HashMap;
 
+use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimSet};
 use crate::perf::{PerfCollector, PerfScope};
 use crate::types::*;
@@ -12,6 +13,9 @@ pub struct SpatialDrone {
     pub faction: Faction,
     pub pos: Vec2,
     pub radius: f32,
+    pub velocity: Vec2,
+    pub mass: f32,
+    pub is_immovable: bool,
     pub is_hub_building: bool,
     pub is_trenched: bool,
     pub is_aerial: bool,
@@ -168,6 +172,13 @@ type SpatialDroneQuery<'w, 's> = Query<
         &'static Health,
         Option<&'static HubState>,
         Option<&'static CombatUnit>,
+        Option<&'static UnitKinematics>,
+        (
+            Option<&'static Power>,
+            Option<&'static Fuel>,
+            Option<&'static WorkerTask>,
+            Has<RailSnapped>,
+        ),
     ),
     Without<EmbarkedIn>,
 >;
@@ -188,6 +199,7 @@ type SpatialBuildingQuery<'w, 's> = Query<
 >;
 
 fn rebuild_spatial_index(
+    cfg: Option<Res<GameConfig>>,
     perf: Option<Res<PerfCollector>>,
     mut index: ResMut<SpatialIndex>,
     drones_q: SpatialDroneQuery,
@@ -195,16 +207,43 @@ fn rebuild_spatial_index(
 ) {
     let _perf = perf.as_deref().map(|p| p.scope(PerfScope::SimSpatial));
     index.clear();
-    for (entity, faction, drone, tf, br, health, hub, combat) in drones_q.iter() {
+    for (
+        entity,
+        faction,
+        drone,
+        tf,
+        br,
+        health,
+        hub,
+        combat,
+        kin_opt,
+        (power, fuel, worker, is_rail_snapped),
+    ) in drones_q.iter()
+    {
         if health.is_destroyed() {
             continue;
         }
+        let is_hub_building = hub.is_some_and(|h| h.mode == HubMode::Building);
+        let mass = cfg
+            .as_deref()
+            .map_or(1.5, |c| drone.kind.stats(c).mass.max(0.1));
+        let disabled = cfg
+            .as_deref()
+            .is_some_and(|c| health.is_disabled(&c.health));
+        let is_immovable = is_hub_building
+            || is_rail_snapped
+            || disabled
+            || drone_is_offline(power, fuel)
+            || worker.is_some_and(|w| matches!(w.state, WorkerBehavior::Parked(_)));
         index.insert_drone(SpatialDrone {
             entity,
             faction: *faction,
             pos: tf.translation.truncate(),
             radius: br.0,
-            is_hub_building: hub.is_some_and(|h| h.mode == HubMode::Building),
+            velocity: kin_opt.map_or(Vec2::ZERO, |k| k.velocity),
+            mass,
+            is_immovable,
+            is_hub_building,
             is_trenched: combat.is_some_and(|c| c.trench.is_some()),
             is_aerial: drone.kind.is_aerial(),
         });

@@ -758,6 +758,7 @@ fn seed_1488508016_bg1_flexes_hold_line_around_cliff_and_all_lights_settle_witho
     {
         let mut cfg = app.world_mut().resource_mut::<GameConfig>();
         cfg.enemy_ai.mode = sim::config::EnemyAiMode::Disabled;
+        cfg.map.cliffs_enabled = true;
     }
     app.update();
     app.update();

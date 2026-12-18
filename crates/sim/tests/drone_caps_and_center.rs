@@ -322,7 +322,7 @@ fn drone_center_customizable_modules_auto_construct_stack_power_demolish_refund_
     );
 
     // Wait for Worker to haul Metal + CopperWire and for module_build_time to elapse
-    let ticks_for_build = ((dcs.module_build_time * 20.0) as usize) + 200;
+    let ticks_for_build = ((dcs.module_build_time * 20.0) as usize) + 260;
     for _ in 0..ticks_for_build {
         if let Some(mut pinv) = app.world_mut().get_mut::<Inventory>(pp)
             && pinv.amount(ResourceKind::Wood) < 20.0

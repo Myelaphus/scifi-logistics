@@ -8,8 +8,8 @@ use crate::core::{MatchState, SimRng, SimSet};
 use crate::fog::FogOfWar;
 use crate::map::{MatchEntity, clamp_to_map, roll_drone_wreckage, spawn_wreckage_pile};
 use crate::nav::{
-    FactionNavGrids, HoldFrontMaskCache, NavGrid, NavPath, steer_with_nav_budget,
-    steer_with_nav_budgeted,
+    AvoidanceQuery, FactionNavGrids, HoldFrontMaskCache, NavGrid, NavPath, compute_unit_avoidance,
+    steer_with_nav_budget, steer_with_nav_budgeted, step_ground_kinematics,
 };
 use crate::perf::{PerfCollector, PerfScope};
 use crate::spatial::SpatialIndex;
@@ -69,6 +69,7 @@ type CombatMoveQuery<'w, 's> = Query<
             Has<OverCapDisabled>,
             Has<AntiAir>,
             Option<&'static BattleGroupMember>,
+            Option<&'static mut UnitKinematics>,
         ),
     ),
     (Without<CarriedBy>, Without<EmbarkedIn>),
@@ -134,6 +135,7 @@ pub(crate) fn move_combat_units(
     mut last_enemy_terr_ver: Local<(u64, u64)>,
     territory: Option<Res<TerritoryState>>,
     battle_groups: Option<Res<BattleGroupsState>>,
+    spatial: Option<Res<SpatialIndex>>,
     suppliers_q: ActiveSupplierQuery,
     other_drones_q: CombatOtherDroneQuery,
     depots_q: SupplyBuildingQuery,
@@ -269,10 +271,11 @@ pub(crate) fn move_combat_units(
         mut moved,
         mut nav_path,
         (unlimited_supplies, unlimited_power),
-        (marked_decomm, over_cap, has_anti_air, bg_member),
+        (marked_decomm, over_cap, has_anti_air, bg_member, mut kin_opt),
     ) in q.iter_mut()
     {
         moved.moved = false;
+        let stats = drone.kind.stats(&cfg);
         let unlimited_ammo = unlimited_supplies;
         let unlimited_energy = unlimited_supplies || unlimited_power;
         if unlimited_ammo {
@@ -286,6 +289,9 @@ pub(crate) fn move_combat_units(
             || over_cap
         {
             combat.resupplying = false;
+            if let Some(kin) = kin_opt.as_deref_mut() {
+                kin.decelerate_to_stop(stats.speed, stats.accel_time, dt);
+            }
             continue;
         }
         let energy_frac = drone_energy_fraction(power, fuel);
@@ -316,8 +322,8 @@ pub(crate) fn move_combat_units(
                 pick_decommission_bay_target(entity, pos, &friendly_rps, &cfg)
             {
                 let stop_dist = if bay_open { 8.0 } else { 18.0 };
-                if pos.distance(target) > stop_dist {
-                    let stats = drone.kind.stats(&cfg);
+                let bay_dist = pos.distance(target);
+                if bay_dist > stop_dist {
                     let own_speed = stats.speed * health.mobility_multiplier(&cfg.health);
                     let base_speed = if let Some(g) = bg_member
                         .and_then(|m| battle_groups.as_deref()?.group(*faction, m.group_id))
@@ -347,7 +353,7 @@ pub(crate) fn move_combat_units(
                         Faction::Blue => blue_nav,
                         Faction::Red => red_nav,
                     };
-                    let (next, dir) = steer_with_nav_budget(
+                    let (raw_next, nav_dir) = steer_with_nav_budget(
                         fnav,
                         &mut nav_path,
                         pos,
@@ -358,16 +364,73 @@ pub(crate) fn move_combat_units(
                         stats.body_radius,
                         Some(&mut astar_budget),
                     );
-                    tf.translation.x = next.x;
-                    tf.translation.y = next.y;
-                    if dir.length_squared() > 0.001 {
-                        tf.rotation = Quat::from_rotation_z(dir.y.atan2(dir.x));
+                    if let (Some(kin), Some(prop)) =
+                        (kin_opt.as_deref_mut(), drone.kind.propulsion())
+                    {
+                        let (avoid_dir, avoid_scale) = if nav_dir.length_squared() > 0.001
+                            && let Some(sp) = spatial.as_deref()
+                        {
+                            compute_unit_avoidance(
+                                &AvoidanceQuery {
+                                    self_entity: entity,
+                                    pos,
+                                    body_radius: stats.body_radius,
+                                    mass: stats.mass,
+                                    desired_dir: nav_dir,
+                                    desired_speed: speed,
+                                    goal: target,
+                                    ignore_entity: None,
+                                    nav: fnav,
+                                    spatial: sp,
+                                },
+                                &|_| false,
+                            )
+                        } else {
+                            (nav_dir, 1.0)
+                        };
+                        let dist_stop =
+                            if nav_path.waypoints.len() <= 1 && nav_path.macro_portals.is_empty() {
+                                bay_dist
+                            } else {
+                                9999.0
+                            };
+                        let (next, is_pivoting) = step_ground_kinematics(
+                            prop,
+                            kin,
+                            pos,
+                            avoid_dir,
+                            speed * avoid_scale,
+                            dist_stop,
+                            stats,
+                            dt,
+                            fnav,
+                            &|_| false,
+                            &cfg,
+                        );
+                        if is_pivoting {
+                            nav_path.stuck_timer = 0.0;
+                        }
+                        tf.translation.x = next.x;
+                        tf.translation.y = next.y;
+                        tf.rotation = Quat::from_rotation_z(kin.facing);
+                        moved.moved = next.distance_squared(pos) > 0.0001 || is_pivoting;
+                    } else {
+                        tf.translation.x = raw_next.x;
+                        tf.translation.y = raw_next.y;
+                        if nav_dir.length_squared() > 0.001 {
+                            tf.rotation = Quat::from_rotation_z(nav_dir.y.atan2(nav_dir.x));
+                        }
+                        moved.moved = true;
                     }
-                    moved.moved = true;
                 } else {
                     nav_path.waypoints.clear();
                     nav_path.stuck_timer = 0.0;
+                    if let Some(kin) = kin_opt.as_deref_mut() {
+                        kin.decelerate_to_stop(stats.speed, stats.accel_time, dt);
+                    }
                 }
+            } else if let Some(kin) = kin_opt.as_deref_mut() {
+                kin.decelerate_to_stop(stats.speed, stats.accel_time, dt);
             }
             continue;
         }
@@ -458,11 +521,17 @@ pub(crate) fn move_combat_units(
             nav_path.waypoints.clear();
             nav_path.stuck_timer = 0.0;
             nav_path.sidestep_timer = 0.0;
+            if let Some(kin) = kin_opt.as_deref_mut() {
+                kin.decelerate_to_stop(stats.speed, stats.accel_time, dt);
+            }
             continue;
         }
         combat.resupplying = false;
 
         let Some(raw_target) = combat.move_target else {
+            if let Some(kin) = kin_opt.as_deref_mut() {
+                kin.decelerate_to_stop(stats.speed, stats.accel_time, dt);
+            }
             continue;
         };
 
@@ -494,12 +563,13 @@ pub(crate) fn move_combat_units(
                     nav_path.stuck_timer = 0.0;
                     nav_path.sidestep_timer = 0.0;
                     moved.moved = false;
+                    if let Some(kin) = kin_opt.as_deref_mut() {
+                        kin.decelerate_to_stop(stats.speed, stats.accel_time, dt);
+                    }
                     continue;
                 }
             }
         }
-
-        let stats = drone.kind.stats(&cfg);
 
         // If this faction has any active Hold lines, everything beyond the unified faction Hold
         // front is hostile territory — units must NEVER cross their own or any neighboring
@@ -532,7 +602,7 @@ pub(crate) fn move_combat_units(
                     g.commander_count > 0 && !g.awaiting_commander_arrival && combat.ready_to_deploy
                 });
         let stop_dist = if in_bg_transit && drone.kind != DroneKind::Commander {
-            2.0
+            0.5
         } else {
             10.0
         };
@@ -541,6 +611,9 @@ pub(crate) fn move_combat_units(
             nav_path.waypoints.clear();
             nav_path.stuck_timer = 0.0;
             nav_path.sidestep_timer = 0.0;
+            if let Some(kin) = kin_opt.as_deref_mut() {
+                kin.decelerate_to_stop(stats.speed, stats.accel_time, dt);
+            }
             continue;
         }
         // If we are already holding right beside our assigned slot and another friendly combat
@@ -571,6 +644,9 @@ pub(crate) fn move_combat_units(
                 nav_path.waypoints.clear();
                 nav_path.stuck_timer = 0.0;
                 nav_path.sidestep_timer = 0.0;
+                if let Some(kin) = kin_opt.as_deref_mut() {
+                    kin.decelerate_to_stop(stats.speed, stats.accel_time, dt);
+                }
                 continue;
             }
         }
@@ -603,6 +679,9 @@ pub(crate) fn move_combat_units(
             nav_path.stuck_timer = 0.0;
             nav_path.sidestep_timer = 0.0;
             moved.moved = false;
+            if let Some(kin) = kin_opt.as_deref_mut() {
+                kin.decelerate_to_stop(stats.speed, stats.accel_time, dt);
+            }
             continue;
         }
         let speed = base_speed * nav.ground_speed_multiplier_at(pos, &cfg);
@@ -632,7 +711,22 @@ pub(crate) fn move_combat_units(
             Faction::Blue => blue_nav,
             Faction::Red => red_nav,
         };
-        let (next, dir) = if let Some((hold_front, c_hash)) = hold_constraint {
+        let faction_mask = mask_cache.as_deref().map(|c| match *faction {
+            Faction::Blue => &c.blue,
+            Faction::Red => &c.red,
+        });
+        let is_forb = |p: Vec2| -> bool {
+            if let Some((hold_front, _)) = hold_constraint {
+                if let Some(m) = faction_mask {
+                    m.is_forbidden_exact(p, hold_front)
+                } else {
+                    hold_front.is_beyond(p)
+                }
+            } else {
+                false
+            }
+        };
+        let (raw_next, nav_dir) = if let Some((hold_front, c_hash)) = hold_constraint {
             let approach_r = match drone.kind {
                 DroneKind::LightCombat => rear_clearance + 18.0,
                 DroneKind::Ifv => rear_clearance + 10.0,
@@ -640,17 +734,6 @@ pub(crate) fn move_combat_units(
                 _ => 40.0,
             };
             let approach_r_sq = approach_r * approach_r;
-            let faction_mask = mask_cache.as_deref().map(|c| match *faction {
-                Faction::Blue => &c.blue,
-                Faction::Red => &c.red,
-            });
-            let is_forb = |p: Vec2| -> bool {
-                if let Some(m) = faction_mask {
-                    m.is_forbidden_exact(p, hold_front)
-                } else {
-                    hold_front.is_beyond(p)
-                }
-            };
             steer_with_nav_budgeted(
                 fnav,
                 &mut nav_path,
@@ -702,12 +785,64 @@ pub(crate) fn move_combat_units(
                 Some(&mut astar_budget),
             )
         };
-        tf.translation.x = next.x;
-        tf.translation.y = next.y;
-        if dir.length_squared() > 0.001 {
-            tf.rotation = Quat::from_rotation_z(dir.y.atan2(dir.x));
+        if let (Some(kin), Some(prop)) = (kin_opt.as_deref_mut(), drone.kind.propulsion()) {
+            let (avoid_dir, avoid_scale) = if nav_dir.length_squared() > 0.001
+                && let Some(sp) = spatial.as_deref()
+            {
+                compute_unit_avoidance(
+                    &AvoidanceQuery {
+                        self_entity: entity,
+                        pos,
+                        body_radius: stats.body_radius,
+                        mass: stats.mass,
+                        desired_dir: nav_dir,
+                        desired_speed: speed,
+                        goal: target,
+                        ignore_entity: None,
+                        nav: fnav,
+                        spatial: sp,
+                    },
+                    &is_forb,
+                )
+            } else {
+                (nav_dir, 1.0)
+            };
+            let dist_stop = if (in_bg_transit && drone.kind != DroneKind::Commander)
+                || nav_path.waypoints.len() > 1
+                || !nav_path.macro_portals.is_empty()
+            {
+                9999.0
+            } else {
+                dist
+            };
+            let (next, is_pivoting) = step_ground_kinematics(
+                prop,
+                kin,
+                pos,
+                avoid_dir,
+                speed * avoid_scale,
+                dist_stop,
+                stats,
+                dt,
+                fnav,
+                &is_forb,
+                &cfg,
+            );
+            if is_pivoting {
+                nav_path.stuck_timer = 0.0;
+            }
+            tf.translation.x = next.x;
+            tf.translation.y = next.y;
+            tf.rotation = Quat::from_rotation_z(kin.facing);
+            moved.moved = next.distance_squared(pos) > 0.0001 || is_pivoting;
+        } else {
+            tf.translation.x = raw_next.x;
+            tf.translation.y = raw_next.y;
+            if nav_dir.length_squared() > 0.001 {
+                tf.rotation = Quat::from_rotation_z(nav_dir.y.atan2(nav_dir.x));
+            }
+            moved.moved = raw_next.distance_squared(pos) > 0.0001;
         }
-        moved.moved = next.distance_squared(pos) > 0.0001;
     }
 }
 
@@ -805,6 +940,7 @@ type MountedWeaponShooterQuery<'w, 's> = Query<
         Has<UnlimitedSupplies>,
         Has<AntiAir>,
         Has<OverCapDisabled>,
+        Option<&'static MovementFlag>,
     ),
     (Without<CombatUnit>, Without<Building>, Without<HubState>),
 >;
@@ -866,7 +1002,7 @@ fn run_combat_firing(
             });
         }
     }
-    for (_, f, d, tf, h, _, _, _, _, _, _, _) in mounted_q.iter() {
+    for (_, f, d, tf, h, _, _, _, _, _, _, _, _) in mounted_q.iter() {
         if !h.is_destroyed() {
             targets.push(TargetSnap {
                 faction: *f,
@@ -1049,7 +1185,9 @@ fn run_combat_firing(
             rng.random_range(-spread_rad..=spread_rad)
         };
         let shot_dir = Vec2::from_angle(base_dir.y.atan2(base_dir.x) + angle_err);
-        tf.rotation = Quat::from_rotation_z(shot_dir.y.atan2(shot_dir.x));
+        if !moved_opt.is_some_and(|m| m.moved) {
+            tf.rotation = Quat::from_rotation_z(shot_dir.y.atan2(shot_dir.x));
+        }
 
         let travel_dist = if weapon.explosion_radius > 0.0 {
             my_pos.distance(aim_pos).min(weapon.range + 45.0)
@@ -1091,6 +1229,7 @@ fn run_combat_firing(
         unlimited,
         has_anti_air,
         over_cap,
+        moved_opt,
     ) in mounted_q.iter_mut()
     {
         if unlimited {
@@ -1157,7 +1296,9 @@ fn run_combat_firing(
         let spread_rad = (1.0 - weapon.accuracy) * 0.28;
         let angle_err = rng.random_range(-spread_rad..=spread_rad);
         let shot_dir = Vec2::from_angle(base_dir.y.atan2(base_dir.x) + angle_err);
-        tf.rotation = Quat::from_rotation_z(shot_dir.y.atan2(shot_dir.x));
+        if !moved_opt.is_some_and(|m| m.moved) {
+            tf.rotation = Quat::from_rotation_z(shot_dir.y.atan2(shot_dir.x));
+        }
         let travel_dist = weapon.range * 1.15;
         let life = (travel_dist / weapon.projectile_speed.max(10.0)).max(0.08);
         commands.spawn((
