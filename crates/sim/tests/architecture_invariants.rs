@@ -48,6 +48,7 @@ fn spatial_index_queries_nearby_drones_and_buildings() {
         is_hub_building: false,
         is_trenched: false,
         is_aerial: false,
+        bg_group_id: None,
     });
     index.insert_drone(SpatialDrone {
         entity: e_far,
@@ -60,6 +61,7 @@ fn spatial_index_queries_nearby_drones_and_buildings() {
         is_hub_building: false,
         is_trenched: false,
         is_aerial: false,
+        bg_group_id: None,
     });
     index.insert_building(SpatialBuilding {
         entity: b_near,

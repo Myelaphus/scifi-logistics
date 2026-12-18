@@ -8,6 +8,15 @@ This is a 2-crate Rust / Bevy 0.20.1 workspace:
 - `docs/`: Living specifications (`spec.md`, `architecture.md`, `roadmap.md`). Note: `design.txt` is the original prototype brainstorm and is superseded by `docs/spec.md`; `phase2.txt` is future roadmap backlog — do NOT implement `phase2.txt` features unless explicitly requested.
 
 ## Verification Contract
+### Test-First Workflow for Reported Problems (Mandatory)
+Whenever fixing a reported bug or behavioral issue:
+1. **Write failing test(s) first** reproducing the reported problem before implementing any production fix.
+2. **Run only those new test(s)** to verify that they actually fail against the current code.
+3. **Implement the fix** cleanly in the codebase.
+4. **Re-run those targeted test(s)** to confirm the solution fixes the issue.
+5. Run the full verification contract below before finishing.
+
+### Full Workspace Verification
 Before finishing any code change, run:
 ```bash
 ./scripts/verify.sh

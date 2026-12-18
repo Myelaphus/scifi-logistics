@@ -1,6 +1,7 @@
 use bevy::prelude::*;
 use std::collections::HashMap;
 
+use crate::battle_groups::BattleGroupMember;
 use crate::config::GameConfig;
 use crate::core::{MatchResetWorld, SimSet};
 use crate::perf::{PerfCollector, PerfScope};
@@ -19,6 +20,7 @@ pub struct SpatialDrone {
     pub is_hub_building: bool,
     pub is_trenched: bool,
     pub is_aerial: bool,
+    pub bg_group_id: Option<u32>,
 }
 
 /// Compact spatial record for a live building.
@@ -178,6 +180,7 @@ type SpatialDroneQuery<'w, 's> = Query<
             Option<&'static Fuel>,
             Option<&'static WorkerTask>,
             Has<RailSnapped>,
+            Option<&'static BattleGroupMember>,
         ),
     ),
     Without<EmbarkedIn>,
@@ -217,7 +220,7 @@ fn rebuild_spatial_index(
         hub,
         combat,
         kin_opt,
-        (power, fuel, worker, is_rail_snapped),
+        (power, fuel, worker, is_rail_snapped, bg_member),
     ) in drones_q.iter()
     {
         if health.is_destroyed() {
@@ -246,6 +249,7 @@ fn rebuild_spatial_index(
             is_hub_building,
             is_trenched: combat.is_some_and(|c| c.trench.is_some()),
             is_aerial: drone.kind.is_aerial(),
+            bg_group_id: bg_member.map(|m| m.group_id),
         });
     }
     for (entity, faction, bldg, tf, br, half_opt, health) in bldgs_q.iter() {

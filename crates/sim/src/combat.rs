@@ -380,6 +380,7 @@ pub(crate) fn move_combat_units(
                                     desired_speed: speed,
                                     goal: target,
                                     ignore_entity: None,
+                                    ignore_same_bg: None,
                                     nav: fnav,
                                     spatial: sp,
                                 },
@@ -726,13 +727,6 @@ pub(crate) fn move_combat_units(
                 false
             }
         };
-        let cmdr_anchoring_column = drone.kind == DroneKind::Commander
-            && bg_member.is_some_and(|m| {
-                battle_groups
-                    .as_deref()
-                    .and_then(|bgs| bgs.group(*faction, m.group_id))
-                    .is_some_and(|g| g.in_column_march)
-            });
         // While a Commander is intentionally pacing slowly (`commander_formation_mult < 0.85`)
         // to let its escorts form up, suppress NavPath's low-speed stuck/sidestep detector so
         // it never falsely sidesteps sideways off its march corridor.
@@ -808,11 +802,18 @@ pub(crate) fn move_combat_units(
             )
         };
         if let (Some(kin), Some(prop)) = (kin_opt.as_deref_mut(), drone.kind.propulsion()) {
-            // While a Commander is anchoring a column march, its own tethered Artillery/Heavy
-            // ranks ride directly in front of its nose; keep its heading steady along `nav_dir`
-            // (paced by `commander_formation_mult`) instead of swerving sideways to flank them.
-            let (avoid_dir, avoid_scale) = if !cmdr_anchoring_column
-                && nav_dir.length_squared() > 0.001
+            let ignore_same_bg = if drone.kind == DroneKind::Commander {
+                bg_member.and_then(|m| {
+                    battle_groups
+                        .as_deref()?
+                        .group(*faction, m.group_id)
+                        .filter(|g| g.in_column_march)
+                        .map(|_| (*faction, m.group_id))
+                })
+            } else {
+                None
+            };
+            let (avoid_dir, avoid_scale) = if nav_dir.length_squared() > 0.001
                 && let Some(sp) = spatial.as_deref()
             {
                 compute_unit_avoidance(
@@ -825,6 +826,7 @@ pub(crate) fn move_combat_units(
                         desired_speed: speed,
                         goal: target,
                         ignore_entity: None,
+                        ignore_same_bg,
                         nav: fnav,
                         spatial: sp,
                     },

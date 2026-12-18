@@ -113,6 +113,7 @@ pub fn update_hub_vehicle_and_production(
                                         desired_speed: speed,
                                         goal: target,
                                         ignore_entity: None,
+                                        ignore_same_bg: None,
                                         nav: &nav,
                                         spatial: sp,
                                     },

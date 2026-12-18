@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use crate::battle_groups::{
     BattleGroupMember, BattleGroupsState, PassableSpan, ResolvedSectorLine,
-    abandon_revealed_majority_lake_orders, clamp_point_to_sector_line, compute_staggered_row_ts,
+    abandon_revealed_majority_lake_orders, auto_stage_battle_groups_and_reserves,
+    clamp_point_to_sector_line, compute_reserve_sector_slots, compute_staggered_row_ts,
     exceeds_column_sector_distance, filter_spans_to_anchor_bank, filter_spans_to_single_river_bank,
     init_battle_groups_resource, nearest_point_on_spans, offset_passable_spans,
     offset_resolved_line, on_match_reset_battle_groups, point_inside_sector_line,
@@ -726,6 +727,7 @@ impl Plugin for TerritoryPlugin {
                 sync_battle_groups,
                 abandon_revealed_majority_lake_orders,
                 update_territory_and_frontline.after(crate::fog::update_fog_of_war),
+                auto_stage_battle_groups_and_reserves,
                 assign_combat_positions,
             )
                 .chain()
@@ -1464,7 +1466,7 @@ fn assign_combat_positions(
         }
         let mut group_buckets: BTreeMap<u32, GroupBucket> = BTreeMap::new();
         let mut waiting_ammo: Vec<(Entity, Vec2, ResourceKind, f32)> = Vec::new();
-        let mut reserve_at_home: Vec<(Entity, Vec2, f32)> = Vec::new();
+        let mut reserve_at_home: Vec<(Entity, DroneKind, Vec2, f32)> = Vec::new();
         let mut seeking_fuel: Vec<(Entity, Vec2)> = Vec::new();
 
         for (
@@ -1537,7 +1539,7 @@ fn assign_combat_positions(
                 c.joined_bg_formation = false;
                 c.awaiting_apc_pickup = false;
                 c.trench = None;
-                reserve_at_home.push((e, pos, d.kind.stats(&cfg).body_radius));
+                reserve_at_home.push((e, d.kind, pos, d.kind.stats(&cfg).body_radius));
                 continue;
             }
 
@@ -1676,23 +1678,50 @@ fn assign_combat_positions(
             }
         }
 
-        // Stage unassigned reserve combat units (excess Heavy/Artillery/Light waiting for a new
-        // battle group or an open slot) calmly in concentric rings around their home Hub.
+        // Stage unassigned reserve combat units (excess Light/IFV/Heavy/Artillery waiting for a
+        // new battle group or an open slot) neatly in rows grouped by unit type inside their
+        // faction's dedicated unobstructed Reserve sector (falling back to Hub rings only if no
+        // open reserve sector exists).
         if !reserve_at_home.is_empty() {
-            reserve_at_home.sort_by_key(|(e, _, _)| e.index());
-            for (idx, (e, pos, body_r)) in reserve_at_home.into_iter().enumerate() {
-                let (ring, pos_in_ring, ring_cap) = concentric_ring_slot(idx, 10, 6);
-                let r = 120.0 + ring as f32 * 44.0;
-                let angle = (pos_in_ring as f32 / ring_cap as f32) * std::f32::consts::TAU
-                    + ring as f32 * 0.35;
-                let raw_slot =
-                    clamp_to_map(hub_pos + Vec2::from_angle(angle) * r, &cfg, body_r + 12.0);
-                let slot = nav.nearest_clear_point(raw_slot, body_r, Some(pos));
-                if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
-                    if pos.distance(slot) <= 14.0 {
-                        c.move_target = None;
-                    } else {
-                        c.move_target = Some(slot);
+            if let Some(res_cell) = battle_groups
+                .as_deref()
+                .and_then(|bgs| bgs.reserve_sector(faction))
+            {
+                let pos_by_entity: std::collections::HashMap<Entity, Vec2> =
+                    reserve_at_home.iter().map(|&(e, _, p, _)| (e, p)).collect();
+                let slots = compute_reserve_sector_slots(
+                    res_cell,
+                    front.normalized_front_dir(),
+                    &reserve_at_home,
+                    nav,
+                    &cfg,
+                );
+                for (e, slot) in slots {
+                    let pos = pos_by_entity.get(&e).copied().unwrap_or(slot);
+                    if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
+                        if pos.distance(slot) <= 10.0 {
+                            c.move_target = None;
+                        } else {
+                            c.move_target = Some(slot);
+                        }
+                    }
+                }
+            } else {
+                reserve_at_home.sort_by_key(|(e, _, _, _)| e.index());
+                for (idx, (e, _, pos, body_r)) in reserve_at_home.into_iter().enumerate() {
+                    let (ring, pos_in_ring, ring_cap) = concentric_ring_slot(idx, 10, 6);
+                    let r = 120.0 + ring as f32 * 44.0;
+                    let angle = (pos_in_ring as f32 / ring_cap as f32) * std::f32::consts::TAU
+                        + ring as f32 * 0.35;
+                    let raw_slot =
+                        clamp_to_map(hub_pos + Vec2::from_angle(angle) * r, &cfg, body_r + 12.0);
+                    let slot = nav.nearest_clear_point(raw_slot, body_r, Some(pos));
+                    if let Ok((_, _, _, _, _, _, mut c, _, _, _)) = combat_q.get_mut(e) {
+                        if pos.distance(slot) <= 14.0 {
+                            c.move_target = None;
+                        } else {
+                            c.move_target = Some(slot);
+                        }
                     }
                 }
             }
@@ -1987,20 +2016,22 @@ fn assign_combat_positions(
                                 &cfg,
                             );
                             if use_col {
-                                if run_pre_column_ifv_mounting(
-                                    &mut commands,
-                                    ce,
-                                    cpos,
-                                    dt,
-                                    prev_mount_wait,
-                                    &mut joined_l,
-                                    &mut joined_ifv,
-                                    &joined_h,
-                                    &joined_a,
-                                    light_r,
-                                    ifv_r,
-                                    &mut combat_q,
-                                ) {
+                                if !was_col
+                                    && run_pre_column_ifv_mounting(
+                                        &mut commands,
+                                        ce,
+                                        cpos,
+                                        dt,
+                                        prev_mount_wait,
+                                        &mut joined_l,
+                                        &mut joined_ifv,
+                                        &joined_h,
+                                        &joined_a,
+                                        light_r,
+                                        ifv_r,
+                                        &mut combat_q,
+                                    )
+                                {
                                     transit_updates.push(BgTransitUpdate {
                                         faction,
                                         gid,
@@ -2580,20 +2611,22 @@ fn assign_combat_positions(
                         let mut transit_a: Vec<(Entity, Vec2)> =
                             grp_artys.into_iter().map(|(e, p, _, _)| (e, p)).collect();
                         if use_col {
-                            if run_pre_column_ifv_mounting(
-                                &mut commands,
-                                ce,
-                                cpos,
-                                dt,
-                                prev_mount_wait,
-                                &mut transit_l,
-                                &mut transit_ifv,
-                                &transit_h,
-                                &transit_a,
-                                light_r,
-                                ifv_r,
-                                &mut combat_q,
-                            ) {
+                            if !was_col
+                                && run_pre_column_ifv_mounting(
+                                    &mut commands,
+                                    ce,
+                                    cpos,
+                                    dt,
+                                    prev_mount_wait,
+                                    &mut transit_l,
+                                    &mut transit_ifv,
+                                    &transit_h,
+                                    &transit_a,
+                                    light_r,
+                                    ifv_r,
+                                    &mut combat_q,
+                                )
+                            {
                                 transit_updates.push(BgTransitUpdate {
                                     faction,
                                     gid,
@@ -4253,7 +4286,7 @@ fn run_pre_column_ifv_mounting(
     if ifvs.is_empty() || lights.is_empty() {
         return false;
     }
-    const MOUNT_TIMEOUT_SECS: f32 = 18.0;
+    const MOUNT_TIMEOUT_SECS: f32 = 10.0;
     const MAX_MOUNT_RALLY_DIST: f32 = 700.0;
     let board_dist = ifv_r + light_r + 26.0;
 

@@ -5,7 +5,7 @@ use crate::config::{DroneStats, GameConfig};
 use crate::map::clamp_to_map;
 use crate::nav::grid::NavGrid;
 use crate::spatial::SpatialIndex;
-use crate::types::{PropulsionKind, UnitKinematics};
+use crate::types::{Faction, PropulsionKind, UnitKinematics};
 
 /// Wraps an angle in radians into `(-PI, PI]`.
 #[inline]
@@ -31,6 +31,10 @@ pub struct AvoidanceQuery<'a> {
     pub goal: Vec2,
     /// Optional target drone to ignore during avoidance (e.g., carrier being boarded or unit being serviced).
     pub ignore_entity: Option<Entity>,
+    /// Optional `(faction, group_id)` whose members are ignored (used by a column-anchoring
+    /// Commander so its own tethered Artillery/Heavy ranks directly ahead don't stall it, while
+    /// it still actively avoids other BGs, Supply drones, Workers, and Reserves).
+    pub ignore_same_bg: Option<(Faction, u32)>,
     pub nav: &'a NavGrid,
     pub spatial: &'a SpatialIndex,
 }
@@ -48,8 +52,10 @@ pub fn compute_unit_avoidance(
         return (dir, 1.0);
     }
 
-    let lookahead_time = 1.35_f32;
-    let search_r = (q.body_radius * 2.8 + q.desired_speed * lookahead_time).clamp(80.0, 220.0);
+    // Scale lookahead time inversely with speed (~95u spatial lookahead) so slower-turning heavy
+    // vehicles start curving early while agile legged drones don't over-detour around distant peers.
+    let lookahead_time = (95.0 / q.desired_speed.max(30.0)).clamp(1.35, 2.25);
+    let search_r = (q.body_radius * 2.8 + q.desired_speed * lookahead_time).clamp(90.0, 210.0);
     let my_vel = dir * q.desired_speed;
     let right = Vec2::new(dir.y, -dir.x);
     let dist_to_goal = q.pos.distance(q.goal);
@@ -77,19 +83,20 @@ pub fn compute_unit_avoidance(
             || other.is_aerial
             || other.is_hub_building
             || q.ignore_entity == Some(other.entity)
+            || (q.ignore_same_bg.is_some()
+                && q.ignore_same_bg == other.bg_group_id.map(|gid| (other.faction, gid)))
         {
             return;
         }
-        // If `other` is literally sitting on our exact boarding/docking target, don't repel away.
-        if other.pos.distance_squared(q.goal) <= (other.radius + 14.0).powi(2)
-            && dist_to_goal <= q.body_radius + other.radius + 32.0
-        {
+        // If `other` is literally sitting on our exact boarding/docking target (e.g. an IFV or APC
+        // we are walking directly to board, or a drone being serviced), don't steer away from it!
+        if other.pos.distance_squared(q.goal) <= (other.radius + 10.0).powi(2) {
             return;
         }
 
         let rel_pos = other.pos - q.pos;
         let dist_sq = rel_pos.length_squared();
-        let combined_r = q.body_radius + other.radius + 2.5;
+        let combined_r = q.body_radius + other.radius + 2.8;
         let max_consider = search_r + other.radius;
         if dist_sq > max_consider * max_consider {
             return;
@@ -109,17 +116,28 @@ pub fn compute_unit_avoidance(
             && other.velocity.normalize_or_zero().dot(dir) > 0.72;
 
         // Mass-hierarchy yield weight: lighter units yield most strongly around heavier/immovable
-        // units; equal-mass units share avoidance smoothly; heavier units actively steer around
-        // stationary/crawling lighter units when lateral passing room exists (avoiding bulldozing
-        // halted Commanders) without swerving into walls/banks in narrow single-file corridors.
-        let yield_w = if other.is_immovable || other.mass > q.mass + 0.05 {
+        // units; equal-mass units share avoidance smoothly; heavier units STILL actively steer
+        // around stationary AND oncoming/crossing lighter units (workers, support drones, LCDs,
+        // Commanders) whenever lateral passing room exists — mass hierarchy governs physical
+        // collision pushing, not refusing to path around friendly units.
+        let base_yield_w = if other.is_immovable || other.mass > q.mass + 0.05 {
             1.15_f32
         } else if (other.mass - q.mass).abs() <= 0.05 {
             0.80_f32
-        } else if other.velocity.length_squared() < 49.0 && (right_ok || left_ok) {
-            0.85_f32
+        } else if !same_heading && (right_ok || left_ok) {
+            0.95_f32
+        } else if same_heading {
+            0.35_f32
         } else {
             0.30_f32
+        };
+        // Keep same-heading formation/column-mates flowing smoothly without wide sideways swerves
+        // unless they are right on top of each other, while giving full early avoidance around
+        // stationary, oncoming, or crossing traffic (workers, support drones, other BGs).
+        let yield_w = if same_heading && dist > combined_r + 6.0 {
+            base_yield_w * 0.45
+        } else {
+            base_yield_w
         };
 
         // Pick passing side: prefer passing on our RIGHT (+right) for dead-ahead/head-on traffic
@@ -149,14 +167,19 @@ pub fn compute_unit_avoidance(
         // is already outside `combined_r` and not closing on us.
         let prox_band = combined_r + 7.5;
 
-        // Track close stationary blockers ahead that form a multi-unit V-pocket or wall narrower
-        // than our body diameter (e.g. two parked APCs side-by-side). Restricting to stationary
-        // blockers within `combined_r + 18` avoids deflecting moving formations/columns.
+        // Track close stationary or heavier slow-crawling blockers ahead that form a multi-unit
+        // V-pocket or wall narrower than our body diameter (e.g. two parked APCs side-by-side, or
+        // two slow Heavy tanks blocking an overtaking IFV inside a forming column). Excluding
+        // equal-mass same-heading formation-mates keeps tight 3-abreast Light columns undisturbed.
+        let other_speed_sq = other.velocity.length_squared();
+        let slow_relative_blocker = other_speed_sq < 4.0
+            || (!same_heading && other_speed_sq < 64.0)
+            || (other.mass > q.mass + 0.5 && closing_speed > 10.0);
         if ahead_dot > 0.25
-            && other.velocity.length_squared() < 4.0
+            && slow_relative_blocker
             && closing_speed > 8.0
-            && dist < combined_r + 18.0
-            && lat.abs() < combined_r * 2.0 + other.radius
+            && dist < combined_r + 20.0
+            && lat.abs() < combined_r * 2.2 + other.radius
         {
             let edge_l = lat - other.radius;
             let edge_r = lat + other.radius;
@@ -179,25 +202,37 @@ pub fn compute_unit_avoidance(
             } else {
                 1.0
             };
-            avoid_vec += (preferred_side * 0.90 + away * 0.35) * (prox_urg * 1.25 * lat_scale);
+            let prox_mult = if !same_heading && q.mass > other.mass + 0.5 {
+                1.45
+            } else {
+                1.25
+            };
+            avoid_vec += (preferred_side * 0.90 + away * 0.35) * (prox_urg * prox_mult * lat_scale);
             active_threats += 1;
             if ahead_dot > 0.45 && closing_speed > 3.0 {
                 blocked_ahead_urg = blocked_ahead_urg.max(prox_urg);
             }
 
-            // If a heavier/immovable unit directly blocks our nose, or a stationary/crawling
-            // lighter unit sits directly on our nose (e.g. a halted Commander), throttle briefly
-            // so tracked/wheeled vehicles steer cleanly around instead of ramming/bulldozing.
-            if ahead_dot > 0.65 && closing_speed > 3.0 {
-                if other.is_immovable || other.mass >= q.mass - 0.05 {
+            // If a heavier/immovable unit directly blocks our nose, or a non-same-heading lighter
+            // unit (worker, support drone, halted Commander) sits directly in front of a heavier
+            // combat drone's nose, throttle briefly so tracked/wheeled vehicles finish curving
+            // around instead of ramming. Equal-mass units dodge at full speed unless very close.
+            if ahead_dot > 0.62 && closing_speed > 3.0 {
+                if other.is_immovable || other.mass > q.mass + 0.05 {
                     let both_tight = !right_ok && !left_ok;
                     let throttle: f32 = if both_tight { 0.25 } else { 0.60 };
                     speed_scale = speed_scale.min(throttle.max(1.0 - prox_urg * 0.65));
-                } else if dist < combined_r + 2.0
-                    && other.velocity.length_squared() < 49.0
-                    && closing_speed > 8.0
+                } else if (other.mass - q.mass).abs() <= 0.05 && dist < combined_r + 3.0 {
+                    let both_tight = !right_ok && !left_ok;
+                    let throttle: f32 = if both_tight { 0.30 } else { 0.68 };
+                    speed_scale = speed_scale.min(throttle.max(1.0 - prox_urg * 0.55));
+                } else if !same_heading
+                    && q.mass > other.mass + 0.5
+                    && dist < combined_r + 5.0
+                    && closing_speed > 6.0
+                    && (right_ok || left_ok)
                 {
-                    speed_scale = speed_scale.min(0.45);
+                    speed_scale = speed_scale.min(0.48);
                 }
             }
         }
@@ -208,10 +243,11 @@ pub fn compute_unit_avoidance(
             let t_cpa = (rel_pos.dot(rel_vel) / rel_speed_sq).clamp(0.0, lookahead_time);
             let cpa_vec = rel_pos - rel_vel * t_cpa;
             let cpa_dist = cpa_vec.length();
-            let safety_r = combined_r + 5.0;
+            let safety_r = combined_r + 5.5;
             if cpa_dist < safety_r {
                 let time_factor = ((lookahead_time - t_cpa) / lookahead_time).clamp(0.0, 1.0);
                 let pen_factor = ((safety_r - cpa_dist) / safety_r).clamp(0.0, 1.0);
+                let geom_deflect = (safety_r / dist.max(safety_r * 0.70)).clamp(0.45, 1.45);
                 let urgency = (0.35 + 0.65 * time_factor) * pen_factor * yield_w * goal_fade;
 
                 // If `cpa_vec` gives a clear lateral offset (and not dead-ahead), steer away from it;
@@ -230,19 +266,25 @@ pub fn compute_unit_avoidance(
                     preferred_side
                 };
 
-                avoid_vec += pass_dir * (urgency * 1.40);
+                let ttc_scale = if !same_heading && q.mass > other.mass + 0.5 {
+                    1.20 + 0.65 * geom_deflect
+                } else {
+                    1.40
+                };
+                avoid_vec += pass_dir * (urgency * ttc_scale);
                 active_threats += 1;
                 if ahead_dot > 0.45 {
                     blocked_ahead_urg = blocked_ahead_urg.max(urgency);
                 }
 
-                if t_cpa < 0.55
-                    && cpa_dist < combined_r * 0.85
-                    && ahead_dot > 0.70
-                    && (other.is_immovable || other.mass > q.mass + 0.05)
+                if t_cpa < 0.60 && cpa_dist < combined_r * 0.88 && ahead_dot > 0.68 && !same_heading
                 {
-                    let min_s = if !right_ok && !left_ok { 0.22 } else { 0.50 };
-                    speed_scale = speed_scale.min(min_s);
+                    if other.is_immovable || other.mass > q.mass + 0.05 {
+                        let min_s = if !right_ok && !left_ok { 0.22 } else { 0.48 };
+                        speed_scale = speed_scale.min(min_s);
+                    } else if q.mass > other.mass + 0.5 && (right_ok || left_ok) {
+                        speed_scale = speed_scale.min(0.58);
+                    }
                 }
             }
         }
@@ -260,7 +302,7 @@ pub fn compute_unit_avoidance(
     let closed_wall_ahead = cluster_count >= 2
         && cluster_left_inner.is_finite()
         && cluster_right_inner.is_finite()
-        && (cluster_right_inner - cluster_left_inner) < q.body_radius * 2.0 + 6.0
+        && (cluster_right_inner - cluster_left_inner) < q.body_radius * 2.0 + 3.0
         && dist_to_goal > 45.0
         && q.desired_speed >= 12.0;
 
@@ -272,7 +314,7 @@ pub fn compute_unit_avoidance(
         } else {
             -right
         };
-        avoid_vec = flank_side * 1.45;
+        avoid_vec = flank_side * 1.55;
     } else {
         // Break symmetric V-pocket cancellation: when units sit on both left and right ahead of us,
         // their opposing lateral terms cancel while backward repulsion stacks. Never let avoidance
@@ -293,11 +335,12 @@ pub fn compute_unit_avoidance(
             avoid_vec += side * (blocked_ahead_urg.clamp(0.45, 0.90));
         }
 
-        // Clamp max deflection strength so avoidance smoothly curves around traffic (~45-49 deg)
-        // without slamming tracked vehicles into zero-speed pivots or spinning backwards.
+        // Clamp max deflection strength so avoidance curves cleanly around traffic (~50-52 deg)
+        // without bogging down narrow ford crossings or slamming tracked vehicles into pivots.
+        let max_avoid = 1.25_f32;
         let avoid_mag = avoid_vec.length();
-        if avoid_mag > 1.15 {
-            avoid_vec *= 1.15 / avoid_mag;
+        if avoid_mag > max_avoid {
+            avoid_vec *= max_avoid / avoid_mag;
         }
     }
 

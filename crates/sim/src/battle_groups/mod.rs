@@ -3,12 +3,14 @@ mod geometry;
 mod hold_front;
 mod obstacle_line;
 mod sector_grid;
+mod staging;
 
 pub use flex_line::*;
 pub use geometry::*;
 pub use hold_front::*;
 pub use obstacle_line::*;
 pub use sector_grid::*;
+pub use staging::*;
 
 use bevy::prelude::*;
 
@@ -101,6 +103,9 @@ pub struct BattleGroup {
     /// Stable slot ordering captured on column entry so units keep deterministic ranks/lanes
     /// without swapping slots every tick.
     pub column_slot_order: Vec<Entity>,
+    /// True until this newly created battle group has received its initial open-sector staging
+    /// assignment (or an explicit manual Hold order/clear).
+    pub needs_initial_staging: bool,
     /// Per-battle-group movement stance (`Hold` or `Retreat`).
     pub stance: MovementStance,
     /// Contiguous (non-diagonal) Hold sector line assigned to this battle group.
@@ -149,6 +154,7 @@ impl BattleGroup {
             mount_wait_timer: 0.0,
             column_heading: None,
             column_slot_order: Vec::new(),
+            needs_initial_staging: true,
             stance: MovementStance::Hold,
             hold_sector_line: Vec::new(),
             hold_single_orientation: SectorLineOrientation::NorthSouth,
@@ -261,6 +267,9 @@ pub struct BattleGroupsState {
     /// or cached formation slots (and vice versa).
     pub blue_layout_version: u64,
     pub red_layout_version: u64,
+    /// Dedicated unobstructed staging sector near each faction's base for unassigned reserve units.
+    pub blue_reserve_sector: Option<(usize, usize)>,
+    pub red_reserve_sector: Option<(usize, usize)>,
 }
 
 impl Default for BattleGroupsState {
@@ -279,11 +288,29 @@ impl BattleGroupsState {
             layout_version: 1,
             blue_layout_version: 1,
             red_layout_version: 1,
+            blue_reserve_sector: None,
+            red_reserve_sector: None,
         }
     }
 
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    #[inline]
+    pub fn reserve_sector(&self, faction: Faction) -> Option<(usize, usize)> {
+        match faction {
+            Faction::Blue => self.blue_reserve_sector,
+            Faction::Red => self.red_reserve_sector,
+        }
+    }
+
+    #[inline]
+    pub fn set_reserve_sector(&mut self, faction: Faction, cell: Option<(usize, usize)>) {
+        match faction {
+            Faction::Blue => self.blue_reserve_sector = cell,
+            Faction::Red => self.red_reserve_sector = cell,
+        }
     }
 
     pub fn groups(&self, faction: Faction) -> &[BattleGroup] {
@@ -480,6 +507,7 @@ impl BattleGroupsState {
         }
         if cells.is_empty() {
             if let Some(g) = self.group_mut(faction, group_id) {
+                g.needs_initial_staging = false;
                 g.hold_sector_line.clear();
                 g.hold_ew_face_north = None;
                 g.hold_flip_facing = false;
@@ -508,6 +536,7 @@ impl BattleGroupsState {
             return false;
         }
         if let Some(g) = self.group_mut(faction, group_id) {
+            g.needs_initial_staging = false;
             g.hold_sector_line = cells;
             g.hold_ew_face_north = None;
             g.hold_flip_facing = false;

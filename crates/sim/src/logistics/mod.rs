@@ -1010,6 +1010,7 @@ fn commit_worker_kinematics(
                 desired_speed: max_speed,
                 goal,
                 ignore_entity,
+                ignore_same_bg: None,
                 nav,
                 spatial: sp,
             },

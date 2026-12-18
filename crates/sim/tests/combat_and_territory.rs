@@ -2908,3 +2908,499 @@ fn formation_rows_have_generous_spacing_and_staggered_backline_columns() {
         }
     }
 }
+
+#[test]
+fn tangled_battle_groups_given_simultaneous_hold_orders_untangle_and_reach_sectors() {
+    use sim::battle_groups::{
+        BattleGroupMember, BattleGroupsState, sector_cell_center, sector_cell_for_pos,
+    };
+    use sim::config::EnemyAiMode;
+    use sim::fog::FogOfWar;
+    use sim::types::*;
+
+    let mut app = common::build_sim_app_with_step(50);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+        cfg.map.rivers_enabled = false;
+        cfg.map.cliffs_enabled = false;
+    }
+    app.update();
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let blue_hub = app
+        .world()
+        .resource::<sim::territory::TerritoryState>()
+        .blue_front
+        .hub_pos
+        .expect("Blue Hub deployed");
+    let (hub_col, hub_row) = sector_cell_for_pos(blue_hub, &cfg);
+    // Clear terrain around Blue Hub and both target sectors
+    common::clear_procedural_terrain_near(&mut app, blue_hub + Vec2::new(600.0, 0.0), 2600.0);
+    app.world_mut().resource_mut::<FogOfWar>().debug_reveal_all = true;
+    app.world_mut()
+        .resource_mut::<sim::nav::NavGrid>()
+        .refresh_timer = 999.0;
+    for _ in 0..3 {
+        app.update();
+    }
+
+    // Create BG 1 and BG 2 explicitly, then spawn all members of BOTH BGs interleaved in a tight
+    // overlapping tangle right beside Blue Hub (plus 2 Supply drones mixed into the blob).
+    {
+        let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+        assert_eq!(
+            bgs.assign_unit_to_group(Faction::Blue, DroneKind::Commander, &cfg),
+            Some(1)
+        );
+        assert_eq!(
+            bgs.assign_unit_to_group(Faction::Blue, DroneKind::Commander, &cfg),
+            Some(2)
+        );
+    }
+
+    let tangle_origin = blue_hub + Vec2::new(160.0, 0.0);
+    let mut bg1_units = Vec::new();
+    let mut bg2_units = Vec::new();
+
+    let spawn_member = |app: &mut App, gid: u32, kind: DroneKind, idx: usize| -> Entity {
+        let ang = idx as f32 * 0.61;
+        let rad = 18.0 + (idx % 5) as f32 * 22.0;
+        let pos = tangle_origin + Vec2::from_angle(ang) * rad;
+        let mut commands = app.world_mut().commands();
+        let e = sim::map::spawn_drone(&mut commands, &cfg, Faction::Blue, kind, pos);
+        let mut cu = CombatUnit::new(kind, kind.stats(&cfg).storage_capacity);
+        cu.ammo = cu.max_ammo;
+        cu.ready_to_deploy = true;
+        cu.joined_bg_formation = true;
+        commands.entity(e).try_insert((
+            cu,
+            UnlimitedSupplies,
+            UnlimitedPower,
+            BattleGroupMember { group_id: gid },
+        ));
+        e
+    };
+
+    let bg1_cmdr = spawn_member(&mut app, 1, DroneKind::Commander, 0);
+    let bg2_cmdr = spawn_member(&mut app, 2, DroneKind::Commander, 1);
+    let mut idx = 2usize;
+    for _ in 0..16 {
+        bg1_units.push(spawn_member(&mut app, 1, DroneKind::LightCombat, idx));
+        idx += 1;
+        bg2_units.push(spawn_member(&mut app, 2, DroneKind::LightCombat, idx));
+        idx += 1;
+    }
+    for _ in 0..4 {
+        bg1_units.push(spawn_member(&mut app, 1, DroneKind::Ifv, idx));
+        idx += 1;
+        bg2_units.push(spawn_member(&mut app, 2, DroneKind::Ifv, idx));
+        idx += 1;
+    }
+    for _ in 0..4 {
+        bg1_units.push(spawn_member(&mut app, 1, DroneKind::HeavyCombat, idx));
+        idx += 1;
+        bg2_units.push(spawn_member(&mut app, 2, DroneKind::HeavyCombat, idx));
+        idx += 1;
+    }
+    for _ in 0..2 {
+        bg1_units.push(spawn_member(&mut app, 1, DroneKind::Artillery, idx));
+        idx += 1;
+        bg2_units.push(spawn_member(&mut app, 2, DroneKind::Artillery, idx));
+        idx += 1;
+    }
+
+    // Mix 2 stationary Supply drones right into the tangle as in the user's screenshot
+    {
+        let mut commands = app.world_mut().commands();
+        for off in [Vec2::new(28.0, 22.0), Vec2::new(-24.0, -26.0)] {
+            let s = sim::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Blue,
+                DroneKind::Supply,
+                tangle_origin + off,
+            );
+            commands.entity(s).try_insert(UnlimitedPower);
+        }
+    }
+    app.world_mut().flush();
+    app.update();
+
+    // Give BOTH tangled BGs simultaneous long-range Hold orders (>= column_formation_min_sectors
+    // away, triggering IFV boarding + column march, matching the user's screenshot).
+    let dest1 = (hub_col + 4, hub_row + 1);
+    let dest2 = (hub_col + 4, hub_row.saturating_sub(1));
+    {
+        let mut bgs = app.world_mut().resource_mut::<BattleGroupsState>();
+        assert!(bgs.set_group_hold_line(Faction::Blue, 1, vec![dest1], Some(blue_hub), &cfg));
+        assert!(bgs.set_group_hold_line(Faction::Blue, 2, vec![dest2], Some(blue_hub), &cfg));
+    }
+
+    // Run 190 seconds (3800 ticks * 50ms): 4-sector diagonal march (~3170px) plus initial
+    // untangling, IFV mounting, column march, and penultimate-sector deployment.
+    for _ in 0..3800 {
+        app.update();
+    }
+
+    let pos_of = |e: Entity| {
+        app.world()
+            .get::<Transform>(e)
+            .unwrap()
+            .translation
+            .truncate()
+    };
+    let c1_pos = pos_of(bg1_cmdr);
+    let c2_pos = pos_of(bg2_cmdr);
+    assert_eq!(
+        sector_cell_for_pos(c1_pos, &cfg),
+        dest1,
+        "Tangled BG 1 Commander must untangle and reach Hold sector {dest1:?} (pos={c1_pos:?}, dest_center={:?})",
+        sector_cell_center(dest1, &cfg)
+    );
+    assert_eq!(
+        sector_cell_for_pos(c2_pos, &cfg),
+        dest2,
+        "Tangled BG 2 Commander must untangle and reach Hold sector {dest2:?} (pos={c2_pos:?}, dest_center={:?})",
+        sector_cell_center(dest2, &cfg)
+    );
+
+    let bg1_arrived = bg1_units
+        .iter()
+        .filter(|&&e| sector_cell_for_pos(pos_of(e), &cfg) == dest1)
+        .count();
+    let bg2_arrived = bg2_units
+        .iter()
+        .filter(|&&e| sector_cell_for_pos(pos_of(e), &cfg) == dest2)
+        .count();
+    assert!(
+        bg1_arrived * 5 >= bg1_units.len() * 4,
+        "At least 80% of BG 1 must untangle and reach {dest1:?} (got {bg1_arrived}/{})",
+        bg1_units.len()
+    );
+    assert!(
+        bg2_arrived * 5 >= bg2_units.len() * 4,
+        "At least 80% of BG 2 must untangle and reach {dest2:?} (got {bg2_arrived}/{})",
+        bg2_units.len()
+    );
+}
+
+#[test]
+fn new_battle_group_automatically_assigned_open_unobstructed_sector_near_base() {
+    use sim::battle_groups::{BattleGroupsState, sector_cell_center, sector_cell_for_pos};
+    use sim::config::EnemyAiMode;
+    use sim::types::*;
+
+    let mut app = common::build_sim_app_with_step(100);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+        cfg.map.rivers_enabled = false;
+        cfg.map.cliffs_enabled = false;
+    }
+    app.update();
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let blue_hub = app
+        .world()
+        .resource::<sim::territory::TerritoryState>()
+        .blue_front
+        .hub_pos
+        .expect("Blue Hub deployed");
+    let hub_cell = sector_cell_for_pos(blue_hub, &cfg);
+
+    // Clear a 3x3 ring around Blue Hub, then deliberately obstruct two prime neighbor sectors:
+    // - `(hub_col + 1, hub_row)` with a Warehouse building
+    // - `(hub_col + 1, hub_row + 1)` with a WaterTile obstruction
+    common::clear_procedural_terrain_near(&mut app, blue_hub, 2600.0);
+    let bldg_cell = (hub_col_of(hub_cell) + 1, hub_cell.1);
+    let water_cell = (hub_col_of(hub_cell) + 1, hub_cell.1 + 1);
+    let wc_grid = sim::map::world_to_build_grid(sector_cell_center(water_cell, &cfg), &cfg);
+    {
+        let mut water_bodies = app.world_mut().resource_mut::<WaterBodies>().clone();
+        let mut commands = app.world_mut().commands();
+        sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::Warehouse,
+            sector_cell_center(bldg_cell, &cfg),
+        );
+        sim::water::spawn_water_body(
+            &mut commands,
+            &cfg,
+            &mut water_bodies,
+            &[
+                wc_grid,
+                (wc_grid.0 + 1, wc_grid.1),
+                (wc_grid.0, wc_grid.1 + 1),
+            ],
+            200.0,
+        );
+        app.world_mut().insert_resource(water_bodies);
+    }
+    app.world_mut().flush();
+    app.world_mut()
+        .resource_mut::<sim::nav::NavGrid>()
+        .refresh_timer = 999.0;
+    app.update();
+    app.update();
+
+    // Spawn TWO Blue Commanders -> creating BG 1 and BG 2 automatically without manual Hold orders
+    {
+        let mut commands = app.world_mut().commands();
+        for i in 0..2 {
+            let e = sim::map::spawn_drone(
+                &mut commands,
+                &cfg,
+                Faction::Blue,
+                DroneKind::Commander,
+                blue_hub + Vec2::new(110.0, (i as f32 - 0.5) * 60.0),
+            );
+            let mut cu =
+                CombatUnit::new(DroneKind::Commander, cfg.drones.commander.storage_capacity);
+            cu.ammo = cu.max_ammo;
+            cu.ready_to_deploy = true;
+            commands
+                .entity(e)
+                .try_insert((cu, UnlimitedSupplies, UnlimitedPower));
+        }
+    }
+    app.world_mut().flush();
+    for _ in 0..8 {
+        app.update();
+    }
+
+    let bgs = app.world().resource::<BattleGroupsState>();
+    let bg1 = bgs.group(Faction::Blue, 1).expect("BG 1 must exist");
+    let bg2 = bgs.group(Faction::Blue, 2).expect("BG 2 must exist");
+    assert!(
+        bg1.has_hold_sector_line(),
+        "Newly created BG 1 must automatically be assigned an open Hold sector near base"
+    );
+    assert!(
+        bg2.has_hold_sector_line(),
+        "Newly created BG 2 must automatically be assigned an open Hold sector near base"
+    );
+    let c1 = bg1.hold_sector_line[0];
+    let c2 = bg2.hold_sector_line[0];
+    assert_ne!(
+        c1, c2,
+        "BG 1 and BG 2 must receive distinct open staging sectors"
+    );
+    for (gid, cell) in [(1u32, c1), (2u32, c2)] {
+        assert_ne!(
+            cell, hub_cell,
+            "Auto-staged BG {gid} must not be assigned to the Hub's own obstructed sector"
+        );
+        assert_ne!(
+            cell, bldg_cell,
+            "Auto-staged BG {gid} must avoid sector {bldg_cell:?} containing a building"
+        );
+        assert_ne!(
+            cell, water_cell,
+            "Auto-staged BG {gid} must avoid sector {water_cell:?} containing water terrain"
+        );
+        assert!(
+            cell.0.abs_diff(hub_cell.0).max(cell.1.abs_diff(hub_cell.1)) <= 2,
+            "Auto-staged BG {gid} sector {cell:?} should be near the player's base {hub_cell:?}"
+        );
+    }
+}
+
+fn hub_col_of(cell: (usize, usize)) -> usize {
+    cell.0
+}
+
+#[test]
+fn reserve_combat_units_stage_in_nearby_open_sector_neatly_arranged_in_rows_by_type() {
+    use sim::battle_groups::{BattleGroupsState, sector_cell_center, sector_cell_for_pos};
+    use sim::config::EnemyAiMode;
+    use sim::types::*;
+
+    let mut app = common::build_sim_app_with_step(100);
+    {
+        let mut cfg = app.world_mut().resource_mut::<GameConfig>();
+        cfg.enemy_ai.mode = EnemyAiMode::Disabled;
+        cfg.enemy_ai.spawner.blue_spawner_enabled = false;
+        cfg.map.rivers_enabled = false;
+        cfg.map.cliffs_enabled = false;
+    }
+    app.update();
+    app.update();
+
+    let cfg = app.world().resource::<GameConfig>().clone();
+    let blue_hub = app
+        .world()
+        .resource::<sim::territory::TerritoryState>()
+        .blue_front
+        .hub_pos
+        .expect("Blue Hub deployed");
+    let hub_cell = sector_cell_for_pos(blue_hub, &cfg);
+    common::clear_procedural_terrain_near(&mut app, blue_hub, 2600.0);
+    app.world_mut()
+        .resource_mut::<sim::nav::NavGrid>()
+        .refresh_timer = 999.0;
+    app.update();
+    app.update();
+
+    // Spawn armed reserve combat units with NO Commander -> all units are Reserves!
+    let spawn_reserve = |app: &mut App, kind: DroneKind, idx: usize| -> Entity {
+        let mut commands = app.world_mut().commands();
+        let e = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            kind,
+            blue_hub
+                + Vec2::new(
+                    120.0 + (idx % 4) as f32 * 30.0,
+                    (idx / 4) as f32 * 35.0 - 60.0,
+                ),
+        );
+        let mut cu = CombatUnit::new(kind, kind.stats(&cfg).storage_capacity);
+        cu.ammo = cu.max_ammo;
+        cu.ready_to_deploy = true;
+        commands
+            .entity(e)
+            .try_insert((cu, UnlimitedSupplies, UnlimitedPower));
+        e
+    };
+
+    let lights: Vec<Entity> = (0..6)
+        .map(|i| spawn_reserve(&mut app, DroneKind::LightCombat, i))
+        .collect();
+    let ifvs: Vec<Entity> = (0..2)
+        .map(|i| spawn_reserve(&mut app, DroneKind::Ifv, 6 + i))
+        .collect();
+    let heavies: Vec<Entity> = (0..3)
+        .map(|i| spawn_reserve(&mut app, DroneKind::HeavyCombat, 8 + i))
+        .collect();
+    let artys: Vec<Entity> = (0..2)
+        .map(|i| spawn_reserve(&mut app, DroneKind::Artillery, 11 + i))
+        .collect();
+    app.world_mut().flush();
+
+    for _ in 0..8 {
+        app.update();
+    }
+
+    let tgt_of = |e: Entity| {
+        app.world()
+            .get::<CombatUnit>(e)
+            .and_then(|c| c.move_target)
+            .unwrap_or_else(|| {
+                app.world()
+                    .get::<Transform>(e)
+                    .unwrap()
+                    .translation
+                    .truncate()
+            })
+    };
+
+    let all_targets: Vec<Vec2> = lights
+        .iter()
+        .chain(ifvs.iter())
+        .chain(heavies.iter())
+        .chain(artys.iter())
+        .map(|&e| tgt_of(e))
+        .collect();
+
+    // 1. All reserves must be assigned to the SAME clean open sector near the base (NOT Hub sector)
+    let res_cell = sector_cell_for_pos(all_targets[0], &cfg);
+    assert_ne!(
+        res_cell, hub_cell,
+        "Reserve units must stage in a nearby empty sector, not pile around the Hub sector {hub_cell:?}"
+    );
+    assert!(
+        res_cell
+            .0
+            .abs_diff(hub_cell.0)
+            .max(res_cell.1.abs_diff(hub_cell.1))
+            <= 2,
+        "Reserve sector {res_cell:?} must be near Blue Hub {hub_cell:?}"
+    );
+    for &t in &all_targets {
+        assert_eq!(
+            sector_cell_for_pos(t, &cfg),
+            res_cell,
+            "Every reserve target {t:?} must lie inside the assigned reserve sector {res_cell:?} (center={:?})",
+            sector_cell_center(res_cell, &cfg)
+        );
+    }
+
+    // 2. Units must be neatly arranged in distinct rows by unit type (same row coordinate within
+    //    each type, strictly separated row coordinates across different types, and well-spaced
+    //    within each row).
+    let class_rows = [
+        ("Light", &lights),
+        ("Ifv", &ifvs),
+        ("Heavy", &heavies),
+        ("Artillery", &artys),
+    ];
+    let mut row_xs: Vec<f32> = Vec::new();
+    for (label, list) in class_rows {
+        let pts: Vec<Vec2> = list.iter().map(|&e| tgt_of(e)).collect();
+        let min_x = pts.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let max_x = pts.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (max_x - min_x) < 12.0,
+            "Reserve {label} units must align neatly in a row (x spread={:.1}, pts={pts:?})",
+            max_x - min_x
+        );
+        for i in 0..pts.len() {
+            for j in (i + 1)..pts.len() {
+                assert!(
+                    pts[i].distance(pts[j]) >= 34.0,
+                    "Reserve {label} units in the same row must have clean spacing (dist={:.1})",
+                    pts[i].distance(pts[j])
+                );
+            }
+        }
+        row_xs.push((min_x + max_x) * 0.5);
+    }
+    for i in 0..row_xs.len() {
+        for j in (i + 1)..row_xs.len() {
+            assert!(
+                (row_xs[i] - row_xs[j]).abs() >= 42.0,
+                "Distinct unit types must occupy separate rows in the reserve sector (row_xs={row_xs:?})"
+            );
+        }
+    }
+
+    // 3. Spawning a new Commander to form BG 1 must NOT assign BG 1 onto the active Reserve sector!
+    {
+        let mut commands = app.world_mut().commands();
+        let ce = sim::map::spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Commander,
+            blue_hub + Vec2::new(110.0, 0.0),
+        );
+        let mut cu = CombatUnit::new(DroneKind::Commander, cfg.drones.commander.storage_capacity);
+        cu.ammo = cu.max_ammo;
+        cu.ready_to_deploy = true;
+        commands
+            .entity(ce)
+            .try_insert((cu, UnlimitedSupplies, UnlimitedPower));
+    }
+    app.world_mut().flush();
+    for _ in 0..6 {
+        app.update();
+    }
+    let bg1_cell = app
+        .world()
+        .resource::<BattleGroupsState>()
+        .group(Faction::Blue, 1)
+        .expect("BG 1 created")
+        .hold_sector_line[0];
+    assert_ne!(
+        bg1_cell, res_cell,
+        "Auto-staged BG 1 must not overlap the active Reserve sector {res_cell:?}"
+    );
+}

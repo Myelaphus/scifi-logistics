@@ -795,3 +795,256 @@ fn lcd_navigates_around_pair_of_stationary_apcs_without_oscillating() {
         "Lighter LightCombat must not displace either heavier APC"
     );
 }
+
+#[test]
+fn combat_units_actively_avoid_stationary_and_moving_worker_and_support_drones() {
+    let cfg = GameConfig::load_from_disk();
+    let mut app = build_kinematics_test_app(&cfg);
+    app.insert_resource(sim::territory::TerritoryState::new(&cfg));
+    app.insert_resource(sim::battle_groups::BattleGroupsState::default());
+    app.add_plugins(sim::logistics::LogisticsPlugin);
+    app.update();
+
+    // Case A1: HeavyCombat (mass 10.0) driving East across a stationary Worker (mass 1.2)
+    let worker_stat_pos = Vec2::new(0.0, 0.0);
+    let heavy_a1_start = Vec2::new(-220.0, 0.0);
+    let heavy_a1_goal = Vec2::new(220.0, 0.0);
+
+    // Case A2: HeavyCombat (mass 10.0) driving East across a stationary Supply drone (mass 4.2)
+    let supply_stat_pos = Vec2::new(0.0, 220.0);
+    let heavy_a2_start = Vec2::new(-220.0, 220.0);
+    let heavy_a2_goal = Vec2::new(220.0, 220.0);
+
+    // Case B1: Moving HeavyCombat (mass 10.0) heading East vs Moving Supply drone (mass 4.2) heading West
+    let heavy_b1_start = Vec2::new(-200.0, -240.0);
+    let supply_b1_start = Vec2::new(200.0, -240.0);
+
+    // Case B2: Moving IFV (mass 6.5) heading East vs Moving Worker (mass 1.2) heading West
+    let ifv_b2_start = Vec2::new(-200.0, -480.0);
+    let worker_b2_start = Vec2::new(200.0, -480.0);
+
+    let (w_stat, h_a1, s_stat, h_a2, h_b1, s_b1, ifv_b2, w_b2) = {
+        let mut commands = app.world_mut().commands();
+        let ws = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Worker,
+            worker_stat_pos,
+        );
+        commands.entity(ws).insert(UnlimitedPower);
+
+        let ha1 = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::HeavyCombat,
+            heavy_a1_start,
+        );
+        commands
+            .entity(ha1)
+            .insert((UnlimitedSupplies, UnlimitedPower));
+
+        let ss = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Supply,
+            supply_stat_pos,
+        );
+        let mut s_inv = Inventory::new(cfg.drones.supply.storage_capacity);
+        s_inv.set_domain_slice(&ResourceKind::SUPPLY_CACHE_TYPES);
+        s_inv.add_unfiltered(ResourceKind::LightAmmo, cfg.drones.supply.storage_capacity);
+        commands.entity(ss).insert((UnlimitedPower, s_inv));
+
+        let ha2 = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::HeavyCombat,
+            heavy_a2_start,
+        );
+        commands
+            .entity(ha2)
+            .insert((UnlimitedSupplies, UnlimitedPower));
+
+        let hb1 = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::HeavyCombat,
+            heavy_b1_start,
+        );
+        commands
+            .entity(hb1)
+            .insert((UnlimitedSupplies, UnlimitedPower));
+
+        let sb1 = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Supply,
+            supply_b1_start,
+        );
+        commands.entity(sb1).insert(UnlimitedPower);
+
+        let ib2 = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Ifv,
+            ifv_b2_start,
+        );
+        commands
+            .entity(ib2)
+            .insert((UnlimitedSupplies, UnlimitedPower));
+
+        let wb2 = spawn_drone(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            DroneKind::Worker,
+            worker_b2_start,
+        );
+        commands.entity(wb2).insert(UnlimitedPower);
+
+        (ws, ha1, ss, ha2, hb1, sb1, ib2, wb2)
+    };
+    app.world_mut().flush();
+
+    app.world_mut()
+        .get_mut::<CombatUnit>(h_a1)
+        .unwrap()
+        .move_target = Some(heavy_a1_goal);
+    app.world_mut()
+        .get_mut::<CombatUnit>(h_a2)
+        .unwrap()
+        .move_target = Some(heavy_a2_goal);
+    app.world_mut()
+        .get_mut::<CombatUnit>(h_b1)
+        .unwrap()
+        .move_target = Some(supply_b1_start);
+    app.world_mut()
+        .get_mut::<CombatUnit>(ifv_b2)
+        .unwrap()
+        .move_target = Some(worker_b2_start);
+
+    // Give the moving Supply and Worker active movement targets heading West (exact head-on)
+    let (west_depot, west_scrap) = {
+        let mut commands = app.world_mut().commands();
+        let dep = sim::map::spawn_completed_building(
+            &mut commands,
+            &cfg,
+            Faction::Blue,
+            BuildingKind::AmmoDepot,
+            heavy_b1_start + Vec2::new(-80.0, 0.0),
+        );
+        let mut inv = Inventory::new(cfg.buildings.ammo_depot.storage_capacity);
+        inv.set_domain_slice(&ResourceKind::AMMO_TYPES);
+        inv.set_allowed_slice(&[ResourceKind::LightAmmo]);
+        inv.add_unfiltered(ResourceKind::LightAmmo, 200.0);
+        commands.entity(dep).try_insert(inv);
+        let scr = sim::map::spawn_scrap_heap(
+            &mut commands,
+            &cfg,
+            ifv_b2_start + Vec2::new(-80.0, 0.0),
+            500.0,
+        );
+        (dep, scr)
+    };
+    app.world_mut().flush();
+    app.world_mut().get_mut::<WorkerTask>(s_b1).unwrap().state =
+        WorkerBehavior::RefillingSupply(west_depot);
+    app.world_mut().get_mut::<WorkerTask>(w_b2).unwrap().state =
+        WorkerBehavior::HarvestingScrap(west_scrap);
+
+    let r_hw = cfg.drones.heavy_combat.body_radius + cfg.drones.worker.body_radius;
+    let r_hs = cfg.drones.heavy_combat.body_radius + cfg.drones.supply.body_radius;
+    let r_iw = cfg.drones.ifv.body_radius + cfg.drones.worker.body_radius;
+
+    let mut min_a1 = f32::INFINITY;
+    let mut min_a2 = f32::INFINITY;
+    let mut min_b1 = f32::INFINITY;
+    let mut min_b2 = f32::INFINITY;
+    let mut max_a1_lat = 0.0_f32;
+    let mut max_a2_lat = 0.0_f32;
+    let mut max_b1_combat_lat = 0.0_f32;
+    let mut max_b2_combat_lat = 0.0_f32;
+    let mut max_w_stat_drift = 0.0_f32;
+    let mut max_s_stat_drift = 0.0_f32;
+
+    for _ in 0..260 {
+        app.update();
+        let pos = |e: Entity| {
+            app.world()
+                .get::<Transform>(e)
+                .unwrap()
+                .translation
+                .truncate()
+        };
+        let pa1 = pos(h_a1);
+        let pws = pos(w_stat);
+        let pa2 = pos(h_a2);
+        let pss = pos(s_stat);
+        let pb1 = pos(h_b1);
+        let psb1 = pos(s_b1);
+        let pib2 = pos(ifv_b2);
+        let pwb2 = pos(w_b2);
+
+        min_a1 = min_a1.min(pa1.distance(pws));
+        min_a2 = min_a2.min(pa2.distance(pss));
+        min_b1 = min_b1.min(pb1.distance(psb1));
+        min_b2 = min_b2.min(pib2.distance(pwb2));
+
+        max_a1_lat = max_a1_lat.max(pa1.y.abs());
+        max_a2_lat = max_a2_lat.max((pa2.y - 220.0).abs());
+        max_b1_combat_lat = max_b1_combat_lat.max((pb1.y - (-240.0)).abs());
+        max_b2_combat_lat = max_b2_combat_lat.max((pib2.y - (-480.0)).abs());
+
+        max_w_stat_drift = max_w_stat_drift.max(pws.distance(worker_stat_pos));
+        max_s_stat_drift = max_s_stat_drift.max(pss.distance(supply_stat_pos));
+    }
+
+    let pos = |e: Entity| {
+        app.world()
+            .get::<Transform>(e)
+            .unwrap()
+            .translation
+            .truncate()
+    };
+
+    assert!(
+        pos(h_a1).distance(heavy_a1_goal) < 20.0,
+        "HeavyCombat must reach its goal past stationary Worker (pos={:?})",
+        pos(h_a1)
+    );
+    assert!(
+        max_a1_lat >= 24.0 && max_w_stat_drift < 1.0 && min_a1 >= r_hw - 1.0,
+        "HeavyCombat must actively steer around stationary Worker without bumping or pushing it (max_lat={max_a1_lat:.1}, worker_drift={max_w_stat_drift:.2}, min_dist={min_a1:.2}, sum_r={r_hw:.2})"
+    );
+
+    assert!(
+        pos(h_a2).distance(heavy_a2_goal) < 20.0,
+        "HeavyCombat must reach its goal past stationary Supply drone (pos={:?})",
+        pos(h_a2)
+    );
+    assert!(
+        max_a2_lat >= 26.0 && max_s_stat_drift < 1.0 && min_a2 >= r_hs - 1.0,
+        "HeavyCombat must actively steer around stationary Supply drone without bumping or pushing it (max_lat={max_a2_lat:.1}, supply_drift={max_s_stat_drift:.2}, min_dist={min_a2:.2}, sum_r={r_hs:.2})"
+    );
+
+    assert!(
+        pos(h_b1).distance(supply_b1_start) < 25.0
+            && max_b1_combat_lat >= 14.0
+            && min_b1 >= r_hs - 1.5,
+        "Moving HeavyCombat must actively steer around oncoming Supply drone without colliding (pos={:?}, combat_lat={max_b1_combat_lat:.1}, min_dist={min_b1:.2}, sum_r={r_hs:.2})",
+        pos(h_b1)
+    );
+    assert!(
+        pos(ifv_b2).distance(worker_b2_start) < 25.0
+            && max_b2_combat_lat >= 14.0
+            && min_b2 >= r_iw - 1.5,
+        "Moving IFV must actively steer around oncoming Worker drone without colliding (pos={:?}, combat_lat={max_b2_combat_lat:.1}, min_dist={min_b2:.2}, sum_r={r_iw:.2})",
+        pos(ifv_b2)
+    );
+}

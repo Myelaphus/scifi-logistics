@@ -2764,6 +2764,8 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
     );
 
     // 2. Click BG 1 -> reveals per-BG Movement Stance buttons (Hold & Retreat only) + Set Hold Location
+    //    BG 1 starts auto-staged to a nearby open sector, so Clear Hold & Set Retreat Location appear
+    //    immediately; clearing Hold hides Set Retreat Location until a new Hold line is set.
     click_button(&mut app, &bg1_btn);
     let labels_bg1 = button_labels(&mut app);
     assert!(labels_bg1.contains(&"Hold".to_string()));
@@ -2775,8 +2777,14 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
     );
     assert!(labels_bg1.contains(&"Set Hold Location".to_string()));
     assert!(
-        !labels_bg1.contains(&"Set Retreat Location".to_string()),
-        "Set Retreat Location must not be clickable until BG 1 Hold line is set"
+        labels_bg1.contains(&"Set Retreat Location".to_string()),
+        "Auto-staged BG 1 should expose Set Retreat Location immediately"
+    );
+    click_button(&mut app, "Clear Hold");
+    let labels_bg1_cleared = button_labels(&mut app);
+    assert!(
+        !labels_bg1_cleared.contains(&"Set Retreat Location".to_string()),
+        "Set Retreat Location must not be clickable once BG 1 Hold line is cleared"
     );
 
     // Setting stance on BG 1 changes ONLY BG 1 (leaving BG 2 in Hold)
@@ -2870,18 +2878,26 @@ fn army_menu_sector_grid_hold_retreat_assignment_and_blue_spawner_toggle() {
 
     // 5. Select BG 2 -> cannot claim sectors already assigned to BG 1; free sectors commit cleanly!
     click_button(&mut app, &bg2_btn);
+    let bg2_prev_hold = app
+        .world()
+        .resource::<BattleGroupsState>()
+        .group(Faction::Blue, 2)
+        .unwrap()
+        .hold_sector_line
+        .clone();
     click_button(&mut app, "Set Hold Location");
     assert_eq!(
         app.world().resource::<PlayerControl>().assigning_sector,
         Some((2, SectorAssignMode::Hold))
     );
     drag_sectors(&mut app, &[bg1_hold[0]]);
-    assert!(
-        !app.world()
+    assert_eq!(
+        app.world()
             .resource::<BattleGroupsState>()
             .group(Faction::Blue, 2)
             .unwrap()
-            .has_hold_sector_line(),
+            .hold_sector_line,
+        bg2_prev_hold,
         "BG 2 must not be assignable to sectors already assigned to BG 1"
     );
     let bg2_hold_drag = [(hold_col, hub_row + 1)];
